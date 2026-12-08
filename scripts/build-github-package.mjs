@@ -87,9 +87,10 @@ DSH 桌面端与网页端共用 profile 机制，安装到桌面 profile：
 dsh plugin --profile desktop add github:xuanyuanchumo/dsh-env-general#path:/github-package
 \`\`\`
 
-安装到独立 Web profile：
+安装到独立 Web profile（profile 不存在时先用 web 模板创建，否则只有 bare profile，启动后没有 Web 服务）：
 
 \`\`\`bash
+dsh my-web --from-default-profile web --dump-config
 dsh plugin --profile my-web add github:xuanyuanchumo/dsh-env-general#path:/github-package
 dsh my-web --no-open
 \`\`\`

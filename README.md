@@ -102,6 +102,14 @@ dsh plugin --profile web add github:xuanyuanchumo/dsh-env-general#path:/github-p
 dsh web
 ```
 
+如果目标 Web profile 还不存在，先创建，否则只有 bare profile、没有 Web 服务：
+
+```bash
+dsh my-web --from-default-profile web --dump-config
+dsh plugin --profile my-web add github:xuanyuanchumo/dsh-env-general#path:/github-package
+dsh my-web --no-open
+```
+
 安装后重启 DSH；桌面端在左侧边栏点击「环境」，网页端从启动日志的 URL 打开后同样点击「环境」。
 
 `github-package/` 是仓库内的自包含直装包：五层实现已内联在 `vendor/`，依赖全部改为包内相对路径，且不含 `prepare`/`build` 脚本。它由 `pnpm build && pnpm package:github` 生成，随源码一起提交；`pnpm gate` 会重新生成并校验包结构。
