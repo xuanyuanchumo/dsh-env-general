@@ -13,34 +13,50 @@ export interface ScopeChange {
   value?: string;
 }
 
+/** Scope kinds the OS can carry. */
+export type SystemScope = "user" | "sys";
+
 /** Outcome of pushing one scope to the OS. */
 export interface ScopeSyncResult {
-  scope: "user";
+  scope: SystemScope;
   written: boolean;
   set: string[];
   unset: string[];
   reason?: string;
+  warnings?: string[];
 }
 
 function normalizeKey(key: string): string {
   return process.platform === "win32" ? key.toLowerCase() : key;
 }
 
+function scopeKind(scope: string): SystemScope | undefined {
+  const kind = scope.split(":", 1)[0];
+  return kind === "user" || kind === "sys" ? kind : undefined;
+}
+
 /**
- * Push changed keys of a user scope into the OS user environment.
+ * Push changed keys of a user or system scope into the OS environment.
  * Project, session and profile scopes stay inside the plugin state.
  */
-export async function syncUserScope(
+export async function syncSystemScope(
   system: SystemTarget,
   scope: string,
   changes: readonly ScopeChange[],
 ): Promise<ScopeSyncResult | undefined> {
-  if (scope.split(":", 1)[0] !== "user") return undefined;
-  if (system.capabilities && !system.capabilities().writes.includes("user")) {
-    return { scope: "user", written: false, set: [], unset: [], reason: "user writes disabled" };
+  const kind = scopeKind(scope);
+  if (!kind) return undefined;
+  if (system.capabilities && !system.capabilities().writes.includes(kind)) {
+    return {
+      scope: kind,
+      written: false,
+      set: [],
+      unset: [],
+      reason: kind === "sys" ? "sys writes disabled or need elevation" : "user writes disabled",
+    };
   }
 
-  const current = await system.read("user");
+  const current = await system.read(kind);
   const actual = new Map<string, string>();
   for (const key of Object.keys(current)) actual.set(normalizeKey(key), key);
 
@@ -60,8 +76,18 @@ export async function syncUserScope(
 
   const keys = Object.keys(set);
   if (keys.length === 0 && unset.size === 0) {
-    return { scope: "user", written: false, set: [], unset: [] };
+    return { scope: kind, written: false, set: [], unset: [] };
   }
-  await system.write("user", { set, unset: [...unset] });
-  return { scope: "user", written: true, set: keys, unset: [...unset] };
+  await system.write(kind, { set, unset: [...unset] });
+  return { scope: kind, written: true, set: keys, unset: [...unset] };
+}
+
+/** Push changed keys of a user scope into the OS user environment. */
+export async function syncUserScope(
+  system: SystemTarget,
+  scope: string,
+  changes: readonly ScopeChange[],
+): Promise<ScopeSyncResult | undefined> {
+  if (scope.split(":", 1)[0] !== "user") return undefined;
+  return syncSystemScope(system, scope, changes);
 }

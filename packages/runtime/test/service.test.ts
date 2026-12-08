@@ -64,4 +64,100 @@ describe("runtime service activation", () => {
     expect(captured.values?.PATH?.startsWith(join(versionRoot, "bin"))).toBe(true);
     expect(captured.managed).toEqual({ go: versionRoot });
   });
+
+  it("persists a user-selected runtime set without installing anything", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-select-"));
+    temporary.push(dataDir);
+    const ctx = new Context();
+    ctx.provide("envCore", {
+      ledger: async () => ({ managed: {} }),
+      resolve: async () => ({ values: { [keyId("PATH")]: { value: "/usr/bin" } } }),
+    } as never);
+    const config = Config({
+      dataDir,
+      offline: true,
+      runtimes: [
+        {
+          id: "node",
+          displayName: "Node.js",
+          adapter: "native",
+          envKey: "DSH_NODE_HOME",
+          root: join(dataDir, "runtimes", "node"),
+          binSubdir: "",
+          exe: "node",
+          versionArgs: ["--version"],
+          sources: [],
+        },
+        {
+          id: "python",
+          displayName: "Python",
+          adapter: "native",
+          envKey: "DSH_PYTHON_HOME",
+          root: join(dataDir, "runtimes", "python"),
+          binSubdir: "",
+          exe: "python",
+          versionArgs: ["--version"],
+          sources: [],
+        },
+      ],
+    });
+    const service = new EnvRuntimeService(ctx, config);
+
+    expect(await service.chosen()).toEqual(["node", "python"]);
+    const rows = await service.select(["python"]);
+    expect(rows.map((row) => [row.id, row.selected])).toEqual([
+      ["node", false],
+      ["python", true],
+    ]);
+    expect(await service.chosen()).toEqual(["python"]);
+    expect(service.jobList()).toEqual([]);
+    await expect(service.select(["missing"])).rejects.toMatchObject({
+      code: "E_VERSION_NOT_FOUND",
+    });
+  });
+
+  it("pins a runtime and blocks switching until unlocked or forced", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-lock-"));
+    temporary.push(dataDir);
+    const root = join(dataDir, "runtimes", "go");
+    await mkdir(join(root, "1.24.0", "bin"), { recursive: true });
+    await writeFile(join(root, "1.24.0", "bin", "go"), "");
+
+    const ctx = new Context();
+    ctx.provide("envCore", {
+      ledger: async () => ({ managed: {} }),
+    } as never);
+    const config = Config({
+      dataDir,
+      offline: true,
+      runtimes: [
+        {
+          id: "go",
+          displayName: "Go",
+          adapter: "native",
+          envKey: "DSH_GO_HOME",
+          root,
+          binSubdir: "bin",
+          exe: "go",
+          versionArgs: ["version"],
+          sources: [],
+        },
+      ],
+    });
+    const service = new EnvRuntimeService(ctx, config);
+
+    await service.lockVersion("go", "1.24.0");
+    expect((await service.list())[0]?.locked).toBe("1.24.0");
+    await expect(service.use("go", "1.23.0", "project")).rejects.toMatchObject({
+      code: "E_VERSION_LOCKED",
+    });
+    await expect(service.remove("go", "1.24.0")).rejects.toMatchObject({
+      code: "E_VERSION_LOCKED",
+    });
+
+    await service.lockVersion("go", null);
+    await expect(service.use("go", "1.23.0", "project")).rejects.toMatchObject({
+      code: "E_VERSION_NOT_FOUND",
+    });
+  });
 });

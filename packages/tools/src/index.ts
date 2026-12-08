@@ -9,6 +9,7 @@ export interface Config {
   revealRequiresApproval: boolean;
   defaultScope: string;
   syncUserScope: boolean;
+  allowSystemWrite: boolean;
 }
 
 /** Schemastery schema of {@link Config}. */
@@ -17,6 +18,7 @@ export const Config: Schema<Config> = Schema.object({
   revealRequiresApproval: Schema.boolean().default(true),
   defaultScope: Schema.string().default("project"),
   syncUserScope: Schema.boolean().default(true),
+  allowSystemWrite: Schema.boolean().default(false),
 });
 
 /** Plugin name used in logs. */
@@ -25,7 +27,7 @@ export const name = "dsh-env-tools";
 /** Wait for the tool registry and the services the tools call. */
 export const inject = ["tools", "envCore", "envRuntime"];
 
-/** Register the 18 model-facing tools. */
+/** Register the 30 model-facing tools. */
 export function apply(ctx: Context, config: Config): void {
   const definitions = [
     ...envTools(ctx, {
@@ -33,6 +35,7 @@ export function apply(ctx: Context, config: Config): void {
       revealRequiresApproval: config.revealRequiresApproval,
       defaultScope: config.defaultScope,
       syncUserScope: config.syncUserScope,
+      allowSystemWrite: config.allowSystemWrite,
     }),
     ...runtimeTools(ctx),
   ];

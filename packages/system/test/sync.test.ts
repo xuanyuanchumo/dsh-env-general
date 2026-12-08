@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { syncUserScope, type SystemTarget } from "../src/sync.js";
+import { syncSystemScope, syncUserScope, type SystemTarget } from "../src/sync.js";
 
 function fakeSystem(
   current: Record<string, string>,
@@ -48,5 +48,20 @@ describe("syncUserScope", () => {
     expect(result?.written).toBe(false);
     expect(result?.reason).toBe("user writes disabled");
     expect(system.writes).toHaveLength(0);
+  });
+
+  it("mirrors the machine scope when the provider allows sys writes", async () => {
+    const writes: Array<{ set: Record<string, string>; unset: string[] }> = [];
+    const system: SystemTarget = {
+      capabilities: () => ({ writes: ["user", "sys"] }),
+      read: async () => ({ Path: "C:\\Windows" }),
+      write: async (_scope, changes) => {
+        writes.push({ set: { ...changes.set }, unset: [...changes.unset] });
+      },
+    };
+    const result = await syncSystemScope(system, "sys", [{ key: "FOO", value: "1" }]);
+    expect(result?.scope).toBe("sys");
+    expect(result?.written).toBe(true);
+    expect(writes).toEqual([{ set: { FOO: "1" }, unset: [] }]);
   });
 });

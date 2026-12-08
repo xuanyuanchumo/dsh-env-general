@@ -1,4 +1,4 @@
-import { stat } from "node:fs/promises";
+import { readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { AdapterId } from "./types.js";
@@ -12,13 +12,17 @@ export type RunCommand = (
 
 const COMMANDS: Record<Exclude<AdapterId, "native">, string> = {
   nvm: "nvm",
+  sdkman: "sdk",
   pyenv: "pyenv",
+  gvm: "gvm",
   rustup: "rustup",
 };
 
 const COMMAND_ENV: Record<Exclude<AdapterId, "native">, string> = {
   nvm: "DSH_ENV_NVM_BIN",
+  sdkman: "DSH_ENV_SDKMAN_BIN",
   pyenv: "DSH_ENV_PYENV_BIN",
+  gvm: "DSH_ENV_GVM_BIN",
   rustup: "DSH_ENV_RUSTUP_BIN",
 };
 
@@ -50,7 +54,7 @@ function lines(text: string): string[] {
 /** Whether one version manager answers its version command. */
 export async function adapterAvailable(kind: AdapterId, run: RunCommand): Promise<boolean> {
   if (kind === "native") return true;
-  const args = kind === "nvm" ? ["version"] : ["--version"];
+  const args = kind === "nvm" || kind === "sdkman" || kind === "gvm" ? ["version"] : ["--version"];
   try {
     await run(commandFor(kind), args, { timeoutMs: 10_000 });
     return true;
@@ -129,6 +133,46 @@ export function resolveToolchain(installed: string[], version: string): string {
   );
 }
 
+const SDKMAN_VENDORS =
+  /^\d+(?:\.\d+){0,3}-(?:tem|amzn|zulu|ibr|corretto|open|graal|nik|ms|sapmachine|ea|albba|kona)$/i;
+
+/** Strip ANSI color from manager output before parsing tables. */
+export function stripAnsi(text: string): string {
+  const esc = String.fromCharCode(27);
+  return text.replace(new RegExp(`${esc}\\[[0-9;]*m`, "g"), "");
+}
+
+/** Parse `sdk list java` rows into SDKMAN candidate ids. */
+export function parseSdkmanRemote(text: string): string[] {
+  const rows = new Set<string>();
+  for (const line of lines(stripAnsi(text))) {
+    for (const token of line.split(/[^A-Za-z0-9._-]+/)) {
+      if (SDKMAN_VENDORS.test(token)) rows.add(token);
+    }
+  }
+  return [...rows];
+}
+
+/** Normalize installed SDKMAN candidate directory names. */
+export function parseSdkmanInstalled(names: string[]): string[] {
+  return names.filter((name) => name !== "current" && SDKMAN_VENDORS.test(name));
+}
+
+/** Parse `gvm listall` / `gvm list` rows into plain Go versions. */
+export function parseGvmRemote(text: string): string[] {
+  const rows = new Set<string>();
+  for (const line of lines(stripAnsi(text))) {
+    const token = line
+      .replace(/[*\->]/g, " ")
+      .trim()
+      .split(/\s+/)[0];
+    if (!token) continue;
+    const name = token.startsWith("go") ? token.slice(2) : token;
+    if (/^\d+\.\d+(?:\.\d+)?$/.test(name)) rows.add(name);
+  }
+  return [...rows];
+}
+
 async function nvmRoot(run: RunCommand): Promise<string> {
   try {
     const { stdout } = await run(commandFor("nvm"), ["root"], { timeoutMs: 10_000 });
@@ -162,10 +206,25 @@ async function rustupHome(run: RunCommand): Promise<string> {
   return process.env.RUSTUP_HOME ?? join(homedir(), ".rustup");
 }
 
+/** SDKMAN candidate directory for Java. */
+function sdkmanRoot(): string {
+  return (
+    process.env.SDKMAN_CANDIDATES_DIR_JAVA ??
+    join(process.env.SDKMAN_CANDIDATES_DIR ?? join(homedir(), ".sdkman", "candidates"), "java")
+  );
+}
+
+/** GVM install root, which holds `gos/go<version>` directories. */
+function gvmRoot(): string {
+  return process.env.GVM_ROOT ?? join(homedir(), ".gvm");
+}
+
 /** Root directory that contains versions managed by one adapter. */
 export async function adapterRoot(kind: AdapterId, run: RunCommand): Promise<string> {
   if (kind === "nvm") return nvmRoot(run);
+  if (kind === "sdkman") return sdkmanRoot();
   if (kind === "pyenv") return pyenvRoot(run);
+  if (kind === "gvm") return join(gvmRoot(), "gos");
   if (kind === "rustup") return rustupHome(run);
   return "";
 }
@@ -181,6 +240,20 @@ export async function adapterInstalled(kind: AdapterId, run: RunCommand): Promis
       timeoutMs: 15_000,
     });
     return parsePyenvVersions(stdout);
+  }
+  if (kind === "sdkman") {
+    try {
+      return parseSdkmanInstalled(await readdir(sdkmanRoot()));
+    } catch {
+      return [];
+    }
+  }
+  if (kind === "gvm") {
+    try {
+      return parseGvmRemote((await readdir(join(gvmRoot(), "gos"))).join("\n"));
+    } catch {
+      return [];
+    }
   }
   if (kind === "rustup") {
     const { stdout } = await run(commandFor("rustup"), ["toolchain", "list"], {
@@ -205,6 +278,14 @@ export async function adapterRemote(
     const { stdout } = await run(commandFor("pyenv"), ["install", "-l"], { timeoutMs });
     return parsePyenvRemote(stdout);
   }
+  if (kind === "sdkman") {
+    const { stdout } = await run(commandFor("sdkman"), ["list", "java"], { timeoutMs });
+    return parseSdkmanRemote(stdout);
+  }
+  if (kind === "gvm") {
+    const { stdout } = await run(commandFor("gvm"), ["listall"], { timeoutMs });
+    return parseGvmRemote(stdout);
+  }
   if (kind === "rustup") return ["stable", "beta", "nightly"];
   return [];
 }
@@ -222,6 +303,8 @@ export async function adapterVersionPath(
     return join(root, "versions", "node", `v${version}`);
   }
   if (kind === "pyenv") return join(await pyenvRoot(run), "versions", version);
+  if (kind === "sdkman") return join(sdkmanRoot(), version);
+  if (kind === "gvm") return join(gvmRoot(), "gos", `go${version}`);
   if (kind === "rustup") {
     const home = await rustupHome(run);
     const installed = await adapterInstalled("rustup", run);
@@ -241,6 +324,10 @@ export async function adapterInstall(
     await run(commandFor("nvm"), ["install", version], options);
   } else if (kind === "pyenv") {
     await run(commandFor("pyenv"), ["install", "-s", version], options);
+  } else if (kind === "sdkman") {
+    await run(commandFor("sdkman"), ["install", "java", version], options);
+  } else if (kind === "gvm") {
+    await run(commandFor("gvm"), ["install", `go${version}`], options);
   } else if (kind === "rustup") {
     await run(
       commandFor("rustup"),
@@ -264,6 +351,10 @@ export async function adapterRemove(
     await run(commandFor("nvm"), ["uninstall", version], { timeoutMs });
   } else if (kind === "pyenv") {
     await run(commandFor("pyenv"), ["uninstall", "-f", version], { timeoutMs });
+  } else if (kind === "sdkman") {
+    await run(commandFor("sdkman"), ["uninstall", "java", version], { timeoutMs });
+  } else if (kind === "gvm") {
+    await run(commandFor("gvm"), ["uninstall", `go${version}`], { timeoutMs });
   } else if (kind === "rustup") {
     await run(commandFor("rustup"), ["toolchain", "uninstall", version], { timeoutMs });
   } else {
@@ -274,6 +365,8 @@ export async function adapterRemove(
 /** Extra variables a manager needs in addition to PATH and its home variable. */
 export function adapterEnvPatch(kind: AdapterId, version: string): Record<string, string> {
   if (kind === "pyenv") return { PYENV_VERSION: version };
+  if (kind === "sdkman") return { SDKMAN_CANDIDATES_DIR: join(sdkmanRoot(), "..") };
+  if (kind === "gvm") return { GVM_ROOT: gvmRoot() };
   if (kind === "rustup") return { RUSTUP_TOOLCHAIN: version };
   return {};
 }
@@ -282,6 +375,8 @@ export function adapterEnvPatch(kind: AdapterId, version: string): Record<string
 export function adapterBinSubdir(kind: AdapterId): string {
   if (kind === "nvm") return "";
   if (kind === "pyenv") return "bin";
+  if (kind === "sdkman") return "bin";
+  if (kind === "gvm") return "bin";
   if (kind === "rustup") return "bin";
   return "";
 }

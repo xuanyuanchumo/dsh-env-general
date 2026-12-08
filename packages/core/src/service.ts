@@ -1,11 +1,14 @@
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { Service, type Context } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
 import { EnvError, ErrorCode } from "./errors.js";
 import { diagnoseAll, diagnoseScope } from "./diagnose.js";
+import { parseEnvFile } from "./envfile.js";
 import { resolveLayers } from "./merge.js";
 import { applyOps, createEntry, createPlan, diffValues, validateKey } from "./plan.js";
-import { joinPath, keyId, splitPath } from "./path.js";
+import { isWindowsPlatform, joinPath, keyId, normalizeSegment, splitPath } from "./path.js";
+import { matchProjectScope } from "./project.js";
 import { ensureScope, normalizeScopeId, scopeChain } from "./scopes.js";
 import { FileStateStore, defaultDataDir, openKvStore, type StateStore } from "./store.js";
 import type {
@@ -17,6 +20,7 @@ import type {
   EnvEntry,
   EnvOp,
   EnvState,
+  JournalRecord,
   PathLedger,
   ScopeId,
   ScopeNode,
@@ -38,6 +42,8 @@ export interface Config {
   maxSnapshots: number;
   /** Journal records kept in memory. */
   journalLimit: number;
+  /** Allow plans in the machine-wide `sys` scope (still needs an elevated provider). */
+  allowSystemWrite?: boolean;
 }
 
 /** Schemastery schema of {@link Config}. */
@@ -48,6 +54,7 @@ export const Config: Schema<Config> = Schema.object({
   planTtlMs: Schema.natural().default(600_000),
   maxSnapshots: Schema.natural().default(5),
   journalLimit: Schema.natural().default(1000),
+  allowSystemWrite: Schema.boolean().default(false),
 });
 
 /** Where the engine keeps state. */
@@ -101,6 +108,8 @@ export class EnvService extends Service {
     await this.initPromise;
     if (!this.initialized)
       throw new EnvError(ErrorCode.stateInconsistent, "engine failed to initialize");
+    const sys = ensureScope(this.state, "sys");
+    sys.readOnly = this.config.allowSystemWrite !== true;
   }
 
   private stamp(): string {
@@ -123,6 +132,42 @@ export class EnvService extends Service {
   async listScopes(): Promise<ScopeNode[]> {
     await this.ready();
     return Object.values(this.state.scopes).sort((a, b) => a.id.localeCompare(b.id));
+  }
+
+  /**
+   * Register or update a project scope with a directory root and optional
+   * relative globs. The deepest matching root wins during resolution.
+   */
+  async bindProject(
+    name: string,
+    origin: string,
+    globs: readonly string[] = [],
+  ): Promise<ScopeNode> {
+    await this.ready();
+    const id = normalizeScopeId(`project:${name}`);
+    const node = ensureScope(this.state, id);
+    node.origin = origin;
+    node.globs = globs.map((glob) => glob.trim()).filter((glob) => glob.length > 0);
+    node.label = name;
+    this.state.revisions[id] = (this.state.revisions[id] ?? 0) + 1;
+    await this.store.save(this.state);
+    return structuredClone(node);
+  }
+
+  /** Project scopes with a registered directory root. */
+  async projects(): Promise<ScopeNode[]> {
+    await this.ready();
+    return Object.values(this.state.scopes)
+      .filter((node) => node.kind === "project" && node.origin)
+      .sort((left, right) => left.id.localeCompare(right.id))
+      .map((node) => structuredClone(node));
+  }
+
+  /** Deepest project scope matching one working directory. */
+  async projectFor(cwd: string): Promise<ScopeNode | undefined> {
+    await this.ready();
+    const match = matchProjectScope(this.state, cwd);
+    return match ? structuredClone(match) : undefined;
   }
 
   /** Resolve every visible value of a scope. */
@@ -371,6 +416,150 @@ export class EnvService extends Service {
     return plan;
   }
 
+  /** Stage an arbitrary set of validated operations in one revision-safe plan. */
+  async planOps(scope: string, ops: EnvOp[], actor = "tool:env_fix"): Promise<ChangePlan> {
+    await this.ready();
+    const id = normalizeScopeId(scope);
+    const node = ensureScope(this.state, id);
+    if (node.readOnly) {
+      throw new EnvError(ErrorCode.scopeNotWritable, `scope ${id} is read-only`);
+    }
+    const nextEntries = applyOps(this.state.entries[id] ?? {}, ops);
+    const diff = this.diffFor(id, nextEntries);
+    const plan = createPlan(this.state, id, ops, diff, actor, this.config.planTtlMs);
+    this.savePlan(plan);
+    await this.store.save(this.state);
+    return plan;
+  }
+
+  /** Parse a `.env` document and stage every record as one plan. */
+  async importEnv(
+    scope: string,
+    content: string,
+    options: SetOptions & { actor?: string } = {},
+  ): Promise<{ plan: ChangePlan; count: number; keys: string[] }> {
+    const records = parseEnvFile(content);
+    if (records.length === 0) {
+      throw new EnvError(ErrorCode.valueInvalid, "no KEY=VALUE records found in the document");
+    }
+    const values = Object.fromEntries(records.map((row) => [row.key, row.value]));
+    const plan = await this.planBatch(scope, values, {
+      ...options,
+      actor: options.actor ?? "tool:env_import",
+    });
+    return { plan, count: records.length, keys: records.map((row) => row.key) };
+  }
+
+  /**
+   * Stage the safe, reversible part of a repair: case duplicates in one scope,
+   * duplicate PATH segments and ledger entries whose directory disappeared.
+   * Ambiguous precedence (C_shadow / C_amb) is reported, not rewritten.
+   */
+  async fixIssues(scope: string): Promise<{ plan?: ChangePlan; actions: string[] }> {
+    await this.ready();
+    const id = normalizeScopeId(scope);
+    const node = ensureScope(this.state, id);
+    if (node.readOnly) {
+      throw new EnvError(ErrorCode.scopeNotWritable, `scope ${id} is read-only`);
+    }
+    const actions: string[] = [];
+    const ops: EnvOp[] = [];
+    const entries = this.state.entries[id] ?? {};
+
+    const seen = new Map<string, string>();
+    for (const entry of Object.values(entries).sort((a, b) => a.key.localeCompare(b.key))) {
+      const normalized = keyId(entry.key);
+      const first = seen.get(normalized);
+      if (first !== undefined && first !== entry.key) {
+        ops.push({ op: "unset", key: entry.key });
+        actions.push(`remove case-duplicate key ${entry.key} (keeping ${first})`);
+      } else {
+        seen.set(normalized, entry.key);
+      }
+    }
+
+    const pathEntry = Object.values(entries).find((entry) => keyId(entry.key) === "PATH");
+    if (pathEntry) {
+      const ledger = this.state.ledgers[id] ?? { managed: {}, order: [] };
+      const missing: string[] = [];
+      for (const [runtimeId, segment] of Object.entries(ledger.managed)) {
+        if (!existsSync(segment)) {
+          missing.push(segment);
+          delete ledger.managed[runtimeId];
+          ledger.order = ledger.order.filter((item) => item !== runtimeId);
+          actions.push(`drop dangling PATH ledger entry for ${runtimeId}: ${segment}`);
+        }
+      }
+      this.state.ledgers[id] = ledger;
+      const windows = isWindowsPlatform();
+      const seenSegments = new Set<string>();
+      const kept = splitPath(pathEntry.value).filter((segment) => {
+        const normalized = normalizeSegment(segment, windows);
+        if (!normalized || seenSegments.has(normalized)) {
+          actions.push(`remove duplicate PATH segment ${segment}`);
+          return false;
+        }
+        if (
+          missing.some((prefix) => {
+            const prefixKey = normalizeSegment(prefix, windows);
+            return (
+              normalized === prefixKey ||
+              normalized.startsWith(`${prefixKey}${windows ? "\\" : "/"}`) ||
+              (windows && normalized.startsWith(`${prefixKey}/`))
+            );
+          })
+        ) {
+          actions.push(`remove dangling PATH segment ${segment}`);
+          return false;
+        }
+        seenSegments.add(normalized);
+        return true;
+      });
+      const next = joinPath(kept);
+      if (next !== pathEntry.value) {
+        ops.push({
+          op: "set",
+          entry: createEntry("PATH", next, {
+            kind: "path",
+            strategy: "replace",
+            actor: "tool:env_fix",
+          }),
+        });
+      }
+    }
+
+    if (ops.length === 0) return { actions };
+    const plan = await this.planOps(id, ops, "tool:env_fix");
+    return { plan, actions };
+  }
+
+  /** Recent audit records, newest first. */
+  async journal(options: { scope?: string; op?: string; limit?: number } = {}): Promise<{
+    records: JournalRecord[];
+    total: number;
+    summary: { byOp: Record<string, number>; byScope: Record<string, number>; lastAt?: string };
+  }> {
+    await this.ready();
+    const scope = options.scope ? normalizeScopeId(options.scope) : undefined;
+    const limit = Math.min(Math.max(options.limit ?? 50, 1), 500);
+    const all = this.state.journal.filter(
+      (record) =>
+        (scope ? record.scope === scope || record.scope.startsWith(`${scope}:`) : true) &&
+        (options.op ? record.op === options.op : true),
+    );
+    const byOp: Record<string, number> = {};
+    const byScope: Record<string, number> = {};
+    for (const record of this.state.journal) {
+      byOp[record.op] = (byOp[record.op] ?? 0) + 1;
+      byScope[record.scope] = (byScope[record.scope] ?? 0) + 1;
+    }
+    return {
+      records: all.slice(-limit).reverse(),
+      total: all.length,
+      summary: { byOp, byScope, lastAt: this.state.journal.at(-1)?.ts },
+    };
+  }
+
   /** Stage a PATH rewrite that replaces managed segments. */
   async planPath(
     scope: string,
@@ -435,6 +624,7 @@ export class EnvService extends Service {
     this.state.entries[plan.scope] = next;
     this.state.revisions[plan.scope] = current + 1;
     delete this.state.plans[planId];
+    const keys = plan.ops.map((op) => (op.op === "set" ? op.entry.key : op.key));
 
     this.state.seq += 1;
     this.state.journal.push({
@@ -443,10 +633,12 @@ export class EnvService extends Service {
       op: "apply",
       scope: plan.scope,
       before: snapshot,
-      after: plan.ops.map((op) => (op.op === "set" ? op.entry.key : op.key)).join(","),
+      after: keys.join(","),
       actor,
       result: "ok",
       warnings: [],
+      keys,
+      diff: plan.diff,
     });
     if (this.state.journal.length > this.config.journalLimit) {
       this.state.journal = this.state.journal.slice(-this.config.journalLimit);
@@ -454,7 +646,7 @@ export class EnvService extends Service {
     await this.store.save(this.state);
     this.emit("env/changed", {
       scope: plan.scope,
-      keys: plan.ops.map((op) => (op.op === "set" ? op.entry.key : op.key)),
+      keys,
       revision: this.state.revisions[plan.scope],
       op: "apply",
     });
@@ -519,6 +711,8 @@ export class EnvService extends Service {
       actor: "tool:env_rollback",
       result: "ok",
       warnings: [],
+      keys: diff.filter((row) => row.action !== "unchanged").map((row) => row.key),
+      diff,
     });
     await this.store.save(this.state);
     this.emit("env/changed", {
@@ -574,12 +768,14 @@ export class EnvService extends Service {
     scope: ScopeId;
     scopes: ScopeId[];
     values: Record<string, string>;
+    refs: Record<string, string>;
     redacted: boolean;
   }> {
     await this.ready();
     const id = normalizeScopeId(scope);
     const resolved = await this.resolve(id);
     const values: Record<string, string> = {};
+    const refs: Record<string, string> = {};
     let redacted = false;
     for (const [key, value] of Object.entries(resolved.values)) {
       if (value.secret && !includeSecrets) {
@@ -588,11 +784,13 @@ export class EnvService extends Service {
       } else {
         values[key] = value.value;
       }
+      if (value.kind === "ref") refs[key] = value.value;
     }
     return {
       scope: id,
       scopes: scopeChain(this.state, id).map((node) => node.id),
       values,
+      refs,
       redacted,
     };
   }

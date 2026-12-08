@@ -88,4 +88,40 @@ describe("parseIndex", () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]?.url).toContain("windows-amd64.zip");
   });
+
+  it("reads the Adoptium asset index", () => {
+    const payload = JSON.stringify([
+      {
+        binary: {
+          package: {
+            link: "https://example.test/OpenJDK21U-jdk_x64_windows_hotspot.zip",
+            checksum: "abc",
+            size: 100,
+          },
+        },
+        version: { semver: "21.0.9+10" },
+      },
+    ]);
+    const rows = parseIndex("adoptium", payload);
+    expect(rows).toEqual([
+      {
+        version: "21.0.9",
+        url: "https://example.test/OpenJDK21U-jdk_x64_windows_hotspot.zip",
+        sha256: "abc",
+        size: 100,
+      },
+    ]);
+  });
+
+  it("reads Maven metadata and builds binary URLs", () => {
+    const payload =
+      "<metadata><versioning><versions><version>3.9.11</version><version>4.0.0-alpha-1</version></versions></versioning></metadata>";
+    const rows = parseIndex("maven", payload);
+    expect(rows).toEqual([
+      {
+        version: "3.9.11",
+        url: "https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.9.11/apache-maven-3.9.11-bin.zip",
+      },
+    ]);
+  });
 });

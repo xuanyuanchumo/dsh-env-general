@@ -1,6 +1,6 @@
 {
   "name": "dsh-env-client",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "description": "Web client panel for dsh-env-general: environment, runtimes, snapshots and diagnostics.",
   "homepage": "https://github.com/xuanyuanchumo/dsh-env-general#readme",
   "bugs": {
@@ -37,7 +37,8 @@
   "scripts": {
     "build": "vp pack && tsc -p tsconfig.build.json",
     "check": "vp check",
-    "test": "vp test run"
+    "test": "vp test run",
+    "test:coverage": "vp test run --coverage"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.0",

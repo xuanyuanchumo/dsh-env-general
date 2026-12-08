@@ -1,0 +1,265 @@
+import { execFile, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { promisify } from "node:util";
+import { chromium } from "playwright-core";
+
+const execFileAsync = promisify(execFile);
+const root = resolve(import.meta.dirname, "..");
+const packages = ["core", "system", "runtime", "tools", "client"].map((name) =>
+  join(root, "packages", name),
+);
+const suffix = `${process.pid}-${Date.now().toString(36)}`;
+const profile = `dsh-env-e2e-${suffix}`;
+const sandbox = await mkdtemp(join(tmpdir(), "dsh-env-e2e-"));
+const env = { ...process.env, DSH_HOME: join(sandbox, "home") };
+const profileDir = join(sandbox, "home", "profiles", profile);
+const checks = [];
+let server;
+let browser;
+
+function check(name, ok, detail = "") {
+  checks.push({ name, ok: Boolean(ok), detail });
+  console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? `: ${detail}` : ""}`);
+}
+
+async function freePort() {
+  const socket = createServer();
+  await new Promise((done) => socket.listen(0, "127.0.0.1", done));
+  const address = socket.address();
+  const port = typeof address === "object" && address ? address.port : 0;
+  await new Promise((done) => socket.close(done));
+  if (!port) throw new Error("could not allocate a port");
+  return port;
+}
+
+async function dsh(args, timeout = 300_000) {
+  const result = await execFileAsync("dsh", args, {
+    cwd: root,
+    env,
+    shell: true,
+    timeout,
+    maxBuffer: 10 * 1024 * 1024,
+  });
+  return `${result.stdout}\n${result.stderr}`;
+}
+
+function chromePath() {
+  const candidates = [
+    process.env.CHROME_PATH,
+    "C:/Program Files/Google/Chrome/Application/chrome.exe",
+    "C:/Program Files (x86)/Google/Chrome/Application/chrome.exe",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+  ].filter(Boolean);
+  return candidates.find((path) => existsSync(path));
+}
+
+function waitForUrl(child, timeoutMs = 90_000) {
+  return new Promise((resolveUrl, reject) => {
+    let output = "";
+    const timer = setTimeout(() => reject(new Error(`server did not start:\n${output}`)), timeoutMs);
+    const onData = (chunk) => {
+      output += String(chunk);
+      const match = output.match(/dsh web: (http:\/\/127\.0\.0\.1:\d+\/\?token=[^\s]+)/u);
+      if (!match?.[1]) return;
+      clearTimeout(timer);
+      resolveUrl({ url: match[1], output });
+    };
+    child.stdout.on("data", onData);
+    child.stderr.on("data", onData);
+    child.on("exit", (code) => {
+      clearTimeout(timer);
+      reject(new Error(`server exited ${code}:\n${output}`));
+    });
+  });
+}
+
+async function stopServer() {
+  if (!server?.pid) return;
+  if (process.platform === "win32") {
+    await execFileAsync("taskkill", ["/pid", String(server.pid), "/T", "/F"]).catch(() => {});
+  } else {
+    server.kill("SIGTERM");
+  }
+  server = undefined;
+}
+
+async function main() {
+    const chrome = chromePath();
+  if (!chrome) throw new Error("Chrome not found; set CHROME_PATH to run the browser sandbox");
+  console.log(`profile=${profile}\nsandbox=${sandbox}\nchrome=${chrome}`);
+
+  await dsh([profile, "--from-default-profile", "web", "--dump-config"]);
+  check("profile created", existsSync(profileDir), profileDir);
+  await dsh(["plugin", "--profile", profile, "add", ...packages.map((path) => `link:${path}`)]);
+
+  const patch = join(profileDir, "cordis.patch.yml");
+  await writeFile(
+    patch,
+    `- insert:
+    - id: dsh-env-core
+      name: dsh-env-core
+      config: { storageBackend: json, allowSystemWrite: false }
+    - id: dsh-env-system
+      name: dsh-env-system
+      config: { allowSystemWrite: false, pathLedger: true, sanitizeEnv: true }
+    - id: dsh-env-runtime
+      name: dsh-env-runtime
+      config: { defaultMirror: official, offline: true }
+    - id: dsh-env-tools
+      name: dsh-env-tools
+      config: { dryRunByDefault: true, revealRequiresApproval: true, defaultScope: project, allowSystemWrite: false }
+    - id: dsh-env-client
+      name: dsh-env-client
+      config: { enabled: true, maxBodyBytes: 262144, timeoutMs: 60000 }
+`,
+  );
+
+  const port = await freePort();
+  server = spawn("dsh", [profile, "--no-open", "--port", String(port)], {
+    cwd: root,
+    env,
+    shell: true,
+  });
+  const { url } = await waitForUrl(server);
+
+  browser = await chromium.launch({
+    executablePath: chrome,
+    headless: true,
+    args: ["--no-sandbox", "--disable-gpu"],
+  });
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  const errors = [];
+  page.on("console", (message) => {
+    if (message.type() === "error") errors.push(`console: ${message.text()}`);
+  });
+  page.on("pageerror", (error) => errors.push(`pageerror: ${error.message}`));
+  await page.goto(url, { waitUntil: "networkidle", timeout: 90_000 });
+  await page.waitForTimeout(800);
+  for (let index = 0; index < 5; index += 1) {
+    const more = page.getByText("继续", { exact: true });
+    if (await more.count()) {
+      await more.first().click({ force: true });
+      await page.waitForTimeout(400);
+    } else {
+      await page.keyboard.press("Escape");
+      await page.waitForTimeout(300);
+    }
+  }
+
+  const api = async (name, args) =>
+    page.evaluate(
+      async ({ name, args }) => {
+        const response = await fetch("/api/dsh-env/tool", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          credentials: "include",
+          body: JSON.stringify({ name, args }),
+        });
+        return { status: response.status, body: await response.json() };
+      },
+      { name, args },
+    );
+
+  const health = await page.evaluate(async () => {
+    const response = await fetch("/api/dsh-env/health", { credentials: "include" });
+    return { status: response.status, body: await response.json() };
+  });
+  check("health endpoint", health.status === 200 && health.body.ok === true);
+
+  const overview = await page.evaluate(async () => {
+    const response = await fetch("/api/dsh-env/overview?scope=project", { credentials: "include" });
+    return { status: response.status, body: await response.json() };
+  });
+  check("overview endpoint", overview.status === 200 && overview.body.ok === true);
+  check("six scopes", overview.body.data.scopes.length === 6);
+  const runtimeRows = overview.body.data.runtimes;
+  check("runtime families present", runtimeRows.length >= 3, String(runtimeRows.length));
+
+  const set = await api("env_set", {
+    scope: "project",
+    key: "DSH_ENV_E2E",
+    value: "sandbox-only",
+    dryRun: false,
+  });
+  check("env_set applied", set.status === 200 && set.body.data.applied === 1);
+  const read = await api("env_get", { scope: "project", key: "DSH_ENV_E2E" });
+  check("env_get round-trip", read.body.data?.value === "sandbox-only");
+
+  const ids = runtimeRows.map((row) => row.id);
+  const selection = await api("runtime_select", { runtimeIds: ids.slice(0, 2) });
+  check("runtime_select records choice", selection.body.data?.selected?.length === 2);
+  const jobs = overview.body.data.jobs;
+  check("selection starts no install job", jobs.length === 0);
+  const restore = await api("runtime_select", { runtimeIds: ids });
+  check("runtime selection restored", restore.body.data?.selected?.length === ids.length);
+
+  await page.getByText("环境", { exact: true }).first().click({ force: true });
+  await page.waitForTimeout(5_000);
+  const panel = await page.locator("body").innerText();
+  check("panel title", panel.includes("环境与运行时"));
+  check("default scopes rendered", panel.includes("DSH 全局"));
+
+  for (const tab of ["总览", "变量", "运行时", "快照", "体检", "审计"]) {
+    const button = page.getByText(tab, { exact: true }).first();
+    if (await button.count()) {
+      await button.click({ force: true });
+      await page.waitForTimeout(500);
+      const body = await page.locator("body").innerText();
+      check(`tab ${tab} renders`, body.length > 200);
+    } else {
+      check(`tab ${tab} renders`, false, "tab not found");
+    }
+  }
+  const selectButton = page.getByText("自选配置", { exact: true }).first();
+  if (await selectButton.count()) {
+    await selectButton.click({ force: true });
+    await page.waitForTimeout(300);
+    const body = await page.locator("body").innerText();
+    const boxes = await page.locator('input[type="checkbox"]').count();
+    check("runtime select modal", body.includes("自选运行环境") && boxes >= ids.length);
+    await page.getByText("取消", { exact: true }).first().click({ force: true });
+  }
+
+  await page.screenshot({ path: join(root, "dist", "e2e-sandbox.png"), fullPage: false });
+  check("no browser errors", errors.length === 0, errors.slice(0, 3).join(" | "));
+
+  const audit = await api("env_journal", { scope: "project", format: "csv", limit: 20 });
+  check("audit CSV", audit.body.data?.csv?.startsWith("seq,ts,op,scope"));
+  const unset = await api("env_unset", {
+    scope: "project",
+    keys: ["DSH_ENV_E2E"],
+    dryRun: false,
+  });
+  check("env_unset applied", unset.status === 200);
+
+  const result = {
+    profile,
+    url: url.replace(/token=[^&]+/u, "token=redacted"),
+    checks,
+    errors,
+  };
+  await writeFile(join(root, "dist", "e2e-sandbox.json"), `${JSON.stringify(result, null, 2)}\n`);
+}
+
+try {
+  await main();
+} catch (error) {
+  check("sandbox run", false, error.message);
+  console.error(error);
+} finally {
+  if (browser) await browser.close().catch(() => {});
+  await stopServer();
+  await rm(profileDir, { recursive: true, force: true }).catch(() => {});
+  await rm(sandbox, { recursive: true, force: true }).catch(() => {});
+}
+
+const failed = checks.filter((item) => !item.ok);
+console.log(`\n${checks.length - failed.length}/${checks.length} checks passed`);
+process.exit(failed.length === 0 ? 0 : 1);

@@ -1,4 +1,5 @@
 import { EnvError, ErrorCode } from "./errors.js";
+import { interpolateValues } from "./interpolate.js";
 import { isPathKey, joinPath, keyId, splitPath } from "./path.js";
 import type { EnvEntry, ResolvedValue, ScopeId } from "./types.js";
 
@@ -34,6 +35,11 @@ export function resolveLayers(
     for (const entry of entries) {
       const id = keyId(entry.key, windows);
       if (isPathKey(entry.key, windows)) {
+        if (entry.strategy === "mask") {
+          pathSegments.length = 0;
+          pathSources = [];
+          continue;
+        }
         const incoming = splitPath(entry.value, windows);
         let next: string[];
         if (entry.strategy === "replace" || pathSegments.length === 0) {
@@ -51,6 +57,11 @@ export function resolveLayers(
         continue;
       }
 
+      if (entry.strategy === "mask") {
+        values.delete(id);
+        contributors.delete(id);
+        continue;
+      }
       if (entry.strategy !== "replace") {
         throw new EnvError(
           ErrorCode.strategyInvalid,
@@ -83,6 +94,7 @@ export function resolveLayers(
     contributors.set(keyId("PATH", windows), pathSources);
   }
 
+  interpolateValues(values, windows);
   return { values, contributors };
 }
 

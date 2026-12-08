@@ -1,0 +1,113 @@
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createState } from "../src/scopes.js";
+import {
+  FileStateStore,
+  KvStateStore,
+  MemoryStateStore,
+  normalizeState,
+  openKvStore,
+} from "../src/store.js";
+import type { EnvState } from "../src/types.js";
+
+const temporary: string[] = [];
+
+afterEach(async () => {
+  await Promise.all(temporary.splice(0).map((path) => rm(path, { recursive: true, force: true })));
+});
+
+describe("FileStateStore", () => {
+  it("returns a fresh state when no document exists and persists atomically", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dsh-env-store-"));
+    temporary.push(dir);
+    const store = new FileStateStore(dir);
+    expect(store.path).toBe(join(dir, "state.json"));
+    const state = createState();
+    state.seq = 42;
+    expect((await store.load()).seq).toBe(0);
+    await store.save(state);
+    expect((await store.load()).seq).toBe(42);
+    expect(JSON.parse(await readFile(store.path, "utf8"))).toMatchObject({ seq: 42 });
+  });
+
+  it("rejects corrupt JSON instead of silently resetting", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dsh-env-store-"));
+    temporary.push(dir);
+    await writeFile(join(dir, "state.json"), "{not-json");
+    await expect(new FileStateStore(dir).load()).rejects.toBeInstanceOf(SyntaxError);
+  });
+
+  it("normalizes older documents including the sys guard and defaults", () => {
+    const state = normalizeState({
+      version: 1,
+      scopes: { sys: { id: "sys", kind: "sys" }, custom: { id: "custom" } },
+      entries: { project: { FOO: { key: "FOO", value: "1" } } },
+      revisions: { project: 3 },
+      seq: 2,
+    });
+    expect(state.scopes.sys?.readOnly).toBe(true);
+    expect(state.entries.project?.FOO?.value).toBe("1");
+    expect(state.revisions.project).toBe(3);
+    expect(state.seq).toBe(2);
+    expect(normalizeState(null)).toMatchObject({ version: 1, seq: 0 });
+  });
+
+  it("keeps MemoryStateStore snapshots isolated from callers", async () => {
+    const store = new MemoryStateStore();
+    const state = await store.load();
+    state.seq = 9;
+    expect((await store.load()).seq).toBe(0);
+    await store.save(state);
+    state.seq = 10;
+    expect((await store.load()).seq).toBe(9);
+  });
+});
+
+describe("KV-backed store", () => {
+  it("loads and saves through the storage unit and closes it", async () => {
+    const state: EnvState = createState();
+    state.seq = 7;
+    const unit = {
+      loadAll: vi.fn(async () => ({ tables: { state: { main: state } } })),
+      putRecord: vi.fn(async () => undefined),
+      close: vi.fn(async () => undefined),
+    };
+    const store = new KvStateStore(unit as never);
+    expect((await store.load()).seq).toBe(7);
+    await store.save(state);
+    expect(unit.putRecord).toHaveBeenCalledWith("state", "main", state);
+    await store.close();
+    expect(unit.close).toHaveBeenCalled();
+    expect(
+      (await new KvStateStore({ ...unit, loadAll: async () => ({ tables: {} }) } as never).load())
+        .seq,
+    ).toBe(0);
+  });
+
+  it("opens the json backend and degrades when unavailable", async () => {
+    const unit = { loadAll: async () => ({ tables: {} }), putRecord: async () => undefined };
+    const open = vi.fn(async () => unit);
+    const storage = { backend: { get: vi.fn(() => ({ kv: { open } })) } };
+    const store = await openKvStore(storage as never);
+    expect(store).toBeInstanceOf(KvStateStore);
+    expect(open).toHaveBeenCalledWith(
+      expect.objectContaining({ name: "env_state", tables: ["state"], layout: "single" }),
+    );
+    expect(await openKvStore({ backend: { get: () => ({}) } } as never)).toBeUndefined();
+    expect(
+      await openKvStore({
+        backend: {
+          get: () => ({
+            kv: {
+              open: async () => {
+                throw new Error("no backend");
+              },
+            },
+          }),
+        },
+      } as never),
+    ).toBeUndefined();
+  });
+});

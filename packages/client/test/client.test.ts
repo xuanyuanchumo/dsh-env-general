@@ -23,7 +23,14 @@ const tools = {
       };
     }
     if (name === "runtime_list") {
-      return { execute: async () => ({ runtimes: [{ id: "node", adapter: "nvm" }] }) };
+      return {
+        execute: async () => ({
+          runtimes: [{ id: "node", adapter: "nvm", selected: true }],
+        }),
+      };
+    }
+    if (name === "runtime_select") {
+      return { execute: async () => ({ selected: ["node"], runtimes: [] }) };
     }
     if (name === "env_rollback") {
       return { execute: async () => ({ snapshots: [{ ref: "snap-1", scope: "project" }] }) };
@@ -31,6 +38,24 @@ const tools = {
     if (name === "env_diagnose") {
       return {
         execute: async () => ({ diagnostics: [{ code: "PATH_DUP", severity: "warning" }] }),
+      };
+    }
+    if (name === "env_journal") {
+      return {
+        execute: async () => ({
+          records: [{ seq: 1, op: "apply", scope: "project" }],
+          total: 1,
+        }),
+      };
+    }
+    if (name === "runtime_job") {
+      return { execute: async () => ({ jobs: [] }) };
+    }
+    if (name === "env_project") {
+      return {
+        execute: async () => ({
+          projects: [{ id: "project:demo", origin: "D:/work/demo", globs: ["packages/**"] }],
+        }),
       };
     }
     if (name === "env_set") {
@@ -75,8 +100,13 @@ describe("client host bridge", () => {
     expect((overview.scopes as unknown[]).length).toBe(6);
     expect(overview.entries).toEqual([{ key: "FOO", value: "bar", kind: "string", masked: false }]);
     expect(overview.effective).toEqual([]);
-    expect(overview.runtimes).toEqual([{ id: "node", adapter: "nvm" }]);
+    expect(overview.runtimes).toEqual([{ id: "node", adapter: "nvm", selected: true }]);
     expect(overview.snapshots).toEqual([{ ref: "snap-1", scope: "project" }]);
+    expect(overview.journal).toEqual([{ seq: 1, op: "apply", scope: "project" }]);
+    expect(overview.journalTotal).toBe(1);
+    expect(overview.projects).toEqual([
+      { id: "project:demo", origin: "D:/work/demo", globs: ["packages/**"] },
+    ]);
     expect(overview.warnings).toEqual([]);
   });
 
@@ -87,13 +117,29 @@ describe("client host bridge", () => {
           values: {
             FOO: { value: "bar", kind: "string", secret: false, sources: ["user", "project"] },
             TOKEN: { value: "plain-text", kind: "secret", secret: true, sources: ["user"] },
+            API_TOKEN: {
+              value: "DSH_ENV_PROJECT_API_TOKEN",
+              kind: "ref",
+              secret: true,
+              sources: ["project"],
+            },
           },
         };
       },
     };
     const overview = await buildOverview(tools, "project", core);
-    expect(overview.effectiveCount).toBe(2);
+    expect(overview.effectiveCount).toBe(3);
     expect(overview.effective).toEqual([
+      {
+        key: "API_TOKEN",
+        value: "****",
+        kind: "ref",
+        secret: true,
+        masked: true,
+        sources: ["project"],
+        owned: false,
+        ref: true,
+      },
       {
         key: "FOO",
         value: "bar",
@@ -102,6 +148,7 @@ describe("client host bridge", () => {
         masked: false,
         sources: ["user", "project"],
         owned: true,
+        ref: false,
       },
       {
         key: "TOKEN",
@@ -111,6 +158,7 @@ describe("client host bridge", () => {
         masked: true,
         sources: ["user"],
         owned: false,
+        ref: false,
       },
     ]);
   });

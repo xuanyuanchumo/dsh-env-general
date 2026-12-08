@@ -20,5 +20,11 @@ export default {
   test: {
     include: ["test/**/*.test.ts"],
     environment: "node",
+    coverage: {
+      provider: "v8",
+      reporter: ["text", "json-summary"],
+      include: ["src/**/*.ts"],
+      thresholds: { statements: 82, branches: 65, functions: 82, lines: 85 },
+    },
   },
 };

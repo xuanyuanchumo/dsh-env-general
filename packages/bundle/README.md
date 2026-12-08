@@ -2,12 +2,13 @@
 
 Composition layer for the unified environment and runtime manager.
 
-Installing this package adds four profile layers through `cordis.patch.yml`:
+Installing this package adds five profile layers through `cordis.patch.yml`:
 
-1. `dsh-env-core` — six-scope environment engine, plans, snapshots, diagnostics.
-2. `dsh-env-system` — Windows registry and POSIX shell providers.
-3. `dsh-env-runtime` — runtime version discovery, download and activation.
-4. `dsh-env-tools` — 18 model-facing tools.
+1. `dsh-env-core` — six-scope environment engine, plans, snapshots, diagnostics, project globs, `${VAR}` interpolation.
+2. `dsh-env-system` — Windows registry and POSIX shell providers, user/sys scope sync.
+3. `dsh-env-runtime` — runtime discovery, user-selected families, explicit installs only, background jobs, custom runtime families, activation.
+4. `dsh-env-tools` — 30 model-facing tools, vault refs and approval seam.
+5. `dsh-env-client` — Web panel and loopback bridge.
 
 ```bash
 dsh plugin --profile <name> add dsh-env-general

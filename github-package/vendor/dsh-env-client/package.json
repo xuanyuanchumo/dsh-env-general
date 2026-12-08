@@ -1,0 +1,55 @@
+{
+  "name": "dsh-env-client",
+  "version": "0.3.0",
+  "description": "Web client panel for dsh-env-general: environment, runtimes, snapshots and diagnostics.",
+  "homepage": "https://github.com/xuanyuanchumo/dsh-env-general#readme",
+  "bugs": {
+    "url": "https://github.com/xuanyuanchumo/dsh-env-general/issues"
+  },
+  "license": "MIT",
+  "author": {
+    "name": "xuanyuanchumo",
+    "url": "https://github.com/xuanyuanchumo"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xuanyuanchumo/dsh-env-general.git",
+    "directory": "packages/client"
+  },
+  "files": [
+    "code",
+    "client.js",
+    "icon.svg"
+  ],
+  "type": "module",
+  "main": "code/index.js",
+  "types": "code/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./code/index.d.ts",
+      "default": "./code/index.js"
+    },
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./icon": "./icon.svg"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.0",
+    "@deepseek-ai/schemastery": "^3.18.5",
+    "react": "^18.2.0"
+  },
+  "engines": {
+    "dsh": ">=0.2.3-alpha.2 <0.3.0",
+    "node": ">=24.11.0"
+  },
+  "dsh": {
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-layout"
+      ]
+    }
+  }
+}

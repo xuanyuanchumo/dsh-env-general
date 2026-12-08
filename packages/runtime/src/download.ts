@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import { mkdir, readdir, rename, rm, stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { Readable } from "node:stream";
+import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -21,7 +21,12 @@ export async function sha256File(file: string): Promise<string> {
 export async function download(
   url: string,
   target: string,
-  options: { timeoutMs: number; signal?: AbortSignal; expectedSha256?: string },
+  options: {
+    timeoutMs: number;
+    signal?: AbortSignal;
+    expectedSha256?: string;
+    onProgress?: (received: number, total?: number) => void;
+  },
 ): Promise<number> {
   const timeout = AbortSignal.timeout(options.timeoutMs);
   const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
@@ -36,7 +41,28 @@ export async function download(
   }
   await mkdir(dirname(target), { recursive: true });
   const body = Readable.fromWeb(response.body as Parameters<typeof Readable.fromWeb>[0]);
-  await pipeline(body, createWriteStream(target));
+  const total = Number(response.headers.get("content-length") ?? "0") || undefined;
+  let received = 0;
+  let lastReport = 0;
+  const report = options.onProgress
+    ? new Transform({
+        transform(chunk: Buffer, _encoding, callback) {
+          received += chunk.length;
+          const now = Date.now();
+          if (now - lastReport >= 500) {
+            lastReport = now;
+            options.onProgress?.(received, total);
+          }
+          callback(null, chunk);
+        },
+      })
+    : undefined;
+  if (report) {
+    await pipeline(body, report, createWriteStream(target));
+  } else {
+    await pipeline(body, createWriteStream(target));
+  }
+  options.onProgress?.(received, total);
   const info = await stat(target);
   if (options.expectedSha256) {
     const actual = await sha256File(target);

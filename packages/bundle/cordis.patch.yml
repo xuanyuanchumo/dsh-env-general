@@ -9,6 +9,7 @@
         planTtlMs: 600000
         maxSnapshots: 5
         journalLimit: 1000
+        allowSystemWrite: false
 
     - id: dsh-env-system
       name: dsh-env-system
@@ -32,6 +33,7 @@
         revealRequiresApproval: true
         defaultScope: project
         syncUserScope: true
+        allowSystemWrite: false
 
     - id: dsh-env-client
       name: dsh-env-client

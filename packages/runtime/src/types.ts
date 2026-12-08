@@ -4,13 +4,13 @@
 export type SourceKind = "official" | "custom" | "mirror";
 
 /** Version managers that can own an installed runtime. */
-export type AdapterId = "native" | "nvm" | "pyenv" | "rustup";
+export type AdapterId = "native" | "nvm" | "sdkman" | "pyenv" | "gvm" | "rustup";
 
 /** Configured adapter, including the auto-detect selector. */
 export type AdapterKind = AdapterId | "auto";
 
 /** Index format understood by the resolver. */
-export type SourceFormat = "node" | "go" | "json" | "text";
+export type SourceFormat = "node" | "go" | "json" | "text" | "adoptium" | "maven";
 
 /** One version index. */
 export interface SourceSpec {
@@ -46,6 +46,10 @@ export interface RuntimeView extends RuntimeSpec {
   root: string;
   installed: string[];
   active?: string;
+  /** Version that a scope may not switch away from without force. */
+  locked?: string;
+  /** Whether this family is part of the user-selected environment. */
+  selected: boolean;
 }
 
 /** One version row. */
@@ -55,6 +59,8 @@ export interface VersionInfo {
   url?: string;
   sha256?: string;
   size?: number;
+  /** Index that provided this remote row. */
+  sourceId?: string;
   installed: boolean;
   /** Directory of the installed copy. */
   path?: string;
@@ -83,4 +89,10 @@ export interface SourceProbe {
 export interface RuntimeDoc {
   version: 1;
   sources: Record<string, SourceSpec[]>;
+  /** runtimeId -> pinned version. */
+  locks?: Record<string, string>;
+  /** User-selected runtime families; undefined means every configured family. */
+  selected?: string[];
+  /** User-added runtime families that need no code change. */
+  custom?: RuntimeSpec[];
 }

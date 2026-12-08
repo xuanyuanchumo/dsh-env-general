@@ -14,7 +14,7 @@ import {
   type ApplyResult,
   type EnvService,
 } from "dsh-env-core";
-import { syncUserScope, type ScopeChange, type SystemTarget } from "dsh-env-system";
+import { syncSystemScope, type ScopeChange, type SystemTarget } from "dsh-env-system";
 import { download, extractArchive } from "./download.js";
 import {
   adapterAvailable,
@@ -28,7 +28,8 @@ import {
   adapterVersionPath,
   isSafeVersion,
 } from "./adapters.js";
-import { fetchIndex } from "./sources.js";
+import { fetchIndex, type IndexEntry } from "./sources.js";
+import { RuntimeJobs, type RuntimeJobView } from "./jobs.js";
 import type {
   AdapterId,
   InstallResult,
@@ -58,6 +59,14 @@ export interface Config {
 
 function defaultRuntimes(): RuntimeSpec[] {
   const home = defaultDataDir();
+  const adoptOs = WINDOWS ? "windows" : process.platform === "darwin" ? "mac" : "linux";
+  const adoptArch = process.arch === "arm64" ? "aarch64" : "x64";
+  const adoptium = (feature: number): SourceSpec => ({
+    id: `java-${feature}`,
+    kind: "official",
+    url: `https://api.adoptium.net/v3/assets/latest/${feature}/hotspot?architecture=${adoptArch}&image_type=jdk&os=${adoptOs}&vendor=eclipse`,
+    format: "adoptium",
+  });
   return [
     {
       id: "node",
@@ -89,9 +98,38 @@ function defaultRuntimes(): RuntimeSpec[] {
       sources: [],
     },
     {
+      id: "java",
+      displayName: "Java (Temurin JDK)",
+      adapter: "auto",
+      envKey: "JAVA_HOME",
+      root: join(home, "runtimes", "java"),
+      binSubdir: "bin",
+      exe: `java${EXE}`,
+      versionArgs: ["-version"],
+      sources: [8, 17, 21, 25].map(adoptium),
+    },
+    {
+      id: "maven",
+      displayName: "Maven",
+      adapter: "native",
+      envKey: "MAVEN_HOME",
+      root: join(home, "runtimes", "maven"),
+      binSubdir: "bin",
+      exe: WINDOWS ? "mvn.cmd" : "mvn",
+      versionArgs: ["--version"],
+      sources: [
+        {
+          id: "maven-central",
+          kind: "official",
+          url: "https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/maven-metadata.xml",
+          format: "maven",
+        },
+      ],
+    },
+    {
       id: "go",
       displayName: "Go",
-      adapter: "native",
+      adapter: "auto",
       envKey: "DSH_GO_HOME",
       root: join(home, "runtimes", "go"),
       binSubdir: "bin",
@@ -119,13 +157,15 @@ const SourceSchema: Schema<SourceSpec> = Schema.object({
   id: Schema.string().required(),
   kind: Schema.union(["official", "custom", "mirror"]).default("custom"),
   url: Schema.string().required(),
-  format: Schema.union(["node", "go", "json", "text"]).default("json"),
+  format: Schema.union(["node", "go", "json", "text", "adoptium", "maven"]).default("json"),
 });
 
 const RuntimeSchema: Schema<RuntimeSpec> = Schema.object({
   id: Schema.string().required(),
   displayName: Schema.string().required(),
-  adapter: Schema.union(["native", "auto", "nvm", "pyenv", "rustup"]).default("auto"),
+  adapter: Schema.union(["native", "auto", "nvm", "sdkman", "pyenv", "gvm", "rustup"]).default(
+    "auto",
+  ),
   envKey: Schema.string().required(),
   root: Schema.string().required(),
   binSubdir: Schema.string().default(""),
@@ -147,12 +187,13 @@ export const Config: Schema<Config> = Schema.object({
 /** Runtime version manager exposed as `ctx.envRuntime`. */
 export class EnvRuntimeService extends Service {
   readonly config: Config;
-  private doc: RuntimeDoc = { version: 1, sources: {} };
+  private doc: RuntimeDoc = { version: 1, sources: {}, locks: {} };
   private readonly docPath: string;
   private readonly loaded: Promise<void>;
   private readonly locks = new Map<string, Promise<unknown>>();
   private readonly adapterCache = new Map<string, Promise<AdapterId>>();
   private readonly rootCache = new Map<string, Promise<string>>();
+  private readonly jobs = new RuntimeJobs();
 
   constructor(ctx: Context, config: Config) {
     super(ctx, "envRuntime");
@@ -165,7 +206,9 @@ export class EnvRuntimeService extends Service {
     try {
       const text = await readFile(this.docPath, "utf8");
       const parsed = JSON.parse(text) as RuntimeDoc;
-      if (parsed && parsed.version === 1 && parsed.sources) this.doc = parsed;
+      if (parsed && parsed.version === 1 && parsed.sources) {
+        this.doc = { ...parsed, locks: parsed.locks ?? {} };
+      }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
@@ -210,7 +253,9 @@ export class EnvRuntimeService extends Service {
 
   private preferredAdapter(spec: RuntimeSpec): AdapterId {
     if (spec.id === "node") return "nvm";
+    if (spec.id === "java") return "sdkman";
     if (spec.id === "python") return "pyenv";
+    if (spec.id === "go") return "gvm";
     if (spec.id === "rust") return "rustup";
     return "native";
   }
@@ -245,7 +290,7 @@ export class EnvRuntimeService extends Service {
   async list(): Promise<RuntimeView[]> {
     await this.loaded;
     const rows: RuntimeView[] = [];
-    for (const spec of this.config.runtimes) {
+    for (const spec of this.allSpecs()) {
       const installed = await this.installedVersions(spec);
       const adapter = await this.adapter(spec);
       rows.push({
@@ -254,16 +299,78 @@ export class EnvRuntimeService extends Service {
         root: await this.root(spec),
         installed,
         active: await this.active(spec),
+        locked: this.doc.locks?.[spec.id],
+        selected: this.isSelected(spec.id),
       });
     }
     return rows;
   }
 
+  private allSpecs(): RuntimeSpec[] {
+    return [...this.config.runtimes, ...(this.doc.custom ?? [])];
+  }
+
+  private isSelected(id: string): boolean {
+    return this.doc.selected === undefined || this.doc.selected.includes(id);
+  }
+
+  /** Runtime ids currently chosen by the user; undefined selection means all. */
+  async chosen(): Promise<string[]> {
+    await this.loaded;
+    return this.doc.selected === undefined
+      ? this.allSpecs().map((item) => item.id)
+      : [...this.doc.selected];
+  }
+
+  /**
+   * Replace the user-selected runtime set. Selection only changes what the panel
+   * treats as managed; it never installs a missing version.
+   */
+  async select(ids: string[]): Promise<RuntimeView[]> {
+    await this.loaded;
+    const known = new Set(this.allSpecs().map((item) => item.id));
+    const next = [...new Set(ids.map((id) => id.trim()).filter(Boolean))];
+    for (const id of next) {
+      if (!known.has(id)) throw new EnvError(ErrorCode.versionNotFound, `unknown runtime: ${id}`);
+    }
+    this.doc.selected = next;
+    await this.saveDoc();
+    return this.list();
+  }
+
   /** Resolve one runtime spec. */
   spec(id: string): RuntimeSpec {
-    const found = this.config.runtimes.find((item) => item.id === id);
+    const found = this.allSpecs().find((item) => item.id === id);
     if (!found) throw new EnvError(ErrorCode.versionNotFound, `unknown runtime: ${id}`);
     return found;
+  }
+
+  /** Add or replace a user-defined runtime family without editing plugin code. */
+  async addRuntime(spec: RuntimeSpec): Promise<RuntimeView> {
+    await this.loaded;
+    if (!spec.id || !/^[a-z][a-z0-9_-]*$/u.test(spec.id)) {
+      throw new EnvError(ErrorCode.valueInvalid, `invalid runtime id: ${spec.id}`);
+    }
+    if (this.config.runtimes.some((item) => item.id === spec.id)) {
+      throw new EnvError(ErrorCode.valueInvalid, `${spec.id} is a built-in runtime`);
+    }
+    if (!spec.envKey || !spec.root || !spec.exe) {
+      throw new EnvError(ErrorCode.valueInvalid, "envKey, root and exe are required");
+    }
+    if (!Array.isArray(spec.versionArgs) || spec.versionArgs.length === 0) {
+      throw new EnvError(ErrorCode.valueInvalid, "versionArgs must not be empty");
+    }
+    this.doc.custom = [...(this.doc.custom ?? []).filter((item) => item.id !== spec.id), spec];
+    await this.saveDoc();
+    return {
+      ...spec,
+      adapter: await this.adapter(spec),
+      root: await this.root(spec),
+      installed: await this.installedVersions(spec),
+      active: await this.active(spec),
+      locked: this.doc.locks?.[spec.id],
+      selected: this.isSelected(spec.id),
+    };
   }
 
   private sourcesFor(spec: RuntimeSpec): SourceSpec[] {
@@ -344,7 +451,10 @@ export class EnvRuntimeService extends Service {
   }
 
   /** Merge installed versions with remote index rows. */
-  async versions(id: string): Promise<{ versions: VersionInfo[]; warning?: string }> {
+  async versions(
+    id: string,
+    options: { prerelease?: boolean } = {},
+  ): Promise<{ versions: VersionInfo[]; warning?: string }> {
     await this.loaded;
     const spec = this.spec(id);
     const kind = await this.adapter(spec);
@@ -362,7 +472,7 @@ export class EnvRuntimeService extends Service {
     }
     let warning: string | undefined;
     if (!this.config.offline) {
-      if (kind === "pyenv" || kind === "rustup") {
+      if (kind === "pyenv" || kind === "rustup" || kind === "sdkman" || kind === "gvm") {
         try {
           for (const version of await adapterRemote(
             kind,
@@ -381,10 +491,19 @@ export class EnvRuntimeService extends Service {
           warning = (error as Error).message;
         }
       } else {
-        const source = this.sourcesFor(spec)[0];
-        if (source) {
-          try {
-            for (const entry of await fetchIndex(source, this.config.indexTimeoutMs)) {
+        const sources = this.sourcesFor(spec);
+        if (sources.length === 0) {
+          warning = `no source configured for ${id}; showing installed versions only`;
+        } else {
+          const results = await Promise.allSettled(
+            sources.map((source) => fetchIndex(source, this.config.indexTimeoutMs)),
+          );
+          for (const [index, result] of results.entries()) {
+            if (result.status === "rejected") {
+              warning ??= (result.reason as Error).message;
+              continue;
+            }
+            for (const entry of result.value) {
               const existing = rows.get(entry.version);
               rows.set(entry.version, {
                 version: entry.version,
@@ -395,17 +514,18 @@ export class EnvRuntimeService extends Service {
                 installed: existing?.installed ?? false,
                 path: existing?.path,
                 active: active === entry.version,
+                sourceId: sources[index]?.id,
               });
             }
-          } catch (error) {
-            warning = (error as Error).message;
           }
-        } else {
-          warning = `no source configured for ${id}; showing installed versions only`;
         }
       }
     }
-    return { versions: sortVersions([...rows.values()]), warning };
+    const stableOnly = options.prerelease !== true;
+    const rowsOut = [...rows.values()].filter(
+      (row) => row.installed || !stableOnly || !row.version.includes("-"),
+    );
+    return { versions: sortVersions(rowsOut), warning };
   }
 
   private lock<T>(key: string, task: () => Promise<T>): Promise<T> {
@@ -424,6 +544,7 @@ export class EnvRuntimeService extends Service {
     version: string,
     sourceId?: string,
     signal?: AbortSignal,
+    onProgress?: (line: string) => void,
   ): Promise<InstallResult> {
     await this.loaded;
     const spec = this.spec(id);
@@ -454,6 +575,7 @@ export class EnvRuntimeService extends Service {
       }
       if (this.config.offline) throw new EnvError(ErrorCode.network, "offline mode is enabled");
       if (kind !== "native") {
+        onProgress?.(`通过 ${kind} 安装 ${requested}`);
         const result = await adapterInstall(kind, requested, this.runCommand, {
           timeoutMs: this.config.downloadTimeoutMs,
           signal,
@@ -476,22 +598,43 @@ export class EnvRuntimeService extends Service {
         };
       }
       const sources = this.sourcesFor(spec);
-      const source = sourceId ? sources.find((item) => item.id === sourceId) : sources[0];
-      if (!source) throw new EnvError(ErrorCode.versionNotFound, `no source configured for ${id}`);
-      const entry = (await fetchIndex(source, this.config.indexTimeoutMs, signal)).find(
-        (item) => item.version === requested,
-      );
-      if (!entry)
-        throw new EnvError(ErrorCode.versionNotFound, `${id} ${requested} is not in ${source.id}`);
+      const candidates = sourceId ? sources.filter((item) => item.id === sourceId) : sources;
+      if (candidates.length === 0) {
+        throw new EnvError(ErrorCode.versionNotFound, `no source configured for ${id}`);
+      }
+      let source = candidates[0]!;
+      let entry: IndexEntry | undefined;
+      onProgress?.("读取远端版本索引");
+      for (const candidate of candidates) {
+        const rows = await fetchIndex(candidate, this.config.indexTimeoutMs, signal);
+        const hit = rows.find((item) => item.version === requested);
+        if (hit) {
+          source = candidate;
+          entry = hit;
+          break;
+        }
+      }
+      if (!entry) {
+        throw new EnvError(
+          ErrorCode.versionNotFound,
+          `${id} ${requested} is not in ${candidates.map((item) => item.id).join(", ")}`,
+        );
+      }
       const archiveName = entry.url.split("/").pop() ?? `runtime-${requested}`;
       const archive = join(spec.root, ".cache", archiveName);
       const bytes = await download(entry.url, archive, {
         timeoutMs: this.config.downloadTimeoutMs,
         signal,
         expectedSha256: entry.sha256,
+        onProgress: (received, total) => {
+          const percent = total ? ` ${Math.round((received / total) * 100)}%` : "";
+          onProgress?.(`下载 ${archiveName}: ${(received / 1_048_576).toFixed(1)} MiB${percent}`);
+        },
       });
       await mkdir(spec.root, { recursive: true });
+      onProgress?.("解压归档");
       await extractArchive(archive, existing);
+      onProgress?.("校验安装结果");
       await rm(archive, { force: true });
       const binary = await this.binaryPath(spec, requested);
       if (!(await this.exists(binary))) {
@@ -504,6 +647,30 @@ export class EnvRuntimeService extends Service {
       this.emit("runtime/installed", { runtimeId: id, version: requested, path: existing });
       return { runtimeId: id, version: requested, path: existing, bytes, source: source.id };
     });
+  }
+
+  /** Start an install in the background and return a pollable job id. */
+  installBackground(id: string, version: string, sourceId?: string): string {
+    void this.loaded;
+    this.spec(id);
+    return this.jobs.start("install", `安装 ${id} ${version}`, (context) =>
+      this.install(id, version, sourceId, context.signal, context.progress),
+    );
+  }
+
+  /** Background jobs, newest first. */
+  jobList(): RuntimeJobView[] {
+    return this.jobs.list();
+  }
+
+  /** One background job projection. */
+  jobGet(id: string): RuntimeJobView | undefined {
+    return this.jobs.get(id);
+  }
+
+  /** Cancel one background job. */
+  jobCancel(id: string, reason?: string): boolean {
+    return this.jobs.cancel(id, reason);
   }
 
   /** Remove one installed version. */
@@ -520,6 +687,12 @@ export class EnvRuntimeService extends Service {
     const root = resolvePath(await this.root(spec));
     if (!resolvePath(target).startsWith(root + (WINDOWS ? "\\" : "/"))) {
       throw new EnvError(ErrorCode.valueInvalid, `refusing to remove path outside ${root}`);
+    }
+    if (this.doc.locks?.[id] === normalized) {
+      throw new EnvError(
+        ErrorCode.versionLocked,
+        `${id} ${normalized} is locked; unlock it before removing it`,
+      );
     }
     if ((await this.active(spec)) === normalized) {
       throw new EnvError(
@@ -542,7 +715,12 @@ export class EnvRuntimeService extends Service {
   }
 
   /** Point a scope at one installed version. */
-  async use(id: string, version: string, scope: string): Promise<ApplyResult> {
+  async use(
+    id: string,
+    version: string,
+    scope: string,
+    options: { force?: boolean } = {},
+  ): Promise<ApplyResult> {
     await this.loaded;
     const spec = this.spec(id);
     const kind = await this.adapter(spec);
@@ -551,6 +729,13 @@ export class EnvRuntimeService extends Service {
       throw new EnvError(ErrorCode.versionNotFound, `invalid version: ${version}`);
     }
     const normalized = await this.canonicalVersion(spec, requested);
+    const locked = this.doc.locks?.[id];
+    if (locked && locked !== normalized && options.force !== true) {
+      throw new EnvError(
+        ErrorCode.versionLocked,
+        `${id} is locked to ${locked}; switch with force or unlock it first`,
+      );
+    }
     const target = await this.versionPath(spec, normalized);
     const binary = await this.binaryPath(spec, normalized);
     if (!(await this.exists(binary))) {
@@ -574,7 +759,8 @@ export class EnvRuntimeService extends Service {
       { actor: "tool:runtime_use", managed: { [id]: target }, order: [id] },
     );
     const result = await core.apply(plan.id, "tool:runtime_use");
-    if (scope.split(":", 1)[0] === "user") {
+    const kindOfScope = scope.split(":", 1)[0];
+    if (kindOfScope === "user" || kindOfScope === "sys") {
       const system = (
         this.ctx as unknown as { get?: (name: string) => SystemTarget | undefined }
       ).get?.("envSystem");
@@ -585,7 +771,7 @@ export class EnvRuntimeService extends Service {
           const entry = byKey.get(keyId(key));
           return entry ? { key: entry.key, value: entry.value } : { key };
         });
-        await syncUserScope(system, scope, changes);
+        await syncSystemScope(system, scope, changes);
       }
     }
     this.emit("runtime/activated", { runtimeId: id, version: normalized, scope, path: target });
@@ -600,7 +786,12 @@ export class EnvRuntimeService extends Service {
       const binary = await this.binaryPath(spec, version);
       if (!(await this.exists(binary))) continue;
       try {
-        const { stdout, stderr } = await execFileAsync(binary, spec.versionArgs, {
+        const needsShell = WINDOWS && /\.(cmd|bat)$/i.test(binary);
+        const command = needsShell ? (process.env.ComSpec ?? "cmd.exe") : binary;
+        const args = needsShell
+          ? ["/d", "/s", "/c", `"${binary}" ${spec.versionArgs.map((arg) => `"${arg}"`).join(" ")}`]
+          : spec.versionArgs;
+        const { stdout, stderr } = await execFileAsync(command, args, {
           windowsHide: true,
           timeout: 15_000,
         });
@@ -632,6 +823,42 @@ export class EnvRuntimeService extends Service {
     const resolved = await core.resolve(scope);
     const value = resolved.values[keyId(spec.envKey)]?.value;
     return value ? (parseVersion(value) ?? value) : undefined;
+  }
+
+  /** Pin one runtime to an installed version; pass null to unlock. */
+  async lockVersion(
+    id: string,
+    version: string | null,
+  ): Promise<{ runtimeId: string; locked?: string }> {
+    await this.loaded;
+    const spec = this.spec(id);
+    const kind = await this.adapter(spec);
+    if (version === null) {
+      if (this.doc.locks) delete this.doc.locks[id];
+      await this.saveDoc();
+      this.emit("runtime/locked", { runtimeId: id, locked: null });
+      return { runtimeId: id };
+    }
+    const requested = kind === "native" ? parseVersion(version) : version.trim();
+    if (!requested || !isSafeVersion(requested)) {
+      throw new EnvError(ErrorCode.versionNotFound, `invalid version: ${version}`);
+    }
+    const normalized = await this.canonicalVersion(spec, requested);
+    const installed = await this.installedVersions(spec);
+    if (!installed.includes(normalized)) {
+      throw new EnvError(ErrorCode.versionNotFound, `${id} ${normalized} is not installed`);
+    }
+    this.doc.locks ??= {};
+    this.doc.locks[id] = normalized;
+    await this.saveDoc();
+    this.emit("runtime/locked", { runtimeId: id, locked: normalized });
+    return { runtimeId: id, locked: normalized };
+  }
+
+  /** Current locks of every runtime. */
+  async listLocks(): Promise<Record<string, string>> {
+    await this.loaded;
+    return { ...this.doc.locks };
   }
 
   /** Add a custom source and persist it. */

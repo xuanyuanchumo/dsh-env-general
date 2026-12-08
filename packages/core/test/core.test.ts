@@ -7,11 +7,14 @@ import {
   MemoryStateStore,
   createState,
   ensureScope,
+  formatEnvExport,
   joinPath,
   keyId,
   normalizeState,
+  parseEnvFile,
   reconcilePath,
   resolveLayers,
+  scopeChain,
   scopeRank,
   splitPath,
   type Config,
@@ -57,6 +60,12 @@ describe("scope hierarchy", () => {
   it("restores the sys guard when loading older state", () => {
     const state = normalizeState({ version: 1, scopes: { sys: { id: "sys", kind: "sys" } } });
     expect(state.scopes.sys?.readOnly).toBe(true);
+  });
+
+  it("chains project above dshGlobal, user and sys", () => {
+    const state = createState();
+    const chain = scopeChain(state, "project").map((node) => node.id);
+    expect(chain).toEqual(["sys", "user", "dshGlobal", "project"]);
   });
 
   it("rejects writes to sys", async () => {
@@ -111,6 +120,81 @@ describe("merge", () => {
     );
     expect(result.values.get("FOO")?.value).toBe("two");
     expect(result.values.get("FOO")?.sources).toEqual(["user", "project"]);
+  });
+
+  it("removes a scalar masked by a stronger layer", () => {
+    const result = resolveLayers(
+      [
+        { scope: "user", entries: { TOKEN: entry("TOKEN", "plain") } },
+        { scope: "profile", entries: { TOKEN: { ...entry("TOKEN", ""), strategy: "mask" } } },
+      ],
+      false,
+    );
+    expect(result.values.has("TOKEN")).toBe(false);
+  });
+
+  it("lets a layer above the mask define the key again", () => {
+    const result = resolveLayers(
+      [
+        { scope: "user", entries: { TOKEN: entry("TOKEN", "plain") } },
+        { scope: "profile", entries: { TOKEN: { ...entry("TOKEN", ""), strategy: "mask" } } },
+        { scope: "project", entries: { TOKEN: entry("TOKEN", "project") } },
+      ],
+      false,
+    );
+    expect(result.values.get("TOKEN")?.value).toBe("project");
+    expect(result.values.get("TOKEN")?.sources).toEqual(["project"]);
+  });
+
+  it("drops lower PATH segments when a layer masks PATH", () => {
+    const result = resolveLayers(
+      [
+        { scope: "user", entries: { PATH: entry("PATH", "/usr/bin", "replace") } },
+        { scope: "project", entries: { PATH: { ...entry("PATH", ""), strategy: "mask" } } },
+      ],
+      false,
+    );
+    expect(result.values.has("PATH")).toBe(false);
+  });
+});
+
+describe(".env files", () => {
+  it("parses comments, export prefixes and quoted values", () => {
+    const rows = parseEnvFile(
+      [
+        "# comment",
+        "export FOO=bar",
+        "QUOTED='a b # not a comment'",
+        'DOUBLE="line1\\nline2"',
+        "TRAILING='value' # comment",
+        "INLINE=value # trailing comment",
+        "EMPTY=",
+      ].join("\n"),
+    );
+    expect(rows).toEqual([
+      { key: "FOO", value: "bar" },
+      { key: "QUOTED", value: "a b # not a comment" },
+      { key: "DOUBLE", value: "line1\nline2" },
+      { key: "TRAILING", value: "value" },
+      { key: "INLINE", value: "value" },
+      { key: "EMPTY", value: "" },
+    ]);
+  });
+
+  it("rejects malformed lines and invalid names", () => {
+    expect(() => parseEnvFile("not an assignment")).toThrow(EnvError);
+    expect(() => parseEnvFile("1BAD=x")).toThrow(EnvError);
+  });
+
+  it("round-trips through dotenv and yaml", () => {
+    const values = { FOO: "bar", SPACED: "a b", NEWLINE: "a\nb" };
+    const dotenv = formatEnvExport(values, "dotenv");
+    expect(parseEnvFile(dotenv)).toEqual([
+      { key: "FOO", value: "bar" },
+      { key: "NEWLINE", value: "a\nb" },
+      { key: "SPACED", value: "a b" },
+    ]);
+    expect(formatEnvExport(values, "yaml")).toBe('FOO: "bar"\nNEWLINE: "a\\nb"\nSPACED: "a b"\n');
   });
 });
 
@@ -172,6 +256,28 @@ describe("plans", () => {
       code: ErrorCode.valueInvalid,
     });
   });
+
+  it("imports a .env document as one plan and records it in the journal", async () => {
+    const core = service();
+    const imported = await core.importEnv("project", "FOO=bar\nTOKEN='secret value'\n");
+    expect(imported.count).toBe(2);
+    await core.apply(imported.plan.id, "test");
+    expect((await core.get("FOO", "project")).value).toBe("bar");
+    expect((await core.get("TOKEN", "project")).value).toBe("secret value");
+    const journal = await core.journal({ scope: "project" });
+    expect(journal.records[0]?.keys).toEqual(["FOO", "TOKEN"]);
+    expect(journal.summary.byOp.apply).toBe(1);
+  });
+
+  it("masks an inherited key through a staged plan", async () => {
+    const core = service();
+    const lower = await core.planSet("dshGlobal", "SHARED", "lower");
+    await core.apply(lower.id);
+    const mask = await core.planSet("project", "SHARED", "", { strategy: "mask" });
+    expect(mask.diff.find((row) => row.key === "SHARED")?.action).toBe("remove");
+    await core.apply(mask.id);
+    expect((await core.resolve("project")).values.SHARED).toBeUndefined();
+  });
 });
 
 describe("diagnostics", () => {
@@ -194,6 +300,18 @@ describe("diagnostics", () => {
     const fix = await core.fixPath("user");
     expect(fix).toBeDefined();
   });
+
+  it("stages a combined repair for duplicate PATH segments", async () => {
+    const core = service();
+    const plan = await core.planSet("user", "PATH", joinPath(["/a", "/a", "/b"]), { kind: "path" });
+    await core.apply(plan.id);
+    const repair = await core.fixIssues("user");
+    expect(repair.plan).toBeDefined();
+    expect(repair.actions.length).toBeGreaterThan(0);
+    await core.apply(repair.plan!.id, "test");
+    const value = (await core.get("PATH", "user")).value ?? "";
+    expect(splitPath(value).filter((segment) => segment === "/a")).toHaveLength(1);
+  });
 });
 
 describe("export", () => {
@@ -204,5 +322,95 @@ describe("export", () => {
     const exported = await core.export("project");
     expect(exported.redacted).toBe(true);
     expect(exported.values.TOKEN).toBe("****");
+  });
+
+  it("reports reference ids without leaking values", async () => {
+    const core = service();
+    const plan = await core.planSet("project", "TOKEN", "DSH_ENV_PROJECT_TOKEN", { kind: "ref" });
+    await core.apply(plan.id, "test");
+    const data = await core.export("project");
+    expect(data.refs.TOKEN).toBe("DSH_ENV_PROJECT_TOKEN");
+    expect(data.values.TOKEN).toBe("DSH_ENV_PROJECT_TOKEN");
+  });
+});
+
+describe("variable references", () => {
+  it("expands ${VAR} through the resolved map", () => {
+    const merged = resolveLayers(
+      [
+        {
+          scope: "project",
+          entries: {
+            BASE: entry("BASE", "root"),
+            BIN: entry("BIN", "${BASE}/bin"),
+          },
+        },
+      ],
+      false,
+    );
+    expect(merged.values.get(keyId("BIN", false))?.value).toBe("root/bin");
+  });
+
+  it("rejects a reference cycle", () => {
+    expect(() =>
+      resolveLayers(
+        [
+          {
+            scope: "project",
+            entries: {
+              A: entry("A", "${B}"),
+              B: entry("B", "${A}"),
+            },
+          },
+        ],
+        false,
+      ),
+    ).toThrowError(EnvError);
+  });
+
+  it("keeps unknown references literal and respects the $$ escape", () => {
+    const merged = resolveLayers(
+      [
+        {
+          scope: "project",
+          entries: {
+            KEEP: entry("KEEP", "$${HOME}/x"),
+            LITERAL: entry("LITERAL", "${NOT_MINE}/x"),
+          },
+        },
+      ],
+      false,
+    );
+    expect(merged.values.get(keyId("KEEP", false))?.value).toBe("${HOME}/x");
+    expect(merged.values.get(keyId("LITERAL", false))?.value).toBe("${NOT_MINE}/x");
+  });
+});
+
+describe("project scopes", () => {
+  it("matches subdirectories and relative globs, deepest first", async () => {
+    const core = service();
+    await core.bindProject("repo", "D:/work/repo", ["packages/**", "apps/*"]);
+    await core.bindProject("pkg", "D:/work/repo/packages/pkg");
+    await core.bindProject("plain", "D:/work/plain");
+    expect((await core.projectFor("D:/work/repo/packages/pkg/src"))?.id).toBe("project:pkg");
+    expect((await core.projectFor("D:/work/repo/packages/other"))?.id).toBe("project:repo");
+    expect((await core.projectFor("D:/work/repo/docs"))?.id).toBeUndefined();
+    expect((await core.projectFor("D:/work/plain/src"))?.id).toBe("project:plain");
+    expect(await core.projectFor("D:/other")).toBeUndefined();
+  });
+});
+
+describe("machine scope", () => {
+  it("opens sys writes only when allowSystemWrite is enabled", async () => {
+    const ctx = new Context();
+    const core = new EnvService(
+      ctx,
+      { ...config, allowSystemWrite: true },
+      { store: new MemoryStateStore() },
+    );
+    await core.ready();
+    const plan = await core.planSet("sys", "FOO", "bar");
+    expect(plan.scope).toBe("sys");
+    expect((await core.listScopes()).find((node) => node.id === "sys")?.readOnly).toBe(false);
   });
 });

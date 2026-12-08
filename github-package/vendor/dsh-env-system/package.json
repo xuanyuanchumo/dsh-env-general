@@ -1,0 +1,43 @@
+{
+  "name": "dsh-env-system",
+  "version": "0.3.0",
+  "description": "System providers for dsh-env-general: Windows registry and POSIX shell rc.",
+  "homepage": "https://github.com/xuanyuanchumo/dsh-env-general#readme",
+  "bugs": {
+    "url": "https://github.com/xuanyuanchumo/dsh-env-general/issues"
+  },
+  "license": "MIT",
+  "author": {
+    "name": "xuanyuanchumo",
+    "url": "https://github.com/xuanyuanchumo"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xuanyuanchumo/dsh-env-general.git",
+    "directory": "packages/system"
+  },
+  "files": [
+    "code"
+  ],
+  "type": "module",
+  "main": "code/index.js",
+  "types": "code/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./code/index.d.ts",
+      "default": "./code/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "dependencies": {
+    "dsh-env-core": "file:../dsh-env-core"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.0",
+    "@deepseek-ai/schemastery": "^3.18.5"
+  },
+  "engines": {
+    "dsh": ">=0.2.3-alpha.2 <0.3.0",
+    "node": ">=24.11.0"
+  }
+}

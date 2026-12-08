@@ -1,0 +1,169 @@
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { EnvError, ErrorCode } from "dsh-env-core";
+import { parseRegQuery, readWindows, registryValueType, writeWindows } from "../src/windows.js";
+import { readPosix, writePosix } from "../src/posix.js";
+
+const temporary: string[] = [];
+
+afterEach(async () => {
+  await Promise.all(temporary.splice(0).map((path) => rm(path, { recursive: true, force: true })));
+});
+
+function fakeRegistry(initial: Record<string, string>, ignoreWrites = false) {
+  const state = { ...initial };
+  const calls: string[][] = [];
+  const run = async (args: readonly string[]): Promise<string> => {
+    calls.push([...args]);
+    if (args[0] === "query") {
+      return [
+        "HKEY_CURRENT_USER\\Environment",
+        ...Object.entries(state).map(([name, value]) => `    ${name}    REG_SZ    ${value}`),
+        "",
+      ].join("\r\n");
+    }
+    if (args[0] === "add") {
+      const key = args[3]!;
+      const value = args[7]!;
+      if (!ignoreWrites) state[key] = value;
+      return "";
+    }
+    if (args[0] === "delete") {
+      const key = args[3]!;
+      if (!(key in state)) {
+        throw new EnvError(ErrorCode.providerFailed, "错误: 找不到指定的注册表项或值。");
+      }
+      delete state[key];
+      return "";
+    }
+    throw new Error(`unexpected reg args: ${args.join(" ")}`);
+  };
+  return { run, state, calls };
+}
+
+describe("Windows registry parsing", () => {
+  it("reads names, types and values from reg query output", () => {
+    const output = [
+      "",
+      "HKEY_CURRENT_USER\\Environment",
+      "    Path    REG_EXPAND_SZ    %USERPROFILE%\\bin;D:\\tools",
+      "    EDITOR    REG_SZ    code",
+      "    EMPTY    REG_SZ    ",
+      "",
+    ].join("\r\n");
+    expect(parseRegQuery(output)).toEqual({
+      Path: "%USERPROFILE%\\bin;D:\\tools",
+      EDITOR: "code",
+      EMPTY: "",
+    });
+  });
+
+  it("ignores the key header and malformed rows", () => {
+    expect(parseRegQuery("HKEY_CURRENT_USER\\Environment\r\n    broken\r\n")).toEqual({});
+  });
+
+  it("uses an expandable type only for values containing percent escapes", () => {
+    expect(registryValueType("%USERPROFILE%\\bin")).toBe("REG_EXPAND_SZ");
+    expect(registryValueType("D:\\tools")).toBe("REG_SZ");
+  });
+
+  it("reads through an injected runner", async () => {
+    const registry = fakeRegistry({ EDITOR: "code" });
+    await expect(readWindows("user", registry.run)).resolves.toEqual({ EDITOR: "code" });
+    expect(registry.calls[0]).toEqual(["query", "HKCU\\Environment"]);
+  });
+
+  it("writes changed values, removes stale keys and verifies the read-back", async () => {
+    const registry = fakeRegistry({ Path: "C:\\old", OLD: "1" });
+    await writeWindows(
+      "user",
+      { set: { Path: "D:\\new", NEW: "2" }, unset: ["OLD"] },
+      registry.run,
+    );
+    expect(registry.state).toEqual({ Path: "D:\\new", NEW: "2" });
+    expect(registry.calls).toEqual(
+      expect.arrayContaining([
+        expect.arrayContaining(["add"]),
+        expect.arrayContaining(["delete"]),
+        expect.arrayContaining(["query"]),
+      ]),
+    );
+  });
+
+  it("tolerates deleting an already missing value", async () => {
+    const registry = fakeRegistry({ FOO: "1" });
+    await expect(
+      writeWindows("user", { set: {}, unset: ["FOO", "MISSING"] }, registry.run),
+    ).resolves.toBe(undefined);
+    expect(registry.state).toEqual({});
+  });
+
+  it("fails verification when the registry does not reflect the write", async () => {
+    const registry = fakeRegistry({}, true);
+    await expect(
+      writeWindows("user", { set: { FOO: "1" }, unset: [] }, registry.run),
+    ).rejects.toMatchObject({ code: ErrorCode.verifyFailed });
+  });
+
+  it("does not swallow unrelated delete failures", async () => {
+    const registry = fakeRegistry({});
+    const failing = async (args: readonly string[]) => {
+      if (args[0] === "delete") throw new Error("network path unavailable");
+      return registry.run(args);
+    };
+    await expect(writeWindows("user", { set: {}, unset: ["FOO"] }, failing)).rejects.toThrow(
+      "network path unavailable",
+    );
+  });
+});
+
+describe("POSIX profile block", () => {
+  it("creates a managed block, quotes values and preserves surrounding text", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dsh-env-posix-"));
+    temporary.push(dir);
+    const file = join(dir, ".profile");
+    await writeFile(file, "# before\nexport KEEP=1\n");
+
+    await writePosix({ set: { FOO: "a b", QUOTE: "it's" }, unset: [] }, file);
+
+    const text = await readFile(file, "utf8");
+    expect(text).toContain("# before\nexport KEEP=1");
+    expect(text).toContain("# >>> dsh-env-general >>>");
+    expect(text).toContain("export FOO='a b'");
+    expect(text).toContain("export QUOTE='it'\\''s'");
+    expect(await readPosix(file)).toEqual({ FOO: "a b", QUOTE: "it's" });
+  });
+
+  it("updates and removes keys without disturbing text outside the block", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dsh-env-posix-"));
+    temporary.push(dir);
+    const file = join(dir, ".profile");
+    await writeFile(
+      file,
+      [
+        "# top",
+        "# >>> dsh-env-general >>>",
+        "export FOO='old'",
+        'export BAR="double"',
+        "# <<< dsh-env-general <<<",
+        "# bottom",
+        "",
+      ].join("\n"),
+    );
+
+    await writePosix({ set: { FOO: "new" }, unset: ["BAR"] }, file);
+
+    const values = await readPosix(file);
+    expect(values).toEqual({ FOO: "new" });
+    const text = await readFile(file, "utf8");
+    expect(text).toContain("# top");
+    expect(text).toContain("# bottom");
+    expect(text.match(/dsh-env-general/g)).toHaveLength(2);
+  });
+
+  it("returns an empty map when the profile does not exist", async () => {
+    expect(await readPosix(join(tmpdir(), `missing-${Date.now()}`))).toEqual({});
+  });
+});

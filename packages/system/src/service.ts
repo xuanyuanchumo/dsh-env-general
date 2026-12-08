@@ -28,20 +28,37 @@ export interface SystemWrite {
   unset: readonly string[];
 }
 
+/** Injectable OS adapters, primarily for hermetic tests. */
+export interface EnvSystemDeps {
+  platform?: NodeJS.Platform;
+  readWindows?: (scope: "user" | "sys") => Promise<Record<string, string>>;
+  writeWindows?: (scope: "user" | "sys", changes: SystemWrite) => Promise<void>;
+  readPosix?: () => Promise<Record<string, string>>;
+  writePosix?: (changes: SystemWrite) => Promise<void>;
+}
+
 /** System provider API exposed as `ctx.envSystem`. */
 export class EnvSystemService extends Service {
   readonly config: Config;
+  private readonly deps: Required<EnvSystemDeps>;
 
-  constructor(ctx: Context, config: Config) {
+  constructor(ctx: Context, config: Config, deps: EnvSystemDeps = {}) {
     super(ctx, "envSystem");
     this.config = config;
+    this.deps = {
+      platform: deps.platform ?? process.platform,
+      readWindows: deps.readWindows ?? readWindows,
+      writeWindows: deps.writeWindows ?? writeWindows,
+      readPosix: deps.readPosix ?? readPosix,
+      writePosix: deps.writePosix ?? writePosix,
+    };
   }
 
   /** Platform and supported scopes. */
   capabilities(): { platform: NodeJS.Platform; reads: string[]; writes: string[] } {
-    const windows = process.platform === "win32";
+    const windows = this.deps.platform === "win32";
     return {
-      platform: process.platform,
+      platform: this.deps.platform,
       reads: windows ? ["user", "sys"] : ["user"],
       writes: windows ? (this.config.allowSystemWrite ? ["user", "sys"] : ["user"]) : ["user"],
     };
@@ -49,14 +66,14 @@ export class EnvSystemService extends Service {
 
   /** Read one OS scope. */
   async read(scope: "user" | "sys"): Promise<Record<string, string>> {
-    if (process.platform === "win32") return readWindows(scope);
+    if (this.deps.platform === "win32") return this.deps.readWindows(scope);
     if (scope === "sys") {
       throw new EnvError(
         ErrorCode.scopeNotWritable,
         "system scope is not supported on this platform",
       );
     }
-    return readPosix();
+    return this.deps.readPosix();
   }
 
   /** Apply changes to one OS scope and verify them. */
@@ -67,8 +84,8 @@ export class EnvSystemService extends Service {
         "system scope is disabled; set allowSystemWrite to true and run with elevation",
       );
     }
-    if (process.platform === "win32") {
-      await writeWindows(scope, changes);
+    if (this.deps.platform === "win32") {
+      await this.deps.writeWindows(scope, changes);
       return;
     }
     if (scope === "sys") {
@@ -77,7 +94,7 @@ export class EnvSystemService extends Service {
         "system scope is not supported on this platform",
       );
     }
-    await writePosix(changes);
+    await this.deps.writePosix(changes);
   }
 
   /** Sanitized copy of the current process environment. */

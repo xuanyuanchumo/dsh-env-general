@@ -75,6 +75,40 @@ function goEntry(
   };
 }
 
+function adoptiumEntry(raw: Record<string, unknown>): IndexEntry | undefined {
+  const semver =
+    typeof raw.version === "object" && raw.version !== null
+      ? (raw.version as { semver?: unknown }).semver
+      : undefined;
+  const version = typeof semver === "string" ? parseVersion(semver) : undefined;
+  const pkg =
+    typeof raw.binary === "object" && raw.binary !== null
+      ? (raw.binary as { package?: unknown }).package
+      : undefined;
+  if (!version || !pkg || typeof pkg !== "object") return undefined;
+  const record = pkg as { link?: unknown; checksum?: unknown; size?: unknown };
+  if (typeof record.link !== "string") return undefined;
+  return {
+    version,
+    url: record.link,
+    sha256: typeof record.checksum === "string" && record.checksum ? record.checksum : undefined,
+    size: typeof record.size === "number" ? record.size : undefined,
+  };
+}
+
+function mavenEntries(payload: string): IndexEntry[] {
+  const rows: IndexEntry[] = [];
+  for (const match of payload.matchAll(/<version>\s*([^<\s]+)\s*<\/version>/g)) {
+    const raw = match[1];
+    if (!raw || !/^\d+\.\d+\.\d+$/.test(raw)) continue;
+    rows.push({
+      version: raw,
+      url: `https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/${raw}/apache-maven-${raw}-bin.zip`,
+    });
+  }
+  return rows;
+}
+
 function genericEntry(raw: Record<string, unknown>): IndexEntry | undefined {
   const version = typeof raw.version === "string" ? parseVersion(raw.version) : undefined;
   const url = typeof raw.url === "string" ? raw.url : undefined;
@@ -106,6 +140,8 @@ export function parseIndex(
     return rows;
   }
 
+  if (format === "maven") return mavenEntries(payload);
+
   let data: unknown;
   try {
     data = JSON.parse(payload);
@@ -123,7 +159,9 @@ export function parseIndex(
         ? nodeEntry(record as { version?: string; files?: NodeFile[] }, platform, arch)
         : format === "go"
           ? goEntry(record as Parameters<typeof goEntry>[0], platform, arch)
-          : genericEntry(record);
+          : format === "adoptium"
+            ? adoptiumEntry(record)
+            : genericEntry(record);
     if (entry) rows.push(entry);
   }
   return rows;

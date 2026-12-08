@@ -1,0 +1,43 @@
+# dsh-env-general composition layer.
+# Insert order matters: core before runtime before tools before the web panel.
+- insert:
+    - id: dsh-env-core
+      name: dsh-env-core
+      config:
+        storageBackend: json
+        defaultProjectFile: .dshenv.toml
+        planTtlMs: 600000
+        maxSnapshots: 5
+        journalLimit: 1000
+        allowSystemWrite: false
+
+    - id: dsh-env-system
+      name: dsh-env-system
+      config:
+        allowSystemWrite: false
+        pathLedger: true
+        sanitizeEnv: true
+
+    - id: dsh-env-runtime
+      name: dsh-env-runtime
+      config:
+        defaultMirror: official
+        offline: false
+        downloadTimeoutMs: 180000
+        indexTimeoutMs: 30000
+
+    - id: dsh-env-tools
+      name: dsh-env-tools
+      config:
+        dryRunByDefault: true
+        revealRequiresApproval: true
+        defaultScope: project
+        syncUserScope: true
+        allowSystemWrite: false
+
+    - id: dsh-env-client
+      name: dsh-env-client
+      config:
+        enabled: true
+        maxBodyBytes: 262144
+        timeoutMs: 60000

@@ -12,6 +12,9 @@ import {
   parseNvmRoot,
   parsePyenvRemote,
   parsePyenvVersions,
+  parseGvmRemote,
+  parseSdkmanInstalled,
+  parseSdkmanRemote,
   parseRustupToolchains,
   resolveToolchain,
   type RunCommand,
@@ -52,6 +55,26 @@ describe("adapter parsers", () => {
     expect(resolveToolchain(rows, "1.94.0")).toBe("1.94.0");
   });
 
+  it("parses SDKMAN java candidates and installed directories", () => {
+    const text = `Available Java Versions for Linux 64bit
+ Temurin 21.0.5-tem 21.0.5+11-LTS
+ Amazon 17.0.15-amzn 17.0.15+6-LTS
+`;
+    expect(parseSdkmanRemote(text)).toEqual(["21.0.5-tem", "17.0.15-amzn"]);
+    expect(parseSdkmanInstalled(["21.0.5-tem", "current", "17.0.15-amzn", "tmp"])).toEqual([
+      "21.0.5-tem",
+      "17.0.15-amzn",
+    ]);
+  });
+
+  it("parses gvm versions with and without the go prefix", () => {
+    expect(parseGvmRemote("go1.23.4\ngo1.22.9\n1.21.13\n")).toEqual([
+      "1.23.4",
+      "1.22.9",
+      "1.21.13",
+    ]);
+  });
+
   it("rejects unsafe version ids", () => {
     expect(isSafeVersion("24.11.0")).toBe(true);
     expect(isSafeVersion("stable")).toBe(true);
@@ -63,8 +86,12 @@ describe("adapter parsers", () => {
   it("reports manager-specific env and bin layout", () => {
     expect(adapterEnvPatch("pyenv", "3.12.7")).toEqual({ PYENV_VERSION: "3.12.7" });
     expect(adapterEnvPatch("rustup", "stable")).toEqual({ RUSTUP_TOOLCHAIN: "stable" });
+    expect(typeof adapterEnvPatch("sdkman", "21.0.5-tem").SDKMAN_CANDIDATES_DIR).toBe("string");
+    expect(typeof adapterEnvPatch("gvm", "1.23.4").GVM_ROOT).toBe("string");
     expect(adapterBinSubdir("nvm")).toBe("");
     expect(adapterBinSubdir("pyenv")).toBe("bin");
+    expect(adapterBinSubdir("sdkman")).toBe("bin");
+    expect(adapterBinSubdir("gvm")).toBe("bin");
     expect(adapterBinSubdir("rustup")).toBe("bin");
   });
 });

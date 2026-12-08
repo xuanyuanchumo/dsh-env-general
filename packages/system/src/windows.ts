@@ -20,6 +20,9 @@ function cleanEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
+/** Injectable `reg.exe` runner used by tests and the real provider. */
+export type RegistryRunner = (args: readonly string[]) => Promise<string>;
+
 function classify(error: unknown): EnvError {
   const err = error as { code?: number; stderr?: string; message?: string };
   const text = `${err.stderr ?? ""} ${err.message ?? ""}`;
@@ -29,7 +32,7 @@ function classify(error: unknown): EnvError {
   return new EnvError(ErrorCode.providerFailed, `registry operation failed: ${text.trim()}`);
 }
 
-async function reg(args: string[]): Promise<string> {
+async function reg(args: readonly string[]): Promise<string> {
   try {
     const { stdout } = await execFileAsync("reg.exe", args, {
       windowsHide: true,
@@ -42,9 +45,13 @@ async function reg(args: string[]): Promise<string> {
   }
 }
 
-/** Read one registry scope as a plain map. */
-export async function readWindows(scope: WindowsScope): Promise<Record<string, string>> {
-  const stdout = await reg(["query", REGISTRY_PATHS[scope]]);
+/** Registry value type used when writing one environment value. */
+export function registryValueType(value: string): "REG_EXPAND_SZ" | "REG_SZ" {
+  return value.includes("%") ? "REG_EXPAND_SZ" : "REG_SZ";
+}
+
+/** Parse the output of `reg query` for one environment key. */
+export function parseRegQuery(stdout: string): Record<string, string> {
   const values: Record<string, string> = {};
   for (const line of stdout.split(/\r?\n/)) {
     const match = line.match(/^\s{4}(.+?)\s{4}(REG_[A-Z_]+)\s{4}([\s\S]*)$/);
@@ -56,19 +63,28 @@ export async function readWindows(scope: WindowsScope): Promise<Record<string, s
   return values;
 }
 
+/** Read one registry scope as a plain map. */
+export async function readWindows(
+  scope: WindowsScope,
+  run: RegistryRunner = reg,
+): Promise<Record<string, string>> {
+  return parseRegQuery(await run(["query", REGISTRY_PATHS[scope]]));
+}
+
 /** Apply set/unset operations to one registry scope and verify the result. */
 export async function writeWindows(
   scope: WindowsScope,
   changes: { set: Record<string, string>; unset: readonly string[] },
+  run: RegistryRunner = reg,
 ): Promise<void> {
   const root = REGISTRY_PATHS[scope];
   for (const [key, value] of Object.entries(changes.set)) {
-    const type = value.includes("%") ? "REG_EXPAND_SZ" : "REG_SZ";
-    await reg(["add", root, "/v", key, "/t", type, "/d", value, "/f"]);
+    const type = registryValueType(value);
+    await run(["add", root, "/v", key, "/t", type, "/d", value, "/f"]);
   }
   for (const key of changes.unset) {
     try {
-      await reg(["delete", root, "/v", key, "/f"]);
+      await run(["delete", root, "/v", key, "/f"]);
     } catch (error) {
       if (
         error instanceof EnvError &&
@@ -80,7 +96,7 @@ export async function writeWindows(
       throw error;
     }
   }
-  const after = await readWindows(scope);
+  const after = await readWindows(scope, run);
   for (const [key, value] of Object.entries(changes.set)) {
     if ((after[key] ?? "") !== value) {
       throw new EnvError(ErrorCode.verifyFailed, `registry read-back mismatch for ${key}`);

@@ -1,0 +1,310 @@
+import { Service } from "@deepseek-ai/cordis";
+import Schema from "@deepseek-ai/schemastery";
+import { EnvError, ErrorCode } from "dsh-env-core";
+import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+// src/posix.ts
+const BEGIN = "# >>> dsh-env-general >>>";
+const END = "# <<< dsh-env-general <<<";
+/** File that carries the managed block. */
+function posixProfilePath() {
+	return join(homedir(), ".profile");
+}
+function shellQuote(value) {
+	return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+function unquote(value) {
+	const trimmed = value.trim();
+	if (trimmed.startsWith("'") && trimmed.endsWith("'")) return trimmed.slice(1, -1).replace(/'\\''/g, "'");
+	if (trimmed.startsWith("\"") && trimmed.endsWith("\"")) return trimmed.slice(1, -1).replace(/\\(["\\$`])/g, "$1");
+	return trimmed;
+}
+function splitBlock(text) {
+	const lines = text.split("\n");
+	const begin = lines.findIndex((line) => line.trim() === BEGIN);
+	const end = begin === -1 ? -1 : lines.findIndex((line, index) => index > begin && line.trim() === END);
+	if (begin === -1 || end === -1) return {
+		before: lines,
+		values: {},
+		after: [],
+		found: false
+	};
+	const values = {};
+	for (const line of lines.slice(begin + 1, end)) {
+		const match = line.match(/^\s*export\s+([A-Za-z_][A-Za-z0-9_]*)=(.*)$/);
+		if (match?.[1] && match[2] !== void 0) values[match[1]] = unquote(match[2]);
+	}
+	return {
+		before: lines.slice(0, begin),
+		values,
+		after: lines.slice(end + 1),
+		found: true
+	};
+}
+/** Read values managed in the shell profile block. */
+async function readPosix(file = posixProfilePath()) {
+	try {
+		return splitBlock(await readFile(file, "utf8")).values;
+	} catch (error) {
+		if (error.code === "ENOENT") return {};
+		throw error;
+	}
+}
+/** Merge set/unset operations into the managed block and rewrite the profile. */
+async function writePosix(changes, file = posixProfilePath()) {
+	let text = "";
+	try {
+		text = await readFile(file, "utf8");
+	} catch (error) {
+		if (error.code !== "ENOENT") throw error;
+	}
+	const block = splitBlock(text);
+	const values = {
+		...block.values,
+		...changes.set
+	};
+	for (const key of changes.unset) delete values[key];
+	const lines = [...block.before];
+	if (lines.length > 0 && lines[lines.length - 1]?.trim() !== "") lines.push("");
+	if (Object.keys(values).length > 0) {
+		lines.push(BEGIN);
+		for (const [key, value] of Object.entries(values)) lines.push(`export ${key}=${shellQuote(value)}`);
+		lines.push(END);
+	}
+	if (block.after.length > 0) {
+		if (lines[lines.length - 1]?.trim() !== "") lines.push("");
+		lines.push(...block.after);
+	}
+	await mkdir(dirname(file), { recursive: true });
+	const tmp = `${file}.tmp-${randomUUID().slice(0, 8)}`;
+	await writeFile(tmp, lines.join("\n"), { mode: 384 });
+	await chmod(tmp, 384);
+	await rename(tmp, file);
+	const after = await readPosix(file);
+	for (const [key, value] of Object.entries(changes.set)) if (after[key] !== value) throw new EnvError(ErrorCode.verifyFailed, `profile read-back mismatch for ${key}`);
+	for (const key of changes.unset) if (key in after) throw new EnvError(ErrorCode.verifyFailed, `profile still contains ${key} after removal`);
+}
+// src/sanitize.ts
+/** Environment variables removed before spawning child processes. */
+const SECRET_NAME = /(key|secret|token|password|credential)/i;
+/** Names kept even when they match the secret pattern. */
+const ALLOW = /* @__PURE__ */ new Set(["KEYBOARD", "KEY_REPEAT_DELAY"]);
+/** Remove credentials from a child-process environment. */
+function sanitizeEnv(env = process.env) {
+	const out = {};
+	for (const [key, value] of Object.entries(env)) {
+		if (value === void 0) continue;
+		if (SECRET_NAME.test(key) && !ALLOW.has(key)) continue;
+		out[key] = value;
+	}
+	return out;
+}
+/** True when a variable name looks like a credential. */
+function isSecretName(key) {
+	return SECRET_NAME.test(key) && !ALLOW.has(key);
+}
+// src/windows.ts
+const execFileAsync = promisify(execFile);
+/** Registry roots per scope. */
+const REGISTRY_PATHS = {
+	user: "HKCU\\Environment",
+	sys: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"
+};
+function cleanEnv() {
+	const env = { ...process.env };
+	for (const key of Object.keys(env)) if (/(key|secret|token|password)/i.test(key)) delete env[key];
+	return env;
+}
+function classify(error) {
+	const err = error;
+	const text = `${err.stderr ?? ""} ${err.message ?? ""}`;
+	if (/拒绝访问|Access is denied|access denied|0x5\b/i.test(text)) return new EnvError(ErrorCode.elevationRequired, "writing this scope requires elevation");
+	return new EnvError(ErrorCode.providerFailed, `registry operation failed: ${text.trim()}`);
+}
+async function reg(args) {
+	try {
+		const { stdout } = await execFileAsync("reg.exe", args, {
+			windowsHide: true,
+			env: cleanEnv(),
+			timeout: 15e3
+		});
+		return stdout;
+	} catch (error) {
+		throw classify(error);
+	}
+}
+/** Registry value type used when writing one environment value. */
+function registryValueType(value) {
+	return value.includes("%") ? "REG_EXPAND_SZ" : "REG_SZ";
+}
+/** Parse the output of `reg query` for one environment key. */
+function parseRegQuery(stdout) {
+	const values = {};
+	for (const line of stdout.split(/\r?\n/)) {
+		const match = line.match(/^\s{4}(.+?)\s{4}(REG_[A-Z_]+)\s{4}([\s\S]*)$/);
+		if (!match) continue;
+		const [, name, , value] = match;
+		if (!name || value === void 0) continue;
+		values[name] = value;
+	}
+	return values;
+}
+/** Read one registry scope as a plain map. */
+async function readWindows(scope, run = reg) {
+	return parseRegQuery(await run(["query", REGISTRY_PATHS[scope]]));
+}
+/** Apply set/unset operations to one registry scope and verify the result. */
+async function writeWindows(scope, changes, run = reg) {
+	const root = REGISTRY_PATHS[scope];
+	for (const [key, value] of Object.entries(changes.set)) await run([
+		"add",
+		root,
+		"/v",
+		key,
+		"/t",
+		registryValueType(value),
+		"/d",
+		value,
+		"/f"
+	]);
+	for (const key of changes.unset) try {
+		await run([
+			"delete",
+			root,
+			"/v",
+			key,
+			"/f"
+		]);
+	} catch (error) {
+		if (error instanceof EnvError && error.code === ErrorCode.providerFailed && /找不到|unable to find|not find/i.test(error.message)) continue;
+		throw error;
+	}
+	const after = await readWindows(scope, run);
+	for (const [key, value] of Object.entries(changes.set)) if ((after[key] ?? "") !== value) throw new EnvError(ErrorCode.verifyFailed, `registry read-back mismatch for ${key}`);
+	for (const key of changes.unset) if (key in after) throw new EnvError(ErrorCode.verifyFailed, `registry still contains ${key} after removal`);
+}
+// src/service.ts
+/** Schemastery schema of {@link Config}. */
+const Config = Schema.object({
+	allowSystemWrite: Schema.boolean().default(false),
+	pathLedger: Schema.boolean().default(true),
+	sanitizeEnv: Schema.boolean().default(true)
+});
+/** System provider API exposed as `ctx.envSystem`. */
+var EnvSystemService = class extends Service {
+	config;
+	deps;
+	constructor(ctx, config, deps = {}) {
+		super(ctx, "envSystem");
+		this.config = config;
+		this.deps = {
+			platform: deps.platform ?? process.platform,
+			readWindows: deps.readWindows ?? readWindows,
+			writeWindows: deps.writeWindows ?? writeWindows,
+			readPosix: deps.readPosix ?? readPosix,
+			writePosix: deps.writePosix ?? writePosix
+		};
+	}
+	/** Platform and supported scopes. */
+	capabilities() {
+		const windows = this.deps.platform === "win32";
+		return {
+			platform: this.deps.platform,
+			reads: windows ? ["user", "sys"] : ["user"],
+			writes: windows ? this.config.allowSystemWrite ? ["user", "sys"] : ["user"] : ["user"]
+		};
+	}
+	/** Read one OS scope. */
+	async read(scope) {
+		if (this.deps.platform === "win32") return this.deps.readWindows(scope);
+		if (scope === "sys") throw new EnvError(ErrorCode.scopeNotWritable, "system scope is not supported on this platform");
+		return this.deps.readPosix();
+	}
+	/** Apply changes to one OS scope and verify them. */
+	async write(scope, changes) {
+		if (scope === "sys" && !this.config.allowSystemWrite) throw new EnvError(ErrorCode.scopeNotWritable, "system scope is disabled; set allowSystemWrite to true and run with elevation");
+		if (this.deps.platform === "win32") {
+			await this.deps.writeWindows(scope, changes);
+			return;
+		}
+		if (scope === "sys") throw new EnvError(ErrorCode.scopeNotWritable, "system scope is not supported on this platform");
+		await this.deps.writePosix(changes);
+	}
+	/** Sanitized copy of the current process environment. */
+	childEnv() {
+		return this.config.sanitizeEnv ? sanitizeEnv() : { ...process.env };
+	}
+};
+// src/sync.ts
+function normalizeKey(key) {
+	return process.platform === "win32" ? key.toLowerCase() : key;
+}
+function scopeKind(scope) {
+	const kind = scope.split(":", 1)[0];
+	return kind === "user" || kind === "sys" ? kind : void 0;
+}
+/**
+* Push changed keys of a user or system scope into the OS environment.
+* Project, session and profile scopes stay inside the plugin state.
+*/
+async function syncSystemScope(system, scope, changes) {
+	const kind = scopeKind(scope);
+	if (!kind) return void 0;
+	if (system.capabilities && !system.capabilities().writes.includes(kind)) return {
+		scope: kind,
+		written: false,
+		set: [],
+		unset: [],
+		reason: kind === "sys" ? "sys writes disabled or need elevation" : "user writes disabled"
+	};
+	const current = await system.read(kind);
+	const actual = /* @__PURE__ */ new Map();
+	for (const key of Object.keys(current)) actual.set(normalizeKey(key), key);
+	const set = {};
+	const unset = /* @__PURE__ */ new Set();
+	for (const change of changes) {
+		const existing = actual.get(normalizeKey(change.key));
+		if (change.value === void 0) {
+			if (existing) unset.add(existing);
+			delete set[existing ?? change.key];
+			continue;
+		}
+		unset.delete(existing ?? change.key);
+		const target = existing ?? change.key;
+		if (current[target] !== change.value) set[target] = change.value;
+	}
+	const keys = Object.keys(set);
+	if (keys.length === 0 && unset.size === 0) return {
+		scope: kind,
+		written: false,
+		set: [],
+		unset: []
+	};
+	await system.write(kind, {
+		set,
+		unset: [...unset]
+	});
+	return {
+		scope: kind,
+		written: true,
+		set: keys,
+		unset: [...unset]
+	};
+}
+/** Push changed keys of a user scope into the OS user environment. */
+async function syncUserScope(system, scope, changes) {
+	if (scope.split(":", 1)[0] !== "user") return void 0;
+	return syncSystemScope(system, scope, changes);
+}
+// src/index.ts
+/** Plugin name used in logs. */
+const name = "dsh-env-system";
+/** Mount the system provider service. */
+function apply(ctx, config) {
+	new EnvSystemService(ctx, config);
+}
+export { Config, EnvSystemService, REGISTRY_PATHS, apply, isSecretName, name, parseRegQuery, posixProfilePath, readPosix, readWindows, registryValueType, sanitizeEnv, syncSystemScope, syncUserScope, writePosix, writeWindows };

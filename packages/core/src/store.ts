@@ -18,10 +18,15 @@ export function normalizeState(raw: unknown): EnvState {
   const base = createState();
   if (!raw || typeof raw !== "object") return base;
   const input = raw as Partial<EnvState>;
-  const scopes =
-    input.scopes && typeof input.scopes === "object"
-      ? { ...base.scopes, ...input.scopes }
-      : base.scopes;
+  const scopes = { ...base.scopes };
+  if (input.scopes && typeof input.scopes === "object") {
+    for (const [id, node] of Object.entries(input.scopes)) {
+      const fallback = base.scopes[id];
+      scopes[id] = fallback
+        ? { ...fallback, ...node, parent: node.parent ?? fallback.parent }
+        : node;
+    }
+  }
   if (scopes.sys) scopes.sys = { ...scopes.sys, readOnly: true };
   return {
     version: 1,

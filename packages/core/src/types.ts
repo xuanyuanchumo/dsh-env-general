@@ -9,8 +9,12 @@ export type ScopeKind = "sys" | "user" | "dshGlobal" | "profile" | "session" | "
 /** Full scope identifier, e.g. `user`, `profile:desktop`, `project:demo`. */
 export type ScopeId = string;
 
-/** Merge strategy of one entry. */
-export type Strategy = "replace" | "prepend" | "append";
+/**
+ * Merge strategy of one entry.
+ * `mask` is a tombstone: it hides every weaker definition of the key and is
+ * itself hidden by a stronger `replace`.
+ */
+export type Strategy = "replace" | "prepend" | "append" | "mask";
 
 /** Value kind. `secret` is masked by default; `ref` points at an external vault. */
 export type EnvKind = "string" | "path" | "secret" | "ref";
@@ -37,6 +41,8 @@ export interface ScopeNode {
   readOnly?: boolean;
   /** Free-form origin, e.g. a project path. */
   origin?: string;
+  /** Project directory globs, relative to {@link origin}. */
+  globs?: string[];
 }
 
 /** PATH bookkeeping for one scope: which segments this plugin owns. */
@@ -95,6 +101,7 @@ export interface Snapshot {
 export interface JournalRecord {
   seq: number;
   ts: string;
+  /** Operation name: apply, rollback, import, fix, lock or unlock. */
   op: string;
   scope: ScopeId;
   before?: string;
@@ -102,6 +109,10 @@ export interface JournalRecord {
   actor: string;
   result: "ok" | "failed";
   warnings: string[];
+  /** Keys touched by the operation. */
+  keys?: string[];
+  /** Masked diff rows captured at commit time. */
+  diff?: DiffItem[];
 }
 
 /** A mirror entry for version sources. */

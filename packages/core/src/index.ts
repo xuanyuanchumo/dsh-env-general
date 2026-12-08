@@ -20,6 +20,8 @@ export {
   scopeRank,
 } from "./scopes.js";
 export { resolveLayers, mergeLayers } from "./merge.js";
+export { interpolateValues } from "./interpolate.js";
+export { globToRegExp, matchProjectScope, projectMatches } from "./project.js";
 export type { MergeLayer, MergeResult } from "./merge.js";
 export {
   applyOps,
@@ -30,6 +32,8 @@ export {
   validateValue,
 } from "./plan.js";
 export { diagnoseAll, diagnoseScope } from "./diagnose.js";
+export { formatEnvExport, parseEnvFile, toDotenv, toYaml } from "./envfile.js";
+export type { EnvFileFormat, EnvFileRecord } from "./envfile.js";
 export {
   isPathKey,
   isWindowsPlatform,

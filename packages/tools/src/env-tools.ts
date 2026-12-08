@@ -2,9 +2,28 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Context } from "@deepseek-ai/cordis";
 import { defineTool, type ToolDefinition } from "@deepseek-ai/dsh-tools";
-import { defaultDataDir, keyId, type SetOptions } from "dsh-env-core";
-import { syncUserScope, type ScopeChange, type SystemTarget } from "dsh-env-system";
+import {
+  EnvError,
+  ErrorCode,
+  createEntry,
+  defaultDataDir,
+  formatEnvExport,
+  keyId,
+  type EnvEntry,
+  type EnvFileFormat,
+  type SetOptions,
+} from "dsh-env-core";
+import { syncSystemScope, type ScopeChange, type SystemTarget } from "dsh-env-system";
 import { OUT, asJson, coreOf, renderJson } from "./helpers.js";
+import {
+  approveReveal,
+  credentialsOf,
+  materializeEntries,
+  removeVaultRef,
+  resolveVaultRef,
+  storeVaultRef,
+  vaultRef,
+} from "./vault.js";
 
 /** Behaviour switches shared by the env tools. */
 export interface EnvToolOptions {
@@ -13,6 +32,8 @@ export interface EnvToolOptions {
   defaultScope: string;
   /** Mirror user-scope changes into the OS environment. */
   syncUserScope: boolean;
+  /** Mirror machine-scope changes into HKLM/system environment. */
+  allowSystemWrite?: boolean;
 }
 
 function systemOf(ctx: Context): SystemTarget | undefined {
@@ -21,21 +42,30 @@ function systemOf(ctx: Context): SystemTarget | undefined {
   );
 }
 
+function syncEnabled(scope: string, options: EnvToolOptions): boolean {
+  const kind = scope.split(":", 1)[0];
+  if (kind === "sys") return options.allowSystemWrite === true;
+  return kind === "user" && options.syncUserScope;
+}
+
 async function syncScope(
   ctx: Context,
   core: ReturnType<typeof coreOf>,
   scope: string,
   keys: readonly string[],
-): Promise<Awaited<ReturnType<typeof syncUserScope>>> {
+  options: EnvToolOptions,
+): Promise<Awaited<ReturnType<typeof syncSystemScope>> | undefined> {
+  if (!syncEnabled(scope, options)) return undefined;
   const system = systemOf(ctx);
   if (!system) return undefined;
   const raw = await core.rawEntries(scope);
-  const byKey = new Map(Object.values(raw).map((entry) => [keyId(entry.key), entry]));
-  const changes: ScopeChange[] = keys.map((key) => {
-    const entry = byKey.get(keyId(key));
-    return entry ? { key: entry.key, value: entry.value } : { key };
+  const { values, warnings } = await materializeEntries(ctx, raw, keys);
+  const changes: ScopeChange[] = keys.flatMap((key) => {
+    const value = values.get(key);
+    return value === undefined ? [] : [{ key, value }];
   });
-  return syncUserScope(system, scope, changes);
+  const result = await syncSystemScope(system, scope, changes);
+  return result && warnings.length > 0 ? { ...result, warnings } : result;
 }
 
 async function applyPlan(
@@ -43,18 +73,17 @@ async function applyPlan(
   core: ReturnType<typeof coreOf>,
   planId: string,
   actor: string,
-  sync: boolean,
+  options: EnvToolOptions,
 ): Promise<Record<string, unknown>> {
   const plan = await core.getPlan(planId);
   const result = await core.apply(planId, actor);
-  const mirror = sync
-    ? await syncScope(
-        ctx,
-        core,
-        plan.scope,
-        plan.diff.map((row) => row.key),
-      )
-    : undefined;
+  const mirror = await syncScope(
+    ctx,
+    core,
+    plan.scope,
+    plan.diff.map((row) => row.key),
+    options,
+  );
   return mirror ? { ...result, system: mirror } : { ...result };
 }
 
@@ -64,12 +93,45 @@ const scopeParam = {
   required: true as const,
 };
 
+function csvCell(value: unknown): string {
+  const text = value === undefined || value === null ? "" : String(value);
+  return /[",\n\r]/u.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+}
+
+function journalCsv(records: readonly Record<string, unknown>[]): string {
+  const columns = [
+    "seq",
+    "ts",
+    "op",
+    "scope",
+    "actor",
+    "result",
+    "before",
+    "after",
+    "keys",
+    "warnings",
+  ];
+  const lines = [columns.join(",")];
+  for (const record of records) {
+    lines.push(
+      columns
+        .map((column) => {
+          const value = record[column];
+          if (Array.isArray(value)) return csvCell(value.join(" "));
+          return csvCell(value);
+        })
+        .join(","),
+    );
+  }
+  return `${lines.join("\n")}\n`;
+}
+
 const dryRunParam = {
   type: "boolean" as const,
   description: "Stage a plan without writing (default depends on plugin config).",
 };
 
-/** Build the nine env_* tools. */
+/** Build the seventeen env_* tools. */
 export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[] {
   return [
     defineTool({
@@ -82,11 +144,23 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
         reveal: { type: "boolean", description: "Show secret values in clear text." },
       },
       output: { schema: OUT, render: renderJson },
-      async execute(args) {
+      async execute(args, exec) {
         const core = coreOf(ctx);
-        const reveal = args.reveal === true && !options.revealRequiresApproval;
+        const approved =
+          args.reveal !== true ||
+          (await approveReveal(
+            ctx,
+            exec,
+            { revealRequiresApproval: options.revealRequiresApproval },
+            "env_list",
+            `reveal secrets in ${args.scope}`,
+          ));
         return asJson(
-          await core.list(args.scope, { prefix: args.prefix, limit: args.limit, reveal }),
+          await core.list(args.scope, {
+            prefix: args.prefix,
+            limit: args.limit,
+            reveal: args.reveal === true && approved,
+          }),
         );
       },
     }),
@@ -104,31 +178,74 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
         },
       },
       output: { schema: OUT, render: renderJson },
-      async execute(args) {
+      async execute(args, exec) {
         const core = coreOf(ctx);
-        const blocked =
-          args.reveal === true && options.revealRequiresApproval && args.confirmReveal !== true;
-        const value = await core.get(args.key, args.scope, {
-          reveal: args.reveal === true && !blocked,
-        });
-        return asJson({
-          ...value,
-          ...(blocked ? { hint: "Repeat with confirmReveal=true to reveal this secret." } : {}),
-        });
+        const wantsReveal = args.reveal === true;
+        const approved =
+          wantsReveal &&
+          (await approveReveal(
+            ctx,
+            exec,
+            {
+              revealRequiresApproval: options.revealRequiresApproval,
+              confirmReveal: args.confirmReveal,
+            },
+            "env_get",
+            `reveal ${args.key}`,
+          ));
+        if (wantsReveal && !approved) {
+          return asJson({
+            key: args.key,
+            scope: args.scope,
+            masked: true,
+            hint: "Secret reveal was not approved. Use the approval prompt or confirmReveal.",
+          });
+        }
+        const value = await core.get(args.key, args.scope, { reveal: wantsReveal });
+        if (value.kind === "ref" && wantsReveal) {
+          const ref = value.value;
+          if (!ref) return asJson({ ...value, secret: true, masked: true });
+          const resolved = await resolveVaultRef(ctx, ref);
+          if (!resolved) {
+            return asJson({
+              ...value,
+              value: undefined,
+              secret: true,
+              masked: true,
+              ref,
+              warning: `vault reference ${ref} is not configured`,
+            });
+          }
+          return asJson({
+            ...value,
+            value: resolved.value,
+            secret: true,
+            masked: false,
+            ref,
+            source: resolved.source,
+          });
+        }
+        return asJson(value);
       },
     }),
 
     defineTool({
       name: "env_set",
       description:
-        "Set one environment variable. Returns a plan by default; apply it with env_apply.",
+        "Set one environment variable. Returns a plan by default; apply it with env_apply. " +
+        "strategy=mask hides every weaker definition of the key.",
       parameters: {
         scope: scopeParam,
         key: { type: "string", description: "Variable name.", required: true },
-        value: { type: "string", description: "Variable value.", required: true },
+        value: {
+          type: "string",
+          description: "Variable value. Leave empty when strategy is mask.",
+          required: true,
+        },
         strategy: {
           type: "string",
-          description: "replace, prepend or append (PATH only for the latter two).",
+          description:
+            "replace, prepend, append or mask. prepend/append apply to PATH; mask hides lower layers.",
         },
         priority: { type: "integer", description: "Higher priority wins inside one scope." },
         secret: { type: "boolean", description: "Mark the value as a secret." },
@@ -153,7 +270,47 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
             diff: plan.diff,
             expiresAt: plan.expiresAt,
           });
-        return asJson(await applyPlan(ctx, core, plan.id, "tool:env_set", options.syncUserScope));
+        return asJson(await applyPlan(ctx, core, plan.id, "tool:env_set", options));
+      },
+    }),
+
+    defineTool({
+      name: "env_import",
+      description:
+        "Parse a .env document and stage every KEY=VALUE record as one plan. " +
+        "Supports comments, export prefixes and quoted values; values are never executed.",
+      parameters: {
+        scope: scopeParam,
+        content: {
+          type: "string",
+          description: "Raw .env document text.",
+          required: true,
+        },
+        secret: {
+          type: "boolean",
+          description: "Mark every imported value as a secret (masked in output).",
+        },
+        dryRun: dryRunParam,
+      },
+      output: { schema: OUT, render: renderJson },
+      async execute(args) {
+        const core = coreOf(ctx);
+        const imported = await core.importEnv(args.scope, args.content, {
+          kind: args.secret === true ? "secret" : undefined,
+          actor: "tool:env_import",
+        });
+        const dryRun = args.dryRun ?? options.dryRunByDefault;
+        const planRow = {
+          planId: imported.plan.id,
+          scope: imported.plan.scope,
+          baseRevision: imported.plan.baseRevision,
+          diff: imported.plan.diff,
+          expiresAt: imported.plan.expiresAt,
+          count: imported.count,
+          keys: imported.keys,
+        };
+        if (dryRun) return asJson(planRow);
+        return asJson(await applyPlan(ctx, core, imported.plan.id, "tool:env_import", options));
       },
     }),
 
@@ -183,7 +340,7 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
             diff: plan.diff,
             expiresAt: plan.expiresAt,
           });
-        return asJson(await applyPlan(ctx, core, plan.id, "tool:env_unset", options.syncUserScope));
+        return asJson(await applyPlan(ctx, core, plan.id, "tool:env_unset", options));
       },
     }),
 
@@ -227,9 +384,7 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
       output: { schema: OUT, render: renderJson },
       async execute(args) {
         const core = coreOf(ctx);
-        return asJson(
-          await applyPlan(ctx, core, args.planId, "tool:env_apply", options.syncUserScope),
-        );
+        return asJson(await applyPlan(ctx, core, args.planId, "tool:env_apply", options));
       },
     }),
 
@@ -256,12 +411,13 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
           });
         }
         const result = await core.rollback(args.snapshotRef);
-        const mirror = options.syncUserScope
+        const mirror = syncEnabled(result.scope, options)
           ? await syncScope(
               ctx,
               core,
               result.scope,
               result.diff.filter((row) => row.action !== "unchanged").map((row) => row.key),
+              options,
             )
           : undefined;
         return asJson(mirror ? { ...result, system: mirror } : result);
@@ -270,48 +426,364 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
 
     defineTool({
       name: "env_diagnose",
-      description: "Report shadowed keys, case collisions, PATH duplicates and missing paths.",
+      description:
+        "Report shadowed keys, case collisions, PATH duplicates and missing paths. " +
+        "With fix=true, stage a plan that removes case duplicates and dangling PATH segments.",
       parameters: {
         scope: { type: "string", description: "Scope to inspect. Omit to check every scope." },
         fix: {
           type: "boolean",
-          description: "Stage a PATH de-duplication plan when duplicates exist.",
+          description: "Stage a reversible repair plan for the given scope.",
         },
       },
       output: { schema: OUT, render: renderJson },
       async execute(args) {
         const core = coreOf(ctx);
         const diagnostics = await core.diagnose(args.scope);
-        const plan = args.fix && args.scope ? await core.fixPath(args.scope) : undefined;
+        const repair = args.fix && args.scope ? await core.fixIssues(args.scope) : undefined;
         return asJson({
           diagnostics,
-          plan: plan ? { planId: plan.id, diff: plan.diff } : undefined,
+          plan: repair?.plan
+            ? { planId: repair.plan.id, diff: repair.plan.diff, actions: repair.actions }
+            : repair
+              ? { actions: repair.actions }
+              : undefined,
         });
+      },
+    }),
+
+    defineTool({
+      name: "env_journal",
+      description:
+        "List recent audit records with the keys and masked diff of each committed change.",
+      parameters: {
+        scope: { type: "string", description: "Only records of this scope." },
+        op: { type: "string", description: "Filter by operation: apply, rollback." },
+        limit: { type: "integer", description: "Maximum rows, default 50." },
+        format: { type: "string", description: "json (default) or csv." },
+        export: {
+          type: "boolean",
+          description:
+            "Write the filtered audit trail to a JSON or CSV file in the data directory.",
+        },
+      },
+      output: { schema: OUT, render: renderJson },
+      async execute(args) {
+        const core = coreOf(ctx);
+        const journal = await core.journal({
+          scope: args.scope,
+          op: args.op,
+          limit: args.limit,
+        });
+        const format = args.format === "csv" ? "csv" : "json";
+        if (args.export !== true) {
+          return asJson(
+            format === "csv"
+              ? {
+                  ...journal,
+                  format,
+                  csv: journalCsv(journal.records as unknown as Record<string, unknown>[]),
+                }
+              : { ...journal, format },
+          );
+        }
+        const dir = join(core.config.dataDir ?? defaultDataDir(), "audit");
+        await mkdir(dir, { recursive: true });
+        const extension = format === "csv" ? "csv" : "json";
+        const file = join(
+          dir,
+          `audit-${(args.scope ?? "all").replace(/[^a-z0-9_-]/gi, "_")}-${Date.now()}.${extension}`,
+        );
+        const content =
+          format === "csv"
+            ? journalCsv(journal.records as unknown as Record<string, unknown>[])
+            : JSON.stringify(
+                {
+                  exportedAt: new Date().toISOString(),
+                  scope: args.scope ?? "all",
+                  summary: journal.summary,
+                  records: journal.records,
+                },
+                null,
+                2,
+              );
+        await writeFile(file, content, { mode: 0o600 });
+        return asJson({ ...journal, format, path: file });
       },
     }),
 
     defineTool({
       name: "env_export",
       description:
-        "Export a resolved scope to a JSON file, masking secrets unless explicitly included.",
+        "Export a resolved scope as json, dotenv or yaml. Secrets are masked unless explicitly included.",
       parameters: {
         scope: scopeParam,
+        format: {
+          type: "string",
+          description: "json (default), dotenv or yaml.",
+        },
         includeSecrets: { type: "boolean", description: "Write secret values in clear text." },
+        inline: {
+          type: "boolean",
+          description: "Return the document text instead of writing only to disk.",
+        },
       },
       output: { schema: OUT, render: renderJson },
       async execute(args) {
         const core = coreOf(ctx);
+        const format = (args.format ?? "json") as EnvFileFormat;
+        if (!["json", "dotenv", "yaml"].includes(format)) {
+          throw new EnvError(ErrorCode.valueInvalid, `unsupported export format: ${args.format}`);
+        }
         const data = await core.export(args.scope, args.includeSecrets === true);
-        const dir = join(core.config.dataDir ?? defaultDataDir(), "exports");
-        await mkdir(dir, { recursive: true });
-        const file = join(dir, `${args.scope.replace(/[^a-z0-9_-]/gi, "_")}-${Date.now()}.json`);
-        await writeFile(file, JSON.stringify(data, null, 2), { mode: 0o600 });
+        const warnings: string[] = [];
+        if (args.includeSecrets === true) {
+          for (const [key, ref] of Object.entries(data.refs)) {
+            const resolved = await resolveVaultRef(ctx, ref);
+            if (resolved) data.values[key] = resolved.value;
+            else {
+              data.values[key] = `@${ref}`;
+              warnings.push(`${key}: vault reference ${ref} is not configured`);
+            }
+          }
+        }
+        const text = formatEnvExport(data.values, format);
+        const inline = args.inline === true;
+        let file: string | undefined;
+        if (!inline) {
+          const dir = join(core.config.dataDir ?? defaultDataDir(), "exports");
+          await mkdir(dir, { recursive: true });
+          const extension = format === "json" ? "json" : format === "yaml" ? "yaml" : "env";
+          file = join(
+            dir,
+            `${args.scope.replace(/[^a-z0-9_-]/gi, "_")}-${Date.now()}.${extension}`,
+          );
+          await writeFile(file, text, { mode: 0o600 });
+        }
         return asJson({
-          path: file,
+          ...(file ? { path: file } : {}),
+          format,
           scopes: data.scopes,
           redacted: data.redacted,
           keys: Object.keys(data.values).length,
+          ...(warnings.length > 0 ? { warnings } : {}),
+          content: text,
         });
+      },
+    }),
+    defineTool({
+      name: "env_bundle",
+      description:
+        "Apply one atomic change bundle: every key lands in a single plan/revision. " +
+        "Use strategy=mask for tombstones; returns a plan when dryRun is true.",
+      parameters: {
+        scope: scopeParam,
+        changes: {
+          type: "array",
+          description: "Bundle rows: {key,value?,kind?,strategy?,priority?}.",
+          required: true,
+          items: {
+            type: "object",
+            additionalProperties: true,
+            properties: {
+              key: { type: "string", required: true },
+              value: { type: "string" },
+              kind: { type: "string", description: "string, path, secret or ref." },
+              strategy: { type: "string", description: "replace, prepend, append or mask." },
+              priority: { type: "integer" },
+            },
+          },
+        },
+        dryRun: dryRunParam,
+      },
+      output: { schema: OUT, render: renderJson },
+      async execute(args) {
+        const core = coreOf(ctx);
+        const ops = (args.changes as Array<Record<string, unknown>>).map((row) => {
+          const key = String(row.key ?? "");
+          if (row.strategy === "mask") {
+            return {
+              op: "set" as const,
+              entry: createEntry(key, "", { kind: row.kind as EnvEntry["kind"], strategy: "mask" }),
+            };
+          }
+          return {
+            op: "set" as const,
+            entry: createEntry(key, String(row.value ?? ""), {
+              kind: row.kind as EnvEntry["kind"],
+              strategy: row.strategy as SetOptions["strategy"],
+              priority: row.priority as number | undefined,
+              actor: "tool:env_bundle",
+            }),
+          };
+        });
+        const plan = await core.planOps(args.scope, ops, "tool:env_bundle");
+        const dryRun = args.dryRun ?? options.dryRunByDefault;
+        if (dryRun) {
+          return asJson({
+            planId: plan.id,
+            scope: plan.scope,
+            baseRevision: plan.baseRevision,
+            diff: plan.diff,
+            expiresAt: plan.expiresAt,
+          });
+        }
+        return asJson(await applyPlan(ctx, core, plan.id, "tool:env_bundle", options));
+      },
+    }),
+
+    defineTool({
+      name: "env_project",
+      description:
+        "Bind, list or resolve project scopes by directory. A working directory matches " +
+        "the deepest project root; globs (`**`, `*`, `?`) are relative to that root.",
+      parameters: {
+        action: {
+          type: "string",
+          description: "bind, list or match.",
+          required: true,
+        },
+        name: { type: "string", description: "Project scope name (without the project: prefix)." },
+        origin: { type: "string", description: "Absolute project directory." },
+        globs: {
+          type: "array",
+          items: { type: "string" },
+          description: "Relative directory globs, e.g. packages/**.",
+        },
+        cwd: { type: "string", description: "Working directory to resolve for action=match." },
+      },
+      output: { schema: OUT, render: renderJson },
+      async execute(args) {
+        const core = coreOf(ctx);
+        if (args.action === "bind") {
+          if (!args.name || !args.origin) {
+            throw new EnvError(ErrorCode.valueInvalid, "name and origin are required for bind");
+          }
+          const node = await core.bindProject(args.name, args.origin, args.globs ?? []);
+          return asJson({ project: node });
+        }
+        if (args.action === "list") {
+          return asJson({ projects: await core.projects() });
+        }
+        if (args.action === "match") {
+          if (!args.cwd) throw new EnvError(ErrorCode.valueInvalid, "cwd is required for match");
+          const node = await core.projectFor(args.cwd);
+          return asJson({ cwd: args.cwd, project: node ?? null, scope: node?.id ?? null });
+        }
+        throw new EnvError(ErrorCode.valueInvalid, `unknown project action: ${args.action}`);
+      },
+    }),
+
+    defineTool({
+      name: "env_vault_set",
+      description:
+        "Store a secret in the host credential vault and reference it by a stable refId. " +
+        "The vault value never enters plugin state; only the refId is planned.",
+      parameters: {
+        scope: scopeParam,
+        key: { type: "string", description: "Variable name.", required: true },
+        value: { type: "string", description: "Secret value to store.", required: true },
+      },
+      output: { schema: OUT, render: renderJson },
+      async execute(args) {
+        const core = coreOf(ctx);
+        const ref = vaultRef(args.scope, args.key);
+        const plan = await core.planSet(args.scope, args.key, ref, {
+          actor: "tool:env_vault_set",
+          kind: "ref",
+        });
+        await storeVaultRef(ctx, ref, args.value);
+        return asJson({
+          ref,
+          ...(await applyPlan(ctx, core, plan.id, "tool:env_vault_set", options)),
+        });
+      },
+    }),
+
+    defineTool({
+      name: "env_vault_import",
+      description:
+        "Move a plaintext secret variable into the host credential vault and replace it " +
+        "in place with a ref entry. Already referenced entries are left untouched.",
+      parameters: {
+        scope: scopeParam,
+        key: { type: "string", description: "Variable name.", required: true },
+      },
+      output: { schema: OUT, render: renderJson },
+      async execute(args) {
+        const core = coreOf(ctx);
+        const raw = await core.rawEntries(args.scope);
+        const entry = Object.values(raw).find((row) => keyId(row.key) === keyId(args.key));
+        if (!entry) throw new EnvError(ErrorCode.valueInvalid, `not found: ${args.key}`);
+        if (entry.kind === "ref")
+          return asJson({ key: entry.key, ref: entry.value, changed: false });
+        const ref = vaultRef(args.scope, entry.key);
+        const plan = await core.planSet(args.scope, entry.key, ref, {
+          actor: "tool:env_vault_import",
+          kind: "ref",
+        });
+        await storeVaultRef(ctx, ref, entry.value);
+        return asJson({
+          ref,
+          changed: true,
+          ...(await applyPlan(ctx, core, plan.id, "tool:env_vault_import", options)),
+        });
+      },
+    }),
+
+    defineTool({
+      name: "env_vault_remove",
+      description: "Delete a referenced variable and its stored vault secret.",
+      parameters: {
+        scope: scopeParam,
+        key: { type: "string", description: "Variable name.", required: true },
+      },
+      output: { schema: OUT, render: renderJson },
+      async execute(args) {
+        const core = coreOf(ctx);
+        const raw = await core.rawEntries(args.scope);
+        const entry = Object.values(raw).find((row) => keyId(row.key) === keyId(args.key));
+        if (!entry) throw new EnvError(ErrorCode.valueInvalid, `not found: ${args.key}`);
+        if (entry.kind !== "ref") {
+          throw new EnvError(ErrorCode.valueInvalid, `${entry.key} is not a vault reference`);
+        }
+        const plan = await core.planUnset(args.scope, [entry.key], "tool:env_vault_remove");
+        await removeVaultRef(ctx, entry.value);
+        return asJson({
+          removed: entry.value,
+          ...(await applyPlan(ctx, core, plan.id, "tool:env_vault_remove", options)),
+        });
+      },
+    }),
+
+    defineTool({
+      name: "env_vault_list",
+      description: "List referenced variables and whether each vault record is configured.",
+      parameters: {
+        scope: scopeParam,
+        reveal: { type: "boolean", description: "Ask the host for a masked preview." },
+      },
+      output: { schema: OUT, render: renderJson },
+      async execute(args) {
+        const core = coreOf(ctx);
+        const list = await core.list(args.scope, { limit: 500 });
+        const refs = list.entries.filter((entry) => entry.kind === "ref");
+        const credentials = credentialsOf(ctx);
+        const rows = await Promise.all(
+          refs.map(async (entry) => {
+            const info = credentials?.describe
+              ? await credentials.describe(entry.value as never).catch(() => undefined)
+              : undefined;
+            return {
+              key: entry.key,
+              ref: entry.value,
+              configured: info?.configured === true,
+              source: info?.source,
+              masked: args.reveal === true ? info?.masked : undefined,
+            };
+          }),
+        );
+        return asJson({ scope: args.scope, refs: rows, count: rows.length });
       },
     }),
   ];

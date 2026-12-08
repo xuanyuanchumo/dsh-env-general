@@ -38,10 +38,10 @@ export function validateValue(value: string): string {
 export function createEntry(key: string, value: string, options: SetOptions = {}): EnvEntry {
   const strategy: Strategy = options.strategy ?? "replace";
   const kind = options.kind ?? "string";
-  if (strategy !== "replace" && keyId(key) !== "PATH") {
+  if ((strategy === "prepend" || strategy === "append") && keyId(key) !== "PATH") {
     throw new EnvError(
       ErrorCode.strategyInvalid,
-      `strategy ${strategy} is only valid for PATH; use replace for ${key}`,
+      `strategy ${strategy} is only valid for PATH; use replace or mask for ${key}`,
     );
   }
   return {

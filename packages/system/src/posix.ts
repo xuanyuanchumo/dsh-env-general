@@ -51,9 +51,9 @@ function splitBlock(text: string): Block {
 }
 
 /** Read values managed in the shell profile block. */
-export async function readPosix(): Promise<Record<string, string>> {
+export async function readPosix(file = posixProfilePath()): Promise<Record<string, string>> {
   try {
-    const text = await readFile(posixProfilePath(), "utf8");
+    const text = await readFile(file, "utf8");
     return splitBlock(text).values;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
@@ -62,11 +62,13 @@ export async function readPosix(): Promise<Record<string, string>> {
 }
 
 /** Merge set/unset operations into the managed block and rewrite the profile. */
-export async function writePosix(changes: {
-  set: Record<string, string>;
-  unset: readonly string[];
-}): Promise<void> {
-  const file = posixProfilePath();
+export async function writePosix(
+  changes: {
+    set: Record<string, string>;
+    unset: readonly string[];
+  },
+  file = posixProfilePath(),
+): Promise<void> {
   let text = "";
   try {
     text = await readFile(file, "utf8");
@@ -97,7 +99,7 @@ export async function writePosix(changes: {
   await chmod(tmp, 0o600);
   await rename(tmp, file);
 
-  const after = await readPosix();
+  const after = await readPosix(file);
   for (const [key, value] of Object.entries(changes.set)) {
     if (after[key] !== value) {
       throw new EnvError(ErrorCode.verifyFailed, `profile read-back mismatch for ${key}`);

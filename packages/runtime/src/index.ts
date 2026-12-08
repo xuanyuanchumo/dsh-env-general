@@ -12,6 +12,8 @@ export type { Config as RuntimeConfig } from "./service.js";
 export { download, extractArchive, sha256File } from "./download.js";
 export { fetchIndex, parseIndex } from "./sources.js";
 export type { IndexEntry } from "./sources.js";
+export { RuntimeJobs } from "./jobs.js";
+export type { RuntimeJobContext, RuntimeJobStatus, RuntimeJobView } from "./jobs.js";
 export { compareVersions, parseVersion, sortVersions } from "./versions.js";
 export type {
   AdapterId,

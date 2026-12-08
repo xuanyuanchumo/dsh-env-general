@@ -1,0 +1,31 @@
+import { HarnessError } from "@deepseek-ai/dsh-llm";
+/** Stable failure codes of dsh-env-general. */
+export declare const ErrorCode: {
+    readonly scopeNotFound: "E_SCOPE_NOT_FOUND";
+    readonly scopeNotWritable: "E_SCOPE_NOT_WRITABLE";
+    readonly conflictRevision: "E_CONFLICT_REVISION";
+    readonly strategyInvalid: "E_STRATEGY_INVALID";
+    readonly valueInvalid: "E_VALUE_INVALID";
+    readonly planExpired: "E_PLAN_EXPIRED";
+    readonly secretUnavailable: "E_SECRET_UNAVAILABLE";
+    readonly referenceCycle: "E_REFERENCE_CYCLE";
+    readonly elevationRequired: "E_ELEVATION_REQUIRED";
+    readonly providerFailed: "E_PROVIDER_FAILED";
+    readonly verifyFailed: "E_VERIFY_FAILED";
+    readonly checksumMismatch: "E_CHECKSUM_MISMATCH";
+    readonly network: "E_NETWORK";
+    readonly versionNotFound: "E_VERSION_NOT_FOUND";
+    readonly versionLocked: "E_VERSION_LOCKED";
+    readonly diskFull: "E_DISK_FULL";
+    readonly journalGap: "E_JOURNAL_GAP";
+    readonly stateInconsistent: "E_STATE_INCONSISTENT";
+    readonly snapshotMissing: "E_SNAPSHOT_MISSING";
+    readonly aborted: "E_ABORTED";
+};
+export type ErrorCodeValue = (typeof ErrorCode)[keyof typeof ErrorCode];
+/** Error type shared by every dsh-env-general package. */
+export declare class EnvError extends HarnessError {
+    constructor(code: ErrorCodeValue | string, message: string, options?: ErrorOptions);
+}
+/** True when the value is an EnvError carrying a stable code. */
+export declare function isEnvError(value: unknown): value is EnvError;

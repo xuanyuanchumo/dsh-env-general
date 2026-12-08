@@ -56,13 +56,25 @@ const TOOL_NAMES = new Set([
   "env_apply",
   "env_rollback",
   "env_diagnose",
+  "env_journal",
+  "env_import",
   "env_export",
+  "env_bundle",
+  "env_project",
+  "env_vault_set",
+  "env_vault_import",
+  "env_vault_remove",
+  "env_vault_list",
   "runtime_list",
+  "runtime_select",
   "runtime_versions",
   "runtime_install",
   "runtime_remove",
   "runtime_use",
   "runtime_detect",
+  "runtime_lock",
+  "runtime_job",
+  "runtime_add",
   "source_list",
   "source_add",
   "source_test",
@@ -86,6 +98,9 @@ export interface CoreFace {
   ) => Promise<{
     values: Record<string, { value: string; kind: string; secret: boolean; sources: string[] }>;
   }>;
+  listScopes?: () => Promise<
+    Array<{ id: string; kind: string; readOnly?: boolean; origin?: string }>
+  >;
 }
 
 /** One exact HTTP route accepted by the host web server. */
@@ -261,6 +276,7 @@ export async function buildEffectiveEntries(
     masked: boolean;
     sources: string[];
     owned: boolean;
+    ref?: boolean;
   }>
 > {
   if (!core?.resolve) return [];
@@ -278,14 +294,16 @@ export async function buildEffectiveEntries(
       .map(([id, item]) => {
         const key = display.get(id) ?? id;
         const secret = item.secret === true;
+        const ref = item.kind === "ref";
         return {
           key,
-          value: secret ? "****" : String(item.value ?? ""),
+          value: secret ? "****" : ref ? `@${String(item.value ?? "")}` : String(item.value ?? ""),
           kind: item.kind || "string",
           secret,
           masked: secret,
           sources: Array.isArray(item.sources) ? item.sources : [],
           owned: owned.has(id),
+          ref,
         };
       })
       .sort((left, right) => left.key.localeCompare(right.key));
@@ -318,17 +336,30 @@ export async function buildOverview(
     }),
   );
   const selected = lists.find((row) => row.id === selectedScope) ?? lists[lists.length - 1]!;
-  const [runtimeData, snapshotData, diagnosticData, effective] = await Promise.all([
-    safeInvoke(tools, "runtime_list", { scope: selectedScope }, warnings),
-    safeInvoke(tools, "env_rollback", { scope: selectedScope }, warnings),
-    safeInvoke(tools, "env_diagnose", { scope: selectedScope }, warnings),
-    buildEffectiveEntries(core, selectedScope, lists, warnings),
-  ]);
+  const [runtimeData, snapshotData, diagnosticData, journalData, jobData, projectData, effective] =
+    await Promise.all([
+      safeInvoke(tools, "runtime_list", { scope: selectedScope }, warnings),
+      safeInvoke(tools, "env_rollback", { scope: selectedScope }, warnings),
+      safeInvoke(tools, "env_diagnose", { scope: selectedScope }, warnings),
+      safeInvoke(tools, "env_journal", { scope: selectedScope, limit: 20 }, warnings),
+      safeInvoke(tools, "runtime_job", { action: "list" }, warnings),
+      safeInvoke(tools, "env_project", { action: "list" }, warnings),
+      buildEffectiveEntries(core, selectedScope, lists, warnings),
+    ]);
+  let scopeNodes: Array<{ id: string; kind: string; readOnly?: boolean; origin?: string }> = [];
+  try {
+    scopeNodes = (await core?.listScopes?.()) ?? [];
+  } catch (error) {
+    warnings.push(`envCore.listScopes: ${errorBody(error).message}`);
+  }
 
   return {
     version: VERSION,
     platform: process.platform,
-    scopes: lists.map(({ entries: _entries, ...row }) => row),
+    scopes: lists.map(({ entries: _entries, ...row }) => {
+      const node = scopeNodes.find((item) => item.id === row.id);
+      return { ...row, readOnly: node?.readOnly ?? row.readOnly };
+    }),
     selectedScope,
     revision: selected.revision,
     entries: selected.entries,
@@ -336,8 +367,12 @@ export async function buildOverview(
     effectiveCount: effective.length,
     truncated: selected.truncated,
     runtimes: Array.isArray(runtimeData.runtimes) ? runtimeData.runtimes : [],
+    jobs: Array.isArray(jobData.jobs) ? jobData.jobs : [],
+    projects: Array.isArray(projectData.projects) ? projectData.projects : [],
     snapshots: Array.isArray(snapshotData.snapshots) ? snapshotData.snapshots : [],
     diagnostics: Array.isArray(diagnosticData.diagnostics) ? diagnosticData.diagnostics : [],
+    journal: Array.isArray(journalData.records) ? journalData.records : [],
+    journalTotal: typeof journalData.total === "number" ? journalData.total : 0,
     warnings,
   };
 }

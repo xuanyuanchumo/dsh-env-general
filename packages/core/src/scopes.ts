@@ -11,11 +11,11 @@ export const SCOPE_ORDER: readonly ScopeKind[] = [
   "project",
 ];
 
-/** Root scopes every state starts with. */
+/** Root scopes every state starts with; parents form the precedence chain. */
 export const ROOT_SCOPES: readonly ScopeNode[] = [
   { id: "sys", kind: "sys", label: "System", readOnly: true },
-  { id: "user", kind: "user", label: "User" },
-  { id: "dshGlobal", kind: "dshGlobal", label: "DSH global" },
+  { id: "user", kind: "user", label: "User", parent: "sys" },
+  { id: "dshGlobal", kind: "dshGlobal", label: "DSH global", parent: "user" },
 ];
 
 /** Split a scope id into kind and name. */

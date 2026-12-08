@@ -1,0 +1,20 @@
+import type { EnvState, ScopeId, ScopeKind, ScopeNode } from "./types.js";
+/** Fixed precedence of scope kinds; later layers win. */
+export declare const SCOPE_ORDER: readonly ScopeKind[];
+/** Root scopes every state starts with; parents form the precedence chain. */
+export declare const ROOT_SCOPES: readonly ScopeNode[];
+/** Split a scope id into kind and name. */
+export declare function parseScopeId(id: string): {
+    kind: ScopeKind;
+    name?: string;
+};
+/** Canonical form of a scope id. */
+export declare function normalizeScopeId(id: string): ScopeId;
+/** Rank of a scope kind inside the precedence order. */
+export declare function scopeRank(kind: ScopeKind): number;
+/** Build a fresh root state. */
+export declare function createState(): EnvState;
+/** Ensure a scope exists, creating it below its kind parent. */
+export declare function ensureScope(state: EnvState, id: string): ScopeNode;
+/** Ordered ancestry from the weakest existing root to the scope itself. */
+export declare function scopeChain(state: EnvState, id: string): ScopeNode[];
