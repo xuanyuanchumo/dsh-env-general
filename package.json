@@ -1,0 +1,40 @@
+{
+  "name": "dsh-env-general-workspace",
+  "private": true,
+  "homepage": "https://github.com/xuanyuanchumo/dsh-env-general#readme",
+  "bugs": {
+    "url": "https://github.com/xuanyuanchumo/dsh-env-general/issues"
+  },
+  "author": {
+    "name": "xuanyuanchumo",
+    "url": "https://github.com/xuanyuanchumo"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xuanyuanchumo/dsh-env-general.git"
+  },
+  "type": "module",
+  "scripts": {
+    "check": "pnpm -r run check",
+    "test": "pnpm -r run test",
+    "build": "pnpm -r run build",
+    "version:sync": "node scripts/sync-version.mjs",
+    "version:check": "node scripts/sync-version.mjs --check",
+    "gate": "node scripts/sync-version.mjs --check && pnpm -r run check && pnpm -r run test && pnpm -r run build"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "^4.1.0",
+    "@deepseek-ai/dsh-llm": "0.2.3-alpha.4",
+    "@deepseek-ai/dsh-storage": "0.2.3-alpha.4",
+    "@deepseek-ai/dsh-tools": "0.2.3-alpha.4",
+    "@deepseek-ai/schemastery": "^3.19.0",
+    "@types/node": "^24.10.1",
+    "typescript": "7.0.2",
+    "vite-plus": "1.9.0",
+    "vitest": "5.1.2"
+  },
+  "engines": {
+    "node": ">=24.11.0"
+  },
+  "packageManager": "pnpm@11.20.0"
+}

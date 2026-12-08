@@ -1,0 +1,1314 @@
+# dsh-env-general 需求分析文档
+
+| 项目     | 内容                                             |
+| -------- | ------------------------------------------------ |
+| 文档版本 | v1.0                                             |
+| 日期     | 2026-12-08                                       |
+| 状态     | 待评审                                           |
+| 参考实现 | XuanSysEnv（xse）0.84.0，研究见 `docs/research/` |
+| 目标读者 | 架构、开发、测试、安全评审                       |
+
+---
+
+## 目录
+
+1. 背景与定位
+
+2. 范围与边界
+
+3. 用户与场景
+
+4. 概念与术语
+
+5. 总体架构
+
+6. 统一数据模型
+
+7. 数学模型
+
+8. 数据结构与算法
+
+9. 功能需求
+
+10. 非功能需求
+
+11. 安全设计
+
+12. 数据存储设计
+
+13. 接口与工具面
+
+14. 状态机与错误处理
+
+15. 测试与验收
+
+16. 路线图
+
+17. 风险与开放问题
+
+    附录 A：与 xse 的功能映射
+
+    附录 B：术语表
+
+---
+
+# 1. 背景与定位
+
+## 1.1 背景
+
+开发者同时维护多套运行时与多套版本管理器。
+
+- Node 用 nvm /fnm/volta
+
+- Java 用 SDKMAN
+
+- Python 用 pyenv
+
+- Go 用 gvm
+
+- Rust 用 rustup
+
+每套管理器有自己的命令、目录与环境变量写法。切换项目时要手工改 PATH 与 HOME 变量。Windows 上更麻烦：SDKMAN 依赖 WSL，pyenv 需要 pyenv-win。
+
+参考项目 xse 已证明三件事可行：
+
+1. 工具可以变成数据（TOML 配置驱动）。
+
+2. 安装结果可以被真实校验（执行版本命令比对输出）。
+
+3. 系统环境可以被安全改动（备份 + 事务 + 回滚）。
+
+xse 没有解决三件事：
+
+1. 作用域只有 User / System 两级。
+
+2. 不复用已有版本管理器，全部自行下载。
+
+3. 平台能力过重（插件、同步、账号），核心体验被稀释。
+
+## 1.2 定位
+
+`dsh-env-general` 是 DSH 生态的**统一环境治理插件**。
+
+它做三件事：
+
+1. **统一纳管**多语言运行时、包管理器、任意自定义工具。
+
+2. **统一治理**六层作用域下的环境变量，包含密钥引用。
+
+3. **统一编排**外部版本管理器与官方 / 镜像源，完成拉取、下载、安装、切换、更新、删除。
+
+它不做三件事：
+
+1. 不做账号体系与云端同步（首版）。
+
+2. 不重复实现密钥加密存储（交给 `@yyfather/dsh-token-vault`）。
+
+3. 不重写 nvm /sdkman/pyenv（只做适配与编排）。
+
+## 1.3 设计目标
+
+| 目标   | 可度量标准                               |
+| ------ | ---------------------------------------- |
+| 一致   | 同一份配置在任意机器解析出相同的有效环境 |
+| 可解释 | 每个变量能追溯到来源层与来源规则         |
+| 可回退 | 任意变更可在一次操作内恢复到变更前       |
+| 可扩展 | 新增运行时、镜像源、作用域不改核心引擎   |
+| 可维护 | 单文件 ≤ 800 行，表 ≤ 20，命令 ≤ 150     |
+| 安全   | 密钥不落库、不进日志、不传给模型         |
+
+---
+
+# 2. 范围与边界
+
+## 2.1 范围内
+
+- 运行时与包管理器：java、maven、node、npm、pnpm、python、go、rust、自定义。
+
+- 版本管理器适配：nvm、fnm、volta、sdkman、pyenv、pyenv-win、gvm、rustup、native、custom。
+
+- 版本源：官网页面、JSON API、GitHub Releases、静态清单、镜像站。
+
+- 环境变量：增、删、改、查、批量导入导出、生效、回滚。
+
+- 六层作用域：sys、user、dshGlobal、profile、session、project。
+
+- 密钥引用：对接 `@yyfather/dsh-token-vault`。
+
+- 审计：变更记录、快照、差异、回滚。
+
+- 体检：PATH 冲突、版本不一致、悬空路径。
+
+## 2.2 范围外
+
+| 项                                     | 原因                     |
+| -------------------------------------- | ------------------------ |
+| 账号、登录、云同步                     | 与核心价值无关，首版不做 |
+| 主题、社区、评分                       | 同上                     |
+| 通用包安装（npm install /pip install） | 属于包管理器职责，不越界 |
+| 系统级服务与驱动管理                   | 风险高，收益低           |
+| 远程主机环境管理                       | 二期评估                 |
+
+## 2.3 关键约束
+
+1. DSH 插件形态：Host（Node/TS）+ Client（注入式 UI）。
+
+2. 系统级写入需要管理员 /root 权限，必须显式确认。
+
+3. 现有版本管理器的目录布局不可假设，必须探测。
+
+4. 插件默认无系统权限，失败要能降级。
+
+---
+
+# 3. 用户与场景
+
+## 3.1 角色
+
+| 角色          | 诉求                          | 关键操作                 |
+| ------------- | ----------------------------- | ------------------------ |
+| 多语言开发者  | 项目间快速切换，不污染系统    | 切换版本、项目级生效     |
+| 平台 / DevOps | 一套配置复现到多台机器        | 导出配置、批量应用、审计 |
+| 团队负责人    | 统一团队环境，减少 "我这能跑" | 共享配置包、锁定版本     |
+| 安全评审      | 密钥不外泄，变更可追溯        | 查看审计、验证脱敏       |
+
+## 3.2 核心用户故事
+
+1. 作为开发者，我进入含 `.dshenv.toml` 的目录后自动使用项目指定的 JDK 17，不修改系统默认。
+
+2. 作为开发者，我把 `JAVA_HOME` 从 17 切到 21，失败时自动回到 17。
+
+3. 作为 DevOps，我把一套环境导出为配置包，在另一台机器一键应用。
+
+4. 作为团队负责人，我锁定 Node 20 LTS，成员无法误切到 nightly。
+
+5. 作为安全评审，我确认 `NPM_TOKEN` 在数据库与日志中均无明文。
+
+6. 作为开发者，我看到 PATH 里有 3 个 Python 路径，工具告诉我哪个生效、哪个冲突。
+
+## 3.3 典型流程
+
+```
+新增运行时 → 选择版本源 → 拉取版本列表 → 安装 → 切换（写 HOME + PATH）
+→ 校验 → 失败回滚 → 记录审计
+```
+
+---
+
+# 4. 概念与术语
+
+| 术语                      | 定义                                             |
+| ------------------------- | ------------------------------------------------ |
+| 运行时（Runtime）         | 可被安装、切换版本的工具，例如 JDK、Node、Python |
+| 适配器（Adapter）         | 对接某个版本管理器的实现，例如 nvm、sdkman       |
+| 版本源（Source）          | 提供版本列表与下载地址的站点或接口               |
+| 镜像（Mirror）            | 版本源的加速副本，按优先级与质量评分选择         |
+| 作用域（Scope）           | 环境变量的归属层级，共六层                       |
+| 层（Layer）               | 作用域的一个实例，例如某个 profile、某个项目     |
+| 有效环境（Effective Env） | 六层合并后的最终键值集合                         |
+| 变量条目（Entry）         | 一条变量定义：键、值、类型、策略、是否密钥       |
+| 变更集（ChangeSet）       | 一次操作涉及的全部写入，作为事务单元             |
+| 快照（Snapshot）          | 某时刻某层或全局的变量集合                       |
+| 账本（Ledger）            | 由本插件写入 PATH 的受管条目记录                 |
+| 期望版本                  | 用户或配置声明的版本                             |
+| 实际版本                  | 执行版本命令后解析出的版本                       |
+
+---
+
+# 5. 总体架构
+
+## 5.1 分层
+
+```
+┌──────────────────────────────────────────────────┐
+│ 表现层  Client UI（总览/变量/运行时/快照/密钥/体检） │
+├──────────────────────────────────────────────────┤
+│ 接口层  Host 工具注册：env_* / runtime_* / source_* │
+├──────────────────────────────────────────────────┤
+│ 服务层  作用域服务 运行时服务 源服务 密钥桥 事务服务 │
+├──────────────────────────────────────────────────┤
+│ 引擎层  合并引擎 冲突引擎 版本解析 事务引擎 账本引擎 │
+├──────────────────────────────────────────────────┤
+│ 适配层  nvm sdkman pyenv gvm rustup native custom  │
+│         系统环境适配：注册表 / shell rc / launchd     │
+├──────────────────────────────────────────────────┤
+│ 存储层  SQLite（元数据）+ 文件（快照/日志/缓存）      │
+└──────────────────────────────────────────────────┘
+```
+
+## 5.2 模块清单
+
+| 模块            | 职责                             | 禁止依赖           |
+| --------------- | -------------------------------- | ------------------ |
+| `core/scope`    | 作用域树、可见性、合并           | 适配层             |
+| `core/env`      | 变量 CRUD、PATH 账本、校验       | UI                 |
+| `core/runtime`  | 运行时与版本模型、版本选择       | 具体适配器         |
+| `core/adapters` | 各版本管理器实现                 | UI、存储实现       |
+| `core/source`   | 版本源、镜像、评分、下载         | 具体运行时         |
+| `core/vault`    | 密钥引用桥接                     | 加密实现细节       |
+| `core/audit`    | 变更集、快照、差异、回滚         | UI                 |
+| `host`          | DSH 工具注册、生命周期、权限声明 | 具体存储           |
+| `client`        | 面板与交互                       | 文件系统、系统命令 |
+
+## 5.3 数据流
+
+```
+Client 发起操作
+  → Host 工具参数校验（schema）
+  → 服务层组装 ChangeSet
+  → 引擎层计算有效值与差异
+  → 适配层生成系统写入指令
+  → 事务引擎：备份 → 写入 → 校验 → 提交 / 回滚
+  → 审计落库
+  → 返回 diff 与结果
+```
+
+---
+
+# 6. 统一数据模型
+
+> 类型用 TypeScript 表达，便于 Host 与 Client 共用。存储层字段可映射为 SQLite 列。
+
+## 6.1 作用域
+
+```
+type ScopeKind =
+  | 'sys'        // 操作系统全局
+  | 'user'       // 当前系统用户
+  | 'dshGlobal'  // DSH 安装实例
+  | 'profile'    // DSH Profile
+  | 'session'    // 会话，不持久化
+  | 'project'    // 项目目录
+
+interface Scope {
+  id: string                // 稳定标识：`${kind}:${ownerId}`
+  kind: ScopeKind
+  ownerId?: string          // profileId / projectPath / sessionId
+  parentId?: string         // 构成作用域树
+  createdAt: number
+  updatedAt: number
+  version: number           // 乐观并发版本号
+  readonly?: boolean        // sys / user 原生变量只读
+}
+```
+
+## 6.2 变量条目
+
+```
+type ValueKind = 'string' | 'path' | 'number' | 'boolean' | 'vault'
+
+type MergeStrategy = 'override' | 'prepend' | 'append' | 'mask'
+
+interface Entry {
+  id: string
+  scopeId: string
+  key: string                 // 变量名，遵循 NAME_PATTERN
+  kind: ValueKind
+  strategy: MergeStrategy
+  secret: boolean             // UI 掩码、日志脱敏
+  description?: string
+  value: EnvValue
+  source: 'user' | 'runtime' | 'template' | 'import' | 'vault'
+  runtimeId?: string          // 由哪个运行时写入
+  updatedAt: number
+  updatedBy: string
+}
+
+type EnvValue =
+  | { kind: 'string' | 'path' | 'number' | 'boolean'; value: string }
+  | { kind: 'vault'; refId: string; provider: string }   // 仅存引用
+```
+
+## 6.3 运行时与版本
+
+```
+type RuntimeKind =
+  | 'language' | 'package_manager' | 'build_tool' | 'database' | 'utility'
+
+type ManagerKind =
+  | 'nvm' | 'fnm' | 'volta' | 'sdkman' | 'pyenv' | 'pyenv-win'
+  | 'gvm' | 'rustup' | 'native' | 'custom'
+
+interface Runtime {
+  id: string
+  name: string                // java
+  displayName: string         // Java JDK
+  kind: RuntimeKind
+  manager: ManagerKind
+  homeVar?: string            // JAVA_HOME
+  pathDirs: string[]          // ['bin']
+  versionCommand?: { exe: string; args: string[]; regex: string }
+  sources: SourceRef[]
+  defaultScopeId?: string
+  enabled: boolean
+  lockedVersion?: string
+  metadata?: Record<string, string>
+}
+
+interface RuntimeVersion {
+  runtimeId: string
+  version: string             // 规范化后的版本号
+  raw: string                 // 原始字符串
+  channel: 'stable' | 'lts' | 'rc' | 'beta' | 'nightly'
+  expected: string            // 声明版本
+  real?: string               // 实测版本
+  status: 'available' | 'installing' | 'installed' | 'failed' | 'mismatch' | 'corrupted'
+  installPath?: string
+  checksum?: string
+  releaseDate?: string
+  sizeBytes?: number
+  active: boolean
+  locked: boolean
+}
+```
+
+## 6.4 版本源与镜像
+
+```
+type SourceKind = 'html' | 'json' | 'api' | 'github_release' | 'manifest'
+
+interface SourceSpec {
+  id: string
+  runtimeId: string
+  kind: SourceKind
+  listUrl: string                  // 支持 {os} {arch} {channel}
+  downloadUrlTemplate: string      // 支持 {version} {platform} {ext}
+  parser: {
+    versionPath?: string           // JSON: data[].tag_name
+    versionRegex?: string          // HTML: jdk-(\d+)
+  }
+  platformMap?: Record<string, string>  // windows-x86_64 -> x64_windows
+  checksum?: { alg: 'sha256' | 'sha512' | 'md5'; urlTemplate?: string }
+  priority: number                 // 越大越优先
+  enabled: boolean
+}
+
+interface Mirror {
+  id: string
+  sourceId: string
+  name: string
+  baseUrl: string
+  priority: number
+  enabled: boolean
+  region?: string
+  auth?: 'none' | 'basic' | 'token'
+  stats?: { latencyMs: number; speedBps: number; successRate: number; updatedAt: number }
+}
+```
+
+## 6.5 适配器
+
+```
+interface RuntimeAdapter {
+  kind: ManagerKind
+  detect(): Promise<{ available: boolean; root?: string; version?: string }>
+  listInstalled(runtimeId: string): Promise<RuntimeVersion[]>
+  listRemote(runtimeId: string, source: SourceSpec): Promise<RuntimeVersion[]>
+  install(runtimeId: string, version: string, source: SourceSpec): Promise<InstallResult>
+  uninstall(runtimeId: string, version: string): Promise<void>
+  activate(runtimeId: string, version: string, scope: Scope): Promise<EnvPatch>
+  homePath(runtimeId: string, version: string): Promise<string>
+  detectInstalledVersion(path: string): Promise<string | undefined>
+}
+```
+
+`EnvPatch` 是适配器对环境的唯一输出形式，禁止直接改系统环境。
+
+```
+interface EnvPatch {
+  set?: Record<string, string>       // HOME 变量等
+  prependPath?: string[]
+  appendPath?: string[]
+  unset?: string[]
+}
+```
+
+## 6.6 变更、快照、审计
+
+```
+interface ChangeSet {
+  id: string
+  type: 'env.write' | 'runtime.install' | 'runtime.switch' | 'runtime.remove' | 'scope.apply' | 'rollback'
+  scopeIds: string[]
+  before: SnapshotRef
+  after?: SnapshotRef
+  status: 'pending' | 'applied' | 'verified' | 'committed' | 'rolledback' | 'failed'
+  operator: 'user' | `tool:${string}`
+  createdAt: number
+  diff?: DiffItem[]
+  error?: { code: string; message: string }
+}
+
+interface DiffItem {
+  key: string
+  scopeId: string
+  before?: string
+  after?: string
+  action: 'add' | 'update' | 'remove' | 'noop'
+}
+```
+
+## 6.7 会话
+
+```
+interface SessionEnv {
+  sessionId: string
+  entries: Entry[]        // 仅内存，进程结束即失效
+  createdAt: number
+  expiresAt?: number
+}
+```
+
+---
+
+# 7. 数学模型
+
+## 7.1 作用域偏序
+
+定义作用域集合：
+
+$
+L = \{sys,\ user,\ dshGlobal,\ profile,\ session,\ project\}
+$
+
+定义优先级序 $\prec$（左侧优先级低于右侧）：
+
+$
+sys \prec user \prec dshGlobal \prec profile \prec session \prec project
+$
+
+该序为全序，可直接用于折叠。
+
+**上下文**定义为四元组：
+
+$
+c = (u,\ p,\ s,\ j)
+$
+
+其中 $u$ 为系统用户，$p$ 为 Profile，$s$ 为会话，$j$ 为项目。
+
+**可见层集合**：
+
+$
+Vis(c) = \{sys,\ user,\ dshGlobal(u),\ profile(p),\ session(s),\ project(j)\}
+$
+
+未激活的层不参与合并。例如无会话时 $session \notin Vis(c)$。
+
+## 7.2 有效值函数
+
+设第 $l$ 层条目映射：
+
+$
+E_l : Key \rightharpoonup (Value,\ Strategy,\ Kind)
+$
+
+定义为部分函数：键可以不存在。
+
+对单个键 $k$，按可见层升序折叠：
+
+$
+V(k,c) = \left( \bigcirc_{l \in Vis(c)} \ \mathbf{merge} \right)(k)
+$
+
+其中 $\bigcirc$ 表示按序右折叠，$\mathbf{merge}$ 定义为：
+
+$
+\mathbf{merge}(low,\ high) =
+\begin{cases}
+\bot & high.strategy = mask \\
+high.value & high.strategy = override \\
+high.value \,\|\, sep \,\|\, low.value & high.strategy = prepend \\
+low.value \,\|\, sep \,\|\, high.value & high.strategy = append \\
+low & high \text{ ä¸å« } k
+\end{cases}
+$
+
+$\bot$ 表示键被屏蔽，结果中不存在。
+
+**性质 1（确定性）**：固定 $Vis(c)$ 与各层内容，$V(k,c)$ 唯一。
+
+**性质 2（幂等重算）**：重复调用 $V$ 不改变结果。
+
+**性质 3（顺序敏感）**：$\mathbf{merge}$ 不满足交换律。
+
+$
+\mathbf{merge}(a,b) \neq \mathbf{merge}(b,a)
+$
+
+**性质 4（有界结合性）**：对路径类键，仅当所有层策略相同时，连续 $\mathbf{merge}$ 满足结合律，结果等价于按序拼接。
+
+设计结论：**不做任意层两两归并，只做固定顺序折叠**。这样避免策略混用时结果依赖归并树形状。
+
+## 7.3 PATH 语义
+
+PATH 是序列而非集合。定义为：
+
+$
+P = [p_1, p_2, \dots, p_n]
+$
+
+层 $l$ 的路径贡献为 $P_l$（保持声明顺序）。
+
+合并结果为拼接：
+
+$
+P_{final} = concat(P_{project}, P_{session}, P_{profile}, P_{dshGlobal}, P_{user}, P_{sys})
+$
+
+再经规范化：
+
+$
+norm(P) = dedup_{first}(map(canonicalize, P))
+$
+
+`dedup_first` 保留首次出现位置。这保证高优先级路径在前。
+
+**性质 5（前缀单调性）**：若层 $l_2$ 优先于 $l_1$，则 $l_2$ 的路径在 $P_{final}$ 中的下标小于 $l_1$ 的对应路径。
+
+**性质 6（可逆）**：存在账本 $L$（受管条目集合），使得
+
+$
+rem(P_{final}, L) = P_{user\text{-}original}
+$
+
+即撤销所有受管条目后，恢复到用户原始 PATH。
+
+## 7.4 冲突模型
+
+定义冲突集合：
+
+$
+\mathcal{C} = C_{dup} \cup C_{ver} \cup C_{miss} \cup C_{amb}
+$
+
+| 类型       | 定义                                 | 例子                                |
+| ---------- | ------------------------------------ | ----------------------------------- |
+| $C_{dup}$  | 同一运行时在 PATH 中出现多个版本路径 | 两个 `python` 目录                  |
+| $C_{ver}$  | 实际版本 ≠ 期望版本                  | 声明 20，实测 18                    |
+| $C_{miss}$ | 账本或变量指向的路径不存在           | 卸载后残留                          |
+| $C_{amb}$  | 同一键在多层有值且无覆盖意图         | user 与 profile 都定义 `HTTP_PROXY` |
+
+歧义判定：
+
+$
+amb(k) = \left| \{ l \in Vis(c) \mid k \in dom(E_l) \land strategy_l \neq mask \} \right| > 1
+$
+
+`amb(k)` 为真时，系统不静默取最高层，而是标记 "存在覆盖"，并在 UI 显示全部来源。
+
+## 7.5 版本序与选择
+
+版本解析函数：
+
+$
+parse : String \to \mathcal{V}
+$
+
+$\mathcal{V}$ 为 SemVer 兼容结构 $(major, minor, patch, pre, build)$。非标准版本（`1.8.0_391`、`go1.22.0`）由运行时正则预处理为三元组。
+
+版本偏序：
+
+$
+v_1 < v_2 \iff (major, minor, patch) \text{ å­å¸åºæ´å°ï¼ä¸åä¸»çæ¬æ¶é¢åå¸çæ´ä½}
+$
+
+选择函数：
+
+$
+select(S, r, ch) = \max \{ v \in S \mid sat(v, r) \land channel(v) \in ch \}
+$
+
+其中 $S$ 为可用版本集，$r$ 为版本范围（`18.x`、`>=16 <20`、`lts/*`），$ch$ 为允许通道集合。
+
+若无解，返回 `NoMatchingVersion`，不降级到任意版本。
+
+## 7.6 镜像评分
+
+对镜像 $m$，定义归一化指标：
+
+$
+q(m) = w_1 \cdot \frac{1}{1 + \hat{t}(m)} + w_2 \cdot \frac{\hat{s}(m)}{s_{max}} + w_3 \cdot \hat{r}(m)
+$
+
+- $\hat{t}$：指数滑动平均延迟
+
+- $\hat{s}$：滑动平均下载速率
+
+- $\hat{r}$：成功率
+
+- 建议权重 $w = (0.3, 0.4, 0.3)$
+
+选择：
+
+$
+m^* = \arg\max_{m \in M_{enabled}} q(m)
+$
+
+故障转移：按 $q$ 降序尝试，第 $i$ 次失败后切换到下一个。整条链路成功率：
+
+$
+R = 1 - \prod_{i=1}^{n} (1 - \hat{r}_i)
+$
+
+## 7.7 事务模型
+
+变更集状态机：
+
+```
+pending → applied → verified → committed
+   │         │          │
+   └─────────┴──────────┴──→ rolledback / failed
+```
+
+不变量：
+
+- **I1 原子可见**：外部观察者只能看到 `committed` 前的完整状态或 `rolledback` 后的原始状态。
+
+- **I2 可补偿**：任何 `applied` 状态都有对应补偿操作。
+
+- **I3 幂等**：重复执行同一 `ChangeSet` 的补偿，结果一致。
+
+- **I4 可审计**：每个状态迁移写一条审计记录。
+
+- **I5 有序**：同一作用域的变更串行执行（按 `scope.version` 做 CAS）。
+
+## 7.8 复杂度
+
+| 操作        | 复杂度         | 说明                |
+| ----------- | -------------- | ------------------- |
+| 单键合并    | $O(D)$         | $D$ 为可见层数，≤ 6 |
+| 全量合并    | $O(K \cdot D)$ | $K$ 为键数          |
+| PATH 归一化 | $O(P)$         | $P$ 为路径条目数    |
+| 快照 diff   | $O(K)$         | 键集合比对          |
+| 版本选择    | $O(N \log N)$  | 排序 + 扫描         |
+| 镜像选择    | $O(M)$         | 评分比较            |
+| 回滚        | $O(            | \Delta              | )$  | 仅处理变更项 |
+
+目标：$K = 2000$、$D = 6$ 时，合并耗时 < 5 ms。
+
+---
+
+# 8. 数据结构与算法
+
+## 8.1 作用域树
+
+```
+sys
+└── user
+    └── dshGlobal(u)
+        └── profile(p)
+            └── project(j)   ← session 作为旁路层插入在 profile 与 project 之间
+```
+
+实现：以 `id` 为键的邻接表 + 到根的路径缓存。合并只沿当前路径取值，不遍历全树。
+
+## 8.2 合并算法
+
+```
+function resolveEnv(ctx):
+    layers = orderedVisibleLayers(ctx)      # [sys, user, dshGlobal, profile, session, project]
+    acc = Map()
+    for layer in layers:
+        for (key, entry) in layer.entries:
+            acc[key] = mergeEntry(acc.get(key), entry)
+    return acc
+
+function mergeEntry(low, high):
+    if high == null: return low
+    if low == null:
+        return high.strategy == 'mask' ? MASKED : high
+    switch high.strategy:
+        case 'mask':     return MASKED
+        case 'override': return high
+        case 'prepend':  return concat(high, low)    # 仅 path 类型，前置
+        case 'append':   return concat(low, high)    # 仅 path 类型，后置
+```
+
+约束：`prepend` / `append` 只允许用于 `kind = path` 的条目。标量条目误用这两种策略时返回 `E_STRATEGY_INVALID`，不做静默降级。
+
+`MASKED` 是显式墓碑，保证上层删除语义可以向下传播。
+
+## 8.3 PATH 账本协调
+
+核心思想：不盲目追加，而是 "记录我加了什么，再把现状收敛到我期望的样子"。
+
+```
+function reconcilePath(current: string[], desiredManaged: string[], ledger: Ledger):
+    # 1. 移除账本中登记过的旧条目
+    base = current.filter(p => !ledger.contains(p))
+    # 2. 规范化
+    base = dedupFirst(base.map(canonicalize))
+    managed = dedupFirst(desiredManaged.map(canonicalize)).filter(p => !base.includes(p))
+    # 3. 前置受管条目
+    return concat(managed, base)
+```
+
+性质：
+
+- 幂等：`reconcile(reconcile(P)) = reconcile(P)`
+
+- 可逆：`removeManaged(reconcile(P)) = base`
+
+- 无重复：结果中同一路径只出现一次
+
+## 8.4 版本列表拉取
+
+```
+function listRemote(runtime, source, mirror):
+    body = fetch(mirror.baseUrl or source.listUrl)
+    raw = source.kind switch:
+        html          -> regexAll(source.parser.versionRegex, body)
+        json | api    -> jsonPath(source.parser.versionPath, body)
+        github_release-> json(body).map(r => r.tag_name)
+        manifest      -> json(body).versions
+    return raw.map(normalizeVersion).filter(stableOnly).sortDesc()
+```
+
+稳定性过滤：默认只保留 `stable` 与 `lts`；用户显式开启后才显示 `rc/beta/nightly`。
+
+## 8.5 安装
+
+```
+function install(runtime, version, source):
+    mirror = pickMirror(source)
+    url = expand(source.downloadUrlTemplate, version, platform)
+    part = downloadWithResume(url, dest + '.part')
+    if source.checksum: verify(part, source.checksum) else warn('未校验')
+    extract(part, stagingDir)
+    probe = runVersionCommand(stagingDir)
+    if probe != version: cleanup(); throw VersionMismatch
+    atomicMove(stagingDir, installPath)
+    upsert(RuntimeVersion{ status: 'installed', real: probe })
+```
+
+关键点：**先校验再落位**。落位使用原子重命名，避免半安装状态。
+
+## 8.6 切换
+
+```
+function switch(runtime, version, scope):
+    tx = beginChangeSet(['runtime.switch'])
+    backup = snapshotScopes(tx.scopeIds)
+    patch  = adapter.activate(runtime, version, scope)   # 只返回 EnvPatch
+    applyPatch(scope, patch)                             # 写变量 + 协调 PATH
+    real = probeVersion(runtime, version)
+    if real != version:
+        rollback(backup)
+        mark(version, 'mismatch')
+        throw VersionMismatch
+    commit(tx)
+```
+
+## 8.7 冲突检测
+
+```
+function detect(ctx):
+    env = resolveEnv(ctx)
+    out = []
+    for each runtime with active version:
+        hits = env.PATH.filter(p => isUnder(p, runtime.root))
+        if hits.length > 1: out.push(C_dup(runtime, hits))
+        if env[runtime.homeVar] != adapter.homePath(...): out.push(C_ver(...))
+    for each ledger entry not exists: out.push(C_miss(...))
+    for each key with amb(key): out.push(C_amb(key))
+    return out
+```
+
+## 8.8 快照差异
+
+```
+function diff(a: Map, b: Map):
+    keys = union(a.keys, b.keys)
+    return keys.map(k => ({
+        key: k,
+        action: a.has(k) && b.has(k) ? (a[k] == b[k] ? 'noop' : 'update')
+              : a.has(k) ? 'remove' : 'add',
+        before: mask(a.get(k)),
+        after:  mask(b.get(k))
+    })).filter(d => d.action != 'noop')
+```
+
+`mask` 对密钥字段返回固定占位符，保证 diff 不泄露明文。
+
+---
+
+# 9. 功能需求
+
+优先级：P0 首版必须，P1 二期，P2 可选。
+
+## 9.1 作用域管理
+
+| ID          | 需求                             | 优先级 | 验收                   |
+| ----------- | -------------------------------- | ------ | ---------------------- |
+| FR-SCOPE-01 | 支持六层作用域，按固定优先级合并 | P0     | 六层同名键输出确定值   |
+| FR-SCOPE-02 | 展示某变量的全部来源层           | P0     | UI 可看到每层值与策略  |
+| FR-SCOPE-03 | 支持 mask 屏蔽下层变量           | P0     | 屏蔽后结果不含该键     |
+| FR-SCOPE-04 | 会话级不持久化，结束即失效       | P0     | 重启后无残留           |
+| FR-SCOPE-05 | 项目层按目录匹配，支持 glob      | P1     | 子目录命中父项目配置   |
+| FR-SCOPE-06 | 作用域写入使用乐观锁             | P0     | 并发写冲突返回明确错误 |
+
+## 9.2 变量管理
+
+| ID        | 需求                            | 优先级 | 验收             |
+| --------- | ------------------------------- | ------ | ---------------- |
+| FR-ENV-01 | 变量增删改查，支持类型与策略    | P0     | CRUD 全覆盖      |
+| FR-ENV-02 | 批量导入 `.env`，导出 JSON/YAML | P0     | 往返一致         |
+| FR-ENV-03 | 变量名与值校验，防注入          | P0     | 非法名被拒绝     |
+| FR-ENV-04 | 敏感变量掩码显示                | P0     | 列表与日志无明文 |
+| FR-ENV-05 | 变更前 diff 预览                | P0     | 确认后才写入     |
+| FR-ENV-06 | 变更包（Bundle）一键应用        | P1     | 多变量原子生效   |
+| FR-ENV-07 | 变量引用另一变量（`${VAR}`）    | P2     | 循环引用被拒绝   |
+
+## 9.3 运行时与版本
+
+| ID       | 需求                                              | 优先级 | 验收                 |
+| -------- | ------------------------------------------------- | ------ | -------------------- |
+| FR-RT-01 | 内置 java/maven/node/npm/pnpm/python/go/rust 预设 | P0     | 8 类可安装           |
+| FR-RT-02 | 自定义运行时：配置源、路径、校验命令              | P0     | 新增无需改代码       |
+| FR-RT-03 | 检测并使用 nvm/sdkman/pyenv/gvm/rustup            | P0     | 已装版本被识别复用   |
+| FR-RT-04 | 拉取版本列表，区分 stable/LTS/RC                  | P0     | 默认只显示稳定版     |
+| FR-RT-05 | 下载、校验、安装                                  | P0     | 哈希不符时拒绝安装   |
+| FR-RT-06 | 更新（同主版本内升级）                            | P1     | 保留旧版本可回退     |
+| FR-RT-07 | 删除版本，禁止删除激活版本                        | P0     | 删除被阻止并提示     |
+| FR-RT-08 | 版本锁定                                          | P1     | 锁定后切换需二次确认 |
+| FR-RT-09 | 切换版本并写 HOME + PATH                          | P0     | 新终端生效           |
+| FR-RT-10 | 切换后真实版本校验                                | P0     | 不符则回滚           |
+| FR-RT-11 | 多包管理器共存（npm/pnpm 同 Node）                | P1     | 互不覆盖             |
+
+## 9.4 版本源与镜像
+
+| ID        | 需求                                         | 优先级 | 验收                 |
+| --------- | -------------------------------------------- | ------ | -------------------- |
+| FR-SRC-01 | 支持官网 HTML / JSON / API / GitHub Releases | P0     | 四类源均可解析       |
+| FR-SRC-02 | 自定义镜像，设置优先级                       | P0     | 高优先级先用         |
+| FR-SRC-03 | 下载失败自动故障转移                         | P0     | 首个失败后第二个成功 |
+| FR-SRC-04 | 断点续传                                     | P1     | 中断恢复不重下       |
+| FR-SRC-05 | 镜像测速与评分                               | P2     | 自动选最优           |
+| FR-SRC-06 | 校验和必填策略可配置                         | P1     | 缺失时警告或拒绝     |
+
+## 9.5 密钥
+
+| ID        | 需求                     | 优先级 | 验收             |
+| --------- | ------------------------ | ------ | ---------------- |
+| FR-SEC-01 | 变量可引用 vault 凭证    | P0     | 仅存 refId       |
+| FR-SEC-02 | 注入时才取明文           | P0     | 内存短生命周期   |
+| FR-SEC-03 | vault 缺失时降级         | P0     | 提示且不写入明文 |
+| FR-SEC-04 | 一键把明文变量转入 vault | P1     | 原位置替换为引用 |
+
+## 9.6 审计与回滚
+
+| ID        | 需求                       | 优先级 | 验收                   |
+| --------- | -------------------------- | ------ | ---------------------- |
+| FR-AUD-01 | 每次变更生成快照与审计记录 | P0     | 可查操作人、时间、diff |
+| FR-AUD-02 | 任意历史快照一键回滚       | P0     | 环境恢复一致           |
+| FR-AUD-03 | 保留策略可配置             | P1     | 超期自动清理           |
+| FR-AUD-04 | 审计导出                   | P1     | JSON/CSV               |
+
+## 9.7 体检
+
+| ID         | 需求                      | 优先级 | 验收                 |
+| ---------- | ------------------------- | ------ | -------------------- |
+| FR-DIAG-01 | 检测 PATH 多版本冲突      | P0     | 列出冲突路径与生效项 |
+| FR-DIAG-02 | 检测悬空路径              | P0     | 可批量清理           |
+| FR-DIAG-03 | 检测期望 / 实际版本不一致 | P0     | 提供修复入口         |
+| FR-DIAG-04 | 一键修复（带 diff 预览）  | P1     | 修复后可复检通过     |
+
+## 9.8 DSH 工具面
+
+| ID         | 工具                                                    | 说明       |
+| ---------- | ------------------------------------------------------- | ---------- |
+| FR-TOOL-01 | `env_list` / `env_get` / `env_set` / `env_delete`       | 变量操作   |
+| FR-TOOL-02 | `env_diff` / `env_apply` / `env_rollback`               | 变更与回滚 |
+| FR-TOOL-03 | `runtime_list` / `runtime_versions`                     | 运行时查询 |
+| FR-TOOL-04 | `runtime_install` / `runtime_switch` / `runtime_remove` | 生命周期   |
+| FR-TOOL-05 | `source_add` / `source_test` / `mirror_set`             | 源与镜像   |
+| FR-TOOL-06 | `diagnose`                                              | 体检       |
+
+---
+
+# 10. 非功能需求
+
+## 10.1 安全性
+
+| 要求       | 指标                                                  |
+| ---------- | ----------------------------------------------------- |
+| 密钥零落地 | 数据库、日志、快照中无明文，扫描测试通过              |
+| 最小权限   | 默认只写 session/project；user 需确认；sys 需提权     |
+| 输入校验   | 变量名匹配 `^[A-Za-z_][A-Za-z0-9_]*$`；值禁止控制字符 |
+| 路径校验   | 所有路径 canonicalize 后必须位于允许根内              |
+| 注入防护   | 执行外部命令一律参数数组，不经 shell 拼接             |
+
+## 10.2 维护性
+
+| 要求     | 指标                         |
+| -------- | ---------------------------- |
+| 文件规模 | 单文件 ≤ 800 行              |
+| 模块耦合 | 引擎层不依赖适配层与存储实现 |
+| 命名     | 统一术语表，禁止同义异名     |
+| 错误码   | 全量错误码表，禁止裸字符串   |
+| 文档同步 | 变更需同步更新对应文档段落   |
+
+## 10.3 扩展性
+
+| 扩展点       | 方式                                      |
+| ------------ | ----------------------------------------- |
+| 新运行时     | 注册 `Runtime` + `SourceSpec`，无需改引擎 |
+| 新版本管理器 | 实现 `RuntimeAdapter` 并注册              |
+| 新源类型     | 新增 parser 策略                          |
+| 新作用域     | 在偏序中插入层，合并引擎泛化              |
+| 新密钥后端   | 实现 `VaultProvider` 接口                 |
+
+## 10.4 可读性
+
+- 每个数据结构有语义注释。
+
+- 每个算法有输入、输出、复杂度说明。
+
+- UI 每个变量可展开 "来源链"。
+
+- 错误提示包含原因与下一步动作。
+
+## 10.5 健壮性
+
+| 场景           | 行为                                        |
+| -------------- | ------------------------------------------- |
+| 适配器不可用   | 降级为 native，标记不可用，不阻塞其他运行时 |
+| 网络失败       | 重试 + 切换镜像 + 最终明确失败              |
+| 写系统环境失败 | 回滚，保留现场日志                          |
+| 配置损坏       | 从最近快照恢复，仍失败则只读模式            |
+| 进程被杀       | 启动时扫描未完成事务，提示恢复或回滚        |
+
+## 10.6 性能
+
+| 指标                       | 目标              |
+| -------------------------- | ----------------- |
+| 全量合并（2000 键 / 6 层） | < 5 ms            |
+| 变量列表首屏               | < 200 ms          |
+| 版本列表（缓存命中）       | < 100 ms          |
+| 切换端到端                 | < 3 s（不含下载） |
+
+## 10.7 兼容性
+
+- Windows 10/11：注册表用户级 / 系统级；PowerShell 与 CMD 刷新策略。
+
+- macOS：zsh 为主，兼容 bash；launchd 环境差异需说明。
+
+- Linux：bash/zsh/fish 的 rc 文件。
+
+- 版本管理器：nvm ≥ 0.39、sdkman ≥ 5、pyenv ≥ 2、rustup ≥ 1.26。
+
+---
+
+# 11. 安全设计
+
+## 11.1 威胁模型（STRIDE 摘要）
+
+| 威胁     | 场景                  | 对策                           |
+| -------- | --------------------- | ------------------------------ |
+| 欺骗     | 伪造镜像返回恶意包    | 校验和 + 可选签名 + HTTPS 强制 |
+| 篡改     | 本地配置被篡改        | 快照校验 + 审计链              |
+| 抵赖     | 变更无记录            | 每次变更写审计，含操作者       |
+| 信息泄露 | 密钥进日志 / 快照     | 掩码层 + vault 引用 + 快照脱敏 |
+| 拒绝服务 | 超大版本列表 / 死循环 | 分页 + 超时 + 大小上限         |
+| 提权     | 低权限进程改系统环境  | 显式提权流程 + 参数校验        |
+
+## 11.2 权限矩阵
+
+| 作用域    | 读取 | 写入         | 需要确认 | 需要提权 |
+| --------- | ---- | ------------ | -------- | -------- |
+| project   | 允许 | 允许         | 否       | 否       |
+| session   | 允许 | 允许         | 否       | 否       |
+| profile   | 允许 | 允许         | 首次     | 否       |
+| dshGlobal | 允许 | 允许         | 是       | 否       |
+| user      | 允许 | 拒绝（默认） | 是       | 否       |
+| sys       | 允许 | 拒绝（默认） | 是       | 是       |
+
+Agent 通过工具调用时，默认可写范围仅 `session` 与 `project`。提升范围需要用户在 UI 授予。
+
+## 11.3 密钥生命周期
+
+```
+创建：用户在 vault 插件中创建凭证
+引用：env 中保存 refId
+注入：进程启动前取值，写入子进程环境
+销毁：进程结束后清除内存副本
+轮换：vault 中轮换，env 引用不变
+撤销：vault 删除后，引用标记 dangling，注入失败并告警
+```
+
+## 11.4 系统环境写入防护
+
+1. 写前生成快照。
+
+2. 写入采用 "全量重写 + 原子替换"（Windows 注册表用事务性 API，Unix rc 用临时文件 + rename）。
+
+3. 写后回读校验。
+
+4. 校验失败立即补偿。
+
+5. 全过程记录审计。
+
+## 11.5 审计要点
+
+- 记录：谁、何时、哪个作用域、哪些键、前后值（脱敏）、结果。
+
+- 不可篡改：审计表只追加，不更新。
+
+- 可导出：JSON/CSV，供外部审阅。
+
+---
+
+# 12. 数据存储设计
+
+## 12.1 表清单（14 张，控制在 20 以内）
+
+| 表                 | 用途       | 关键列                                                        |
+| ------------------ | ---------- | ------------------------------------------------------------- |
+| `scopes`           | 作用域实例 | id, kind, owner\_id, parent\_id, version                      |
+| `env_entries`      | 变量条目   | scope\_id, key, kind, strategy, secret, value\_json           |
+| `runtimes`         | 运行时定义 | id, name, manager, home\_var, path\_dirs                      |
+| `runtime_versions` | 版本状态   | runtime\_id, version, expected, real, status, path            |
+| `sources`          | 版本源     | id, runtime\_id, kind, list\_url, download\_tpl, parser\_json |
+| `mirrors`          | 镜像       | id, source\_id, base\_url, priority, stats\_json              |
+| `vault_refs`       | 密钥引用   | id, provider, remote\_id, key                                 |
+| `snapshots`        | 快照       | id, scope\_id, created\_at, checksum                          |
+| `snapshot_items`   | 快照明细   | snapshot\_id, key, value\_masked, strategy                    |
+| `changesets`       | 变更事务   | id, type, status, operator, created\_at                       |
+| `changeset_items`  | 变更明细   | changeset\_id, scope\_id, key, before, after                  |
+| `ledger`           | PATH 账本  | id, scope\_id, path, runtime\_id, added\_at                   |
+| `operations`       | 审计       | id, actor, action, target, result, at                         |
+| `settings`         | 设置       | key, value\_json, updated\_at                                 |
+
+## 12.2 存储原则
+
+1. 元数据进 SQLite，正文（快照、日志）进文件。
+
+2. 密钥只存引用，任何表不存明文。
+
+3. 快照使用内容寻址（sha256），相同快照不重复存。
+
+4. 全部时间戳用整数毫秒。
+
+## 12.3 迁移
+
+- 使用编号迁移文件，单向递增。
+
+- 每次迁移必须幂等。
+
+- 启动时校验 schema 版本，不匹配则先备份再迁移。
+
+---
+
+# 13. 接口与工具面
+
+## 13.1 Host 工具约定
+
+- 入参使用 JSON Schema 校验。
+
+- 写操作必须带 `dryRun` 参数，默认 `true`。
+
+- 返回统一结构：
+
+```
+{
+  "ok": true,
+  "data": {},
+  "diff": [],
+  "warnings": [],
+  "traceId": "..."
+}
+```
+
+## 13.2 Client 通道
+
+- 只允许调用已注册工具。
+
+- 不直接读写文件系统。
+
+- 所有破坏性操作需要二次确认。
+
+## 13.3 命令分级
+
+| 级别     | 示例                                | 要求                 |
+| -------- | ----------------------------------- | -------------------- |
+| 只读     | `env_list`、`diagnose`              | 无确认               |
+| 低风险写 | `env_set(project)`                  | diff 预览            |
+| 中风险写 | `runtime_install`、`runtime_switch` | 预览 + 进度 + 可取消 |
+| 高风险写 | `env_set(sys)`、`runtime_remove`    | 预览 + 提权 + 快照   |
+
+---
+
+# 14. 状态机与错误处理
+
+## 14.1 版本状态
+
+```
+available → installing → installed → (mismatch | corrupted)
+     ↑                        │
+     └──────── remove ────────┘
+```
+
+- 只有 `installed` 可被激活。
+
+- `mismatch` / `corrupted` 可重新校验或删除。
+
+## 14.2 变更状态
+
+见 7.7 节。任何非终态在启动时可恢复。
+
+## 14.3 错误码
+
+| 码                         | 含义           | 处理建议              |
+| -------------------------- | -------------- | --------------------- |
+| `E_SCOPE_LOCKED`           | 作用域被占用   | 重试或等待            |
+| `E_SCOPE_VERSION_CONFLICT` | 乐观锁冲突     | 重新加载后重试        |
+| `E_PERM_DENIED`            | 权限不足       | 提示提权              |
+| `E_ADAPTER_MISSING`        | 管理器未安装   | 引导安装或切换 native |
+| `E_SOURCE_PARSE`           | 版本源解析失败 | 检查解析规则          |
+| `E_CHECKSUM_MISMATCH`      | 校验失败       | 拒绝安装，换镜像      |
+| `E_VERSION_MISMATCH`       | 实测版本不符   | 已回滚，提示排查      |
+| `E_VAULT_UNAVAILABLE`      | vault 不可用   | 降级，不写明文        |
+| `E_PATH_CONFLICT`          | 路径冲突       | 运行体检              |
+
+## 14.4 降级策略
+
+| 依赖缺失      | 降级                         |
+| ------------- | ---------------------------- |
+| sdkman 未安装 | 使用 native 下载             |
+| vault 未安装  | 禁止密钥型变量，保留普通变量 |
+| 网络不可用    | 使用缓存版本列表，禁止安装   |
+| 无管理员权限  | 仅允许 user 及以下           |
+
+---
+
+# 15. 测试与验收
+
+## 15.1 测试层次
+
+| 层次   | 范围                            | 工具                    |
+| ------ | ------------------------------- | ----------------------- |
+| 单元   | 合并、版本解析、diff、PATH 协调 | Vitest                  |
+| 契约   | 适配器接口一致性                | 适配器测试套件          |
+| 集成   | 事务、回滚、快照                | 临时目录 + 模拟系统环境 |
+| 端到端 | 安装 → 切换 → 校验 → 回滚       | 沙箱环境                |
+| 安全   | 密钥不泄露、注入防护            | 扫描 + 恶意输入用例     |
+
+## 15.2 性质测试（关键）
+
+1. 合并确定性：同一输入多次执行结果相同。
+
+2. 幂等：`apply(apply(x)) = apply(x)`。
+
+3. 可逆：`rollback(apply(x)) = x`。
+
+4. PATH 无重复：任意输入下结果无重复项。
+
+5. 脱敏完备：任何输出不含密钥明文。
+
+## 15.3 验收清单
+
+- [ ] 六层合并通过 20 组用例。
+
+- [ ] 8 类运行时完成安装、切换、校验。
+
+- [ ] 至少 3 个版本管理器适配通过。
+
+- [ ] 切换失败 100% 回滚。
+
+- [ ] 密钥扫描 0 命中。
+
+- [ ] 体检能识别 4 类冲突。
+
+- [ ] 审计可导出并可回放。
+
+---
+
+# 16. 路线图
+
+## 阶段一：MVP（4 周）
+
+- 六层作用域与合并引擎。
+
+- 变量 CRUD、diff、快照、回滚。
+
+- native 适配 + java/node/python 三个预设。
+
+- 体检：PATH 冲突与版本不一致。
+
+- 基础面板：总览、变量、运行时。
+
+## 阶段二：适配与源（4 周）
+
+- 接入 nvm、sdkman、pyenv、gvm、rustup。
+
+- 自定义源（HTML/JSON/API/GitHub）。
+
+- 镜像优先级与故障转移。
+
+- maven、npm、pnpm 预设。
+
+- 密钥引用桥接。
+
+## 阶段三：体验与硬化（4 周）
+
+- 项目级自动匹配。
+
+- 镜像测速评分。
+
+- 更新与版本锁定。
+
+- 安全审计报告、错误码全量覆盖。
+
+- 文档、发布、示例配置包。
+
+---
+
+# 17. 风险与开放问题
+
+| 编号 | 风险                     | 影响       | 对策                         |
+| ---- | ------------------------ | ---------- | ---------------------------- |
+| K1   | Windows 符号链接需要特权 | 切换失败   | 提供复制 + PATH 切换降级     |
+| K2   | 各管理器目录布局差异大   | 适配成本高 | 契约测试 + 探测优先          |
+| K3   | shell rc 写法多样        | 写入失败   | 备份 + 校验 + 保守追加受管块 |
+| K4   | 系统环境写入需提权       | 体验断裂   | 权限预检 + 引导              |
+| K5   | vault 插件接口变动       | 密钥不可用 | 适配层隔离 + 版本探测        |
+
+**开放问题**
+
+1. 会话级变量是否需要注入到 DSH 之外的子进程？需确认 DSH 的进程模型。
+
+2. 是否支持远程主机（SSH）环境治理？建议二期评估。
+
+3. 多包管理器共存时，PATH 顺序由用户指定还是按安装时间？建议用户显式指定。
+
+---
+
+# 附录 A：与 xse 的功能映射
+
+| xse 能力                                            | 本项目对应               | 差异                         |
+| --------------------------------------------------- | ------------------------ | ---------------------------- |
+| `Tool` 配置驱动                                     | `Runtime` + `SourceSpec` | 增加管理器维度与源类型       |
+| `Version.expected/real`                             | 同名                     | 增加 `channel` 与 `Shadowed` |
+| `EnvRules(home_var, sub_paths, prepend, extra_env)` | `EnvPatch` + `Entry`     | 策略扩展为四种，作用域分离   |
+| 镜像优先级故障转移                                  | 保留 + 质量评分          | 增加测速                     |
+| 环境备份与恢复                                      | `Snapshot` + `Changeset` | 增加 diff 与审计链           |
+| PATH 冲突检测                                       | `diagnose`               | 增加账本与一键修复           |
+| User/System 两级                                    | 六层                     | 核心增强                     |
+| 自行下载安装                                        | 适配器优先               | 复用已有版本                 |
+| 加密与钥匙串                                        | 交给 vault               | 职责外移                     |
+| 插件 / 同步 / 账号                                  | 不做                     | 主动裁剪                     |
+
+# 附录 B：术语表
+
+| 术语     | 英文                  | 说明                     |
+| -------- | --------------------- | ------------------------ |
+| 有效环境 | Effective Environment | 合并后的最终变量集合     |
+| 作用域树 | Scope Tree            | 六层构成的层级结构       |
+| 掩码     | Mask                  | 显式屏蔽下层同名变量     |
+| 账本     | Ledger                | 记录插件写入 PATH 的条目 |
+| 变更集   | ChangeSet             | 一次事务内的全部写入     |
+| 快照     | Snapshot              | 某时刻的变量状态         |
+| 期望版本 | Expected Version      | 声明版本                 |
+| 实际版本 | Real Version          | 命令输出解析版本         |
+| 降级     | Degrade               | 依赖缺失时的受限运行     |

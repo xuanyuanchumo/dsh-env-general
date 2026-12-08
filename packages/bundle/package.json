@@ -1,0 +1,51 @@
+{
+  "name": "dsh-env-general",
+  "version": "0.1.0",
+  "description": "Unified environment and runtime manager for DeepSeek Harness",
+  "homepage": "https://github.com/xuanyuanchumo/dsh-env-general#readme",
+  "bugs": {
+    "url": "https://github.com/xuanyuanchumo/dsh-env-general/issues"
+  },
+  "license": "MIT",
+  "author": {
+    "name": "xuanyuanchumo",
+    "url": "https://github.com/xuanyuanchumo"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xuanyuanchumo/dsh-env-general.git"
+  },
+  "files": [
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "type": "module",
+  "dependencies": {
+    "dsh-env-client": "workspace:^",
+    "dsh-env-core": "workspace:^",
+    "dsh-env-runtime": "workspace:^",
+    "dsh-env-system": "workspace:^",
+    "dsh-env-tools": "workspace:^"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.0",
+    "@deepseek-ai/dsh-llm": "^0.2.3-alpha.2",
+    "@deepseek-ai/dsh-tools": "^0.2.3-alpha.2",
+    "@deepseek-ai/schemastery": "^3.18.5"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": {
+      "optional": false
+    }
+  },
+  "engines": {
+    "dsh": ">=0.2.3-alpha.2 <0.3.0",
+    "node": ">=24.11.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

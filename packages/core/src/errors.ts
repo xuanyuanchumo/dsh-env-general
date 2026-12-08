@@ -1,0 +1,38 @@
+import { HarnessError } from "@deepseek-ai/dsh-llm";
+
+/** Stable failure codes of dsh-env-general. */
+export const ErrorCode = {
+  scopeNotFound: "E_SCOPE_NOT_FOUND",
+  scopeNotWritable: "E_SCOPE_NOT_WRITABLE",
+  conflictRevision: "E_CONFLICT_REVISION",
+  strategyInvalid: "E_STRATEGY_INVALID",
+  valueInvalid: "E_VALUE_INVALID",
+  planExpired: "E_PLAN_EXPIRED",
+  secretUnavailable: "E_SECRET_UNAVAILABLE",
+  elevationRequired: "E_ELEVATION_REQUIRED",
+  providerFailed: "E_PROVIDER_FAILED",
+  verifyFailed: "E_VERIFY_FAILED",
+  checksumMismatch: "E_CHECKSUM_MISMATCH",
+  network: "E_NETWORK",
+  versionNotFound: "E_VERSION_NOT_FOUND",
+  diskFull: "E_DISK_FULL",
+  journalGap: "E_JOURNAL_GAP",
+  stateInconsistent: "E_STATE_INCONSISTENT",
+  snapshotMissing: "E_SNAPSHOT_MISSING",
+  aborted: "E_ABORTED",
+} as const;
+
+export type ErrorCodeValue = (typeof ErrorCode)[keyof typeof ErrorCode];
+
+/** Error type shared by every dsh-env-general package. */
+export class EnvError extends HarnessError {
+  constructor(code: ErrorCodeValue | string, message: string, options?: ErrorOptions) {
+    super(message, code, options);
+    this.name = "EnvError";
+  }
+}
+
+/** True when the value is an EnvError carrying a stable code. */
+export function isEnvError(value: unknown): value is EnvError {
+  return value instanceof EnvError;
+}

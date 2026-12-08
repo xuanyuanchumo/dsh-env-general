@@ -1,0 +1,287 @@
+import { stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import type { AdapterId } from "./types.js";
+
+/** Command runner injected by the service so tests can substitute it. */
+export type RunCommand = (
+  command: string,
+  args: string[],
+  options: { timeoutMs: number; signal?: AbortSignal },
+) => Promise<{ stdout: string; stderr: string }>;
+
+const COMMANDS: Record<Exclude<AdapterId, "native">, string> = {
+  nvm: "nvm",
+  pyenv: "pyenv",
+  rustup: "rustup",
+};
+
+const COMMAND_ENV: Record<Exclude<AdapterId, "native">, string> = {
+  nvm: "DSH_ENV_NVM_BIN",
+  pyenv: "DSH_ENV_PYENV_BIN",
+  rustup: "DSH_ENV_RUSTUP_BIN",
+};
+
+function commandFor(kind: Exclude<AdapterId, "native">): string {
+  return process.env[COMMAND_ENV[kind]] ?? COMMANDS[kind];
+}
+
+/** Reject ids that could escape a version directory or look like a flag. */
+export function isSafeVersion(version: string): boolean {
+  return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(version) && !version.includes("..");
+}
+
+async function exists(path: string): Promise<boolean> {
+  try {
+    await stat(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function lines(text: string): string[] {
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+/** Whether one version manager answers its version command. */
+export async function adapterAvailable(kind: AdapterId, run: RunCommand): Promise<boolean> {
+  if (kind === "native") return true;
+  const args = kind === "nvm" ? ["version"] : ["--version"];
+  try {
+    await run(commandFor(kind), args, { timeoutMs: 10_000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Parse `nvm list` output into plain versions. */
+export function parseNvmList(text: string): string[] {
+  const rows = new Set<string>();
+  for (const line of lines(text)) {
+    const match = line.match(/^(?:\*|->)?\s*v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/);
+    if (match?.[1]) rows.add(match[1]);
+  }
+  return [...rows];
+}
+
+/** Parse `nvm root` output into an absolute directory. */
+export function parseNvmRoot(text: string): string | undefined {
+  for (const line of lines(text).reverse()) {
+    const index = line.indexOf(":");
+    if (index > 0) {
+      const value = line.slice(index + 1).trim();
+      if (/^[A-Za-z]:[\\/]|^\//.test(value)) return value;
+    }
+    if (/^[A-Za-z]:[\\/]|^\//.test(line)) return line;
+  }
+  return undefined;
+}
+
+/** Parse `nvm ls-remote` output into plain versions. */
+export function parseNvmRemote(text: string): string[] {
+  const rows = new Set<string>();
+  for (const line of lines(text)) {
+    const match = line.match(/^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/);
+    if (match?.[1]) rows.add(match[1]);
+  }
+  return [...rows];
+}
+
+/** Parse `pyenv versions --bare --skip-aliases`. */
+export function parsePyenvVersions(text: string): string[] {
+  return lines(text).filter(
+    (line) => line !== "system" && !line.endsWith("/envs") && isSafeVersion(line),
+  );
+}
+
+/** Parse `pyenv install -l`, dropping the heading and helper aliases. */
+export function parsePyenvRemote(text: string): string[] {
+  const rows = new Set<string>();
+  for (const line of lines(text)) {
+    if (/^available versions:?$/i.test(line)) continue;
+    if (!isSafeVersion(line)) continue;
+    rows.add(line);
+  }
+  return [...rows];
+}
+
+/** Parse `rustup toolchain list` into toolchain names. */
+export function parseRustupToolchains(text: string): string[] {
+  const rows = new Set<string>();
+  for (const line of lines(text)) {
+    const name = line.split(/\s+/)[0];
+    if (name && isSafeVersion(name)) rows.add(name);
+  }
+  return [...rows];
+}
+
+/** Pick the concrete toolchain name for a requested version. */
+export function resolveToolchain(installed: string[], version: string): string {
+  return (
+    installed.find((item) => item === version) ??
+    installed.find((item) => item.startsWith(`${version}-`)) ??
+    version
+  );
+}
+
+async function nvmRoot(run: RunCommand): Promise<string> {
+  try {
+    const { stdout } = await run(commandFor("nvm"), ["root"], { timeoutMs: 10_000 });
+    const parsed = parseNvmRoot(stdout);
+    if (parsed) return parsed;
+  } catch {
+    // Fall through to environment defaults.
+  }
+  return process.env.NVM_DIR ?? join(homedir(), ".nvm");
+}
+
+async function pyenvRoot(run: RunCommand): Promise<string> {
+  try {
+    const { stdout } = await run(commandFor("pyenv"), ["root"], { timeoutMs: 10_000 });
+    const parsed = parseNvmRoot(stdout);
+    if (parsed) return parsed;
+  } catch {
+    // Fall through to environment defaults.
+  }
+  return process.env.PYENV_ROOT ?? join(homedir(), ".pyenv");
+}
+
+async function rustupHome(run: RunCommand): Promise<string> {
+  try {
+    const { stdout } = await run(commandFor("rustup"), ["show", "home"], { timeoutMs: 10_000 });
+    const parsed = lines(stdout).find((line) => /^[A-Za-z]:[\\/]|^\//.test(line));
+    if (parsed) return parsed;
+  } catch {
+    // Fall through to environment defaults.
+  }
+  return process.env.RUSTUP_HOME ?? join(homedir(), ".rustup");
+}
+
+/** Root directory that contains versions managed by one adapter. */
+export async function adapterRoot(kind: AdapterId, run: RunCommand): Promise<string> {
+  if (kind === "nvm") return nvmRoot(run);
+  if (kind === "pyenv") return pyenvRoot(run);
+  if (kind === "rustup") return rustupHome(run);
+  return "";
+}
+
+/** Installed versions reported by one manager. */
+export async function adapterInstalled(kind: AdapterId, run: RunCommand): Promise<string[]> {
+  if (kind === "nvm") {
+    const { stdout } = await run(commandFor("nvm"), ["list"], { timeoutMs: 15_000 });
+    return parseNvmList(stdout);
+  }
+  if (kind === "pyenv") {
+    const { stdout } = await run(commandFor("pyenv"), ["versions", "--bare", "--skip-aliases"], {
+      timeoutMs: 15_000,
+    });
+    return parsePyenvVersions(stdout);
+  }
+  if (kind === "rustup") {
+    const { stdout } = await run(commandFor("rustup"), ["toolchain", "list"], {
+      timeoutMs: 15_000,
+    });
+    return parseRustupToolchains(stdout);
+  }
+  return [];
+}
+
+/** Remote versions advertised by one manager. */
+export async function adapterRemote(
+  kind: AdapterId,
+  run: RunCommand,
+  timeoutMs: number,
+): Promise<string[]> {
+  if (kind === "nvm") {
+    const { stdout } = await run(commandFor("nvm"), ["ls-remote"], { timeoutMs });
+    return parseNvmRemote(stdout);
+  }
+  if (kind === "pyenv") {
+    const { stdout } = await run(commandFor("pyenv"), ["install", "-l"], { timeoutMs });
+    return parsePyenvRemote(stdout);
+  }
+  if (kind === "rustup") return ["stable", "beta", "nightly"];
+  return [];
+}
+
+/** Directory that holds one concrete version. */
+export async function adapterVersionPath(
+  kind: AdapterId,
+  version: string,
+  run: RunCommand,
+): Promise<string> {
+  if (kind === "nvm") {
+    const root = await nvmRoot(run);
+    const windows = join(root, `v${version}`);
+    if (await exists(windows)) return windows;
+    return join(root, "versions", "node", `v${version}`);
+  }
+  if (kind === "pyenv") return join(await pyenvRoot(run), "versions", version);
+  if (kind === "rustup") {
+    const home = await rustupHome(run);
+    const installed = await adapterInstalled("rustup", run);
+    return join(home, "toolchains", resolveToolchain(installed, version));
+  }
+  return version;
+}
+
+/** Install one version through the manager. */
+export async function adapterInstall(
+  kind: AdapterId,
+  version: string,
+  run: RunCommand,
+  options: { timeoutMs: number; signal?: AbortSignal },
+): Promise<{ path: string; source: string }> {
+  if (kind === "nvm") {
+    await run(commandFor("nvm"), ["install", version], options);
+  } else if (kind === "pyenv") {
+    await run(commandFor("pyenv"), ["install", "-s", version], options);
+  } else if (kind === "rustup") {
+    await run(
+      commandFor("rustup"),
+      ["toolchain", "install", version, "--profile", "minimal"],
+      options,
+    );
+  } else {
+    throw new Error(`adapter ${kind} cannot install`);
+  }
+  return { path: await adapterVersionPath(kind, version, run), source: kind };
+}
+
+/** Remove one version through the manager. */
+export async function adapterRemove(
+  kind: AdapterId,
+  version: string,
+  run: RunCommand,
+  timeoutMs: number,
+): Promise<void> {
+  if (kind === "nvm") {
+    await run(commandFor("nvm"), ["uninstall", version], { timeoutMs });
+  } else if (kind === "pyenv") {
+    await run(commandFor("pyenv"), ["uninstall", "-f", version], { timeoutMs });
+  } else if (kind === "rustup") {
+    await run(commandFor("rustup"), ["toolchain", "uninstall", version], { timeoutMs });
+  } else {
+    throw new Error(`adapter ${kind} cannot remove`);
+  }
+}
+
+/** Extra variables a manager needs in addition to PATH and its home variable. */
+export function adapterEnvPatch(kind: AdapterId, version: string): Record<string, string> {
+  if (kind === "pyenv") return { PYENV_VERSION: version };
+  if (kind === "rustup") return { RUSTUP_TOOLCHAIN: version };
+  return {};
+}
+
+/** Executable subdirectory relative to the version directory. */
+export function adapterBinSubdir(kind: AdapterId): string {
+  if (kind === "nvm") return "";
+  if (kind === "pyenv") return "bin";
+  if (kind === "rustup") return "bin";
+  return "";
+}

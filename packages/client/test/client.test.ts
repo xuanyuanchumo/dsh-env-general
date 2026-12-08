@@ -1,0 +1,117 @@
+import { describe, expect, it } from "vitest";
+import type { Context } from "@deepseek-ai/cordis";
+import { buildOverview, createRoutes, invokeTool, type ToolFace } from "../src/index.js";
+
+const calls: Array<{ name: string; args: unknown }> = [];
+
+const tools = {
+  get(name: string): ToolFace | undefined {
+    if (name === "env_list") {
+      return {
+        execute: async (args) => {
+          const scope = (args as { scope: string }).scope;
+          return {
+            scope,
+            revision: 3,
+            entries:
+              scope === "project"
+                ? [{ key: "FOO", value: "bar", kind: "string", masked: false }]
+                : [],
+            truncated: false,
+          };
+        },
+      };
+    }
+    if (name === "runtime_list") {
+      return { execute: async () => ({ runtimes: [{ id: "node", adapter: "nvm" }] }) };
+    }
+    if (name === "env_rollback") {
+      return { execute: async () => ({ snapshots: [{ ref: "snap-1", scope: "project" }] }) };
+    }
+    if (name === "env_diagnose") {
+      return {
+        execute: async () => ({ diagnostics: [{ code: "PATH_DUP", severity: "warning" }] }),
+      };
+    }
+    if (name === "env_set") {
+      return {
+        execute: async (args) => {
+          calls.push({ name, args });
+          return { planId: "plan-1", diff: [{ key: "FOO", action: "add", after: "bar" }] };
+        },
+      };
+    }
+    return undefined;
+  },
+};
+
+const ctx = { tools } as unknown as Context;
+const config = { enabled: true, maxBodyBytes: 262_144, timeoutMs: 60_000 };
+
+describe("client host bridge", () => {
+  it("exposes only the panel routes", () => {
+    expect(createRoutes(ctx, config).map((route) => route.path)).toEqual([
+      "/api/dsh-env/health",
+      "/api/dsh-env/overview",
+      "/api/dsh-env/tool",
+    ]);
+  });
+
+  it("rejects tools outside the allowlist", async () => {
+    await expect(invokeTool(tools, "exec_shell", {})).rejects.toThrow("not exposed");
+    await expect(invokeTool(tools, "env_missing", {})).rejects.toThrow("not exposed");
+  });
+
+  it("forwards allowed tool arguments unchanged", async () => {
+    const result = await invokeTool(tools, "env_set", { scope: "project", key: "FOO" });
+    expect(result).toMatchObject({ planId: "plan-1" });
+    expect(calls.at(-1)).toMatchObject({ name: "env_set", args: { scope: "project" } });
+  });
+
+  it("builds a six-scope overview from registered tools", async () => {
+    const overview = await buildOverview(tools, "project");
+    expect(overview.version).toMatch(/^\d+\.\d+\.\d+/);
+    expect(overview.selectedScope).toBe("project");
+    expect((overview.scopes as unknown[]).length).toBe(6);
+    expect(overview.entries).toEqual([{ key: "FOO", value: "bar", kind: "string", masked: false }]);
+    expect(overview.effective).toEqual([]);
+    expect(overview.runtimes).toEqual([{ id: "node", adapter: "nvm" }]);
+    expect(overview.snapshots).toEqual([{ ref: "snap-1", scope: "project" }]);
+    expect(overview.warnings).toEqual([]);
+  });
+
+  it("adds a merged effective view without leaking secrets", async () => {
+    const core = {
+      async resolve() {
+        return {
+          values: {
+            FOO: { value: "bar", kind: "string", secret: false, sources: ["user", "project"] },
+            TOKEN: { value: "plain-text", kind: "secret", secret: true, sources: ["user"] },
+          },
+        };
+      },
+    };
+    const overview = await buildOverview(tools, "project", core);
+    expect(overview.effectiveCount).toBe(2);
+    expect(overview.effective).toEqual([
+      {
+        key: "FOO",
+        value: "bar",
+        kind: "string",
+        secret: false,
+        masked: false,
+        sources: ["user", "project"],
+        owned: true,
+      },
+      {
+        key: "TOKEN",
+        value: "****",
+        kind: "secret",
+        secret: true,
+        masked: true,
+        sources: ["user"],
+        owned: false,
+      },
+    ]);
+  });
+});

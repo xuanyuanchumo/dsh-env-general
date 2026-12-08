@@ -1,0 +1,45 @@
+import type { Context } from "@deepseek-ai/cordis";
+import Schema from "@deepseek-ai/schemastery";
+import { envTools } from "./env-tools.js";
+import { runtimeTools } from "./runtime-tools.js";
+
+/** Plugin configuration for the tool surface. */
+export interface Config {
+  dryRunByDefault: boolean;
+  revealRequiresApproval: boolean;
+  defaultScope: string;
+  syncUserScope: boolean;
+}
+
+/** Schemastery schema of {@link Config}. */
+export const Config: Schema<Config> = Schema.object({
+  dryRunByDefault: Schema.boolean().default(true),
+  revealRequiresApproval: Schema.boolean().default(true),
+  defaultScope: Schema.string().default("project"),
+  syncUserScope: Schema.boolean().default(true),
+});
+
+/** Plugin name used in logs. */
+export const name = "dsh-env-tools";
+
+/** Wait for the tool registry and the services the tools call. */
+export const inject = ["tools", "envCore", "envRuntime"];
+
+/** Register the 18 model-facing tools. */
+export function apply(ctx: Context, config: Config): void {
+  const definitions = [
+    ...envTools(ctx, {
+      dryRunByDefault: config.dryRunByDefault,
+      revealRequiresApproval: config.revealRequiresApproval,
+      defaultScope: config.defaultScope,
+      syncUserScope: config.syncUserScope,
+    }),
+    ...runtimeTools(ctx),
+  ];
+  ctx.effect(() => {
+    const disposers = definitions.map((definition) => ctx.tools.register(definition));
+    return () => {
+      for (const dispose of disposers) dispose();
+    };
+  });
+}
