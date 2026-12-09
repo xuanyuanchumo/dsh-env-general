@@ -13,6 +13,8 @@ export declare const ErrorCode: {
     readonly providerFailed: "E_PROVIDER_FAILED";
     readonly verifyFailed: "E_VERIFY_FAILED";
     readonly checksumMismatch: "E_CHECKSUM_MISMATCH";
+    readonly checksumRequired: "E_CHECKSUM_REQUIRED";
+    readonly archiveUnsafe: "E_ARCHIVE_UNSAFE";
     readonly network: "E_NETWORK";
     readonly versionNotFound: "E_VERSION_NOT_FOUND";
     readonly versionLocked: "E_VERSION_LOCKED";

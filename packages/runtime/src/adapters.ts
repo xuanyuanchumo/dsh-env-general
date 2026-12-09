@@ -367,7 +367,12 @@ export function adapterEnvPatch(kind: AdapterId, version: string): Record<string
   if (kind === "pyenv") return { PYENV_VERSION: version };
   if (kind === "sdkman") return { SDKMAN_CANDIDATES_DIR: join(sdkmanRoot(), "..") };
   if (kind === "gvm") return { GVM_ROOT: gvmRoot() };
-  if (kind === "rustup") return { RUSTUP_TOOLCHAIN: version };
+  if (kind === "rustup") {
+    // Toolchain `bin` runs rustc/cargo; CARGO_HOME/bin holds the rustup proxy
+    // and user-installed cargo subcommands, so both need to be on PATH.
+    const cargoHome = process.env.CARGO_HOME?.trim() || join(homedir(), ".cargo");
+    return { RUSTUP_TOOLCHAIN: version, CARGO_HOME: cargoHome };
+  }
   return {};
 }
 

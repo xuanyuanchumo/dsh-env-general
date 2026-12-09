@@ -574,6 +574,24 @@ $
 
 即撤销所有受管条目后，恢复到用户原始 PATH。
 
+### 7.3.1 受管段的变量引用写法
+
+受管段不得把安装目录的绝对路径直接内联进 PATH。写入顺序固定为：
+
+1. 先写 home 变量：`DSH_<RUNTIME>_HOME` = 安装目录（如 `D:\JetBrains\nodejs\22.22.1`）；
+2. 再把引用拼进 PATH：Windows `%DSH_<RUNTIME>_HOME%\bin`，POSIX `$DSH_<RUNTIME>_HOME/bin`；
+3. 需要时由 `{home}` 与 `binSubdir` 推导可执行目录，而不是另存绝对路径。
+
+约束：
+
+- **引用可自定义**：`pathTemplate` 支持 `{env}`、`{home}`、`{bin}` 三个 token，`pathSegments` 额外支持 `{env:NAME}` 引用其他变量；模板渲染结果展开后必须等于目标目录，否则回退字面路径并给出「模板不一致」告警，不静默写错。
+- **一个运行时可以有多段**：Rust 需要 toolchain `bin` 与 `CARGO_HOME/bin` 两段（前者运行 rustc/cargo，后者暴露 rustup 代理和 cargo 子命令）；Windows Python 需要解释器根目录与 `Scripts` 两段。`pathSegments` 的第一段是主入口，写后校验要求它位于 PATH 首位；后续段在变量可解析且目录存在时前置，否则跳过并告警。同一运行时的附属段在探测中标记为 companion，不参与「同一运行时多个目录」的遮蔽/冲突判定。
+- **幂等与迁移**：受管段识别同时覆盖「字面 home」「可执行目录」「引用形式」三类，重复切换只保留一个引用段，旧版字面段在下次写入时被清理。
+- **平台编码**：Windows PATH 含 `%` 时必须按 `REG_EXPAND_SZ` 写入，读回按展开值比较，避免把 `%VAR%` 当普通字符串。
+- **路径配置不硬编码**：home/root、可执行子目录、版本参数、超时与探测预算均为配置或插件参数，不写死在代码里。
+
+版本号识别统一用隐藏窗口执行工具支持的版本参数（`-V` / `--version` / `-version`，由 `versionArgs` 配置，`probeHidden` 默认开启，stdout 与 stderr 一起解析），避免弹窗干扰；运行环境族支持完整增删查改：注册（`runtime_add`，同 id 重复注册即更新）、注销（`runtime_unregister`，有已安装版本时需显式 `force`）、选择/切换、安装/移除、锁定与列表查询。
+
 ## 7.4 冲突模型
 
 定义冲突集合：
@@ -922,7 +940,7 @@ function diff(a: Map, b: Map):
 | FR-TOOL-02 | `env_diff` / `env_apply` / `env_rollback`               | 变更与回滚 |
 | FR-TOOL-03 | `runtime_list` / `runtime_versions`                     | 运行时查询 |
 | FR-TOOL-04 | `runtime_install` / `runtime_switch` / `runtime_remove` | 生命周期   |
-| FR-TOOL-05 | `source_add` / `source_test` / `mirror_set`             | 源与镜像   |
+| FR-TOOL-05 | `source_add` / `source_remove` / `source_test` / `mirror_set` | 源与镜像 |
 | FR-TOOL-06 | `diagnose`                                              | 体检       |
 
 ---

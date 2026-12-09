@@ -1,40 +1,5455 @@
-window.__ModuleLoader__.load({
-  id: "dsh-env-client",
-  factory(require) {
-    const React = require("react");
-    const h = React.createElement;
-    const { useCallback, useEffect, useMemo, useState } = React;
-    const PANEL_ID = "dsh-env-general";
-    const SCOPE_LABELS = {
-      sys: "系统",
-      user: "当前用户",
-      dshGlobal: "DSH 全局",
-      profile: "Profile",
-      session: "会话",
-      project: "项目",
-    };
-    const ACCENT = "#4f7cff";
-
-    const CSS = `
-.dsh-env-root{height:100%;min-height:0;display:flex;flex-direction:column;background:var(--dsw-alias-bg-base,#fff);color:var(--dsw-alias-label-primary,#1f2329);font-family:var(--dsw-font-family,system-ui,-apple-system,"Segoe UI",sans-serif);overflow:hidden}
+/* 由 src/client 下的模块打包生成，请勿直接编辑。 */
+(() => {
+  var __DSH_ENV_CLIENT_BUNDLE__ = (function (exports) {
+    Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
+    // src/client/types.ts
+    function errorText(reason) {
+      return reason instanceof Error ? reason.message : String(reason);
+    }
+    // src/client/hooks.ts
+    function useToast(ui) {
+      const { React, useState, useCallback } = ui;
+      const [toast, setToast] = useState(null);
+      const timer = React.useRef(null);
+      const notify = useCallback((text, kind) => {
+        setToast({
+          text,
+          kind: kind || "ok",
+        });
+        if (timer.current) clearTimeout(timer.current);
+        timer.current = setTimeout(() => setToast(null), 3200);
+      }, []);
+      ui.useEffect(
+        () => () => {
+          if (timer.current) clearTimeout(timer.current);
+        },
+        [],
+      );
+      return {
+        toast,
+        notify,
+      };
+    }
+    function useOverview(ui, scope) {
+      const { React, useState, useEffect, useCallback, request } = ui;
+      const sequence = React.useRef(0);
+      const [data, setData] = useState(null);
+      const [loading, setLoading] = useState(false);
+      const [detailLoading, setDetailLoading] = useState(false);
+      const [error, setError] = useState("");
+      const reload = useCallback(async () => {
+        const id = ++sequence.current;
+        setLoading(true);
+        setDetailLoading(false);
+        setError("");
+        try {
+          const summary = await request(
+            `api/dsh-env/overview?scope=${encodeURIComponent(scope)}&mode=summary`,
+          );
+          if (id !== sequence.current) return;
+          setData(summary);
+          setLoading(false);
+          setDetailLoading(true);
+          const full = await request(`api/dsh-env/overview?scope=${encodeURIComponent(scope)}`);
+          if (id !== sequence.current) return;
+          setData(full);
+          setDetailLoading(false);
+        } catch (reason) {
+          if (id !== sequence.current) return;
+          setError(errorText(reason));
+          setLoading(false);
+          setDetailLoading(false);
+        }
+      }, [scope]);
+      useEffect(() => {
+        reload();
+        return () => {
+          sequence.current += 1;
+        };
+      }, [reload]);
+      return {
+        data,
+        loading,
+        detailLoading,
+        error,
+        setError,
+        reload,
+      };
+    }
+    function useAudit(ui, scope, tab, auditScoped, onError) {
+      const { React, useState, useEffect, useCallback, callTool } = ui;
+      const sequence = React.useRef(0);
+      const [audit, setAudit] = useState(null);
+      const [auditBusy, setAuditBusy] = useState(false);
+      const loadAudit = useCallback(
+        async (scoped) => {
+          const id = ++sequence.current;
+          setAuditBusy(true);
+          try {
+            const next = await callTool(
+              "env_journal",
+              scoped
+                ? {
+                    scope,
+                    limit: 100,
+                  }
+                : { limit: 100 },
+            );
+            if (id === sequence.current) setAudit(next);
+          } catch (reason) {
+            if (id === sequence.current) onError(errorText(reason));
+          } finally {
+            if (id === sequence.current) setAuditBusy(false);
+          }
+        },
+        [scope, callTool, onError],
+      );
+      useEffect(() => {
+        if (tab === "audit") loadAudit(auditScoped);
+        return () => {
+          sequence.current += 1;
+        };
+      }, [tab, auditScoped, loadAudit]);
+      return {
+        audit,
+        auditBusy,
+        loadAudit,
+      };
+    }
+    function useUpdateReport(ui, notify, onError) {
+      const { React, useState, callTool } = ui;
+      const inFlight = React.useRef(false);
+      const [updateReport, setUpdateReport] = useState(null);
+      const [updateBusy, setUpdateBusy] = useState(false);
+      const runUpdateCheck = async () => {
+        if (inFlight.current) return;
+        inFlight.current = true;
+        setUpdateBusy(true);
+        try {
+          const report = await callTool("runtime_check_updates", {});
+          setUpdateReport(report);
+          const rows = report.runtimes || [];
+          const count = (status) => rows.filter((row) => row.status === status).length;
+          notify(
+            `检查完成：${count("update")} 个可更新，${count("available")} 个可安装，${count("current")} 个已最新` +
+              (count("unavailable") ? `，${count("unavailable")} 个失败` : ""),
+          );
+        } catch (reason) {
+          onError(errorText(reason));
+        } finally {
+          inFlight.current = false;
+          setUpdateBusy(false);
+        }
+      };
+      return {
+        updateReport,
+        setUpdateReport,
+        updateBusy,
+        runUpdateCheck,
+      };
+    }
+    function useVariableFilters(ui, entries, effectiveEntries) {
+      const { useState, useMemo } = ui;
+      const [filter, setFilter] = useState("");
+      const [kindFilter, setKindFilter] = useState("all");
+      const [variableMode, setVariableMode] = useState("owned");
+      const [revealed, setRevealed] = useState({});
+      return {
+        filter,
+        setFilter,
+        kindFilter,
+        setKindFilter,
+        variableMode,
+        setVariableMode,
+        revealed,
+        setRevealed,
+        filtered: useMemo(() => {
+          const query = filter.trim().toLowerCase();
+          return entries.filter(
+            (entry) =>
+              (kindFilter === "all" ||
+                (kindFilter === "secret"
+                  ? entry.kind === "secret"
+                  : kindFilter === "path"
+                    ? entry.kind === "path"
+                    : kindFilter === "ref"
+                      ? entry.kind === "ref"
+                      : entry.strategy === "mask")) &&
+              (!query || entry.key.toLowerCase().includes(query)),
+          );
+        }, [entries, filter, kindFilter]),
+        filteredEffective: useMemo(() => {
+          const query = filter.trim().toLowerCase();
+          return effectiveEntries.filter(
+            (entry) =>
+              (kindFilter === "all" ||
+                (kindFilter === "secret"
+                  ? entry.kind === "secret"
+                  : kindFilter === "path"
+                    ? entry.kind === "path"
+                    : kindFilter === "ref"
+                      ? entry.kind === "ref"
+                      : entry.kind === "string")) &&
+              (!query ||
+                entry.key.toLowerCase().includes(query) ||
+                (entry.sources || []).join(" ").toLowerCase().includes(query)),
+          );
+        }, [effectiveEntries, filter, kindFilter]),
+      };
+    }
+    // src/client/app.ts
+    function createApp(ui, parts) {
+      const {
+        React,
+        h,
+        useState,
+        callTool,
+        scopeLabelOf,
+        downloadText,
+        icon,
+        ACCENT,
+        t,
+        getLocale,
+        toggleLocale,
+      } = ui;
+      const {
+        EditModal,
+        PlanModal,
+        ConfirmModal,
+        Toast,
+        SourcesModal,
+        ImportModal,
+        ExportModal,
+        VersionsModal,
+        RuntimeSelectModal,
+        RuntimeAddModal,
+        RuntimeSourcesModal,
+        ProjectModal,
+        PathPanel,
+        InstallModal,
+        UseModal,
+        LockModal,
+        OverviewPage,
+        VariablesPage,
+        RuntimePage,
+        SnapshotsPage,
+        DiagnosticsPage,
+        AuditPage,
+      } = parts;
+      function App() {
+        const [scope, setScope] = useState("project");
+        const [tab, setTab] = useState("overview");
+        const [locale, setLocaleState] = useState(getLocale());
+        const [modal, setModal] = useState(null);
+        const [runtimeFilter, setRuntimeFilter] = useState("");
+        const [auditScoped, setAuditScoped] = useState(false);
+        const { toast, notify } = useToast(ui);
+        const { data, loading, detailLoading, error, setError, reload } = useOverview(ui, scope);
+        const { audit, auditBusy, loadAudit } = useAudit(ui, scope, tab, auditScoped, setError);
+        const { updateReport, setUpdateReport, updateBusy, runUpdateCheck } = useUpdateReport(
+          ui,
+          notify,
+          setError,
+        );
+        const scopes = data?.scopes || [];
+        const entries = data?.entries || [];
+        const busy = loading || detailLoading;
+        const effectiveEntries = Array.isArray(data?.effective) ? data.effective : [];
+        const {
+          filter,
+          setFilter,
+          kindFilter,
+          setKindFilter,
+          variableMode,
+          setVariableMode,
+          revealed,
+          setRevealed,
+          filtered,
+          filteredEffective,
+        } = useVariableFilters(ui, entries, effectiveEntries);
+        const diagnostics = data?.diagnostics || [];
+        const errors = diagnostics.filter((row) => row.severity === "error").length;
+        const warnings = diagnostics.filter((row) => row.severity === "warning").length;
+        const runtimeRows = data?.runtimes || [];
+        const selectedRuntimes = runtimeRows.filter((row) => row.selected !== false);
+        const installedCount = selectedRuntimes.reduce(
+          (total, row) => total + (row.installed ? row.installed.length : 0),
+          0,
+        );
+        const scopeLabel = scopeLabelOf(scope);
+        const scopeRow = (data?.scopes || []).find((row) => row.id === scope);
+        const scopeReadOnly = scopeRow ? scopeRow.readOnly === true : scope === "sys";
+        const planDone = (message) => {
+          setModal(null);
+          setUpdateReport(null);
+          notify(message);
+          reload();
+          if (tab === "audit") loadAudit(auditScoped);
+        };
+        const openPlan = (plan, title) =>
+          setModal({
+            kind: "plan",
+            plan,
+            title,
+            scope,
+          });
+        const openAdd = () =>
+          setModal({
+            kind: "edit",
+            scope,
+          });
+        const openEdit = (entry) =>
+          setModal({
+            kind: "edit",
+            scope,
+            initial: entry,
+          });
+        const openImport = () =>
+          setModal({
+            kind: "import",
+            scope,
+          });
+        const openExport = () =>
+          setModal({
+            kind: "export",
+            scope,
+          });
+        const openOverride = (entry) =>
+          setModal({
+            kind: "edit",
+            scope,
+            title: `覆盖 ${entry.key}`,
+            initial: {
+              key: entry.key,
+              value: entry.masked ? "" : entry.value,
+              kind: entry.kind,
+              inherited: true,
+            },
+          });
+        const openMask = (entry) =>
+          setModal({
+            kind: "confirm",
+            title: `屏蔽 ${entry.key}`,
+            message: `将在 ${scope} 写入 mask(${entry.key})，使下层同名变量（来自 ${(entry.sources || []).join("、") || "较低作用域"}）不再生效。更上层仍可重新定义。`,
+            confirmLabel: "生成屏蔽计划",
+            onConfirm: async () => {
+              const plan = await callTool("env_set", {
+                scope,
+                key: entry.key,
+                value: "",
+                strategy: "mask",
+                dryRun: true,
+              });
+              setModal({
+                kind: "plan",
+                plan,
+                title: `屏蔽 ${entry.key}`,
+                scope,
+              });
+            },
+          });
+        const copyValue = async (entry) => {
+          const value =
+            revealed[entry.key] !== void 0
+              ? revealed[entry.key]
+              : entry.masked || entry.secret || entry.kind === "ref"
+                ? ""
+                : String(entry.value ?? "");
+          if (!value) {
+            notify(
+              entry.masked || entry.secret || entry.kind === "ref"
+                ? "密钥或 Vault 引用需要先点击「显示」才能复制"
+                : "该变量的值为空",
+              "error",
+            );
+            return;
+          }
+          try {
+            await navigator.clipboard.writeText(value);
+            notify(`已复制 ${entry.key}`);
+          } catch {
+            notify("当前浏览器不允许写入剪贴板", "error");
+          }
+        };
+        const openDelete = (entry) =>
+          setModal({
+            kind: "confirm",
+            title: `删除 ${entry.key}`,
+            message: `将从 ${scope} 删除 ${entry.key}，先生成计划再确认应用。`,
+            confirmLabel: "生成删除计划",
+            danger: true,
+            onConfirm: async () => {
+              const plan = await callTool("env_unset", {
+                scope,
+                keys: [entry.key],
+                dryRun: true,
+              });
+              setModal({
+                kind: "plan",
+                plan,
+                title: `删除 ${entry.key}`,
+                scope,
+              });
+            },
+          });
+        const openVault = (entry) =>
+          setModal({
+            kind: "confirm",
+            title: `转入 Vault · ${entry.key}`,
+            message: `将 ${entry.key} 的明文存入宿主凭据库，并在 ${scope} 原位替换为引用。插件状态、审计与快照之后只保留 refId。`,
+            confirmLabel: "存入并替换",
+            onConfirm: async () => {
+              try {
+                const result = await callTool("env_vault_import", {
+                  scope,
+                  key: entry.key,
+                });
+                planDone(`已存入 Vault：${result.ref || entry.value}`);
+              } catch (reason) {
+                setError(errorText(reason));
+              }
+            },
+          });
+        const openSources = (keyName) =>
+          setModal({
+            kind: "sources",
+            scope,
+            keyName,
+          });
+        const runtimeRow = (runtimeId) =>
+          (data?.runtimes || []).find((row) => row.id === runtimeId);
+        const openVersions = (runtimeId, focusVersion) =>
+          setModal({
+            kind: "versions",
+            runtimeId,
+            locked: runtimeRow(runtimeId)?.locked,
+            focusVersion,
+          });
+        const openProject = () => setModal({ kind: "project" });
+        const openInstall = (runtimeId) =>
+          setModal({
+            kind: "install",
+            runtimeId,
+            scope,
+          });
+        const openUse = (row, initial) =>
+          setModal({
+            kind: "use",
+            runtimeId: row.id,
+            versions: row.installed || [],
+            locked: row.locked,
+            scope,
+            initial,
+          });
+        const openLock = (row) =>
+          setModal({
+            kind: "lock",
+            runtimeId: row.id,
+            versions: row.installed || [],
+            locked: row.locked,
+          });
+        const openRollback = (snapshot) =>
+          setModal({
+            kind: "confirm",
+            title: "回滚快照",
+            message: `将 ${snapshot.scope} 回滚到 revision ${snapshot.revision}（${snapshot.keys} 个键）。该操作会生成新的 revision。`,
+            confirmLabel: "回滚",
+            danger: true,
+            onConfirm: async () => {
+              await callTool("env_rollback", { snapshotRef: snapshot.ref });
+              planDone("已回滚到快照");
+            },
+          });
+        const openFix = async () => {
+          try {
+            const result = await callTool("env_diagnose", {
+              scope,
+              fix: true,
+            });
+            if (result.plan?.planId)
+              setModal({
+                kind: "plan",
+                plan: result.plan,
+                title: "一键修复",
+                scope,
+              });
+            else
+              notify((result.plan?.actions || []).join("；") || "当前作用域没有可自动修复的问题");
+          } catch (reason) {
+            setError(errorText(reason));
+          }
+        };
+        const downloadAudit = () => {
+          const payload = {
+            exportedAt: /* @__PURE__ */ new Date().toISOString(),
+            scope: auditScoped ? scope : "all",
+            summary: audit?.summary,
+            records: audit?.records || [],
+          };
+          downloadText(
+            `dsh-env-audit-${auditScoped ? scope.replace(/[^a-z0-9_-]/gi, "_") : "all"}-${Date.now()}.json`,
+            JSON.stringify(payload, null, 2),
+          );
+          notify(`已下载 ${payload.records.length} 条审计记录`);
+        };
+        const downloadAuditCsv = () => {
+          const rows = audit?.records || [];
+          const columns = [
+            "seq",
+            "ts",
+            "op",
+            "scope",
+            "actor",
+            "result",
+            "before",
+            "after",
+            "keys",
+            "warnings",
+          ];
+          const cell = (value) => {
+            const text = Array.isArray(value)
+              ? value.join(" ")
+              : value === void 0 || value === null
+                ? ""
+                : String(value);
+            return /[",\n\r]/u.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+          };
+          const lines = [columns.join(",")];
+          for (const row of rows) lines.push(columns.map((column) => cell(row[column])).join(","));
+          downloadText(
+            `dsh-env-audit-${auditScoped ? scope.replace(/[^a-z0-9_-]/gi, "_") : "all"}-${Date.now()}.csv`,
+            `${lines.join("\n")}\n`,
+          );
+          notify(`已下载 ${rows.length} 条审计记录（CSV）`);
+        };
+        const reveal = (entry) =>
+          setModal({
+            kind: "confirm",
+            title: "显示密钥",
+            message: `将在本次会话中显示 ${entry.key} 的明文。请确认当前屏幕环境可信。`,
+            confirmLabel: "显示",
+            onConfirm: async () => {
+              const value = await callTool("env_get", {
+                scope,
+                key: entry.key,
+                reveal: true,
+                confirmReveal: true,
+              });
+              setRevealed((previous) => ({
+                ...previous,
+                [entry.key]: value.value,
+              }));
+              setModal(null);
+            },
+          });
+        const scopeChips = h(
+          "div",
+          { className: "dsh-env-scopebar" },
+          scopes.map((row) =>
+            h(
+              "button",
+              {
+                key: row.id,
+                className: "dsh-env-scope" + (row.id === scope ? " active" : ""),
+                "aria-pressed": row.id === scope,
+                onClick: () => {
+                  setScope(row.id);
+                  setRevealed({});
+                  setKindFilter("all");
+                },
+                title: row.readOnly ? "只读作用域" : row.id,
+              },
+              scopeLabelOf(row.id),
+              h("span", { className: "dsh-env-count" }, String(row.count ?? 0)),
+            ),
+          ),
+        );
+        const updateRows = updateReport?.runtimes || [];
+        const updateCounts = {
+          update: updateRows.filter((row) => row.status === "update").length,
+          available: updateRows.filter((row) => row.status === "available").length,
+          current: updateRows.filter((row) => row.status === "current").length,
+          unavailable: updateRows.filter((row) => row.status === "unavailable").length,
+        };
+        const updateFor = (id) => updateRows.find((row) => row.runtimeId === id);
+        const updateBadge = (row) => {
+          const update = updateFor(row.id);
+          if (!update) return null;
+          const style = {
+            border: "0",
+            cursor: "pointer",
+          };
+          if (update.status === "update")
+            return h(
+              "button",
+              {
+                className: "dsh-env-badge warn",
+                style,
+                title: `${update.current || "未安装"} → ${update.latest || "?"}（点击查看）`,
+                onClick: () =>
+                  update.latestInstalled
+                    ? openUse(row, update.latest)
+                    : openVersions(row.id, update.latest),
+              },
+              `${update.latestInstalled ? "可切换" : "可更新"} ${update.latest || ""}`,
+            );
+          if (update.status === "available")
+            return h(
+              "button",
+              {
+                className: "dsh-env-badge path",
+                style,
+                title: "尚未安装任何版本，点击查看可安装版本",
+                onClick: () => openVersions(row.id, update.latest),
+              },
+              `可安装 ${update.latest || ""}`,
+            );
+          if (update.status === "unavailable")
+            return h(
+              "button",
+              {
+                className: "dsh-env-badge error",
+                style,
+                title: `${update.warning || "版本索引不可用"}（点击检查版本源）`,
+                onClick: () =>
+                  setModal({
+                    kind: "version-sources",
+                    runtimeId: row.id,
+                  }),
+              },
+              "检查失败",
+            );
+          return null;
+        };
+        const updateTime = updateReport?.checkedAt
+          ? new Date(updateReport.checkedAt).toLocaleTimeString("zh-CN", { hour12: false })
+          : "";
+        const runtimeQuery = runtimeFilter.trim().toLowerCase();
+        const model = {
+          data,
+          detailLoading,
+          scopes,
+          entries,
+          effectiveEntries,
+          filtered,
+          filteredEffective,
+          diagnostics,
+          runtimeRows,
+          selectedRuntimes,
+          scopeRow,
+          scopeLabel,
+          scope,
+          scopeReadOnly,
+          tab,
+          audit,
+          updateReport,
+          auditScoped,
+          auditBusy,
+          updateBusy,
+          filter,
+          kindFilter,
+          runtimeFilter,
+          runtimeQuery,
+          variableMode,
+          revealed,
+          visibleRuntimes: (data?.runtimes || []).filter(
+            (row) =>
+              !runtimeQuery ||
+              `${row.id} ${row.displayName || ""} ${row.adapter || ""}`
+                .toLowerCase()
+                .includes(runtimeQuery),
+          ),
+          installedCount,
+          errors,
+          warnings,
+          updateTime,
+          updateCounts,
+          setModal,
+          setTab,
+          setFilter,
+          setKindFilter,
+          setRuntimeFilter,
+          setVariableMode,
+          setAuditScoped,
+          load: reload,
+          loadAudit,
+          runUpdateCheck,
+          openVersions,
+          openProject,
+          openImport,
+          openExport,
+          openAdd,
+          openSources,
+          openEdit,
+          openVault,
+          openDelete,
+          openOverride,
+          openMask,
+          openFix,
+          openInstall,
+          openLock,
+          openUse,
+          openRollback,
+          openPlan,
+          planDone,
+          reveal,
+          copyValue,
+          updateBadge,
+          downloadAudit,
+          downloadAuditCsv,
+          callTool,
+          notify,
+        };
+        const renderPage = () => {
+          switch (tab) {
+            case "overview":
+              return h(OverviewPage, model);
+            case "variables":
+              return h(VariablesPage, model);
+            case "runtimes":
+              return h(RuntimePage, model);
+            case "paths":
+              return h(PathPanel, {
+                scope,
+                notify,
+                onChanged: () => setUpdateReport(null),
+              });
+            case "snapshots":
+              return h(SnapshotsPage, model);
+            case "diagnostics":
+              return h(DiagnosticsPage, model);
+            case "audit":
+              return h(AuditPage, model);
+            default:
+              return null;
+          }
+        };
+        const tabs = [
+          ["overview", t("app.tab.overview")],
+          ["variables", t("app.tab.variables")],
+          ["runtimes", t("app.tab.runtimes")],
+          ["paths", "PATH"],
+          ["snapshots", t("app.tab.snapshots")],
+          ["diagnostics", t("app.tab.diagnostics")],
+          ["audit", t("app.tab.audit")],
+        ];
+        return h(
+          "div",
+          {
+            className: "dsh-env-root",
+            "data-locale": locale,
+          },
+          h(
+            "div",
+            { className: "dsh-env-head" },
+            h(
+              "div",
+              null,
+              h(
+                "div",
+                { className: "dsh-env-title" },
+                h("span", { className: "dsh-env-mark" }, icon("terminal", 17)),
+                t("app.title"),
+                h("span", { className: "dsh-env-badge" }, "v" + (data?.version || "…")),
+              ),
+              h("div", { className: "dsh-env-sub" }, t("app.subtitle")),
+            ),
+            h(
+              "div",
+              { className: "dsh-env-actions" },
+              loading || detailLoading
+                ? h("span", {
+                    className: "dsh-env-spin",
+                    style: { color: ACCENT },
+                  })
+                : null,
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn ghost",
+                  onClick: () => {
+                    const next = toggleLocale();
+                    setLocaleState(next);
+                  },
+                  title: t("app.languageTitle"),
+                },
+                t("app.language"),
+              ),
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn",
+                  onClick: reload,
+                  disabled: busy,
+                },
+                icon("refresh", 14),
+                t("app.refresh"),
+              ),
+            ),
+          ),
+          h(
+            "div",
+            {
+              className: "dsh-env-tabs",
+              role: "tablist",
+              "aria-label": "环境面板视图",
+            },
+            tabs.map(([id, label]) =>
+              h(
+                "button",
+                {
+                  key: id,
+                  type: "button",
+                  role: "tab",
+                  "aria-selected": tab === id,
+                  className: "dsh-env-tab" + (tab === id ? " active" : ""),
+                  onClick: () => setTab(id),
+                },
+                label,
+              ),
+            ),
+          ),
+          h(
+            "div",
+            { className: "dsh-env-scroll" },
+            error ? h("div", { className: "dsh-env-banner" }, error) : null,
+            scopeChips,
+            !data && !error
+              ? h("div", { className: "dsh-env-empty" }, t("app.loading"))
+              : renderPage(),
+          ),
+          modal?.kind === "edit"
+            ? h(EditModal, {
+                scope: modal.scope,
+                initial: modal.initial,
+                title: modal.title,
+                onClose: () => setModal(null),
+                onPlan: openPlan,
+              })
+            : null,
+          modal?.kind === "plan"
+            ? h(PlanModal, {
+                plan: modal.plan,
+                title: modal.title,
+                onClose: () => setModal(null),
+                onDone: planDone,
+              })
+            : null,
+          modal?.kind === "import"
+            ? h(ImportModal, {
+                scope: modal.scope,
+                onClose: () => setModal(null),
+                onPlan: openPlan,
+              })
+            : null,
+          modal?.kind === "export"
+            ? h(ExportModal, {
+                scope: modal.scope,
+                onClose: () => setModal(null),
+                onDone: notify,
+              })
+            : null,
+          modal?.kind === "lock"
+            ? h(LockModal, {
+                runtimeId: modal.runtimeId,
+                versions: modal.versions,
+                locked: modal.locked,
+                onClose: () => setModal(null),
+                onDone: planDone,
+              })
+            : null,
+          modal?.kind === "confirm"
+            ? h(ConfirmModal, {
+                ...modal,
+                onClose: () => setModal(null),
+              })
+            : null,
+          modal?.kind === "versions"
+            ? h(VersionsModal, {
+                runtimeId: modal.runtimeId,
+                locked: modal.locked,
+                focusVersion: modal.focusVersion,
+                onClose: () => setModal(null),
+                onChanged: () => {
+                  setUpdateReport(null);
+                  reload();
+                },
+              })
+            : null,
+          modal?.kind === "install"
+            ? h(InstallModal, {
+                runtimeId: modal.runtimeId,
+                onClose: () => setModal(null),
+                onDone: (result) =>
+                  planDone(
+                    `已安装 ${result?.runtimeId || modal.runtimeId} ${result?.version || ""}`,
+                  ),
+              })
+            : null,
+          modal?.kind === "use"
+            ? h(UseModal, {
+                runtimeId: modal.runtimeId,
+                versions: modal.versions,
+                scope: modal.scope,
+                locked: modal.locked,
+                initial: modal.initial,
+                onClose: () => setModal(null),
+                onDone: planDone,
+              })
+            : null,
+          modal?.kind === "runtime-add"
+            ? h(RuntimeAddModal, {
+                initial: modal.initial,
+                onClose: () => setModal(null),
+                onDone: (message) => {
+                  setModal(null);
+                  notify(message);
+                  reload();
+                },
+              })
+            : null,
+          modal?.kind === "version-sources"
+            ? h(RuntimeSourcesModal, {
+                runtimeId: modal.runtimeId,
+                onClose: () => setModal(null),
+              })
+            : null,
+          modal?.kind === "runtime-select"
+            ? h(RuntimeSelectModal, {
+                runtimes: modal.runtimes,
+                onClose: () => setModal(null),
+                onDone: (message) => {
+                  setModal(null);
+                  notify(message);
+                  reload();
+                },
+              })
+            : null,
+          modal?.kind === "project"
+            ? h(ProjectModal, {
+                onClose: () => setModal(null),
+                onDone: (message) => {
+                  setModal(null);
+                  notify(message);
+                  reload();
+                },
+              })
+            : null,
+          modal?.kind === "sources"
+            ? h(SourcesModal, {
+                scope: modal.scope,
+                keyName: modal.keyName,
+                onClose: () => setModal(null),
+              })
+            : null,
+          h(Toast, { toast }),
+        );
+      }
+      class AppBoundary extends React.Component {
+        state = { message: null };
+        componentDidCatch(error) {
+          this.setState({ message: error.message || String(error) });
+        }
+        render() {
+          if (this.state.message)
+            return h(
+              "div",
+              { className: "dsh-env-banner" },
+              `环境面板渲染失败：${this.state.message}`,
+            );
+          return this.props.children;
+        }
+      }
+      function Root() {
+        return h(AppBoundary, null, h(App));
+      }
+      return Root;
+    }
+    // src/client/components/edit-modal.ts
+    function createEditModal(ui) {
+      const { React, h, useState, callTool, Modal } = ui;
+      function EditModal(props) {
+        const { scope, initial, title, onClose, onPlan } = props;
+        const [key, setKey] = useState(initial?.key || "");
+        const [value, setValue] = useState(initial?.value || "");
+        const [secret, setSecret] = useState(initial?.kind === "secret");
+        const [strategy, setStrategy] = useState(initial?.strategy || "replace");
+        const [busy, setBusy] = useState(false);
+        const [error, setError] = useState("");
+        const isPathKey = key.trim().toUpperCase() === "PATH";
+        const masking = strategy === "mask";
+        const submit = async () => {
+          if (!key.trim()) {
+            setError("变量名不能为空");
+            return;
+          }
+          setBusy(true);
+          setError("");
+          try {
+            const plan = await callTool("env_set", {
+              scope,
+              key: key.trim(),
+              value: masking ? "" : value,
+              strategy,
+              secret: masking ? false : secret,
+              dryRun: true,
+            });
+            onPlan(plan, `${initial ? "更新" : "写入"} ${scope} · ${key.trim()}`);
+          } catch (reason) {
+            setError(errorText(reason));
+          } finally {
+            setBusy(false);
+          }
+        };
+        return h(
+          Modal,
+          {
+            title: title || (initial ? "编辑环境变量" : "新增环境变量"),
+            onClose,
+            footer: h(
+              React.Fragment,
+              null,
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn",
+                  onClick: onClose,
+                  disabled: busy,
+                },
+                "取消",
+              ),
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn primary",
+                  onClick: submit,
+                  disabled: busy,
+                },
+                busy ? h("span", { className: "dsh-env-spin" }) : null,
+                "生成变更计划",
+              ),
+            ),
+          },
+          h(
+            "div",
+            { className: "dsh-env-field" },
+            h("label", null, "作用域"),
+            h("div", { className: "dsh-env-code" }, scope),
+          ),
+          initial?.inherited
+            ? h(
+                "div",
+                {
+                  className: "dsh-env-muted",
+                  style: { margin: "-2px 0 10px" },
+                },
+                "该键来自上层作用域；保存会在当前作用域建立覆盖值，不会改动上层。",
+              )
+            : null,
+          h(
+            "div",
+            { className: "dsh-env-field" },
+            h("label", null, "变量名"),
+            h("input", {
+              className: "dsh-env-input",
+              value: key,
+              placeholder: "例如 NODE_OPTIONS",
+              disabled: Boolean(initial),
+              onChange: (event) => setKey(event.target.value),
+              autoFocus: !initial,
+            }),
+          ),
+          h(
+            "div",
+            { className: "dsh-env-field" },
+            h("label", null, "策略"),
+            h(
+              "select",
+              {
+                className: "dsh-env-input",
+                value: strategy,
+                onChange: (event) => setStrategy(event.target.value),
+              },
+              (isPathKey
+                ? [
+                    ["replace", "replace · 整体替换"],
+                    ["prepend", "prepend · 前置于下层"],
+                    ["append", "append · 追加到下层之后"],
+                    ["mask", "mask · 屏蔽下层全部 PATH"],
+                  ]
+                : [
+                    ["replace", "replace · 覆盖上层值"],
+                    ["mask", "mask · 屏蔽上层值"],
+                  ]
+              ).map(([id, text]) =>
+                h(
+                  "option",
+                  {
+                    key: id,
+                    value: id,
+                  },
+                  text,
+                ),
+              ),
+            ),
+            masking
+              ? h(
+                  "div",
+                  { className: "dsh-env-muted" },
+                  "mask 是显式墓碑：下层同名变量不会生效；更上层仍可重新定义。",
+                )
+              : null,
+          ),
+          masking
+            ? null
+            : h(
+                "div",
+                { className: "dsh-env-field" },
+                h("label", null, "值"),
+                h("textarea", {
+                  className: "dsh-env-input",
+                  value,
+                  rows: 3,
+                  placeholder: "支持空格与多行；不会执行其中的命令",
+                  onChange: (event) => setValue(event.target.value),
+                }),
+              ),
+          masking
+            ? null
+            : h(
+                "label",
+                { className: "dsh-env-check" },
+                h("input", {
+                  type: "checkbox",
+                  checked: secret,
+                  onChange: (event) => setSecret(event.target.checked),
+                }),
+                "标记为密钥（工具输出中始终掩码）",
+              ),
+          error
+            ? h(
+                "div",
+                {
+                  className: "dsh-env-banner",
+                  style: { marginTop: "10px" },
+                },
+                error,
+              )
+            : null,
+        );
+      }
+      return { EditModal };
+    }
+    // src/client/components/path-panel.ts
+    function createPathPanel(ui) {
+      const {
+        React,
+        h,
+        useCallback,
+        useEffect,
+        useState,
+        request,
+        callTool,
+        icon,
+        badge,
+        scopeLabelOf,
+        ConfirmModal,
+        ACCENT,
+      } = ui;
+      const PATH_SOURCE_LABELS = {
+        process: "进程",
+        user: "用户",
+        sys: "系统",
+        manual: "手动",
+      };
+      function PathPanel(props) {
+        const { scope, notify, onChanged } = props;
+        const [data, setData] = useState(null);
+        const [busy, setBusy] = useState(false);
+        const [error, setError] = useState("");
+        const [notice, setNotice] = useState("");
+        const [root, setRoot] = useState("");
+        const [pending, setPending] = useState(null);
+        const sequence = React.useRef(0);
+        const load = useCallback(async () => {
+          const id = ++sequence.current;
+          setBusy(true);
+          setError("");
+          try {
+            const next = await request(`api/dsh-env/paths?scope=${encodeURIComponent(scope)}`);
+            if (id === sequence.current) setData(next);
+          } catch (reason) {
+            if (id === sequence.current) setError(errorText(reason));
+          } finally {
+            if (id === sequence.current) setBusy(false);
+          }
+        }, [scope]);
+        useEffect(() => {
+          load();
+          return () => {
+            sequence.current += 1;
+          };
+        }, [load]);
+        const settings = data?.settings || {
+          sources: ["process", "user"],
+          roots: [],
+          verify: true,
+        };
+        const segments = data?.segments || [];
+        const conflicts = data?.conflicts || [];
+        const summary = data?.summary || null;
+        const warnings = data?.warnings || [];
+        const save = async (patch, message) => {
+          setBusy(true);
+          setError("");
+          try {
+            const saved = await callTool("runtime_path_config", patch);
+            setNotice(message);
+            setData((current) => ({
+              ...current,
+              settings: saved.settings,
+            }));
+            await load();
+          } catch (reason) {
+            setError(errorText(reason));
+          } finally {
+            setBusy(false);
+          }
+        };
+        const toggleSource = (source, on) => {
+          const next = (settings.sources || []).filter((row) => row !== source);
+          if (on) next.push(source);
+          if (next.length === 0) {
+            setError("至少保留一个 PATH 来源");
+            return;
+          }
+          save(
+            { sources: next },
+            `探测来源已更新：${next.map((row) => PATH_SOURCE_LABELS[row] || row).join("、")}`,
+          );
+        };
+        const addRoot = async () => {
+          if (!root.trim()) return;
+          setBusy(true);
+          setError("");
+          try {
+            await callTool("runtime_path_config", { addRoot: root.trim() });
+            setRoot("");
+            setNotice(`已加入手动目录 ${root.trim()}`);
+            await load();
+          } catch (reason) {
+            setError(errorText(reason));
+          } finally {
+            setBusy(false);
+          }
+        };
+        const copyPath = async () => {
+          const dirs = segments.map((row) => row.dir).filter(Boolean);
+          if (!dirs.length) return;
+          try {
+            await navigator.clipboard.writeText(dirs.join(data?.platform === "win32" ? ";" : ":"));
+            setNotice(`已复制 ${dirs.length} 段探测 PATH`);
+          } catch {
+            setError("当前浏览器不允许写入剪贴板");
+          }
+        };
+        const switchTo = async () => {
+          if (!pending) return;
+          setBusy(true);
+          setError("");
+          try {
+            const result = await callTool("runtime_use_path", {
+              runtimeId: pending.runtimeId,
+              dir: pending.dir,
+              scope,
+            });
+            const detail = result?.warnings?.length ? `（${result.warnings[0]}）` : "";
+            notify(`已切到 ${pending.runtimeId} ${pending.version || pending.dir}${detail}`);
+            setPending(null);
+            await load();
+            onChanged?.();
+          } catch (reason) {
+            setError(errorText(reason));
+            setPending(null);
+          } finally {
+            setBusy(false);
+          }
+        };
+        return h(
+          React.Fragment,
+          null,
+          h(
+            "div",
+            { className: "dsh-env-toolbar" },
+            h(
+              "span",
+              { className: "dsh-env-muted" },
+              `读取来源（可手动勾选）· 写入作用域 ${scopeLabelOf(scope)}`,
+            ),
+            h("span", { style: { flex: 1 } }),
+            busy
+              ? h("span", {
+                  className: "dsh-env-spin",
+                  style: { color: ACCENT },
+                })
+              : null,
+            h(
+              "button",
+              {
+                className: "dsh-env-btn",
+                onClick: load,
+                disabled: busy,
+              },
+              icon("refresh", 13),
+              "重新探测",
+            ),
+          ),
+          h(
+            "div",
+            { className: "dsh-env-toolbar" },
+            ["process", "user", "sys"].map((source) =>
+              h(
+                "label",
+                {
+                  key: source,
+                  className: "dsh-env-check",
+                },
+                h("input", {
+                  type: "checkbox",
+                  checked: (settings.sources || []).includes(source),
+                  disabled: busy,
+                  onChange: (event) => toggleSource(source, event.target.checked),
+                }),
+                PATH_SOURCE_LABELS[source],
+                "PATH",
+              ),
+            ),
+            h(
+              "label",
+              { className: "dsh-env-check" },
+              h("input", {
+                type: "checkbox",
+                checked: settings.verify !== false,
+                disabled: busy,
+                onChange: (event) =>
+                  save(
+                    { verify: event.target.checked },
+                    event.target.checked ? "已开启版本校验" : "已关闭版本校验",
+                  ),
+              }),
+              "执行 --version 校验",
+            ),
+          ),
+          h(
+            "div",
+            { className: "dsh-env-toolbar" },
+            h("input", {
+              className: "dsh-env-input grow",
+              placeholder: "手动加入目录，例如 D:\\sdk\\nodejs\\v24.11.0",
+              value: root,
+              disabled: busy,
+              onChange: (event) => setRoot(event.target.value),
+              onKeyDown: (event) => {
+                if (event.key === "Enter") addRoot();
+              },
+            }),
+            h(
+              "button",
+              {
+                className: "dsh-env-btn",
+                onClick: addRoot,
+                disabled: busy || !root.trim(),
+              },
+              icon("plus", 13),
+              "加入",
+            ),
+          ),
+          (settings.roots || []).length > 0
+            ? h(
+                "div",
+                {
+                  className: "dsh-env-chips",
+                  style: { marginBottom: "10px" },
+                },
+                (settings.roots || []).map((item) =>
+                  h(
+                    "span",
+                    {
+                      key: item,
+                      className: "dsh-env-chip active",
+                      title: item,
+                    },
+                    item,
+                    h(
+                      "button",
+                      {
+                        className: "dsh-env-link",
+                        style: { marginLeft: "6px" },
+                        disabled: busy,
+                        onClick: () => save({ removeRoot: item }, `已移除 ${item}`),
+                      },
+                      "×",
+                    ),
+                  ),
+                ),
+              )
+            : null,
+          summary
+            ? h(
+                "div",
+                { className: "dsh-env-toolbar" },
+                badge(`共 ${summary.segments} 段`, ""),
+                summary.missing ? badge(`缺失 ${summary.missing}`, "warn") : null,
+                summary.duplicates ? badge(`重复 ${summary.duplicates}`, "warn") : null,
+                summary.runtimes ? badge(`命中 ${summary.runtimes} 个运行时`, "success") : null,
+                summary.shadowed ? badge(`被遮蔽 ${summary.shadowed}`, "error") : null,
+                conflicts.length ? badge(`冲突 ${conflicts.length}`, "warn") : null,
+                h("span", { style: { flex: 1 } }),
+                h(
+                  "button",
+                  {
+                    className: "dsh-env-btn ghost",
+                    onClick: copyPath,
+                    disabled: !segments.length,
+                    title: "复制当前探测到的 PATH 段",
+                  },
+                  icon("copy", 12),
+                  "复制 PATH",
+                ),
+              )
+            : null,
+          error ? h("div", { className: "dsh-env-banner" }, error) : null,
+          notice
+            ? h(
+                "div",
+                {
+                  className: "dsh-env-banner info",
+                  style: { marginBottom: "10px" },
+                },
+                notice,
+              )
+            : null,
+          conflicts.length
+            ? h(
+                "div",
+                { style: { marginBottom: "10px" } },
+                conflicts.map((row) =>
+                  h(
+                    "div",
+                    {
+                      key: row.runtimeId + row.segments.join(","),
+                      className: "dsh-env-diag",
+                    },
+                    h("span", { className: "dsh-env-diag-dot warning" }),
+                    h(
+                      "div",
+                      { className: "dsh-env-diag-body" },
+                      h("div", { className: "dsh-env-diag-msg" }, row.message),
+                      h(
+                        "div",
+                        { className: "dsh-env-diag-meta" },
+                        row.autoFixable
+                          ? badge("首位已是最新版本", "success")
+                          : badge("存在更高版本，可手动切换", "warn"),
+                      ),
+                    ),
+                  ),
+                ),
+              )
+            : null,
+          !data && !error ? h("div", { className: "dsh-env-muted" }, "正在读取 PATH…") : null,
+          data && segments.length === 0
+            ? h(
+                "div",
+                { className: "dsh-env-empty" },
+                "没有读到 PATH 分段。请勾选至少一个来源，或手动加入目录。",
+              )
+            : null,
+          segments.length
+            ? h(
+                "table",
+                { className: "dsh-env-table" },
+                h(
+                  "thead",
+                  null,
+                  h(
+                    "tr",
+                    null,
+                    h("th", null, "#"),
+                    h("th", null, "来源"),
+                    h("th", null, "目录"),
+                    h("th", null, "状态"),
+                    h("th", null, "运行时命中"),
+                    h("th", null, "操作"),
+                  ),
+                ),
+                h(
+                  "tbody",
+                  null,
+                  segments.map((row) =>
+                    h(
+                      "tr",
+                      { key: `${row.source}-${row.index}-${row.dir}` },
+                      h("td", { className: "dsh-env-muted" }, String(row.index + 1)),
+                      h(
+                        "td",
+                        null,
+                        PATH_SOURCE_LABELS[String(row.source)] || row.source,
+                        row.managedBy
+                          ? h("span", { style: { marginLeft: "5px" } }, badge("插件", "path"))
+                          : null,
+                      ),
+                      h(
+                        "td",
+                        {
+                          className: "dsh-env-value",
+                          title: row.dir,
+                        },
+                        row.dir,
+                      ),
+                      h(
+                        "td",
+                        null,
+                        row.duplicate
+                          ? badge("重复", "warn")
+                          : (row.sharedWith || []).length > 0
+                            ? badge(
+                                "同 " +
+                                  (row.sharedWith || [])
+                                    .map((id) => PATH_SOURCE_LABELS[id] || id)
+                                    .join("/") +
+                                  " 段",
+                                "path",
+                              )
+                            : !row.exists
+                              ? badge("缺失", "error")
+                              : !row.isDirectory
+                                ? badge("非目录", "error")
+                                : badge("就绪", "success"),
+                      ),
+                      h(
+                        "td",
+                        null,
+                        row.hits.length === 0
+                          ? h(
+                              "span",
+                              { className: "dsh-env-muted" },
+                              (row.sharedWith || []).length > 0 ? "已在前段探测" : "—",
+                            )
+                          : h(
+                              "div",
+                              { className: "dsh-env-chips" },
+                              row.hits.map((hit) =>
+                                h(
+                                  "span",
+                                  {
+                                    key: hit.runtimeId,
+                                    className: "dsh-env-chip" + (hit.shadowed ? "" : " active"),
+                                    title:
+                                      hit.error ||
+                                      (hit.verified ? "版本来自可执行文件" : "版本来自目录名"),
+                                  },
+                                  `${hit.runtimeId} ${hit.version || "未知"}`,
+                                  hit.shadowed
+                                    ? h(
+                                        "span",
+                                        { style: { marginLeft: "5px" } },
+                                        badge("被遮蔽", "warn"),
+                                      )
+                                    : null,
+                                ),
+                              ),
+                            ),
+                      ),
+                      h(
+                        "td",
+                        null,
+                        h(
+                          "div",
+                          { className: "dsh-env-row-actions" },
+                          row.hits
+                            .filter((hit) => !hit.shadowed)
+                            .map((hit) =>
+                              h(
+                                "button",
+                                {
+                                  key: hit.runtimeId,
+                                  className: "dsh-env-btn ghost",
+                                  disabled: busy || !row.exists,
+                                  title: `把 ${hit.runtimeId} 切到此目录`,
+                                  onClick: () =>
+                                    setPending({
+                                      runtimeId: hit.runtimeId,
+                                      dir: row.dir,
+                                      version: hit.version,
+                                    }),
+                                },
+                                "设为当前",
+                              ),
+                            ),
+                          row.hits.length === 0
+                            ? h("span", { className: "dsh-env-muted" }, "无")
+                            : null,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              )
+            : null,
+          warnings.length
+            ? h(
+                "div",
+                {
+                  className: "dsh-env-banner",
+                  style: { marginTop: "10px" },
+                },
+                warnings.slice(0, 6).map((line) => h("div", { key: line }, line)),
+              )
+            : null,
+          h(
+            "div",
+            {
+              className: "dsh-env-muted",
+              style: {
+                marginTop: "10px",
+                lineHeight: 1.7,
+              },
+            },
+            "探测只读；切换会改写所选作用域的 PATH 与运行时 home 变量，写入后立即读回校验，失败自动回滚。",
+          ),
+          pending
+            ? h(ConfirmModal, {
+                title: `切换到 ${pending.runtimeId} ${pending.version || pending.dir}`,
+                message: `将把 ${pending.dir} 放到 ${scopeLabelOf(scope)} 作用域 PATH 的首位，并写入对应的 home 变量。写入后会读回校验并运行一次版本检查，失败会自动回滚到操作前的快照。`,
+                confirmLabel: "切换并校验",
+                onClose: () => setPending(null),
+                onConfirm: switchTo,
+              })
+            : null,
+        );
+      }
+      return { PathPanel };
+    }
+    // src/client/components/plan-modal.ts
+    function createPlanModal(ui) {
+      const { React, h, useState, callTool, Modal } = ui;
+      function PlanModal(props) {
+        const { plan, title, onClose, onDone } = props;
+        const [busy, setBusy] = useState(false);
+        const [error, setError] = useState("");
+        const rows = Array.isArray(plan?.diff) ? plan.diff : [];
+        const apply = async () => {
+          setBusy(true);
+          setError("");
+          try {
+            await callTool("env_apply", { planId: plan.planId });
+            onDone("变更已写入");
+          } catch (reason) {
+            setError(errorText(reason));
+          } finally {
+            setBusy(false);
+          }
+        };
+        return h(
+          Modal,
+          {
+            title: title || "确认变更",
+            onClose,
+            footer: h(
+              React.Fragment,
+              null,
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn",
+                  onClick: onClose,
+                  disabled: busy,
+                },
+                "取消",
+              ),
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn primary",
+                  onClick: apply,
+                  disabled: busy || !plan?.planId,
+                },
+                busy ? h("span", { className: "dsh-env-spin" }) : null,
+                "应用变更",
+              ),
+            ),
+          },
+          h(
+            "div",
+            {
+              className: "dsh-env-muted",
+              style: { marginBottom: "9px" },
+            },
+            "计划 ",
+            h("span", { className: "dsh-env-kbd" }, plan?.planId || "—"),
+            " 会在应用前校验 revision，过期计划不会静默覆盖。",
+          ),
+          rows.length
+            ? h(
+                "table",
+                { className: "dsh-env-diff" },
+                h(
+                  "tbody",
+                  null,
+                  rows.map((row, index) =>
+                    h(
+                      "tr",
+                      { key: index },
+                      h("td", null, row.key),
+                      h(
+                        "td",
+                        {
+                          className:
+                            row.action === "add" ? "add" : row.action === "remove" ? "remove" : "",
+                        },
+                        row.action === "remove" ? "删除" : row.action === "add" ? "新增" : "更新",
+                      ),
+                      h(
+                        "td",
+                        {
+                          className: "dsh-env-value",
+                          style: { maxWidth: "300px" },
+                        },
+                        row.after === void 0 ? "—" : String(row.after),
+                      ),
+                    ),
+                  ),
+                ),
+              )
+            : h("div", { className: "dsh-env-empty" }, "没有实际差异。"),
+          error
+            ? h(
+                "div",
+                {
+                  className: "dsh-env-banner",
+                  style: { marginTop: "10px" },
+                },
+                error,
+              )
+            : null,
+        );
+      }
+      return { PlanModal };
+    }
+    // src/client/components/project-modal.ts
+    function createProjectModal(ui) {
+      const { React, h, useState, callTool, Modal } = ui;
+      function ProjectModal(props) {
+        const { onClose, onDone } = props;
+        const [name, setName] = useState("");
+        const [origin, setOrigin] = useState("");
+        const [globs, setGlobs] = useState("");
+        const [busy, setBusy] = useState(false);
+        const [error, setError] = useState("");
+        const submit = async () => {
+          if (!name.trim() || !origin.trim()) {
+            setError("项目名与根目录都不能为空");
+            return;
+          }
+          setBusy(true);
+          setError("");
+          try {
+            await callTool("env_project", {
+              action: "bind",
+              name: name.trim(),
+              origin: origin.trim(),
+              globs: globs
+                .split(/[\n,]+/u)
+                .map((row) => row.trim())
+                .filter(Boolean),
+            });
+            onDone(`已绑定项目 ${name.trim()}`);
+          } catch (reason) {
+            setError(errorText(reason));
+          } finally {
+            setBusy(false);
+          }
+        };
+        const activate = async () => {
+          if (!origin.trim()) {
+            setError("请先填写根目录，再读取 .dshenv.toml");
+            return;
+          }
+          setBusy(true);
+          setError("");
+          try {
+            const result = await callTool("env_project", {
+              action: "activate",
+              cwd: origin.trim(),
+              apply: true,
+            });
+            onDone(
+              `已激活 ${result?.project?.id || "项目"}（${result?.file?.file || ".dshenv.toml"}）`,
+            );
+          } catch (reason) {
+            setError(errorText(reason));
+          } finally {
+            setBusy(false);
+          }
+        };
+        return h(
+          Modal,
+          {
+            title: "绑定项目作用域",
+            onClose,
+            footer: h(
+              React.Fragment,
+              null,
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn",
+                  onClick: onClose,
+                  disabled: busy,
+                },
+                "取消",
+              ),
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn ghost",
+                  onClick: activate,
+                  disabled: busy,
+                },
+                "从 .dshenv.toml 激活",
+              ),
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn primary",
+                  onClick: submit,
+                  disabled: busy,
+                },
+                busy ? h("span", { className: "dsh-env-spin" }) : null,
+                "保存",
+              ),
+            ),
+          },
+          h(
+            "div",
+            { className: "dsh-env-field" },
+            h("label", null, "项目名"),
+            h("input", {
+              className: "dsh-env-input",
+              value: name,
+              placeholder: "例如 dsh-env-general",
+              onChange: (event) => setName(event.target.value),
+              autoFocus: true,
+            }),
+          ),
+          h(
+            "div",
+            { className: "dsh-env-field" },
+            h("label", null, "根目录"),
+            h("input", {
+              className: "dsh-env-input",
+              value: origin,
+              placeholder: "D:\\Projects\\demo",
+              onChange: (event) => setOrigin(event.target.value),
+            }),
+          ),
+          h(
+            "div",
+            { className: "dsh-env-field" },
+            h("label", null, "子目录 glob（可选）"),
+            h("textarea", {
+              className: "dsh-env-input",
+              value: globs,
+              rows: 3,
+              placeholder: "每行一个，例如 packages/**",
+              onChange: (event) => setGlobs(event.target.value),
+            }),
+            h(
+              "div",
+              { className: "dsh-env-muted" },
+              "不填时根目录及所有子目录都命中；填写后只匹配这些相对路径。",
+            ),
+          ),
+          error ? h("div", { className: "dsh-env-banner" }, error) : null,
+        );
+      }
+      return { ProjectModal };
+    }
+    // src/client/components/runtime-actions.ts
+    function createRuntimeActions(ui) {
+      const { React, h, useEffect, useState, callTool, Modal } = ui;
+      function InstallModal(props) {
+        const { runtimeId, onClose, onDone } = props;
+        const [version, setVersion] = useState("");
+        const [options, setOptions] = useState([]);
+        const [busy, setBusy] = useState(false);
+        const [error, setError] = useState("");
+        const listId = `dsh-env-versions-${runtimeId}`;
+        useEffect(() => {
+          let alive = true;
+          callTool("runtime_versions", { runtimeId })
+            .then((data) => {
+              if (alive) setOptions((data?.versions || []).filter((row) => !row.installed));
+            })
+            .catch(() => {});
+          return () => {
+            alive = false;
+          };
+        }, [runtimeId]);
+        const submit = async () => {
+          if (!version.trim()) {
+            setError("请输入精确版本号");
+            return;
+          }
+          setBusy(true);
+          setError("");
+          try {
+            const result = await callTool("runtime_install", {
+              runtimeId,
+              version: version.trim(),
+            });
+            onDone(result);
+          } catch (reason) {
+            setError(errorText(reason));
+          } finally {
+            setBusy(false);
+          }
+        };
+        return h(
+          Modal,
+          {
+            title: `安装 ${runtimeId}`,
+            onClose,
+            footer: h(
+              React.Fragment,
+              null,
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn",
+                  onClick: onClose,
+                  disabled: busy,
+                },
+                "取消",
+              ),
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn primary",
+                  onClick: submit,
+                  disabled: busy,
+                },
+                busy ? h("span", { className: "dsh-env-spin" }) : null,
+                "安装",
+              ),
+            ),
+          },
+          h(
+            "div",
+            { className: "dsh-env-field" },
+            h("label", null, `版本（可用 ${options.length} 个远端候选）`),
+            h("input", {
+              className: "dsh-env-input",
+              value: version,
+              placeholder: "例如 24.11.0，可从下拉候选选择",
+              list: listId,
+              onChange: (event) => setVersion(event.target.value),
+              autoFocus: true,
+            }),
+            h(
+              "datalist",
+              { id: listId },
+              options.slice(0, 80).map((row) =>
+                h(
+                  "option",
+                  {
+                    key: row.version,
+                    value: row.version,
+                  },
+                  row.display || row.version,
+                ),
+              ),
+            ),
+          ),
+          h(
+            "div",
+            { className: "dsh-env-muted" },
+            "安装交给 nvm / pyenv / rustup 或官方二进制下载；不会修改管理器全局默认版本。默认只列稳定版本。",
+          ),
+          error
+            ? h(
+                "div",
+                {
+                  className: "dsh-env-banner",
+                  style: { marginTop: "10px" },
+                },
+                error,
+              )
+            : null,
+        );
+      }
+      function UseModal(props) {
+        const { runtimeId, versions, scope, locked, initial, onClose, onDone } = props;
+        const [version, setVersion] = useState(
+          versions.includes(initial) ? initial : versions[0] || "",
+        );
+        const [confirm, setConfirm] = useState(false);
+        const [busy, setBusy] = useState(false);
+        const [error, setError] = useState("");
+        const needsForce = Boolean(locked) && version !== locked;
+        const submit = async () => {
+          if (needsForce && !confirm) {
+            setError("该运行时已锁定，请勾选覆盖确认");
+            return;
+          }
+          setBusy(true);
+          setError("");
+          try {
+            await callTool("runtime_use", {
+              runtimeId,
+              version,
+              scope,
+              force: needsForce,
+            });
+            onDone(`已将 ${scope} 切换到 ${runtimeId} ${version}`);
+          } catch (reason) {
+            setError(errorText(reason));
+            setBusy(false);
+          }
+        };
+        return h(
+          Modal,
+          {
+            title: `使用 ${runtimeId}`,
+            onClose,
+            footer: h(
+              React.Fragment,
+              null,
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn",
+                  onClick: onClose,
+                  disabled: busy,
+                },
+                "取消",
+              ),
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn primary",
+                  onClick: submit,
+                  disabled: busy || !version || (needsForce && !confirm),
+                },
+                busy ? h("span", { className: "dsh-env-spin" }) : null,
+                "应用",
+              ),
+            ),
+          },
+          h(
+            "div",
+            { className: "dsh-env-field" },
+            h("label", null, `目标作用域：${scope}`),
+            h(
+              "select",
+              {
+                className: "dsh-env-input",
+                value: version,
+                onChange: (event) => setVersion(event.target.value),
+              },
+              versions.map((item) =>
+                h(
+                  "option",
+                  {
+                    key: item,
+                    value: item,
+                  },
+                  item,
+                ),
+              ),
+            ),
+          ),
+          locked
+            ? h(
+                "div",
+                { className: "dsh-env-banner" },
+                `该运行时已锁定到 ${locked}；切换到其他版本需要显式覆盖。`,
+              )
+            : null,
+          needsForce
+            ? h(
+                "label",
+                {
+                  className: "dsh-env-check",
+                  style: { marginTop: "8px" },
+                },
+                h("input", {
+                  type: "checkbox",
+                  checked: confirm,
+                  onChange: (event) => setConfirm(event.target.checked),
+                }),
+                "我已确认覆盖版本锁定",
+              )
+            : null,
+          h(
+            "div",
+            {
+              className: "dsh-env-muted",
+              style: { marginTop: "8px" },
+            },
+            "只修改目标作用域的 PATH 与运行时 home，不改管理器默认值。",
+          ),
+          error
+            ? h(
+                "div",
+                {
+                  className: "dsh-env-banner",
+                  style: { marginTop: "10px" },
+                },
+                error,
+              )
+            : null,
+        );
+      }
+      function LockModal(props) {
+        const { runtimeId, versions, locked, onClose, onDone } = props;
+        const [version, setVersion] = useState(locked || versions[0] || "");
+        const [busy, setBusy] = useState(false);
+        const [error, setError] = useState("");
+        const run = async (next) => {
+          setBusy(true);
+          setError("");
+          try {
+            await callTool("runtime_lock", {
+              runtimeId,
+              version: next,
+            });
+            onDone(next ? `已锁定 ${runtimeId} ${next}` : `已解除 ${runtimeId} 的锁定`);
+          } catch (reason) {
+            setError(errorText(reason));
+            setBusy(false);
+          }
+        };
+        return h(
+          Modal,
+          {
+            title: `版本锁定 · ${runtimeId}`,
+            onClose,
+            footer: h(
+              React.Fragment,
+              null,
+              locked
+                ? h(
+                    "button",
+                    {
+                      className: "dsh-env-btn danger",
+                      onClick: () => run(null),
+                      disabled: busy,
+                    },
+                    busy ? h("span", { className: "dsh-env-spin" }) : null,
+                    "解除锁定",
+                  )
+                : null,
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn",
+                  onClick: onClose,
+                  disabled: busy,
+                },
+                "取消",
+              ),
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn primary",
+                  onClick: () => run(version),
+                  disabled: busy || !version,
+                },
+                busy ? h("span", { className: "dsh-env-spin" }) : null,
+                locked ? "更新锁定" : "锁定版本",
+              ),
+            ),
+          },
+          h(
+            "div",
+            { className: "dsh-env-field" },
+            h("label", null, "锁定到已安装版本"),
+            h(
+              "select",
+              {
+                className: "dsh-env-input",
+                value: version,
+                onChange: (event) => setVersion(event.target.value),
+              },
+              versions.map((item) =>
+                h(
+                  "option",
+                  {
+                    key: item,
+                    value: item,
+                  },
+                  item,
+                ),
+              ),
+            ),
+          ),
+          h(
+            "div",
+            { className: "dsh-env-muted" },
+            "锁定后 runtime_use 切到其他版本会被拒绝，删除锁定版本也会被拒绝；需要 force 或先解锁。",
+          ),
+          error
+            ? h(
+                "div",
+                {
+                  className: "dsh-env-banner",
+                  style: { marginTop: "10px" },
+                },
+                error,
+              )
+            : null,
+        );
+      }
+      return {
+        InstallModal,
+        UseModal,
+        LockModal,
+      };
+    }
+    // src/client/components/runtime-editor.ts
+    function createRuntimeEditor(ui) {
+      const { React, h, useState, callTool, Modal } = ui;
+      function RuntimeSelectModal(props) {
+        const { runtimes, onClose, onDone } = props;
+        const [checked, setChecked] = useState(
+          () =>
+            new Set((runtimes || []).filter((row) => row.selected !== false).map((row) => row.id)),
+        );
+        const [busy, setBusy] = useState(false);
+        const [error, setError] = useState("");
+        const toggle = (id) => {
+          setChecked((current) => {
+            const next = new Set(current);
+            if (next.has(id)) next.delete(id);
+            else next.add(id);
+            return next;
+          });
+        };
+        const submit = async () => {
+          setBusy(true);
+          setError("");
+          try {
+            const result = await callTool("runtime_select", {
+              runtimeIds: (runtimes || []).map((row) => row.id).filter((id) => checked.has(id)),
+            });
+            onDone(`已选择 ${(result?.selected || []).length} 个运行环境`);
+          } catch (reason) {
+            setError(errorText(reason));
+          } finally {
+            setBusy(false);
+          }
+        };
+        return h(
+          Modal,
+          {
+            title: "自选运行环境",
+            onClose,
+            footer: h(
+              React.Fragment,
+              null,
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn",
+                  onClick: onClose,
+                  disabled: busy,
+                },
+                "取消",
+              ),
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn primary",
+                  onClick: submit,
+                  disabled: busy,
+                },
+                busy ? h("span", { className: "dsh-env-spin" }) : null,
+                "保存",
+              ),
+            ),
+          },
+          h(
+            "div",
+            { className: "dsh-env-muted" },
+            "只记录需要管理的运行时；未安装的版本不会被自动安装，安装仍需在版本列表里手动触发。",
+          ),
+          (runtimes || []).map((row) =>
+            h(
+              "label",
+              {
+                className: "dsh-env-field",
+                key: row.id,
+                style: {
+                  flexDirection: "row",
+                  gap: "8px",
+                },
+              },
+              h("input", {
+                type: "checkbox",
+                checked: checked.has(row.id),
+                onChange: () => toggle(row.id),
+              }),
+              h(
+                "span",
+                null,
+                `${row.displayName || row.id} · ${row.adapter || "native"} · ${(row.installed || []).length ? `${row.installed.length} 个已安装` : "尚未安装"}`,
+              ),
+            ),
+          ),
+          error ? h("div", { className: "dsh-env-banner" }, error) : null,
+        );
+      }
+      function RuntimeAddModal(props) {
+        const { initial, onClose, onDone } = props;
+        const [form, setForm] = useState(() => ({
+          runtimeId: initial?.id || "",
+          displayName: initial?.displayName || "",
+          envKey: initial?.envKey || "",
+          root: initial?.root || "",
+          exe: initial?.exe || "",
+          binSubdir: initial?.binSubdir ?? "bin",
+          adapter: initial?.adapter || "",
+          versionArgs: (initial?.versionArgs || ["--version"]).join("\n"),
+          pathTemplate: initial?.pathTemplate || "",
+          pathSegments: (initial?.pathSegments || []).join("\n"),
+          probeHidden: initial?.probeHidden !== false,
+        }));
+        const [busy, setBusy] = useState(false);
+        const [error, setError] = useState("");
+        const field = (key) => ({
+          className: "dsh-env-input",
+          value: form[key],
+          onChange: (event) =>
+            setForm((current) => ({
+              ...current,
+              [key]: event.target.value,
+            })),
+        });
+        const submit = async () => {
+          if (
+            ["runtimeId", "displayName", "envKey", "root", "exe"].some(
+              (key) => !String(form[key]).trim(),
+            )
+          ) {
+            setError("运行时 id、显示名、home 变量、根目录与可执行文件都不能为空");
+            return;
+          }
+          setBusy(true);
+          setError("");
+          try {
+            await callTool("runtime_add", {
+              runtimeId: form.runtimeId.trim(),
+              displayName: form.displayName.trim(),
+              envKey: form.envKey.trim(),
+              root: form.root.trim(),
+              exe: form.exe.trim(),
+              binSubdir: form.binSubdir.trim(),
+              adapter: form.adapter.trim() || void 0,
+              versionArgs: form.versionArgs
+                .split(/[\n,]+/u)
+                .map((row) => row.trim())
+                .filter(Boolean),
+              pathTemplate: form.pathTemplate.trim() || void 0,
+              pathSegments: form.pathSegments
+                .split(/[\n,]+/u)
+                .map((row) => row.trim())
+                .filter(Boolean),
+              probeHidden: form.probeHidden,
+              sources: initial
+                ? (initial.sources || [])
+                    .filter((row) => row.builtin)
+                    .map(({ id, kind, url, format }) => ({
+                      id,
+                      kind,
+                      url,
+                      format,
+                    }))
+                : [],
+            });
+            onDone(`${initial ? "已更新" : "已注册"}自定义运行时 ${form["runtimeId"].trim()}`);
+          } catch (reason) {
+            setError(errorText(reason));
+          } finally {
+            setBusy(false);
+          }
+        };
+        return h(
+          Modal,
+          {
+            title: initial ? `编辑自定义运行时 ${initial.id}` : "新增自定义运行时",
+            onClose,
+            wide: true,
+            footer: h(
+              React.Fragment,
+              null,
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn",
+                  onClick: onClose,
+                  disabled: busy,
+                },
+                "取消",
+              ),
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn primary",
+                  onClick: submit,
+                  disabled: busy,
+                },
+                busy ? h("span", { className: "dsh-env-spin" }) : null,
+                "保存",
+              ),
+            ),
+          },
+          h(
+            "div",
+            { className: "dsh-env-muted" },
+            initial
+              ? "id 不可改；保存会用新字段覆盖该自定义族，已安装版本与锁不受影响。"
+              : "不改插件代码即可登记一个新族；同 id 再次保存会覆盖。PATH 模板留空时使用 home 变量引用。",
+          ),
+          h(
+            "div",
+            { className: "dsh-env-field" },
+            h("label", null, "运行时 id"),
+            h("input", {
+              ...field("runtimeId"),
+              placeholder: initial ? void 0 : "例如 my-sdk",
+              disabled: Boolean(initial),
+              readOnly: Boolean(initial),
+            }),
+          ),
+          h(
+            "div",
+            { className: "dsh-env-field" },
+            h("label", null, "显示名"),
+            h("input", {
+              ...field("displayName"),
+              placeholder: "例如 My SDK",
+            }),
+          ),
+          h(
+            "div",
+            { className: "dsh-env-field" },
+            h("label", null, "Home 变量"),
+            h("input", {
+              ...field("envKey"),
+              placeholder: "MY_SDK_HOME",
+            }),
+          ),
+          h(
+            "div",
+            { className: "dsh-env-field" },
+            h("label", null, "安装根目录"),
+            h("input", {
+              ...field("root"),
+              placeholder: "D:\\SDK 或 ~/sdk",
+            }),
+          ),
+          h(
+            "div",
+            { className: "dsh-env-field" },
+            h("label", null, "可执行文件（相对版本根）"),
+            h("input", {
+              ...field("exe"),
+              placeholder: "bin\\mytool.exe",
+            }),
+          ),
+          h(
+            "div",
+            { className: "dsh-env-field" },
+            h("label", null, "可执行子目录"),
+            h("input", {
+              ...field("binSubdir"),
+              placeholder: "bin；根目录直接放可执行文件时留空",
+            }),
+          ),
+          h(
+            "div",
+            { className: "dsh-env-field" },
+            h("label", null, "适配器（可选）"),
+            h("input", {
+              ...field("adapter"),
+              placeholder: "native / nvm / pyenv / rustup",
+            }),
+          ),
+          h(
+            "div",
+            { className: "dsh-env-field" },
+            h("label", null, "版本参数"),
+            h("input", {
+              ...field("versionArgs"),
+              placeholder: "--version",
+            }),
+          ),
+          h(
+            "div",
+            { className: "dsh-env-field" },
+            h("label", null, "PATH 模板（可选）"),
+            h("input", {
+              ...field("pathTemplate"),
+              placeholder: "{env}/{bin}",
+            }),
+          ),
+          h(
+            "div",
+            { className: "dsh-env-field" },
+            h("label", null, "PATH 多段（每行一段，可选）"),
+            h("textarea", {
+              ...field("pathSegments"),
+              rows: 3,
+              placeholder: "{env}/{bin}\n{env:OTHER_HOME}/{bin}",
+            }),
+          ),
+          h(
+            "label",
+            { className: "dsh-env-check" },
+            h("input", {
+              type: "checkbox",
+              checked: form.probeHidden,
+              onChange: (event) =>
+                setForm((current) => ({
+                  ...current,
+                  probeHidden: event.target.checked,
+                })),
+            }),
+            "探测版本时隐藏控制台窗口",
+          ),
+          error ? h("div", { className: "dsh-env-banner" }, error) : null,
+        );
+      }
+      return {
+        RuntimeSelectModal,
+        RuntimeAddModal,
+      };
+    }
+    // src/client/components/runtime-sources.ts
+    function createRuntimeSources(ui) {
+      const { h, useCallback, useEffect, useState, callTool, icon, badge, Modal, downloadText } =
+        ui;
+      function RuntimeSourcesModal(props) {
+        const { runtimeId, onClose } = props;
+        const [rows, setRows] = useState([]);
+        const [form, setForm] = useState({
+          id: "",
+          url: "",
+          format: "json",
+          kind: "custom",
+        });
+        const [probes, setProbes] = useState({});
+        const [busy, setBusy] = useState(false);
+        const [error, setError] = useState("");
+        const [notice, setNotice] = useState("");
+        const [pendingRemove, setPendingRemove] = useState("");
+        const [editing, setEditing] = useState("");
+        const [importText, setImportText] = useState("");
+        const [importing, setImporting] = useState(false);
+        const load = useCallback(async () => {
+          try {
+            const data = await callTool("source_list", { runtimeId });
+            setRows(Array.isArray(data?.sources) ? data.sources : []);
+          } catch (reason) {
+            setError(errorText(reason));
+          }
+        }, [runtimeId]);
+        useEffect(() => {
+          load();
+        }, [load]);
+        const edit = (row) => {
+          setForm({
+            id: row.id,
+            url: row.url,
+            format: row.format || "json",
+            kind: row.kind || "custom",
+          });
+          setEditing(row.id);
+          setPendingRemove("");
+          setNotice(`正在编辑 ${row.id}；修改后保存会覆盖该用户源。`);
+        };
+        const save = async () => {
+          if (!form.id.trim() || !form.url.trim()) {
+            setError("源 id 与 URL 都不能为空");
+            return;
+          }
+          setBusy(true);
+          setError("");
+          try {
+            await callTool("source_add", {
+              runtimeId,
+              id: form.id.trim(),
+              url: form.url.trim(),
+              format: form.format,
+              kind: form.kind,
+            });
+            setNotice(`${editing ? "已更新" : "已保存"}版本源 ${form.id.trim()}`);
+            setEditing("");
+            await load();
+          } catch (reason) {
+            setError(errorText(reason));
+          } finally {
+            setBusy(false);
+          }
+        };
+        const test = async (sourceId) => {
+          setBusy(true);
+          setError("");
+          try {
+            const result = await callTool("source_test", {
+              runtimeId,
+              sourceId,
+            });
+            const next = {};
+            for (const row of result?.probes || []) next[row.id] = row;
+            setProbes((current) => ({
+              ...current,
+              ...next,
+            }));
+            setNotice("已探测版本源");
+          } catch (reason) {
+            setError(errorText(reason));
+          } finally {
+            setBusy(false);
+          }
+        };
+        const remove = async (sourceId) => {
+          setBusy(true);
+          setError("");
+          try {
+            await callTool("source_remove", {
+              runtimeId,
+              sourceId,
+            });
+            setNotice(`已删除版本源 ${sourceId}`);
+            setPendingRemove("");
+            if (editing === sourceId) {
+              setEditing("");
+              setForm({
+                id: "",
+                url: "",
+                format: "json",
+                kind: "custom",
+              });
+            }
+            await load();
+          } catch (reason) {
+            setError(errorText(reason));
+          } finally {
+            setBusy(false);
+          }
+        };
+        const exportSources = () => {
+          const userRows = rows.filter((row) => !row.builtin);
+          if (!userRows.length) {
+            setNotice("没有可导出的用户源。");
+            return;
+          }
+          downloadText(
+            `${runtimeId}-sources.json`,
+            `${JSON.stringify(
+              userRows.map(({ id, url, format, kind }) => ({
+                id,
+                url,
+                format,
+                kind,
+              })),
+              null,
+              2,
+            )}\n`,
+          );
+          setNotice(`已导出 ${userRows.length} 个用户源`);
+        };
+        const importSources = async () => {
+          let parsed;
+          try {
+            parsed = JSON.parse(importText);
+          } catch (reason) {
+            setError(`JSON 解析失败：${errorText(reason)}`);
+            return;
+          }
+          const list = Array.isArray(parsed) ? parsed : parsed?.sources;
+          if (!Array.isArray(list) || list.length === 0) {
+            setError("导入内容需要一个非空的数组，或 { sources: [...] }");
+            return;
+          }
+          setImporting(true);
+          setError("");
+          const skipped = [];
+          const failed = [];
+          let saved = 0;
+          for (const raw of list) {
+            const id = String(raw?.id ?? "").trim();
+            const url = String(raw?.url ?? "").trim();
+            if (!id || !url) {
+              failed.push("缺少 id 或 url");
+              continue;
+            }
+            if (rows.some((row) => row.builtin && row.id === id)) {
+              skipped.push(id);
+              continue;
+            }
+            try {
+              await callTool("source_add", {
+                runtimeId,
+                id,
+                url,
+                format: String(raw?.format ?? "json"),
+                kind: String(raw?.kind ?? "custom"),
+              });
+              saved += 1;
+            } catch (reason) {
+              failed.push(`${id}: ${errorText(reason)}`);
+            }
+          }
+          setImporting(false);
+          await load();
+          const notes = [`已导入 ${saved} 个源`];
+          if (skipped.length) notes.push(`跳过内置 id：${skipped.join("、")}`);
+          if (failed.length) notes.push(`失败：${failed.join("；")}`);
+          if (saved > 0) setNotice(notes.join("；"));
+          else setError(notes.join("；"));
+        };
+        return h(
+          Modal,
+          {
+            title: `${runtimeId} 版本源`,
+            onClose,
+            wide: true,
+            footer: h(
+              "button",
+              {
+                className: "dsh-env-btn",
+                onClick: onClose,
+              },
+              "关闭",
+            ),
+          },
+          h(
+            "div",
+            { className: "dsh-env-muted" },
+            "内置源只读；同 id 再保存会覆盖用户源。探测只发 HTTP 请求，不写磁盘。",
+          ),
+          rows.length
+            ? h(
+                "table",
+                { className: "dsh-env-table" },
+                h(
+                  "thead",
+                  null,
+                  h(
+                    "tr",
+                    null,
+                    h("th", null, "id"),
+                    h("th", null, "格式"),
+                    h("th", null, "URL"),
+                    h("th", null, "探测"),
+                    h("th", null, ""),
+                  ),
+                ),
+                h(
+                  "tbody",
+                  null,
+                  rows.map((row) =>
+                    h(
+                      "tr",
+                      { key: row.id },
+                      h("td", null, row.id, row.builtin ? badge("内置", "path") : null),
+                      h("td", null, row.format || "json"),
+                      h("td", { style: { wordBreak: "break-all" } }, row.url),
+                      h(
+                        "td",
+                        null,
+                        probes[row.id]
+                          ? probes[row.id].ok
+                            ? `${probes[row.id].count} 条`
+                            : probes[row.id].error || "失败"
+                          : row.health
+                            ? h(
+                                "span",
+                                {
+                                  className: `dsh-env-badge ${row.health.ok ? "path" : "warn"}`,
+                                  title:
+                                    row.health.error ||
+                                    `最近探测 ${new Date(row.health.at).toLocaleString()}`,
+                                },
+                                row.health.ok ? "正常" : row.health.stale ? "缓存" : "失败",
+                              )
+                            : h(
+                                "button",
+                                {
+                                  className: "dsh-env-link",
+                                  onClick: () => test(row.id),
+                                  disabled: busy,
+                                },
+                                "测试",
+                              ),
+                      ),
+                      h(
+                        "td",
+                        null,
+                        row.builtin
+                          ? h("span", { className: "dsh-env-muted" }, "Config")
+                          : h(
+                              "div",
+                              {
+                                style: {
+                                  display: "flex",
+                                  gap: "4px",
+                                  flexWrap: "wrap",
+                                },
+                              },
+                              pendingRemove === row.id
+                                ? [
+                                    h(
+                                      "button",
+                                      {
+                                        className: "dsh-env-btn ghost danger",
+                                        key: "confirm",
+                                        onClick: () => remove(row.id),
+                                        disabled: busy,
+                                      },
+                                      "确认删除",
+                                    ),
+                                    h(
+                                      "button",
+                                      {
+                                        className: "dsh-env-btn ghost",
+                                        key: "cancel",
+                                        onClick: () => setPendingRemove(""),
+                                        disabled: busy,
+                                      },
+                                      "取消",
+                                    ),
+                                  ]
+                                : [
+                                    h(
+                                      "button",
+                                      {
+                                        className: "dsh-env-btn ghost",
+                                        key: "edit",
+                                        onClick: () => edit(row),
+                                        disabled: busy,
+                                      },
+                                      "编辑",
+                                    ),
+                                    h(
+                                      "button",
+                                      {
+                                        className: "dsh-env-btn ghost danger",
+                                        key: "delete",
+                                        onClick: () => setPendingRemove(row.id),
+                                        disabled: busy,
+                                      },
+                                      "删除",
+                                    ),
+                                  ],
+                            ),
+                      ),
+                    ),
+                  ),
+                ),
+              )
+            : h("div", { className: "dsh-env-empty" }, "暂无版本源。"),
+          h(
+            "div",
+            {
+              className: "dsh-env-section-title",
+              style: { marginTop: "12px" },
+            },
+            editing ? `编辑用户源 ${editing}` : "新增或覆盖用户源",
+          ),
+          h(
+            "div",
+            { className: "dsh-env-field" },
+            h("label", null, "源 id"),
+            h("input", {
+              className: "dsh-env-input",
+              value: form.id,
+              onChange: (event) =>
+                setForm((current) => ({
+                  ...current,
+                  id: event.target.value,
+                })),
+              placeholder: "例如 mirror",
+            }),
+          ),
+          h(
+            "div",
+            { className: "dsh-env-field" },
+            h("label", null, "URL"),
+            h("input", {
+              className: "dsh-env-input",
+              value: form.url,
+              onChange: (event) =>
+                setForm((current) => ({
+                  ...current,
+                  url: event.target.value,
+                })),
+              placeholder: "https://example.test/index.json",
+            }),
+          ),
+          h(
+            "div",
+            { className: "dsh-env-field" },
+            h("label", null, "格式"),
+            h(
+              "select",
+              {
+                className: "dsh-env-input",
+                value: form.format,
+                onChange: (event) =>
+                  setForm((current) => ({
+                    ...current,
+                    format: event.target.value,
+                  })),
+              },
+              ["json", "node", "go", "text"].map((value) =>
+                h(
+                  "option",
+                  {
+                    key: value,
+                    value,
+                  },
+                  value,
+                ),
+              ),
+            ),
+          ),
+          h(
+            "div",
+            { className: "dsh-env-field" },
+            h("label", null, "类型"),
+            h(
+              "select",
+              {
+                className: "dsh-env-input",
+                value: form.kind,
+                onChange: (event) =>
+                  setForm((current) => ({
+                    ...current,
+                    kind: event.target.value,
+                  })),
+              },
+              ["custom", "mirror", "official"].map((value) =>
+                h(
+                  "option",
+                  {
+                    key: value,
+                    value,
+                  },
+                  value,
+                ),
+              ),
+            ),
+          ),
+          h(
+            "div",
+            { className: "dsh-env-toolbar" },
+            h(
+              "button",
+              {
+                className: "dsh-env-btn primary",
+                onClick: save,
+                disabled: busy,
+              },
+              editing ? "保存修改" : "保存源",
+            ),
+            editing
+              ? h(
+                  "button",
+                  {
+                    className: "dsh-env-btn ghost",
+                    onClick: () => {
+                      setEditing("");
+                      setForm({
+                        id: "",
+                        url: "",
+                        format: "json",
+                        kind: "custom",
+                      });
+                    },
+                    disabled: busy,
+                  },
+                  "取消编辑",
+                )
+              : null,
+            h(
+              "button",
+              {
+                className: "dsh-env-btn ghost",
+                onClick: () => test(void 0),
+                disabled: busy,
+              },
+              "探测全部",
+            ),
+            h(
+              "button",
+              {
+                className: "dsh-env-btn ghost",
+                onClick: exportSources,
+                disabled: busy,
+              },
+              icon("download", 12),
+              "导出用户源",
+            ),
+          ),
+          h(
+            "div",
+            {
+              className: "dsh-env-section-title",
+              style: { marginTop: "12px" },
+            },
+            "导入用户源",
+          ),
+          h("textarea", {
+            className: "dsh-env-input",
+            rows: 4,
+            value: importText,
+            placeholder: '[{"id":"mirror","url":"https://...","format":"json","kind":"mirror"}]',
+            onChange: (event) => setImportText(event.target.value),
+          }),
+          h(
+            "div",
+            {
+              className: "dsh-env-toolbar",
+              style: { marginTop: "6px" },
+            },
+            h(
+              "button",
+              {
+                className: "dsh-env-btn ghost",
+                onClick: importSources,
+                disabled: importing || !importText.trim(),
+              },
+              importing ? h("span", { className: "dsh-env-spin" }) : null,
+              "执行导入",
+            ),
+            h("span", { className: "dsh-env-muted" }, "内置 id 自动跳过，其余按 id 覆盖保存。"),
+          ),
+          notice ? h("div", { className: "dsh-env-muted" }, notice) : null,
+          error ? h("div", { className: "dsh-env-banner" }, error) : null,
+        );
+      }
+      return { RuntimeSourcesModal };
+    }
+    // src/client/components/variables-modals.ts
+    function createVariablesModals(ui) {
+      const {
+        React,
+        h,
+        useCallback,
+        useEffect,
+        useState,
+        callTool,
+        icon,
+        scopeLabelOf,
+        Modal,
+        downloadText,
+      } = ui;
+      function SourcesModal(props) {
+        const { scope, keyName, onClose } = props;
+        const [data, setData] = useState(null);
+        const [error, setError] = useState("");
+        useEffect(() => {
+          callTool("env_get", {
+            scope,
+            key: keyName,
+          })
+            .then(setData)
+            .catch((reason) => setError(errorText(reason)));
+        }, [scope, keyName]);
+        return h(
+          Modal,
+          {
+            title: `来源 · ${keyName}`,
+            onClose,
+            footer: h(
+              "button",
+              {
+                className: "dsh-env-btn",
+                onClick: onClose,
+              },
+              "关闭",
+            ),
+          },
+          error ? h("div", { className: "dsh-env-banner" }, error) : null,
+          data
+            ? h(
+                React.Fragment,
+                null,
+                h(
+                  "div",
+                  { className: "dsh-env-field" },
+                  h("label", null, "生效值"),
+                  h(
+                    "div",
+                    {
+                      className: "dsh-env-value",
+                      style: {
+                        maxWidth: "none",
+                        whiteSpace: "pre-wrap",
+                      },
+                    },
+                    data.masked ? "****（密钥已掩码）" : data.value,
+                  ),
+                ),
+                h(
+                  "div",
+                  { className: "dsh-env-field" },
+                  h("label", null, "类型"),
+                  h("div", null, data.kind),
+                ),
+                h(
+                  "div",
+                  { className: "dsh-env-field" },
+                  h("label", null, "覆盖链（从低到高）"),
+                  h(
+                    "div",
+                    { className: "dsh-env-chips" },
+                    (data.sources || []).map((source) =>
+                      h(
+                        "span",
+                        {
+                          className: "dsh-env-badge path",
+                          key: source,
+                          title: source,
+                        },
+                        scopeLabelOf(source),
+                      ),
+                    ),
+                  ),
+                ),
+              )
+            : h("div", { className: "dsh-env-muted" }, "正在解析来源…"),
+        );
+      }
+      function ImportModal(props) {
+        const { scope, onClose, onPlan } = props;
+        const [text, setText] = useState("");
+        const [secret, setSecret] = useState(false);
+        const [fileName, setFileName] = useState("");
+        const [busy, setBusy] = useState(false);
+        const [error, setError] = useState("");
+        const pick = (event) => {
+          const file = event.target.files && event.target.files[0];
+          if (!file) return;
+          setFileName(file.name);
+          const reader = new FileReader();
+          reader.onload = () => setText(String(reader.result || ""));
+          reader.onerror = () => setError("读取文件失败");
+          reader.readAsText(file);
+        };
+        const submit = async () => {
+          if (!text.trim()) {
+            setError("请粘贴 .env 内容或选择文件");
+            return;
+          }
+          setBusy(true);
+          setError("");
+          try {
+            const plan = await callTool("env_import", {
+              scope,
+              content: text,
+              secret,
+              dryRun: true,
+            });
+            onPlan(plan, `导入 ${plan.count} 个变量到 ${scope}`);
+          } catch (reason) {
+            setError(errorText(reason));
+          } finally {
+            setBusy(false);
+          }
+        };
+        return h(
+          Modal,
+          {
+            title: `导入 .env → ${scope}`,
+            onClose,
+            wide: true,
+            footer: h(
+              React.Fragment,
+              null,
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn",
+                  onClick: onClose,
+                  disabled: busy,
+                },
+                "取消",
+              ),
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn primary",
+                  onClick: submit,
+                  disabled: busy,
+                },
+                busy ? h("span", { className: "dsh-env-spin" }) : null,
+                "解析并生成计划",
+              ),
+            ),
+          },
+          h(
+            "div",
+            {
+              className: "dsh-env-toolbar",
+              style: { marginBottom: "10px" },
+            },
+            h(
+              "span",
+              { className: "dsh-env-muted" },
+              fileName ? `已读取 ${fileName}` : "选择本地文件",
+            ),
+            h(
+              "label",
+              {
+                className: "dsh-env-btn",
+                style: { cursor: "pointer" },
+              },
+              icon("upload", 13),
+              "选择文件",
+              h("input", {
+                type: "file",
+                accept: ".env,.txt,text/plain",
+                style: { display: "none" },
+                onChange: pick,
+              }),
+            ),
+          ),
+          h(
+            "div",
+            { className: "dsh-env-field" },
+            h("label", null, "内容"),
+            h("textarea", {
+              className: "dsh-env-input",
+              rows: 12,
+              value: text,
+              placeholder: "FOO=bar\nexport TOKEN=******\n# 支持注释、引号与空行",
+              style: {
+                fontFamily: 'var(--ds-font-family-code,"SFMono-Regular",Consolas,monospace)',
+              },
+              onChange: (event) => setText(event.target.value),
+            }),
+          ),
+          h(
+            "label",
+            { className: "dsh-env-check" },
+            h("input", {
+              type: "checkbox",
+              checked: secret,
+              onChange: (event) => setSecret(event.target.checked),
+            }),
+            "把本次导入的所有值标记为密钥",
+          ),
+          h(
+            "div",
+            {
+              className: "dsh-env-muted",
+              style: { marginTop: "8px" },
+            },
+            "导入会生成一份变更计划，确认后才写入；值不会被 shell 执行，${VAR} 保持字面量。",
+          ),
+          error
+            ? h(
+                "div",
+                {
+                  className: "dsh-env-banner",
+                  style: { marginTop: "10px" },
+                },
+                error,
+              )
+            : null,
+        );
+      }
+      function ExportModal(props) {
+        const { scope, onClose, onDone } = props;
+        const [format, setFormat] = useState("dotenv");
+        const [includeSecrets, setIncludeSecrets] = useState(false);
+        const [askSecret, setAskSecret] = useState(false);
+        const [data, setData] = useState(null);
+        const [busy, setBusy] = useState(false);
+        const [error, setError] = useState("");
+        const load = useCallback(async () => {
+          setBusy(true);
+          setError("");
+          try {
+            setData(
+              await callTool("env_export", {
+                scope,
+                format,
+                includeSecrets,
+                inline: true,
+              }),
+            );
+          } catch (reason) {
+            setError(errorText(reason));
+          } finally {
+            setBusy(false);
+          }
+        }, [scope, format, includeSecrets]);
+        useEffect(() => {
+          load();
+        }, [load]);
+        const extension = format === "json" ? "json" : format === "yaml" ? "yaml" : "env";
+        const text = data?.content || "";
+        return h(
+          Modal,
+          {
+            title: `导出 ${scope}`,
+            onClose,
+            wide: true,
+            footer: h(
+              React.Fragment,
+              null,
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn",
+                  onClick: onClose,
+                },
+                "关闭",
+              ),
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn",
+                  onClick: async () => {
+                    try {
+                      await navigator.clipboard.writeText(text);
+                      onDone("已复制导出内容");
+                    } catch {
+                      onDone("当前浏览器不允许写入剪贴板");
+                    }
+                  },
+                  disabled: !text,
+                },
+                icon("copy", 12),
+                "复制",
+              ),
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn primary",
+                  onClick: () => {
+                    downloadText(`${scope.replace(/[^a-z0-9_-]/gi, "_")}.${extension}`, text);
+                    onDone(`已下载 ${extension} 文件`);
+                  },
+                  disabled: !text || busy,
+                },
+                icon("download", 12),
+                "下载",
+              ),
+            ),
+          },
+          h(
+            "div",
+            { className: "dsh-env-toolbar" },
+            h(
+              "div",
+              {
+                className: "dsh-env-segment",
+                role: "group",
+                "aria-label": "导出格式",
+              },
+              [
+                ["dotenv", ".env"],
+                ["json", "JSON"],
+                ["yaml", "YAML"],
+              ].map(([id, label]) =>
+                h(
+                  "button",
+                  {
+                    key: id,
+                    type: "button",
+                    className: format === id ? "active" : "",
+                    onClick: () => setFormat(String(id)),
+                  },
+                  label,
+                ),
+              ),
+            ),
+            h("span", { style: { flex: 1 } }),
+            h(
+              "label",
+              { className: "dsh-env-check" },
+              h("input", {
+                type: "checkbox",
+                checked: includeSecrets,
+                onChange: (event) => {
+                  if (event.target.checked) setAskSecret(true);
+                  else setIncludeSecrets(false);
+                },
+              }),
+              "包含密钥明文",
+            ),
+          ),
+          askSecret
+            ? h(
+                "div",
+                {
+                  className: "dsh-env-banner",
+                  style: { marginBottom: "10px" },
+                },
+                h("div", null, "导出文件将包含密钥明文，请确认存放位置安全。"),
+                h(
+                  "div",
+                  {
+                    style: {
+                      display: "flex",
+                      gap: "8px",
+                      marginTop: "8px",
+                    },
+                  },
+                  h(
+                    "button",
+                    {
+                      className: "dsh-env-btn danger",
+                      onClick: () => {
+                        setAskSecret(false);
+                        setIncludeSecrets(true);
+                      },
+                    },
+                    "确认导出明文",
+                  ),
+                  h(
+                    "button",
+                    {
+                      className: "dsh-env-btn",
+                      onClick: () => setAskSecret(false),
+                    },
+                    "取消",
+                  ),
+                ),
+              )
+            : null,
+          h(
+            "div",
+            {
+              className: "dsh-env-muted",
+              style: { marginBottom: "6px" },
+            },
+            `${data?.keys ?? 0} 个键` +
+              (data?.redacted ? " · 密钥已掩码" : "") +
+              (busy ? " · 生成中…" : ""),
+          ),
+          error ? h("div", { className: "dsh-env-banner" }, error) : null,
+          h("div", { className: "dsh-env-codeblock" }, text || "（空）"),
+        );
+      }
+      return {
+        SourcesModal,
+        ImportModal,
+        ExportModal,
+      };
+    }
+    // src/client/components/versions-modal.ts
+    function createVersionsModal(ui) {
+      const {
+        React,
+        h,
+        useCallback,
+        useEffect,
+        useState,
+        callTool,
+        icon,
+        badge,
+        Modal,
+        ConfirmModal,
+      } = ui;
+      function VersionsModal(props) {
+        const { runtimeId, locked, focusVersion, onClose, onChanged } = props;
+        const [data, setData] = useState(null);
+        const [busy, setBusy] = useState(false);
+        const [error, setError] = useState("");
+        const [pendingRemove, setPendingRemove] = useState(null);
+        const [installing, setInstalling] = useState("");
+        const [prerelease, setPrerelease] = useState(false);
+        const [notice, setNotice] = useState("");
+        const [versionFilter, setVersionFilter] = useState(focusVersion || "");
+        const [job, setJob] = useState(null);
+        const mounted = React.useRef(true);
+        useEffect(
+          () => () => {
+            mounted.current = false;
+          },
+          [],
+        );
+        const load = useCallback(
+          async (includePrerelease) => {
+            try {
+              const next = await callTool("runtime_versions", {
+                runtimeId,
+                prerelease: includePrerelease === true,
+              });
+              if (mounted.current) setData(next);
+            } catch (reason) {
+              if (mounted.current) setError(errorText(reason));
+            }
+          },
+          [runtimeId],
+        );
+        useEffect(() => {
+          load(prerelease);
+        }, [load, prerelease]);
+        const remove = async (version) => {
+          setBusy(true);
+          setError("");
+          try {
+            await callTool("runtime_remove", {
+              runtimeId,
+              version,
+            });
+            setPendingRemove(null);
+            setNotice(`已删除 ${version}`);
+            await load(prerelease);
+            onChanged();
+          } catch (reason) {
+            setError(errorText(reason));
+          } finally {
+            setBusy(false);
+          }
+        };
+        const install = async (version) => {
+          setInstalling(version);
+          setError("");
+          setJob(null);
+          try {
+            const started = await callTool("runtime_install", {
+              runtimeId,
+              version,
+              background: true,
+            });
+            if (!mounted.current) return;
+            if (!started?.jobId) throw new Error("后台任务未返回 jobId");
+            setJob({
+              id: started.jobId,
+              status: "running",
+              progress: "已排队",
+            });
+            let last = null;
+            for (let tick = 0; tick < 240; tick += 1) {
+              await new Promise((resolve) => setTimeout(resolve, 700));
+              if (!mounted.current) return;
+              const result = await callTool("runtime_job", {
+                action: "get",
+                jobId: started.jobId,
+              });
+              if (!mounted.current) return;
+              last = result?.job;
+              setJob(last);
+              if (!last || last.status !== "running") break;
+            }
+            if (last?.status === "completed") {
+              setNotice(`已安装 ${last.result?.version || version}`);
+              await load(prerelease);
+              onChanged();
+            } else if (last?.status === "failed") setError(last.error?.message || "安装失败");
+            else if (last?.status === "killed") setNotice("安装已取消");
+            else setError("安装仍在后台运行，可稍后刷新或取消");
+          } catch (reason) {
+            if (mounted.current) setError(errorText(reason));
+          } finally {
+            if (mounted.current) setInstalling("");
+          }
+        };
+        const cancelJob = async () => {
+          if (!job?.id) return;
+          try {
+            const result = await callTool("runtime_job", {
+              action: "cancel",
+              jobId: job.id,
+              reason: "cancel from panel",
+            });
+            setJob(
+              result.job || {
+                ...job,
+                status: "killed",
+              },
+            );
+            setNotice("已请求取消安装");
+          } catch (reason) {
+            setError(errorText(reason));
+          }
+        };
+        const allVersions = data?.versions || [];
+        const versionQuery = versionFilter.trim().toLowerCase();
+        const versions = allVersions.filter(
+          (row) =>
+            !versionQuery ||
+            `${row.version} ${row.display || ""}`.toLowerCase().includes(versionQuery),
+        );
+        return h(
+          React.Fragment,
+          null,
+          h(
+            Modal,
+            {
+              title: `${runtimeId} 版本`,
+              onClose,
+              wide: true,
+              footer: h(
+                "button",
+                {
+                  className: "dsh-env-btn",
+                  onClick: onClose,
+                },
+                "关闭",
+              ),
+            },
+            h(
+              "div",
+              { className: "dsh-env-toolbar" },
+              h(
+                "span",
+                { className: "dsh-env-muted" },
+                `${allVersions.filter((row) => row.installed).length} 已安装 · ${versionQuery ? `${versions.length}/${allVersions.length} 可见` : `${allVersions.length} 可用`}`,
+              ),
+              locked ? badge(`锁定 ${locked}`, "lock") : null,
+              h("span", { style: { flex: 1 } }),
+              h("input", {
+                className: "dsh-env-input",
+                style: { maxWidth: "170px" },
+                value: versionFilter,
+                placeholder: "筛选版本号",
+                onChange: (event) => setVersionFilter(event.target.value),
+              }),
+              h(
+                "label",
+                { className: "dsh-env-check" },
+                h("input", {
+                  type: "checkbox",
+                  checked: prerelease,
+                  onChange: (event) => setPrerelease(event.target.checked),
+                }),
+                "显示预发布版本",
+              ),
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn ghost",
+                  onClick: () => load(prerelease),
+                },
+                icon("refresh", 12),
+                "刷新",
+              ),
+            ),
+            focusVersion
+              ? h(
+                  "div",
+                  {
+                    className: "dsh-env-banner info",
+                    style: { marginBottom: "10px" },
+                  },
+                  `已定位到 ${focusVersion}；清空筛选可查看全部版本。`,
+                )
+              : null,
+            error ? h("div", { className: "dsh-env-banner" }, error) : null,
+            notice
+              ? h(
+                  "div",
+                  {
+                    className: "dsh-env-banner info",
+                    style: { marginBottom: "10px" },
+                  },
+                  notice,
+                )
+              : null,
+            job
+              ? h(
+                  "div",
+                  {
+                    className: "dsh-env-banner info",
+                    style: { marginBottom: "10px" },
+                  },
+                  `${job.status === "running" ? "后台安装中" : "后台任务"} · ${job.progress || job.status}`,
+                  job.status === "running"
+                    ? h(
+                        "button",
+                        {
+                          className: "dsh-env-btn ghost danger",
+                          style: { marginLeft: "10px" },
+                          onClick: cancelJob,
+                        },
+                        "取消",
+                      )
+                    : null,
+                )
+              : null,
+            data ? null : h("div", { className: "dsh-env-muted" }, "正在读取版本索引…"),
+            allVersions.length
+              ? versions.length
+                ? h(
+                    "table",
+                    { className: "dsh-env-table" },
+                    h(
+                      "thead",
+                      null,
+                      h(
+                        "tr",
+                        null,
+                        h("th", null, "版本"),
+                        h("th", null, "状态"),
+                        h("th", null, "来源"),
+                        h("th", null, "操作"),
+                      ),
+                    ),
+                    h(
+                      "tbody",
+                      null,
+                      versions.slice(0, 120).map((row) =>
+                        h(
+                          "tr",
+                          { key: row.version },
+                          h(
+                            "td",
+                            { className: "dsh-env-key" },
+                            row.display || row.version,
+                            row.active
+                              ? h(
+                                  "span",
+                                  { style: { marginLeft: "5px" } },
+                                  badge("生效", "success"),
+                                )
+                              : null,
+                            locked === row.version
+                              ? h("span", { style: { marginLeft: "5px" } }, badge("锁定", "lock"))
+                              : null,
+                            row.lts
+                              ? h(
+                                  "span",
+                                  { style: { marginLeft: "5px" } },
+                                  badge(
+                                    typeof row.lts === "string" ? `LTS ${row.lts}` : "LTS",
+                                    "success",
+                                  ),
+                                )
+                              : null,
+                          ),
+                          h(
+                            "td",
+                            null,
+                            row.installed ? badge("已安装", "success") : badge("可安装", ""),
+                          ),
+                          h(
+                            "td",
+                            { className: "dsh-env-muted" },
+                            row.url ? "远端索引" : row.installed ? "本地" : "—",
+                          ),
+                          h(
+                            "td",
+                            null,
+                            h(
+                              "div",
+                              { className: "dsh-env-row-actions" },
+                              row.installed
+                                ? h(
+                                    "button",
+                                    {
+                                      className: "dsh-env-btn ghost danger",
+                                      disabled: busy || locked === row.version,
+                                      title:
+                                        locked === row.version ? "已锁定，请先解锁" : "删除此版本",
+                                      onClick: () => setPendingRemove(row.version),
+                                    },
+                                    "删除",
+                                  )
+                                : h(
+                                    "button",
+                                    {
+                                      className: "dsh-env-btn ghost",
+                                      disabled: Boolean(installing) || busy,
+                                      onClick: () => install(row.version),
+                                    },
+                                    installing === row.version
+                                      ? h("span", { className: "dsh-env-spin" })
+                                      : null,
+                                    installing === row.version ? "安装中" : "安装",
+                                  ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  )
+                : h("div", { className: "dsh-env-empty" }, "没有匹配的版本。")
+              : data
+                ? h("div", { className: "dsh-env-empty" }, "没有可用版本。")
+                : null,
+            data?.warning
+              ? h(
+                  "div",
+                  {
+                    className: "dsh-env-banner",
+                    style: { marginTop: "10px" },
+                  },
+                  data.warning,
+                )
+              : null,
+          ),
+          pendingRemove
+            ? h(ConfirmModal, {
+                title: `删除 ${runtimeId} ${pendingRemove}`,
+                message: `将删除已安装版本 ${pendingRemove}。当前激活版本与锁定版本不会被删除；已写入其他作用域 PATH 的引用需要单独切换。`,
+                confirmLabel: "确认删除",
+                danger: true,
+                onClose: () => setPendingRemove(null),
+                onConfirm: () => remove(pendingRemove),
+              })
+            : null,
+        );
+      }
+      return { VersionsModal };
+    }
+    // src/client/pages/audit.ts
+    function createAuditPage(ui) {
+      const { React, h, icon, badge, formatTime } = ui;
+      return function AuditPage(props) {
+        const {
+          audit,
+          data,
+          auditScoped,
+          setAuditScoped,
+          loadAudit,
+          auditBusy,
+          downloadAudit,
+          downloadAuditCsv,
+        } = props;
+        const auditRecords = (audit?.records || data?.journal || []).filter(Boolean);
+        return h(
+          React.Fragment,
+          null,
+          h(
+            "div",
+            { className: "dsh-env-section" },
+            h(
+              "div",
+              { className: "dsh-env-section-title" },
+              "审计轨迹",
+              badge(`${audit?.total ?? data?.journalTotal ?? 0} 条`, ""),
+            ),
+            h("span", { style: { flex: 1 } }),
+            h(
+              "div",
+              {
+                className: "dsh-env-segment",
+                role: "group",
+                "aria-label": "审计范围",
+              },
+              h(
+                "button",
+                {
+                  type: "button",
+                  className: auditScoped ? "" : "active",
+                  onClick: () => setAuditScoped(false),
+                },
+                "全部作用域",
+              ),
+              h(
+                "button",
+                {
+                  type: "button",
+                  className: auditScoped ? "active" : "",
+                  onClick: () => setAuditScoped(true),
+                },
+                "当前作用域",
+              ),
+            ),
+            h(
+              "button",
+              {
+                className: "dsh-env-btn ghost",
+                onClick: () => loadAudit(auditScoped),
+                disabled: auditBusy,
+              },
+              auditBusy ? h("span", { className: "dsh-env-spin" }) : icon("refresh", 12),
+              "刷新",
+            ),
+            h(
+              "button",
+              {
+                className: "dsh-env-btn ghost",
+                onClick: downloadAudit,
+                disabled: !auditRecords.length,
+              },
+              icon("download", 12),
+              "下载 JSON",
+            ),
+            h(
+              "button",
+              {
+                className: "dsh-env-btn ghost",
+                onClick: downloadAuditCsv,
+                disabled: !auditRecords.length,
+              },
+              icon("download", 12),
+              "下载 CSV",
+            ),
+          ),
+          h(
+            "div",
+            {
+              className: "dsh-env-banner info",
+              style: { marginBottom: "9px" },
+            },
+            "每条记录包含作用域、revision、操作人、触碰的键与掩码 diff；密钥值不会写入审计文件。",
+          ),
+          auditRecords.length
+            ? h(
+                "table",
+                { className: "dsh-env-table" },
+                h(
+                  "thead",
+                  null,
+                  h(
+                    "tr",
+                    null,
+                    h("th", null, "时间"),
+                    h("th", null, "操作"),
+                    h("th", null, "作用域"),
+                    h("th", null, "变更"),
+                    h("th", null, "操作人"),
+                  ),
+                ),
+                h(
+                  "tbody",
+                  null,
+                  auditRecords.map((row) => {
+                    const diff = Array.isArray(row.diff) ? row.diff : [];
+                    const added = diff.filter((item) => item.action === "add").length;
+                    const changed = diff.filter((item) => item.action === "update").length;
+                    const removed = diff.filter((item) => item.action === "remove").length;
+                    return h(
+                      "tr",
+                      { key: row.seq },
+                      h("td", { className: "dsh-env-muted" }, formatTime(row.ts)),
+                      h("td", null, badge(row.op, row.op === "rollback" ? "warn" : "success")),
+                      h("td", { className: "dsh-env-code" }, row.scope),
+                      h(
+                        "td",
+                        null,
+                        h(
+                          "div",
+                          { className: "dsh-env-chips" },
+                          added ? badge(`+${added}`, "success") : null,
+                          changed ? badge(`~${changed}`, "warn") : null,
+                          removed ? badge(`-${removed}`, "error") : null,
+                          diff.length
+                            ? null
+                            : h(
+                                "span",
+                                { className: "dsh-env-muted" },
+                                (row.keys || []).join(", ") || "—",
+                              ),
+                        ),
+                      ),
+                      h(
+                        "td",
+                        { className: "dsh-env-muted" },
+                        row.actor || "unknown",
+                        row.before ? ` · 快照 ${row.before}` : "",
+                      ),
+                    );
+                  }),
+                ),
+              )
+            : h(
+                "div",
+                { className: "dsh-env-empty" },
+                auditBusy ? "正在读取审计记录…" : "还没有审计记录。应用一次变更后会出现在这里。",
+              ),
+        );
+      };
+    }
+    // src/client/pages/diagnostics.ts
+    function createDiagnosticsPage(ui) {
+      const { React, h, icon, badge } = ui;
+      return function DiagnosticsPage(props) {
+        const { diagnostics, errors, warnings, scopeReadOnly, openFix, openExport } = props;
+        return h(
+          React.Fragment,
+          null,
+          h(
+            "div",
+            { className: "dsh-env-section" },
+            h(
+              "div",
+              { className: "dsh-env-section-title" },
+              "环境体检",
+              errors ? badge(`${errors} 错误`, "error") : null,
+              warnings ? badge(`${warnings} 警告`, "warn") : null,
+            ),
+            h(
+              "button",
+              {
+                className: "dsh-env-btn",
+                onClick: openFix,
+                disabled: scopeReadOnly,
+              },
+              icon("wrench", 12),
+              "一键修复",
+            ),
+          ),
+          diagnostics.length
+            ? diagnostics.map((row, index) =>
+                h(
+                  "div",
+                  {
+                    className: "dsh-env-diag",
+                    key: index,
+                  },
+                  h("span", { className: "dsh-env-diag-dot " + row.severity }),
+                  h(
+                    "div",
+                    { className: "dsh-env-diag-body" },
+                    h("div", { className: "dsh-env-diag-msg" }, row.message),
+                    h(
+                      "div",
+                      { className: "dsh-env-diag-meta" },
+                      `${row.scope} · ${row.code}` + (row.key ? ` · ${row.key}` : ""),
+                    ),
+                    row.fix
+                      ? h("div", { className: "dsh-env-diag-meta" }, "建议：" + row.fix)
+                      : null,
+                  ),
+                ),
+              )
+            : h("div", { className: "dsh-env-empty" }, "当前作用域没有诊断项。"),
+          h(
+            "div",
+            { className: "dsh-env-section" },
+            h("div", { className: "dsh-env-section-title" }, "导出当前作用域"),
+            h(
+              "button",
+              {
+                className: "dsh-env-btn",
+                onClick: openExport,
+              },
+              icon("download", 12),
+              "导出",
+            ),
+          ),
+          h(
+            "div",
+            { className: "dsh-env-empty" },
+            "支持 .env / JSON / YAML；默认掩码密钥，导出明文需要二次确认。",
+          ),
+        );
+      };
+    }
+    // src/client/pages/overview.ts
+    function createOverviewPage(ui) {
+      const { React, h, icon, badge, formatTime } = ui;
+      return function OverviewPage(props) {
+        const {
+          data,
+          detailLoading,
+          scopes,
+          selectedRuntimes,
+          installedCount,
+          effectiveEntries,
+          errors,
+          warnings,
+          diagnostics,
+          runtimeRows,
+          setModal,
+          setTab,
+          openVersions,
+          openProject,
+          load,
+        } = props;
+        const pending = data?.partial === true && detailLoading;
+        const pendingValue = h("span", { className: "dsh-env-muted" }, "…");
+        const pendingHint = (text) => h("div", { className: "dsh-env-metric-hint" }, text);
+        return h(
+          React.Fragment,
+          null,
+          h(
+            "div",
+            { className: "dsh-env-grid" },
+            h(
+              "div",
+              { className: "dsh-env-card" },
+              h("div", { className: "dsh-env-metric-label" }, icon("layers", 14), "生效变量"),
+              h(
+                "div",
+                { className: "dsh-env-metric-value" },
+                String(
+                  Array.isArray(data?.effective)
+                    ? effectiveEntries.length
+                    : scopes.reduce((n, s) => n + (s.count || 0), 0),
+                ),
+              ),
+              h(
+                "div",
+                { className: "dsh-env-metric-hint" },
+                Array.isArray(data?.effective) ? "当前作用域跨层合并" : "六个作用域合计",
+              ),
+            ),
+            h(
+              "div",
+              { className: "dsh-env-card" },
+              h("div", { className: "dsh-env-metric-label" }, icon("box", 14), "运行时"),
+              h(
+                "div",
+                { className: "dsh-env-metric-value" },
+                pending ? pendingValue : String(selectedRuntimes.length),
+              ),
+              pending
+                ? pendingHint("正在加载运行时…")
+                : h(
+                    "div",
+                    { className: "dsh-env-metric-hint" },
+                    `${installedCount} 个已安装版本${runtimeRows.length > selectedRuntimes.length ? ` · ${runtimeRows.length - selectedRuntimes.length} 个未选` : ""}`,
+                  ),
+            ),
+            h(
+              "div",
+              { className: "dsh-env-card" },
+              h("div", { className: "dsh-env-metric-label" }, icon("alert", 14), "诊断"),
+              h(
+                "div",
+                { className: "dsh-env-metric-value" },
+                pending ? pendingValue : String(errors + warnings),
+              ),
+              pending
+                ? pendingHint("正在加载诊断…")
+                : h(
+                    "div",
+                    { className: "dsh-env-metric-hint" },
+                    errors ? `${errors} 个错误` : warnings ? `${warnings} 个警告` : "没有阻塞项",
+                  ),
+            ),
+            h(
+              "div",
+              { className: "dsh-env-card" },
+              h("div", { className: "dsh-env-metric-label" }, icon("clock", 14), "快照"),
+              h(
+                "div",
+                { className: "dsh-env-metric-value" },
+                pending ? pendingValue : String((data?.snapshots || []).length),
+              ),
+              pending
+                ? pendingHint("正在加载快照…")
+                : h("div", { className: "dsh-env-metric-hint" }, "可回滚的历史版本"),
+            ),
+          ),
+          data?.warnings?.length
+            ? h(
+                "div",
+                { className: "dsh-env-banner" },
+                "部分数据源不可用：" + data.warnings.join("；"),
+              )
+            : null,
+          h(
+            "div",
+            { className: "dsh-env-section" },
+            h("div", { className: "dsh-env-section-title" }, "运行时概览"),
+            h(
+              React.Fragment,
+              null,
+              h(
+                "button",
+                {
+                  className: "dsh-env-link",
+                  onClick: () =>
+                    setModal({
+                      kind: "runtime-select",
+                      runtimes: runtimeRows,
+                    }),
+                },
+                "自选配置",
+              ),
+              h(
+                "button",
+                {
+                  className: "dsh-env-link",
+                  onClick: () => setTab("runtimes"),
+                },
+                "查看全部",
+              ),
+            ),
+          ),
+          selectedRuntimes.length
+            ? h(
+                "div",
+                { className: "dsh-env-runtime-grid" },
+                selectedRuntimes.map((row) =>
+                  h(
+                    "div",
+                    {
+                      className: "dsh-env-runtime",
+                      key: row.id,
+                    },
+                    h(
+                      "div",
+                      { className: "dsh-env-runtime-top" },
+                      h(
+                        "div",
+                        { className: "dsh-env-runtime-name" },
+                        row.displayName || row.id,
+                        badge(row.adapter || "native", "path"),
+                        row.locked ? badge(`锁定 ${row.locked}`, "lock") : null,
+                      ),
+                      h(
+                        "button",
+                        {
+                          className: "dsh-env-link",
+                          onClick: () => openVersions(row.id),
+                        },
+                        "版本",
+                      ),
+                    ),
+                    h("div", { className: "dsh-env-muted" }, row.root || "未探测到根目录"),
+                    h(
+                      "div",
+                      { className: "dsh-env-chips" },
+                      (row.installed || []).slice(0, 8).map((version) =>
+                        h(
+                          "span",
+                          {
+                            className:
+                              "dsh-env-chip" +
+                              ((row.scopeVersion || row.active) === version ? " active" : ""),
+                            key: version,
+                          },
+                          version,
+                        ),
+                      ),
+                      (row.installed || []).length === 0
+                        ? h("span", { className: "dsh-env-muted" }, "尚未安装")
+                        : null,
+                    ),
+                  ),
+                ),
+              )
+            : h(
+                "div",
+                { className: "dsh-env-empty" },
+                pending
+                  ? "正在加载运行时…"
+                  : runtimeRows.length
+                    ? "未选择运行环境。点击「自选配置」勾选需要管理的运行时。"
+                    : "运行时服务尚未返回数据。",
+              ),
+          h(
+            "div",
+            { className: "dsh-env-section" },
+            h("div", { className: "dsh-env-section-title" }, "项目作用域"),
+            h(
+              "button",
+              {
+                className: "dsh-env-link",
+                onClick: openProject,
+              },
+              "绑定目录",
+            ),
+          ),
+          data?.activeProject
+            ? h(
+                "div",
+                {
+                  className: "dsh-env-muted",
+                  style: { marginBottom: "6px" },
+                },
+                "当前项目：",
+                badge(data.activeProject.scope.replace(/^project:/u, ""), "success"),
+                h("span", { style: { marginLeft: "8px" } }, data.activeProject.file),
+              )
+            : null,
+          (data?.projects || []).length
+            ? h(
+                "div",
+                { className: "dsh-env-table" },
+                (data?.projects || []).map((row) =>
+                  h(
+                    "div",
+                    {
+                      className: "dsh-env-section-title",
+                      key: row.id,
+                      style: { padding: "6px 0" },
+                    },
+                    badge(row.id.replace(/^project:/u, ""), "path"),
+                    h("span", { style: { marginLeft: "8px" } }, row.origin || "—"),
+                    (row.globs || []).length
+                      ? h(
+                          "span",
+                          { className: "dsh-env-muted" },
+                          ` · ${(row.globs || []).join(", ")}`,
+                        )
+                      : null,
+                  ),
+                ),
+              )
+            : h(
+                "div",
+                { className: "dsh-env-empty" },
+                pending ? "正在加载项目…" : "还没有绑定项目目录。子目录会继承最深匹配的项目变量。",
+              ),
+          h(
+            "div",
+            { className: "dsh-env-section" },
+            h("div", { className: "dsh-env-section-title" }, "后台任务"),
+            h(
+              "button",
+              {
+                className: "dsh-env-link",
+                onClick: () => load(),
+              },
+              "刷新",
+            ),
+          ),
+          (data?.jobs || []).length
+            ? (data?.jobs || []).slice(0, 4).map((row, index) =>
+                h(
+                  "div",
+                  {
+                    className: "dsh-env-diag",
+                    key: row.id || index,
+                  },
+                  h("span", {
+                    className: "dsh-env-diag-dot " + (row.status === "failed" ? "error" : "info"),
+                  }),
+                  h(
+                    "div",
+                    { className: "dsh-env-diag-body" },
+                    h("div", { className: "dsh-env-diag-msg" }, row.label || row.id),
+                    h(
+                      "div",
+                      { className: "dsh-env-diag-meta" },
+                      `${row.status}${row.progress ? ` · ${row.progress}` : ""}${row.error?.message ? ` · ${row.error.message}` : ""}`,
+                    ),
+                  ),
+                ),
+              )
+            : h(
+                "div",
+                { className: "dsh-env-empty" },
+                pending ? "正在加载后台任务…" : "没有后台安装任务。",
+              ),
+          h(
+            "div",
+            { className: "dsh-env-section" },
+            h("div", { className: "dsh-env-section-title" }, "最近诊断"),
+            h(
+              "button",
+              {
+                className: "dsh-env-link",
+                onClick: () => setTab("diagnostics"),
+              },
+              "打开体检",
+            ),
+          ),
+          diagnostics.length
+            ? diagnostics.slice(0, 4).map((row, index) =>
+                h(
+                  "div",
+                  {
+                    className: "dsh-env-diag",
+                    key: index,
+                  },
+                  h("span", { className: "dsh-env-diag-dot " + row.severity }),
+                  h(
+                    "div",
+                    { className: "dsh-env-diag-body" },
+                    h("div", { className: "dsh-env-diag-msg" }, row.message),
+                    h(
+                      "div",
+                      { className: "dsh-env-diag-meta" },
+                      `${row.scope} · ${row.code}` + (row.key ? ` · ${row.key}` : ""),
+                    ),
+                  ),
+                ),
+              )
+            : h(
+                "div",
+                { className: "dsh-env-empty" },
+                pending ? "正在加载诊断…" : "当前作用域没有诊断项。",
+              ),
+          h(
+            "div",
+            { className: "dsh-env-section" },
+            h("div", { className: "dsh-env-section-title" }, "最近变更"),
+            h(
+              "button",
+              {
+                className: "dsh-env-link",
+                onClick: () => setTab("audit"),
+              },
+              "审计轨迹",
+            ),
+          ),
+          (data?.journal || []).length
+            ? (data?.journal || []).slice(0, 4).map((row) =>
+                h(
+                  "div",
+                  {
+                    className: "dsh-env-diag",
+                    key: row.seq,
+                  },
+                  h("span", { className: "dsh-env-diag-dot info" }),
+                  h(
+                    "div",
+                    { className: "dsh-env-diag-body" },
+                    h(
+                      "div",
+                      { className: "dsh-env-diag-msg" },
+                      badge(row.op, row.op === "rollback" ? "warn" : "success"),
+                      " ",
+                      (row.keys || []).slice(0, 6).join(", ") || row.after || "(无键)",
+                    ),
+                    h(
+                      "div",
+                      { className: "dsh-env-diag-meta" },
+                      `${row.scope} · ${formatTime(row.ts)} · ${row.actor || "unknown"}`,
+                    ),
+                  ),
+                ),
+              )
+            : h(
+                "div",
+                { className: "dsh-env-empty" },
+                pending ? "正在加载最近变更…" : "还没有已提交的变更记录。",
+              ),
+        );
+      };
+    }
+    // src/client/pages/runtimes.ts
+    function createRuntimePage(ui) {
+      const { React, h, icon, badge } = ui;
+      return function RuntimePage(props) {
+        const {
+          data,
+          runtimeQuery,
+          visibleRuntimes,
+          runtimeFilter,
+          setRuntimeFilter,
+          runUpdateCheck,
+          updateBusy,
+          setModal,
+          updateReport,
+          updateTime,
+          updateCounts,
+          updateBadge,
+          openVersions,
+          openInstall,
+          openLock,
+          planDone,
+          scope,
+          callTool,
+          openUse,
+          notify,
+        } = props;
+        return h(
+          React.Fragment,
+          null,
+          h(
+            "div",
+            { className: "dsh-env-section" },
+            h("div", { className: "dsh-env-section-title" }, "运行时与版本"),
+            h(
+              "span",
+              { className: "dsh-env-muted" },
+              runtimeQuery
+                ? `${visibleRuntimes.length} / ${(data?.runtimes || []).length} 个运行时族`
+                : `${(data?.runtimes || []).length} 个运行时族`,
+            ),
+            h("input", {
+              className: "dsh-env-input",
+              style: { maxWidth: "180px" },
+              value: runtimeFilter,
+              placeholder: "搜索 id / 名称 / 适配器",
+              onChange: (event) => setRuntimeFilter(event.target.value),
+            }),
+            h(
+              "button",
+              {
+                className: "dsh-env-link",
+                onClick: runUpdateCheck,
+                disabled: updateBusy,
+                title: "批量读取版本索引，只检查不安装",
+              },
+              updateBusy ? h("span", { className: "dsh-env-spin" }) : icon("refresh", 12),
+              updateBusy ? "检查中…" : "检查更新",
+            ),
+            h(
+              "button",
+              {
+                className: "dsh-env-link",
+                onClick: () =>
+                  setModal({
+                    kind: "runtime-select",
+                    runtimes: data?.runtimes || [],
+                  }),
+              },
+              "自选配置",
+            ),
+            h(
+              "button",
+              {
+                className: "dsh-env-link",
+                onClick: () => setModal({ kind: "runtime-add" }),
+              },
+              "新增自定义",
+            ),
+          ),
+          updateReport
+            ? h(
+                "div",
+                { className: "dsh-env-banner" },
+                `更新检查 ${updateTime}：`,
+                badge(`${updateCounts.update} 可更新`, updateCounts.update ? "warn" : "success"),
+                badge(`${updateCounts.available} 可安装`, "path"),
+                badge(`${updateCounts.current} 已最新`, "success"),
+                updateCounts.unavailable
+                  ? badge(`${updateCounts.unavailable} 检查失败`, "error")
+                  : null,
+              )
+            : null,
+          (data?.runtimes || []).length
+            ? visibleRuntimes.length
+              ? h(
+                  "div",
+                  { className: "dsh-env-runtime-grid" },
+                  visibleRuntimes.map((row) =>
+                    h(
+                      "div",
+                      {
+                        className: "dsh-env-runtime",
+                        key: row.id,
+                      },
+                      h(
+                        "div",
+                        { className: "dsh-env-runtime-top" },
+                        h(
+                          "div",
+                          null,
+                          h(
+                            "div",
+                            { className: "dsh-env-runtime-name" },
+                            row.displayName || row.id,
+                            badge(row.adapter || "native", "path"),
+                            row.selected === false ? badge("未选", "path") : null,
+                            row.custom ? badge("自定义", "path") : null,
+                            row.locked ? badge(`锁定 ${row.locked}`, "lock") : null,
+                            updateBadge(row),
+                          ),
+                          h(
+                            "div",
+                            { className: "dsh-env-runtime-meta" },
+                            row.root || "未探测到根目录",
+                          ),
+                        ),
+                        h(
+                          "div",
+                          {
+                            style: {
+                              display: "flex",
+                              gap: "2px",
+                              flexWrap: "wrap",
+                            },
+                          },
+                          h(
+                            "button",
+                            {
+                              className: "dsh-env-btn ghost",
+                              onClick: () => openVersions(row.id),
+                            },
+                            "版本",
+                          ),
+                          h(
+                            "button",
+                            {
+                              className: "dsh-env-btn ghost",
+                              onClick: () => openInstall(row.id),
+                            },
+                            "安装",
+                          ),
+                          h(
+                            "button",
+                            {
+                              className: "dsh-env-btn ghost",
+                              onClick: () =>
+                                setModal({
+                                  kind: "version-sources",
+                                  runtimeId: row.id,
+                                }),
+                            },
+                            "源",
+                          ),
+                          h(
+                            "button",
+                            {
+                              className: "dsh-env-btn ghost",
+                              onClick: () => openLock(row),
+                              disabled: !(row.installed || []).length,
+                              title: row.locked ? `已锁定 ${row.locked}` : "锁定版本",
+                            },
+                            icon("lock", 12),
+                            row.locked ? "解锁" : "锁定",
+                          ),
+                          row.custom
+                            ? h(
+                                "button",
+                                {
+                                  className: "dsh-env-btn ghost",
+                                  onClick: () =>
+                                    setModal({
+                                      kind: "runtime-add",
+                                      initial: row,
+                                    }),
+                                },
+                                "编辑",
+                              )
+                            : null,
+                          row.custom
+                            ? h(
+                                "button",
+                                {
+                                  className: "dsh-env-btn ghost danger",
+                                  onClick: () =>
+                                    setModal({
+                                      kind: "confirm",
+                                      title: `注销 ${row.id}`,
+                                      message: (row.installed || []).length
+                                        ? `该族仍有 ${(row.installed || []).length} 个已安装版本，注销只从插件账本移除，不会删除磁盘文件；确认继续？`
+                                        : "注销后不再管理该族，已写入的 PATH 需要单独切换。",
+                                      confirmLabel: "注销",
+                                      danger: true,
+                                      onConfirm: async () => {
+                                        await callTool("runtime_unregister", {
+                                          runtimeId: row.id,
+                                          force: (row.installed || []).length > 0,
+                                        });
+                                        planDone(`已注销 ${row.id}`);
+                                      },
+                                    }),
+                                },
+                                "注销",
+                              )
+                            : null,
+                        ),
+                      ),
+                      h(
+                        "div",
+                        null,
+                        h(
+                          "div",
+                          {
+                            className: "dsh-env-muted",
+                            style: { marginBottom: "5px" },
+                          },
+                          "已安装",
+                        ),
+                        h(
+                          "div",
+                          { className: "dsh-env-chips" },
+                          (row.installed || []).length
+                            ? (row.installed || []).map((version) =>
+                                h(
+                                  "button",
+                                  {
+                                    className:
+                                      "dsh-env-chip" +
+                                      ((row.scopeVersion || row.active) === version
+                                        ? " active"
+                                        : ""),
+                                    key: version,
+                                    title: row.locked === version ? "已锁定版本" : "使用此版本",
+                                    onClick: () =>
+                                      setModal({
+                                        kind: "confirm",
+                                        title: `使用 ${row.id} ${version}`,
+                                        message:
+                                          row.locked && row.locked !== version
+                                            ? `${row.id} 已锁定到 ${row.locked}。切换将显式覆盖锁定，请确认。`
+                                            : `将 ${scope} 的 PATH 与 ${row.envKey} 指向 ${version}；user 作用域会同步到操作系统。`,
+                                        confirmLabel:
+                                          row.locked && row.locked !== version
+                                            ? "覆盖并切换"
+                                            : "切换",
+                                        danger: Boolean(row.locked && row.locked !== version),
+                                        onConfirm: async () => {
+                                          await callTool("runtime_use", {
+                                            runtimeId: row.id,
+                                            version,
+                                            scope,
+                                            force: Boolean(row.locked && row.locked !== version),
+                                          });
+                                          planDone(`已切换到 ${row.id} ${version}`);
+                                        },
+                                      }),
+                                  },
+                                  version,
+                                ),
+                              )
+                            : h("span", { className: "dsh-env-muted" }, "尚未安装"),
+                        ),
+                      ),
+                      h(
+                        "div",
+                        {
+                          style: {
+                            display: "flex",
+                            gap: "8px",
+                            alignItems: "center",
+                          },
+                        },
+                        h(
+                          "button",
+                          {
+                            className: "dsh-env-btn",
+                            onClick: () => openUse(row),
+                            disabled: !(row.installed || []).length,
+                          },
+                          "使用版本",
+                        ),
+                        h(
+                          "button",
+                          {
+                            className: "dsh-env-btn ghost",
+                            onClick: async () => {
+                              try {
+                                const detected = await callTool("runtime_detect", {
+                                  runtimeId: row.id,
+                                });
+                                notify(
+                                  detected.found
+                                    ? `检测到 ${detected.found}`
+                                    : "未检测到可执行文件",
+                                );
+                              } catch (reason) {
+                                notify(errorText(reason), "error");
+                              }
+                            },
+                          },
+                          "探测",
+                        ),
+                        row.active
+                          ? h("span", { className: "dsh-env-muted" }, `当前生效 ${row.active}`)
+                          : null,
+                      ),
+                    ),
+                  ),
+                )
+              : h("div", { className: "dsh-env-empty" }, "没有匹配的运行时。")
+            : h("div", { className: "dsh-env-empty" }, "没有运行时数据。"),
+        );
+      };
+    }
+    // src/client/pages/snapshots.ts
+    function createSnapshotsPage(ui) {
+      const { React, h } = ui;
+      return function SnapshotsPage(props) {
+        const { data, openRollback } = props;
+        return h(
+          React.Fragment,
+          null,
+          h(
+            "div",
+            { className: "dsh-env-section" },
+            h("div", { className: "dsh-env-section-title" }, "快照与回滚"),
+            h("span", { className: "dsh-env-muted" }, "应用变更前自动保存"),
+          ),
+          (data?.snapshots || []).length
+            ? h(
+                "table",
+                { className: "dsh-env-table" },
+                h(
+                  "thead",
+                  null,
+                  h(
+                    "tr",
+                    null,
+                    h("th", null, "引用"),
+                    h("th", null, "作用域"),
+                    h("th", null, "Revision"),
+                    h("th", null, "键数"),
+                    h("th", null, "创建时间"),
+                    h("th", null, "操作"),
+                  ),
+                ),
+                h(
+                  "tbody",
+                  null,
+                  (data?.snapshots || []).map((row) =>
+                    h(
+                      "tr",
+                      { key: row.ref },
+                      h("td", { className: "dsh-env-key" }, row.ref),
+                      h("td", null, row.scope),
+                      h("td", null, String(row.revision)),
+                      h("td", null, String(row.keys)),
+                      h(
+                        "td",
+                        { className: "dsh-env-muted" },
+                        new Date(row.createdAt).toLocaleString(),
+                      ),
+                      h(
+                        "td",
+                        null,
+                        h(
+                          "button",
+                          {
+                            className: "dsh-env-btn ghost danger",
+                            onClick: () => openRollback(row),
+                          },
+                          "回滚",
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              )
+            : h("div", { className: "dsh-env-empty" }, "还没有快照。首次应用变更后会自动生成。"),
+        );
+      };
+    }
+    // src/client/virtual.ts
+    /**
+     * Compute the visible row slice for a fixed-height table. The table renders
+     * spacer rows above and below, so scroll geometry stays stable while only the
+     * visible slice is materialized.
+     */
+    function virtualWindow(count, scrollTop, rowHeight, viewport, overscan = 4) {
+      const total = Math.max(0, count);
+      const height = Math.max(1, rowHeight);
+      const visible = Math.ceil(Math.max(1, viewport) / height);
+      const maxStart = Math.max(0, total - visible);
+      const start = Math.min(
+        maxStart,
+        Math.max(0, Math.floor(Math.max(0, scrollTop) / height) - overscan),
+      );
+      const end = Math.min(total, start + visible + overscan * 2);
+      return {
+        start,
+        end,
+        top: start * height,
+        bottom: Math.max(0, (total - end) * height),
+      };
+    }
+    // src/client/pages/variables.ts
+    function createVariablesPage(ui) {
+      const { React, h, icon, badge, scopeLabelOf } = ui;
+      return function VariablesPage(props) {
+        const {
+          data,
+          detailLoading,
+          scopeLabel,
+          variableMode,
+          setVariableMode,
+          setFilter,
+          entries,
+          setKindFilter,
+          effectiveEntries,
+          filter,
+          kindFilter,
+          openImport,
+          scopeReadOnly,
+          openExport,
+          openAdd,
+          filtered,
+          revealed,
+          openSources,
+          reveal,
+          copyValue,
+          openEdit,
+          openVault,
+          openDelete,
+          openOverride,
+          openMask,
+          filteredEffective,
+        } = props;
+        const rowHeight = 34;
+        const viewport = 360;
+        const [ownedScroll, setOwnedScroll] = React.useState(0);
+        const [effectiveScroll, setEffectiveScroll] = React.useState(0);
+        const ownedWindow = virtualWindow(filtered.length, ownedScroll, rowHeight, viewport);
+        const effectiveWindow = virtualWindow(
+          filteredEffective.length,
+          effectiveScroll,
+          rowHeight,
+          viewport,
+        );
+        const spacer = (height, columns, key) =>
+          h(
+            "tr",
+            {
+              key,
+              "aria-hidden": true,
+            },
+            h("td", {
+              colSpan: columns,
+              style: {
+                height,
+                padding: 0,
+                border: 0,
+              },
+            }),
+          );
+        React.useEffect(() => {
+          setOwnedScroll(0);
+          setEffectiveScroll(0);
+        }, [filter, kindFilter, variableMode]);
+        return h(
+          React.Fragment,
+          null,
+          h(
+            "div",
+            { className: "dsh-env-toolbar" },
+            h("div", { className: "dsh-env-section-title" }, `${scopeLabel}变量`),
+            h(
+              "div",
+              {
+                className: "dsh-env-segment",
+                role: "group",
+                "aria-label": "变量视图",
+              },
+              h(
+                "button",
+                {
+                  type: "button",
+                  className: variableMode === "owned" ? "active" : "",
+                  onClick: () => {
+                    setVariableMode("owned");
+                    setFilter("");
+                    setKindFilter("all");
+                  },
+                },
+                "本作用域",
+                h("span", { className: "dsh-env-count" }, String(entries.length)),
+              ),
+              h(
+                "button",
+                {
+                  type: "button",
+                  className: variableMode === "effective" ? "active" : "",
+                  disabled: !Array.isArray(data?.effective),
+                  title: Array.isArray(data?.effective)
+                    ? "按作用域链合并后的生效环境"
+                    : "当前宿主未提供合并视图",
+                  onClick: () => {
+                    setVariableMode("effective");
+                    setFilter("");
+                    setKindFilter("all");
+                  },
+                },
+                "生效值",
+                h("span", { className: "dsh-env-count" }, String(effectiveEntries.length)),
+              ),
+            ),
+            h("span", { className: "dsh-env-muted" }, `revision ${data?.revision ?? 0}`),
+            h("span", { style: { flex: 1 } }),
+            h(
+              "div",
+              { style: { position: "relative" } },
+              h(
+                "span",
+                {
+                  style: {
+                    position: "absolute",
+                    left: "8px",
+                    top: "6px",
+                    opacity: 0.55,
+                  },
+                },
+                icon("search", 13),
+              ),
+              h("input", {
+                className: "dsh-env-input",
+                "aria-label": "筛选变量",
+                style: {
+                  paddingLeft: "26px",
+                  width: "170px",
+                },
+                placeholder: variableMode === "effective" ? "筛选键或来源" : "筛选变量",
+                value: filter,
+                onChange: (event) => setFilter(event.target.value),
+              }),
+            ),
+            h(
+              "select",
+              {
+                className: "dsh-env-input",
+                "aria-label": "筛选类型",
+                value: kindFilter,
+                onChange: (event) => setKindFilter(event.target.value),
+              },
+              h("option", { value: "all" }, "全部类型"),
+              h("option", { value: "secret" }, "密钥"),
+              h("option", { value: "ref" }, "Vault 引用"),
+              h("option", { value: "path" }, "PATH"),
+              variableMode === "owned" ? h("option", { value: "mask" }, "mask 屏蔽") : null,
+            ),
+            h(
+              "button",
+              {
+                className: "dsh-env-btn",
+                onClick: openImport,
+                disabled: scopeReadOnly,
+                title: scopeReadOnly ? "系统作用域只读" : "导入 .env",
+              },
+              icon("upload", 13),
+              "导入",
+            ),
+            h(
+              "button",
+              {
+                className: "dsh-env-btn",
+                onClick: openExport,
+              },
+              icon("download", 13),
+              "导出",
+            ),
+            h(
+              "button",
+              {
+                className: "dsh-env-btn primary",
+                onClick: openAdd,
+                disabled: scopeReadOnly,
+                title: scopeReadOnly ? "系统作用域只读" : "新增变量",
+              },
+              icon("plus", 14),
+              "新增",
+            ),
+          ),
+          data?.partial
+            ? h(
+                "div",
+                { className: "dsh-env-banner info" },
+                detailLoading
+                  ? "总览已显示，变量明细正在后台加载；稍等即可筛选和编辑。"
+                  : "变量明细未加载，请点击刷新重试。",
+              )
+            : variableMode === "effective"
+              ? h(
+                  "div",
+                  { className: "dsh-env-banner info" },
+                  "生效值按 sys → user → DSH 全局 → Profile → 会话 → 项目 合并；显示来源链，写操作仍落在当前作用域。密钥值需要单独确认显示。",
+                )
+              : scopeReadOnly
+                ? h(
+                    "div",
+                    { className: "dsh-env-banner" },
+                    "系统作用域是只读的；请切换到用户、Profile 或项目作用域编辑。",
+                  )
+                : null,
+          variableMode === "owned"
+            ? filtered.length
+              ? h(
+                  "div",
+                  {
+                    style: {
+                      maxHeight: `${viewport}px`,
+                      overflow: "auto",
+                    },
+                    onScroll: (event) => setOwnedScroll(event.currentTarget.scrollTop),
+                  },
+                  h(
+                    "table",
+                    { className: "dsh-env-table" },
+                    h(
+                      "thead",
+                      {
+                        style: {
+                          position: "sticky",
+                          top: 0,
+                          zIndex: 2,
+                        },
+                      },
+                      h(
+                        "tr",
+                        null,
+                        h("th", null, "键"),
+                        h("th", null, "值"),
+                        h("th", null, "类型"),
+                        h("th", null, "策略"),
+                        h("th", null, "操作"),
+                      ),
+                    ),
+                    h(
+                      "tbody",
+                      null,
+                      ownedWindow.start > 0 ? spacer(ownedWindow.top, 5, "owned-top") : null,
+                      filtered.slice(ownedWindow.start, ownedWindow.end).map((entry) =>
+                        h(
+                          "tr",
+                          { key: entry.key },
+                          h(
+                            "td",
+                            { className: "dsh-env-key" },
+                            entry.key,
+                            entry.priority
+                              ? h("span", { className: "dsh-env-muted" }, ` · P${entry.priority}`)
+                              : null,
+                          ),
+                          h(
+                            "td",
+                            {
+                              className: "dsh-env-value",
+                              title:
+                                entry.strategy === "mask"
+                                  ? "mask：屏蔽下层定义"
+                                  : entry.masked
+                                    ? "密钥已掩码"
+                                    : entry.value,
+                            },
+                            entry.strategy === "mask"
+                              ? "（屏蔽下层）"
+                              : revealed[entry.key] !== void 0
+                                ? revealed[entry.key]
+                                : entry.masked
+                                  ? "****"
+                                  : String(entry.value ?? ""),
+                          ),
+                          h(
+                            "td",
+                            null,
+                            entry.kind === "secret"
+                              ? badge("密钥", "secret")
+                              : entry.kind === "path"
+                                ? badge("PATH", "path")
+                                : entry.kind === "ref"
+                                  ? badge("Vault", "secret")
+                                  : badge(entry.kind || "string"),
+                          ),
+                          h(
+                            "td",
+                            { className: "dsh-env-muted" },
+                            entry.strategy === "mask"
+                              ? badge("mask 屏蔽", "mask")
+                              : entry.strategy || "replace",
+                          ),
+                          h(
+                            "td",
+                            null,
+                            h(
+                              "div",
+                              { className: "dsh-env-row-actions" },
+                              h(
+                                "button",
+                                {
+                                  className: "dsh-env-btn ghost",
+                                  onClick: () => openSources(entry.key),
+                                },
+                                "来源",
+                              ),
+                              (entry.masked || entry.kind === "ref") &&
+                                revealed[entry.key] === void 0
+                                ? h(
+                                    "button",
+                                    {
+                                      className: "dsh-env-btn ghost",
+                                      onClick: () => reveal(entry),
+                                    },
+                                    "显示",
+                                  )
+                                : entry.strategy === "mask"
+                                  ? null
+                                  : h(
+                                      "button",
+                                      {
+                                        className: "dsh-env-btn ghost",
+                                        title: "复制值",
+                                        onClick: () => copyValue(entry),
+                                      },
+                                      icon("copy", 12),
+                                      "复制",
+                                    ),
+                              !scopeReadOnly && !entry.masked && entry.strategy !== "mask"
+                                ? h(
+                                    "button",
+                                    {
+                                      className: "dsh-env-btn ghost",
+                                      onClick: () => openEdit(entry),
+                                    },
+                                    "编辑",
+                                  )
+                                : null,
+                              entry.kind === "secret" && !scopeReadOnly
+                                ? h(
+                                    "button",
+                                    {
+                                      className: "dsh-env-btn ghost",
+                                      title: "存入宿主 Vault 并替换为引用",
+                                      onClick: () => openVault(entry),
+                                    },
+                                    "Vault",
+                                  )
+                                : null,
+                              !scopeReadOnly
+                                ? h(
+                                    "button",
+                                    {
+                                      className: "dsh-env-btn ghost danger",
+                                      onClick: () => openDelete(entry),
+                                    },
+                                    "删除",
+                                  )
+                                : null,
+                            ),
+                          ),
+                        ),
+                      ),
+                      ownedWindow.end < filtered.length
+                        ? spacer(ownedWindow.bottom, 5, "owned-bottom")
+                        : null,
+                    ),
+                  ),
+                )
+              : h(
+                  "div",
+                  { className: "dsh-env-empty" },
+                  h(
+                    "div",
+                    null,
+                    data?.partial
+                      ? "变量明细正在后台加载…"
+                      : filter
+                        ? "没有匹配的变量。"
+                        : "该作用域还没有变量。",
+                  ),
+                  !scopeReadOnly
+                    ? h(
+                        "button",
+                        {
+                          className: "dsh-env-btn primary",
+                          style: { marginTop: "10px" },
+                          onClick: openAdd,
+                        },
+                        icon("plus", 14),
+                        "写入第一条",
+                      )
+                    : null,
+                )
+            : !Array.isArray(data?.effective)
+              ? h("div", { className: "dsh-env-empty" }, "当前宿主没有提供合并视图。")
+              : filteredEffective.length
+                ? h(
+                    "div",
+                    {
+                      style: {
+                        maxHeight: `${viewport}px`,
+                        overflow: "auto",
+                      },
+                      onScroll: (event) => setEffectiveScroll(event.currentTarget.scrollTop),
+                    },
+                    h(
+                      "table",
+                      { className: "dsh-env-table" },
+                      h(
+                        "thead",
+                        {
+                          style: {
+                            position: "sticky",
+                            top: 0,
+                            zIndex: 2,
+                          },
+                        },
+                        h(
+                          "tr",
+                          null,
+                          h("th", null, "键"),
+                          h("th", null, "生效值"),
+                          h("th", null, "类型"),
+                          h("th", null, "来源链"),
+                          h("th", null, "操作"),
+                        ),
+                      ),
+                      h(
+                        "tbody",
+                        null,
+                        effectiveWindow.start > 0
+                          ? spacer(effectiveWindow.top, 5, "effective-top")
+                          : null,
+                        filteredEffective
+                          .slice(effectiveWindow.start, effectiveWindow.end)
+                          .map((entry) => {
+                            const secret = entry.secret === true || entry.kind === "secret";
+                            const rawEntry = entries.find(
+                              (row) => row.key.toLowerCase() === entry.key.toLowerCase(),
+                            );
+                            return h(
+                              "tr",
+                              { key: entry.key },
+                              h(
+                                "td",
+                                { className: "dsh-env-key" },
+                                entry.key,
+                                entry.owned ? null : badge("继承", "warn"),
+                              ),
+                              h(
+                                "td",
+                                {
+                                  className: "dsh-env-value",
+                                  title: secret ? "密钥已掩码" : entry.value,
+                                },
+                                revealed[entry.key] !== void 0
+                                  ? revealed[entry.key]
+                                  : entry.masked
+                                    ? "****"
+                                    : String(entry.value ?? ""),
+                              ),
+                              h(
+                                "td",
+                                null,
+                                secret
+                                  ? badge("密钥", "secret")
+                                  : entry.kind === "path"
+                                    ? badge("PATH", "path")
+                                    : badge(entry.kind || "string"),
+                              ),
+                              h(
+                                "td",
+                                null,
+                                h(
+                                  "div",
+                                  { className: "dsh-env-sourcechain" },
+                                  (entry.sources || []).map((source) =>
+                                    h(
+                                      "span",
+                                      {
+                                        className: "dsh-env-badge path",
+                                        key: source,
+                                      },
+                                      scopeLabelOf(source),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              h(
+                                "td",
+                                null,
+                                h(
+                                  "div",
+                                  { className: "dsh-env-row-actions" },
+                                  h(
+                                    "button",
+                                    {
+                                      className: "dsh-env-btn ghost",
+                                      onClick: () => openSources(entry.key),
+                                    },
+                                    "来源",
+                                  ),
+                                  (secret || entry.kind === "ref") && revealed[entry.key] === void 0
+                                    ? h(
+                                        "button",
+                                        {
+                                          className: "dsh-env-btn ghost",
+                                          onClick: () => reveal(entry),
+                                        },
+                                        "显示",
+                                      )
+                                    : h(
+                                        "button",
+                                        {
+                                          className: "dsh-env-btn ghost",
+                                          title: "复制值",
+                                          onClick: () => copyValue(entry),
+                                        },
+                                        icon("copy", 12),
+                                        "复制",
+                                      ),
+                                  !scopeReadOnly && !entry.owned
+                                    ? h(
+                                        "button",
+                                        {
+                                          className: "dsh-env-btn ghost",
+                                          onClick: () => openOverride(entry),
+                                        },
+                                        "覆盖",
+                                      )
+                                    : null,
+                                  !scopeReadOnly && !entry.owned
+                                    ? h(
+                                        "button",
+                                        {
+                                          className: "dsh-env-btn ghost",
+                                          title: "显式屏蔽下层定义",
+                                          onClick: () => openMask(entry),
+                                        },
+                                        "屏蔽",
+                                      )
+                                    : null,
+                                  !scopeReadOnly && entry.owned && !secret
+                                    ? h(
+                                        "button",
+                                        {
+                                          className: "dsh-env-btn ghost",
+                                          onClick: () => openEdit(rawEntry || entry),
+                                        },
+                                        "编辑",
+                                      )
+                                    : null,
+                                  !scopeReadOnly && entry.owned
+                                    ? h(
+                                        "button",
+                                        {
+                                          className: "dsh-env-btn ghost danger",
+                                          onClick: () => openDelete(rawEntry || entry),
+                                        },
+                                        "删除",
+                                      )
+                                    : null,
+                                ),
+                              ),
+                            );
+                          }),
+                        effectiveWindow.end < filteredEffective.length
+                          ? spacer(effectiveWindow.bottom, 5, "effective-bottom")
+                          : null,
+                      ),
+                    ),
+                  )
+                : h(
+                    "div",
+                    { className: "dsh-env-empty" },
+                    data?.partial
+                      ? "变量明细正在后台加载…"
+                      : filter
+                        ? "没有匹配的变量或来源。"
+                        : "当前作用域没有合并后的环境变量。",
+                  ),
+        );
+      };
+    }
+    // src/client/constants.ts
+    var PANEL_ID = "dsh-env-general";
+    var ACCENT = "var(--dsh-env-accent, #4f7cff)";
+    var CSS = `
+.dsh-env-root{--dsh-env-accent:#4f7cff;--dsh-env-accent-strong:#2f6bff;--dsh-env-accent-soft:#7c5cff;--dsh-env-danger:#d33a3a;--dsh-env-success:#128047;--dsh-env-warning:#8a5b00;--dsh-env-radius:12px;--dsh-env-gap:10px;height:100%;min-height:0;display:flex;flex-direction:column;background:var(--dsw-alias-bg-base,#fff);color:var(--dsw-alias-label-primary,#1f2329);font-family:var(--dsw-font-family,system-ui,-apple-system,"Segoe UI",sans-serif);overflow:hidden}
+@media (prefers-color-scheme:dark){.dsh-env-root{--dsh-env-accent:#8aa4ff;--dsh-env-accent-strong:#6f8fff;--dsh-env-accent-soft:#a78bfa;--dsh-env-danger:#ff7b7b;--dsh-env-success:#5dd39e;--dsh-env-warning:#f0c36a}}
 .dsh-env-scroll{min-height:0;flex:1;overflow:auto;padding:0 20px 24px}
 .dsh-env-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;padding:18px 20px 12px;border-bottom:1px solid var(--dsw-alias-border-l1,#e5e7eb)}
 .dsh-env-title{display:flex;align-items:center;gap:10px;font-size:16px;font-weight:650;letter-spacing:.01em}
-.dsh-env-mark{width:28px;height:28px;border-radius:8px;display:flex;align-items:center;justify-content:center;color:#fff;background:linear-gradient(135deg,#4f7cff,#7c5cff);box-shadow:0 4px 10px rgba(79,124,255,.24)}
+.dsh-env-mark{width:28px;height:28px;border-radius:8px;display:flex;align-items:center;justify-content:center;color:#fff;background:linear-gradient(135deg,var(--dsh-env-accent),var(--dsh-env-accent-soft));box-shadow:0 4px 10px rgba(79,124,255,.24)}
 .dsh-env-sub{font-size:12px;color:var(--dsw-alias-label-tertiary,#8a9099);margin-top:5px;line-height:1.55}
 .dsh-env-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}
 .dsh-env-btn{border:1px solid var(--dsw-alias-border-l1,#e5e7eb);background:var(--dsw-alias-bg-base,#fff);color:var(--dsw-alias-label-primary,#1f2329);border-radius:8px;padding:6px 11px;font-size:12px;line-height:18px;cursor:pointer;display:inline-flex;align-items:center;gap:5px;white-space:nowrap;transition:background .15s,border-color .15s,opacity .15s}
 .dsh-env-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(31,35,41,.05));border-color:var(--dsw-alias-border-l2,#d0d5dd)}
 .dsh-env-btn:disabled{opacity:.45;cursor:not-allowed}
-.dsh-env-btn.primary{background:#2f6bff;border-color:#2f6bff;color:#fff}
-.dsh-env-btn.primary:hover{background:#245be0}
+.dsh-env-btn.primary{background:var(--dsh-env-accent-strong);border-color:var(--dsh-env-accent-strong);color:#fff}
+.dsh-env-btn.primary:hover{background:var(--dsh-env-accent-strong);filter:brightness(.92)}
 .dsh-env-btn.danger{color:#d33a3a;border-color:rgba(211,58,58,.3)}
 .dsh-env-btn.danger:hover{background:rgba(211,58,58,.07)}
 .dsh-env-btn.ghost{border-color:transparent;background:transparent;padding:4px 6px;color:var(--dsw-alias-label-secondary,#5b626b)}
 .dsh-env-btn.ghost:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(31,35,41,.06))}
 .dsh-env-tabs{display:flex;gap:2px;padding:10px 20px 0;border-bottom:1px solid var(--dsw-alias-border-l1,#e5e7eb);flex:0 0 auto}
 .dsh-env-tab{border:0;background:transparent;padding:7px 10px 9px;font-size:13px;color:var(--dsw-alias-label-secondary,#5b626b);cursor:pointer;border-bottom:2px solid transparent;margin-bottom:-1px}
-.dsh-env-tab.active{color:#2f6bff;border-bottom-color:#2f6bff;font-weight:600}
+.dsh-env-tab.active{color:var(--dsh-env-accent-strong);border-bottom-color:var(--dsh-env-accent-strong);font-weight:600}
 .dsh-env-scopebar{display:flex;gap:6px;flex-wrap:wrap;padding:12px 0 14px;align-items:center}
 .dsh-env-scope{border:1px solid var(--dsw-alias-border-l1,#e5e7eb);background:transparent;color:var(--dsw-alias-label-secondary,#5b626b);border-radius:999px;padding:4px 10px;font-size:12px;cursor:pointer;display:inline-flex;align-items:center;gap:6px}
 .dsh-env-scope:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(31,35,41,.05))}
@@ -78,7 +5493,7 @@ window.__ModuleLoader__.load({
 .dsh-env-sourcechain .dsh-env-badge{font-size:10px;line-height:16px}
 .dsh-env-row-actions{display:flex;gap:1px;flex-wrap:wrap;align-items:center}
 .dsh-env-input{border:1px solid var(--dsw-alias-border-l1,#dfe3e8);border-radius:8px;background:var(--dsw-alias-bg-base,#fff);color:var(--dsw-alias-label-primary,#1f2329);padding:6px 9px;font-size:12px;line-height:18px;outline:none;min-width:0}
-.dsh-env-input:focus{border-color:#2f6bff;box-shadow:0 0 0 2px rgba(47,107,255,.12)}
+.dsh-env-input:focus{border-color:var(--dsh-env-accent-strong);box-shadow:0 0 0 2px rgba(47,107,255,.12)}
 .dsh-env-input.grow{flex:1}
 .dsh-env-check{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--dsw-alias-label-secondary,#5b626b);cursor:pointer}
 .dsh-env-empty{border:1px dashed var(--dsw-alias-border-l2,#d0d5dd);border-radius:12px;padding:30px 16px;text-align:center;color:var(--dsw-alias-label-tertiary,#8a9099);font-size:12px;line-height:1.6}
@@ -114,3169 +5529,585 @@ window.__ModuleLoader__.load({
 .dsh-env-toast.error{background:#b23636}
 .dsh-env-spin{width:13px;height:13px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;display:inline-block;animation:dsh-env-spin .7s linear infinite}
 @keyframes dsh-env-spin{to{transform:rotate(360deg)}}
-.dsh-env-link{border:0;background:transparent;padding:0;color:#2f6bff;font-size:12px;cursor:pointer}
+.dsh-env-link{border:0;background:transparent;padding:0;color:var(--dsh-env-accent-strong);font-size:12px;cursor:pointer}
 .dsh-env-kbd{font-family:var(--ds-font-family-code,monospace);font-size:10.5px;background:rgba(31,35,41,.06);padding:1px 4px;border-radius:4px}
 .dsh-env-code{font-family:var(--ds-font-family-code,"SFMono-Regular",Consolas,monospace);font-size:12px;color:var(--dsw-alias-label-secondary,#5b626b)}
 .dsh-env-icon{display:block}
 @media (max-width:900px){.dsh-env-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.dsh-env-runtime-grid{grid-template-columns:1fr}}
 @media (max-width:560px){.dsh-env-grid{grid-template-columns:1fr 1fr}.dsh-env-value{max-width:160px}.dsh-env-head{padding:14px 14px 10px}.dsh-env-scroll{padding:0 14px 20px}.dsh-env-tabs{padding-left:14px}}
 `;
-
-    function ensureStyles() {
-      if (document.getElementById("dsh-env-style")) return () => {};
-      const style = document.createElement("style");
-      style.id = "dsh-env-style";
-      style.textContent = CSS;
-      document.head.appendChild(style);
-      return () => style.remove();
+    // src/client/i18n.ts
+    var MESSAGES = {
+      zh: {
+        "app.title": "环境与运行时",
+        "app.subtitle":
+          "六层作用域叠加，PATH 与运行时版本可追踪、可回滚；PATH 可分段探测，来源（系统/用户/手动目录）可勾选。",
+        "app.refresh": "刷新",
+        "app.loading": "正在读取环境状态…",
+        "app.tab.overview": "总览",
+        "app.tab.variables": "变量",
+        "app.tab.runtimes": "运行时",
+        "app.tab.paths": "PATH",
+        "app.tab.snapshots": "快照",
+        "app.tab.diagnostics": "体检",
+        "app.tab.audit": "审计",
+        "app.language": "EN",
+        "app.languageTitle": "Switch to English",
+        "common.close": "关闭",
+        "scope.sys": "系统",
+        "scope.user": "当前用户",
+        "scope.dshGlobal": "DSH 全局",
+        "scope.profile": "Profile",
+        "scope.session": "会话",
+        "scope.project": "项目",
+      },
+      en: {
+        "app.title": "Environment & runtimes",
+        "app.subtitle":
+          "Six stacked scopes with traceable, reversible PATH and runtime versions; PATH can be segmented and sources (system/user/manual) selected.",
+        "app.refresh": "Refresh",
+        "app.loading": "Reading environment state…",
+        "app.tab.overview": "Overview",
+        "app.tab.variables": "Variables",
+        "app.tab.runtimes": "Runtimes",
+        "app.tab.paths": "PATH",
+        "app.tab.snapshots": "Snapshots",
+        "app.tab.diagnostics": "Diagnostics",
+        "app.tab.audit": "Audit",
+        "app.language": "中文",
+        "app.languageTitle": "切换到中文",
+        "common.close": "Close",
+        "scope.sys": "System",
+        "scope.user": "Current user",
+        "scope.dshGlobal": "DSH global",
+        "scope.profile": "Profile",
+        "scope.session": "Session",
+        "scope.project": "Project",
+      },
+    };
+    /** Accept a browser language tag or a saved preference. */
+    function normalizeLocale(value) {
+      return String(value ?? "")
+        .toLowerCase()
+        .startsWith("en")
+        ? "en"
+        : "zh";
     }
-
-    async function request(path, init) {
-      const response = await fetch(new URL(path, document.baseURI).toString(), {
-        cache: "no-store",
-        ...init,
-      });
-      let body;
+    /** Translate one key, substituting `{name}` placeholders. */
+    function translate(locale, key, vars = {}) {
+      return (MESSAGES[locale][key] ?? MESSAGES.zh[key] ?? key).replace(
+        /\{([A-Za-z0-9_]+)\}/gu,
+        (match, name) => (name in vars ? String(vars[name]) : match),
+      );
+    }
+    /** Build a locale store that persists the choice when storage is available. */
+    function createI18n(options = {}) {
+      let current;
       try {
-        body = await response.json();
+        current = normalizeLocale(
+          options.storage?.getItem("dsh-env.locale") ?? options.language ?? "zh",
+        );
       } catch {
-        throw new Error(`接口返回了非 JSON 内容（HTTP ${response.status}）`);
+        current = normalizeLocale(options.language);
       }
-      if (!response.ok || body?.ok === false) {
-        const error = body?.error;
-        throw new Error(error?.message || `请求失败（HTTP ${response.status}）`);
-      }
-      return body.data;
+      const save = (next) => {
+        current = next;
+        try {
+          options.storage?.setItem("dsh-env.locale", next);
+        } catch {}
+        return current;
+      };
+      return {
+        getLocale: () => current,
+        setLocale: save,
+        toggle: () => save(current === "zh" ? "en" : "zh"),
+        t: (key, vars) => translate(current, key, vars),
+      };
     }
-
-    const callTool = (name, args) =>
-      request("api/dsh-env/tool", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ name, args }),
+    // src/client/ui.ts
+    function createUi(React) {
+      const h = React.createElement;
+      const { useCallback, useEffect, useMemo, useState } = React;
+      const i18n = createI18n({
+        storage:
+          typeof localStorage === "undefined"
+            ? void 0
+            : {
+                getItem: (key) => localStorage.getItem(key),
+                setItem: (key, value) => localStorage.setItem(key, value),
+              },
       });
-
-    function icon(name, size) {
-      const common = {
-        className: "dsh-env-icon",
-        viewBox: "0 0 24 24",
-        width: size || 16,
-        height: size || 16,
-        fill: "none",
-        stroke: "currentColor",
-        strokeWidth: 1.7,
-        strokeLinecap: "round",
-        strokeLinejoin: "round",
-        "aria-hidden": "true",
-      };
-      if (name === "refresh")
-        return h(
-          "svg",
-          common,
-          h("path", { d: "M20 11a8 8 0 1 0-2.3 6.3" }),
-          h("path", { d: "M20 5v6h-6" }),
-        );
-      if (name === "plus") return h("svg", common, h("path", { d: "M12 5v14M5 12h14" }));
-      if (name === "terminal")
-        return h(
-          "svg",
-          common,
-          h("rect", { x: 3, y: 4, width: 18, height: 16, rx: 2 }),
-          h("path", { d: "m7 9 3 3-3 3M13 15h4" }),
-        );
-      if (name === "layers")
-        return h(
-          "svg",
-          common,
-          h("path", { d: "m12 3 9 5-9 5-9-5 9-5Z" }),
-          h("path", { d: "m3 12 9 5 9-5M3 16l9 5 9-5" }),
-        );
-      if (name === "clock")
-        return h(
-          "svg",
-          common,
-          h("circle", { cx: 12, cy: 12, r: 9 }),
-          h("path", { d: "M12 7v5l3 2" }),
-        );
-      if (name === "alert")
-        return h(
-          "svg",
-          common,
-          h("path", {
-            d: "M10.3 3.9 1.9 18a2 2 0 0 0 1.7 3h16.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z",
+      const t = i18n.t;
+      function ensureStyles() {
+        if (document.getElementById("dsh-env-style")) return () => {};
+        const style = document.createElement("style");
+        style.id = "dsh-env-style";
+        style.textContent = CSS;
+        document.head.appendChild(style);
+        return () => style.remove();
+      }
+      const responseCache = /* @__PURE__ */ new Map();
+      async function request(path, init) {
+        const url = new URL(path, document.baseURI).toString();
+        const method = (init?.method ?? "GET").toUpperCase();
+        const cached = method === "GET" ? responseCache.get(url) : void 0;
+        const headers = new Headers(init?.headers);
+        if (cached && !headers.has("if-none-match")) headers.set("if-none-match", cached.etag);
+        const response = await fetch(url, {
+          cache: "no-store",
+          ...init,
+          headers,
+        });
+        if (response.status === 304 && cached) return cached.data;
+        let body;
+        try {
+          const parsed = await response.json();
+          if (!parsed || typeof parsed !== "object")
+            throw new Error(`接口返回了非对象内容（HTTP ${response.status}）`);
+          body = parsed;
+        } catch (reason) {
+          if (reason instanceof Error && reason.message.startsWith("接口返回了非对象内容"))
+            throw reason;
+          throw new Error(`接口返回了非 JSON 内容（HTTP ${response.status}）`);
+        }
+        if (!response.ok || body?.ok === false)
+          throw new Error(body?.error?.message || `请求失败（HTTP ${response.status}）`);
+        const etag = response.headers.get("etag");
+        if (method === "GET" && etag)
+          responseCache.set(url, {
+            etag,
+            data: body.data,
+          });
+        return body.data;
+      }
+      const callTool = async (name, args) => {
+        const result = await request("api/dsh-env/tool", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            name,
+            args,
           }),
-          h("path", { d: "M12 9v4M12 17h.01" }),
-        );
-      if (name === "box")
-        return h(
-          "svg",
-          common,
-          h("path", { d: "m21 8-9-5-9 5 9 5 9-5Z" }),
-          h("path", { d: "M3 8v8l9 5 9-5V8M12 13v8" }),
-        );
-      if (name === "trash")
-        return h(
-          "svg",
-          common,
-          h("path", { d: "M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13M10 11v5M14 11v5" }),
-        );
-      if (name === "x") return h("svg", common, h("path", { d: "M6 6l12 12M18 6 6 18" }));
-      if (name === "search")
-        return h(
-          "svg",
-          common,
-          h("circle", { cx: 11, cy: 11, r: 7 }),
-          h("path", { d: "m20 20-3.5-3.5" }),
-        );
-      if (name === "copy")
-        return h(
-          "svg",
-          common,
-          h("rect", { x: 9, y: 9, width: 11, height: 11, rx: 2 }),
-          h("path", { d: "M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1" }),
-        );
-      if (name === "chevron") return h("svg", common, h("path", { d: "m9 18 6-6-6-6" }));
-      if (name === "upload")
-        return h(
-          "svg",
-          common,
-          h("path", { d: "M12 16V4M8 8l4-4 4 4" }),
-          h("path", { d: "M4 17v2a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-2" }),
-        );
-      if (name === "download")
-        return h(
-          "svg",
-          common,
-          h("path", { d: "M12 4v12M8 12l4 4 4-4" }),
-          h("path", { d: "M4 17v2a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-2" }),
-        );
-      if (name === "lock")
-        return h(
-          "svg",
-          common,
-          h("rect", { x: 4, y: 10, width: 16, height: 11, rx: 2 }),
-          h("path", { d: "M8 10V7a4 4 0 0 1 8 0v3" }),
-        );
-      if (name === "wrench")
-        return h(
-          "svg",
-          common,
-          h("path", { d: "M14 6a4 4 0 0 1 5 5l-8 8-3-3 8-8" }),
-          h("path", { d: "M7 4 4 7l3 3 3-3z" }),
-        );
-      if (name === "history")
-        return h(
-          "svg",
-          common,
-          h("path", { d: "M3 12a9 9 0 1 0 3-6.7" }),
-          h("path", { d: "M3 4v5h5M12 8v4l3 2" }),
-        );
-      return h("svg", common, h("circle", { cx: 12, cy: 12, r: 9 }));
-    }
-
-    function badge(text, className) {
-      return h("span", { className: "dsh-env-badge " + (className || "") }, text);
-    }
-
-    function scopeLabelOf(id) {
-      return SCOPE_LABELS[String(id).split(":")[0]] || id;
-    }
-
-    function Modal({ title, onClose, children, footer, wide }) {
-      useEffect(() => {
-        const handler = (event) => {
-          if (event.key === "Escape") onClose();
+        });
+        responseCache.clear();
+        return result;
+      };
+      function icon(name, size) {
+        const common = {
+          className: "dsh-env-icon",
+          viewBox: "0 0 24 24",
+          width: size || 16,
+          height: size || 16,
+          fill: "none",
+          stroke: "currentColor",
+          strokeWidth: 1.7,
+          strokeLinecap: "round",
+          strokeLinejoin: "round",
+          "aria-hidden": "true",
         };
-        window.addEventListener("keydown", handler);
-        return () => window.removeEventListener("keydown", handler);
-      }, [onClose]);
-      return h(
-        "div",
-        {
-          className: "dsh-env-overlay",
-          onMouseDown: (event) => {
-            if (event.target === event.currentTarget) onClose();
-          },
-        },
-        h(
-          "div",
-          {
-            className: "dsh-env-modal",
-            role: "dialog",
-            "aria-modal": "true",
-            "aria-label": title,
-            style: wide ? { width: "760px" } : undefined,
-          },
-          h(
-            "div",
-            { className: "dsh-env-modal-head" },
-            h("div", { className: "dsh-env-modal-title" }, title),
-            h(
-              "button",
-              {
-                className: "dsh-env-btn ghost",
-                onClick: onClose,
-                "aria-label": "关闭",
-                title: "关闭",
-              },
-              icon("x"),
-            ),
-          ),
-          h("div", { className: "dsh-env-modal-body" }, children),
-          footer ? h("div", { className: "dsh-env-modal-foot" }, footer) : null,
-        ),
-      );
-    }
-
-    function EditModal({ scope, initial, title, onClose, onPlan }) {
-      const [key, setKey] = useState(initial?.key || "");
-      const [value, setValue] = useState(initial?.value || "");
-      const [secret, setSecret] = useState(initial?.kind === "secret");
-      const [strategy, setStrategy] = useState(initial?.strategy || "replace");
-      const [busy, setBusy] = useState(false);
-      const [error, setError] = useState("");
-      const isPathKey = key.trim().toUpperCase() === "PATH";
-      const masking = strategy === "mask";
-      const submit = async () => {
-        if (!key.trim()) {
-          setError("变量名不能为空");
-          return;
-        }
-        setBusy(true);
-        setError("");
-        try {
-          const plan = await callTool("env_set", {
-            scope,
-            key: key.trim(),
-            value: masking ? "" : value,
-            strategy,
-            secret: masking ? false : secret,
-            dryRun: true,
-          });
-          onPlan(plan, `${initial ? "更新" : "写入"} ${scope} · ${key.trim()}`);
-        } catch (reason) {
-          setError(reason.message);
-        } finally {
-          setBusy(false);
-        }
-      };
-      return h(
-        Modal,
-        {
-          title: title || (initial ? "编辑环境变量" : "新增环境变量"),
-          onClose,
-          footer: h(
-            React.Fragment,
-            null,
-            h("button", { className: "dsh-env-btn", onClick: onClose, disabled: busy }, "取消"),
-            h(
-              "button",
-              { className: "dsh-env-btn primary", onClick: submit, disabled: busy },
-              busy ? h("span", { className: "dsh-env-spin" }) : null,
-              "生成变更计划",
-            ),
-          ),
-        },
-        h(
-          "div",
-          { className: "dsh-env-field" },
-          h("label", null, "作用域"),
-          h("div", { className: "dsh-env-code" }, scope),
-        ),
-        initial?.inherited
-          ? h(
-              "div",
-              { className: "dsh-env-muted", style: { margin: "-2px 0 10px" } },
-              "该键来自上层作用域；保存会在当前作用域建立覆盖值，不会改动上层。",
-            )
-          : null,
-        h(
-          "div",
-          { className: "dsh-env-field" },
-          h("label", null, "变量名"),
-          h("input", {
-            className: "dsh-env-input",
-            value: key,
-            placeholder: "例如 NODE_OPTIONS",
-            disabled: Boolean(initial),
-            onChange: (event) => setKey(event.target.value),
-            autoFocus: !initial,
-          }),
-        ),
-        h(
-          "div",
-          { className: "dsh-env-field" },
-          h("label", null, "策略"),
-          h(
-            "select",
-            {
-              className: "dsh-env-input",
-              value: strategy,
-              onChange: (event) => setStrategy(event.target.value),
-            },
-            (isPathKey
-              ? [
-                  ["replace", "replace · 整体替换"],
-                  ["prepend", "prepend · 前置于下层"],
-                  ["append", "append · 追加到下层之后"],
-                  ["mask", "mask · 屏蔽下层全部 PATH"],
-                ]
-              : [
-                  ["replace", "replace · 覆盖上层值"],
-                  ["mask", "mask · 屏蔽上层值"],
-                ]
-            ).map(([id, text]) => h("option", { key: id, value: id }, text)),
-          ),
-          masking
-            ? h(
-                "div",
-                { className: "dsh-env-muted" },
-                "mask 是显式墓碑：下层同名变量不会生效；更上层仍可重新定义。",
-              )
-            : null,
-        ),
-        masking
-          ? null
-          : h(
-              "div",
-              { className: "dsh-env-field" },
-              h("label", null, "值"),
-              h("textarea", {
-                className: "dsh-env-input",
-                value,
-                rows: 3,
-                placeholder: "支持空格与多行；不会执行其中的命令",
-                onChange: (event) => setValue(event.target.value),
-              }),
-            ),
-        masking
-          ? null
-          : h(
-              "label",
-              { className: "dsh-env-check" },
-              h("input", {
-                type: "checkbox",
-                checked: secret,
-                onChange: (event) => setSecret(event.target.checked),
-              }),
-              "标记为密钥（工具输出中始终掩码）",
-            ),
-        error
-          ? h("div", { className: "dsh-env-banner", style: { marginTop: "10px" } }, error)
-          : null,
-      );
-    }
-
-    function PlanModal({ plan, title, onClose, onDone }) {
-      const [busy, setBusy] = useState(false);
-      const [error, setError] = useState("");
-      const rows = Array.isArray(plan?.diff) ? plan.diff : [];
-      const apply = async () => {
-        setBusy(true);
-        setError("");
-        try {
-          await callTool("env_apply", { planId: plan.planId });
-          onDone("变更已写入");
-        } catch (reason) {
-          setError(reason.message);
-        } finally {
-          setBusy(false);
-        }
-      };
-      return h(
-        Modal,
-        {
-          title: title || "确认变更",
-          onClose,
-          footer: h(
-            React.Fragment,
-            null,
-            h("button", { className: "dsh-env-btn", onClick: onClose, disabled: busy }, "取消"),
-            h(
-              "button",
-              { className: "dsh-env-btn primary", onClick: apply, disabled: busy || !plan?.planId },
-              busy ? h("span", { className: "dsh-env-spin" }) : null,
-              "应用变更",
-            ),
-          ),
-        },
-        h(
-          "div",
-          { className: "dsh-env-muted", style: { marginBottom: "9px" } },
-          "计划 ",
-          h("span", { className: "dsh-env-kbd" }, plan?.planId || "—"),
-          " 会在应用前校验 revision，过期计划不会静默覆盖。",
-        ),
-        rows.length
-          ? h(
-              "table",
-              { className: "dsh-env-diff" },
-              h(
-                "tbody",
-                null,
-                rows.map((row, index) =>
-                  h(
-                    "tr",
-                    { key: index },
-                    h("td", null, row.key),
-                    h(
-                      "td",
-                      {
-                        className:
-                          row.action === "add" ? "add" : row.action === "remove" ? "remove" : "",
-                      },
-                      row.action === "remove" ? "删除" : row.action === "add" ? "新增" : "更新",
-                    ),
-                    h(
-                      "td",
-                      { className: "dsh-env-value", style: { maxWidth: "300px" } },
-                      row.after === undefined ? "—" : String(row.after),
-                    ),
-                  ),
-                ),
-              ),
-            )
-          : h("div", { className: "dsh-env-empty" }, "没有实际差异。"),
-        error
-          ? h("div", { className: "dsh-env-banner", style: { marginTop: "10px" } }, error)
-          : null,
-      );
-    }
-
-    function ConfirmModal({ title, message, confirmLabel, danger, onClose, onConfirm }) {
-      const [busy, setBusy] = useState(false);
-      const [error, setError] = useState("");
-      const run = async () => {
-        setBusy(true);
-        setError("");
-        try {
-          await onConfirm();
-          setBusy(false);
-        } catch (reason) {
-          setError(reason.message);
-          setBusy(false);
-        }
-      };
-      return h(
-        Modal,
-        {
-          title,
-          onClose,
-          footer: h(
-            React.Fragment,
-            null,
-            h("button", { className: "dsh-env-btn", onClick: onClose, disabled: busy }, "取消"),
-            h(
-              "button",
-              {
-                className: "dsh-env-btn " + (danger ? "danger" : "primary"),
-                onClick: run,
-                disabled: busy,
-              },
-              busy ? h("span", { className: "dsh-env-spin" }) : null,
-              confirmLabel || "确认",
-            ),
-          ),
-        },
-        h("div", { style: { lineHeight: 1.7 } }, message),
-        error
-          ? h("div", { className: "dsh-env-banner", style: { marginTop: "10px" } }, error)
-          : null,
-      );
-    }
-
-    function VersionsModal({ runtimeId, locked, onClose, onChanged }) {
-      const [data, setData] = useState(null);
-      const [busy, setBusy] = useState(false);
-      const [error, setError] = useState("");
-      const [pendingRemove, setPendingRemove] = useState(null);
-      const [installing, setInstalling] = useState("");
-      const [prerelease, setPrerelease] = useState(false);
-      const [notice, setNotice] = useState("");
-      const [job, setJob] = useState(null);
-      const load = useCallback(
-        async (includePrerelease) => {
-          try {
-            setData(
-              await callTool("runtime_versions", {
-                runtimeId,
-                prerelease: includePrerelease === true,
-              }),
-            );
-          } catch (reason) {
-            setError(reason.message);
-          }
-        },
-        [runtimeId],
-      );
-      useEffect(() => {
-        load(prerelease);
-      }, [load, prerelease]);
-      const remove = async (version) => {
-        setBusy(true);
-        setError("");
-        try {
-          await callTool("runtime_remove", { runtimeId, version });
-          setPendingRemove(null);
-          setNotice(`已删除 ${version}`);
-          await load(prerelease);
-          onChanged();
-        } catch (reason) {
-          setError(reason.message);
-        } finally {
-          setBusy(false);
-        }
-      };
-      const install = async (version) => {
-        setInstalling(version);
-        setError("");
-        setJob(null);
-        try {
-          const started = await callTool("runtime_install", {
-            runtimeId,
-            version,
-            background: true,
-          });
-          if (!started?.jobId) throw new Error("后台任务未返回 jobId");
-          setJob({ id: started.jobId, status: "running", progress: "已排队" });
-          let last = null;
-          for (let tick = 0; tick < 240; tick += 1) {
-            await new Promise((resolve) => setTimeout(resolve, 700));
-            const result = await callTool("runtime_job", { action: "get", jobId: started.jobId });
-            last = result?.job;
-            setJob(last);
-            if (!last || last.status !== "running") break;
-          }
-          if (last?.status === "completed") {
-            setNotice(`已安装 ${last.result?.version || version}`);
-            await load(prerelease);
-            onChanged();
-          } else if (last?.status === "failed") {
-            setError(last.error?.message || "安装失败");
-          } else if (last?.status === "killed") {
-            setNotice("安装已取消");
-          } else {
-            setError("安装仍在后台运行，可稍后刷新或取消");
-          }
-        } catch (reason) {
-          setError(reason.message);
-        } finally {
-          setInstalling("");
-        }
-      };
-      const cancelJob = async () => {
-        if (!job?.id) return;
-        try {
-          const result = await callTool("runtime_job", {
-            action: "cancel",
-            jobId: job.id,
-            reason: "cancel from panel",
-          });
-          setJob(result.job || { ...job, status: "killed" });
-          setNotice("已请求取消安装");
-        } catch (reason) {
-          setError(reason.message);
-        }
-      };
-      const versions = data?.versions || [];
-      return h(
-        React.Fragment,
-        null,
-        h(
-          Modal,
-          {
-            title: `${runtimeId} 版本`,
-            onClose,
-            wide: true,
-            footer: h("button", { className: "dsh-env-btn", onClick: onClose }, "关闭"),
-          },
-          h(
-            "div",
-            { className: "dsh-env-toolbar" },
-            h(
-              "span",
-              { className: "dsh-env-muted" },
-              `${versions.filter((row) => row.installed).length} 已安装 · ${versions.length} 可用`,
-            ),
-            locked ? badge(`锁定 ${locked}`, "lock") : null,
-            h("span", { style: { flex: 1 } }),
-            h(
-              "label",
-              { className: "dsh-env-check" },
-              h("input", {
-                type: "checkbox",
-                checked: prerelease,
-                onChange: (event) => setPrerelease(event.target.checked),
-              }),
-              "显示预发布版本",
-            ),
-            h(
-              "button",
-              { className: "dsh-env-btn ghost", onClick: () => load(prerelease) },
-              icon("refresh", 12),
-              "刷新",
-            ),
-          ),
-          error ? h("div", { className: "dsh-env-banner" }, error) : null,
-          notice
-            ? h(
-                "div",
-                { className: "dsh-env-banner info", style: { marginBottom: "10px" } },
-                notice,
-              )
-            : null,
-          job
-            ? h(
-                "div",
-                { className: "dsh-env-banner info", style: { marginBottom: "10px" } },
-                `${job.status === "running" ? "后台安装中" : "后台任务"} · ${job.progress || job.status}`,
-                job.status === "running"
-                  ? h(
-                      "button",
-                      {
-                        className: "dsh-env-btn ghost danger",
-                        style: { marginLeft: "10px" },
-                        onClick: cancelJob,
-                      },
-                      "取消",
-                    )
-                  : null,
-              )
-            : null,
-          data ? null : h("div", { className: "dsh-env-muted" }, "正在读取版本索引…"),
-          versions.length
-            ? h(
-                "table",
-                { className: "dsh-env-table" },
-                h(
-                  "thead",
-                  null,
-                  h(
-                    "tr",
-                    null,
-                    h("th", null, "版本"),
-                    h("th", null, "状态"),
-                    h("th", null, "来源"),
-                    h("th", null, "操作"),
-                  ),
-                ),
-                h(
-                  "tbody",
-                  null,
-                  versions.slice(0, 120).map((row) =>
-                    h(
-                      "tr",
-                      { key: row.version },
-                      h(
-                        "td",
-                        { className: "dsh-env-key" },
-                        row.display || row.version,
-                        row.active
-                          ? h("span", { style: { marginLeft: "5px" } }, badge("生效", "success"))
-                          : null,
-                        locked === row.version
-                          ? h("span", { style: { marginLeft: "5px" } }, badge("锁定", "lock"))
-                          : null,
-                      ),
-                      h(
-                        "td",
-                        null,
-                        row.installed ? badge("已安装", "success") : badge("可安装", ""),
-                      ),
-                      h(
-                        "td",
-                        { className: "dsh-env-muted" },
-                        row.url ? "远端索引" : row.installed ? "本地" : "—",
-                      ),
-                      h(
-                        "td",
-                        null,
-                        h(
-                          "div",
-                          { className: "dsh-env-row-actions" },
-                          row.installed
-                            ? h(
-                                "button",
-                                {
-                                  className: "dsh-env-btn ghost danger",
-                                  disabled: busy || locked === row.version,
-                                  title: locked === row.version ? "已锁定，请先解锁" : "删除此版本",
-                                  onClick: () => setPendingRemove(row.version),
-                                },
-                                "删除",
-                              )
-                            : h(
-                                "button",
-                                {
-                                  className: "dsh-env-btn ghost",
-                                  disabled: Boolean(installing) || busy,
-                                  onClick: () => install(row.version),
-                                },
-                                installing === row.version
-                                  ? h("span", { className: "dsh-env-spin" })
-                                  : null,
-                                installing === row.version ? "安装中" : "安装",
-                              ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              )
-            : data
-              ? h("div", { className: "dsh-env-empty" }, "没有可用版本。")
-              : null,
-          data?.warning
-            ? h("div", { className: "dsh-env-banner", style: { marginTop: "10px" } }, data.warning)
-            : null,
-        ),
-        pendingRemove
-          ? h(ConfirmModal, {
-              title: `删除 ${runtimeId} ${pendingRemove}`,
-              message: `将删除已安装版本 ${pendingRemove}。当前激活版本与锁定版本不会被删除；已写入其他作用域 PATH 的引用需要单独切换。`,
-              confirmLabel: "确认删除",
-              danger: true,
-              onClose: () => setPendingRemove(null),
-              onConfirm: () => remove(pendingRemove),
-            })
-          : null,
-      );
-    }
-
-    function SourcesModal({ scope, keyName, onClose }) {
-      const [data, setData] = useState(null);
-      const [error, setError] = useState("");
-      useEffect(() => {
-        callTool("env_get", { scope, key: keyName })
-          .then(setData)
-          .catch((reason) => setError(reason.message));
-      }, [scope, keyName]);
-      return h(
-        Modal,
-        {
-          title: `来源 · ${keyName}`,
-          onClose,
-          footer: h("button", { className: "dsh-env-btn", onClick: onClose }, "关闭"),
-        },
-        error ? h("div", { className: "dsh-env-banner" }, error) : null,
-        data
-          ? h(
-              React.Fragment,
-              null,
-              h(
-                "div",
-                { className: "dsh-env-field" },
-                h("label", null, "生效值"),
-                h(
-                  "div",
-                  {
-                    className: "dsh-env-value",
-                    style: { maxWidth: "none", whiteSpace: "pre-wrap" },
-                  },
-                  data.masked ? "****（密钥已掩码）" : data.value,
-                ),
-              ),
-              h(
-                "div",
-                { className: "dsh-env-field" },
-                h("label", null, "类型"),
-                h("div", null, data.kind),
-              ),
-              h(
-                "div",
-                { className: "dsh-env-field" },
-                h("label", null, "覆盖链（从低到高）"),
-                h(
-                  "div",
-                  { className: "dsh-env-chips" },
-                  (data.sources || []).map((source) =>
-                    h(
-                      "span",
-                      { className: "dsh-env-badge path", key: source, title: source },
-                      scopeLabelOf(source),
-                    ),
-                  ),
-                ),
-              ),
-            )
-          : h("div", { className: "dsh-env-muted" }, "正在解析来源…"),
-      );
-    }
-
-    function Toast({ toast }) {
-      if (!toast) return null;
-      return h(
-        "div",
-        { className: "dsh-env-toast" + (toast.kind === "error" ? " error" : "") },
-        toast.text,
-      );
-    }
-
-    function formatTime(value) {
-      if (!value) return "—";
-      const date = new Date(value);
-      if (Number.isNaN(date.getTime())) return String(value);
-      return date.toLocaleString("zh-CN", { hour12: false });
-    }
-
-    function downloadText(filename, text) {
-      const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement("a");
-      anchor.href = url;
-      anchor.download = filename;
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-    }
-
-    function ImportModal({ scope, onClose, onPlan }) {
-      const [text, setText] = useState("");
-      const [secret, setSecret] = useState(false);
-      const [fileName, setFileName] = useState("");
-      const [busy, setBusy] = useState(false);
-      const [error, setError] = useState("");
-      const pick = (event) => {
-        const file = event.target.files && event.target.files[0];
-        if (!file) return;
-        setFileName(file.name);
-        const reader = new FileReader();
-        reader.onload = () => setText(String(reader.result || ""));
-        reader.onerror = () => setError("读取文件失败");
-        reader.readAsText(file);
-      };
-      const submit = async () => {
-        if (!text.trim()) {
-          setError("请粘贴 .env 内容或选择文件");
-          return;
-        }
-        setBusy(true);
-        setError("");
-        try {
-          const plan = await callTool("env_import", {
-            scope,
-            content: text,
-            secret,
-            dryRun: true,
-          });
-          onPlan(plan, `导入 ${plan.count} 个变量到 ${scope}`);
-        } catch (reason) {
-          setError(reason.message);
-        } finally {
-          setBusy(false);
-        }
-      };
-      return h(
-        Modal,
-        {
-          title: `导入 .env → ${scope}`,
-          onClose,
-          wide: true,
-          footer: h(
-            React.Fragment,
-            null,
-            h("button", { className: "dsh-env-btn", onClick: onClose, disabled: busy }, "取消"),
-            h(
-              "button",
-              { className: "dsh-env-btn primary", onClick: submit, disabled: busy },
-              busy ? h("span", { className: "dsh-env-spin" }) : null,
-              "解析并生成计划",
-            ),
-          ),
-        },
-        h(
-          "div",
-          { className: "dsh-env-toolbar", style: { marginBottom: "10px" } },
-          h(
-            "span",
-            { className: "dsh-env-muted" },
-            fileName ? `已读取 ${fileName}` : "选择本地文件",
-          ),
-          h(
-            "label",
-            { className: "dsh-env-btn", style: { cursor: "pointer" } },
-            icon("upload", 13),
-            "选择文件",
-            h("input", {
-              type: "file",
-              accept: ".env,.txt,text/plain",
-              style: { display: "none" },
-              onChange: pick,
-            }),
-          ),
-        ),
-        h(
-          "div",
-          { className: "dsh-env-field" },
-          h("label", null, "内容"),
-          h("textarea", {
-            className: "dsh-env-input",
-            rows: 12,
-            value: text,
-            placeholder: "FOO=bar\nexport TOKEN=******\n# 支持注释、引号与空行",
-            style: { fontFamily: 'var(--ds-font-family-code,"SFMono-Regular",Consolas,monospace)' },
-            onChange: (event) => setText(event.target.value),
-          }),
-        ),
-        h(
-          "label",
-          { className: "dsh-env-check" },
-          h("input", {
-            type: "checkbox",
-            checked: secret,
-            onChange: (event) => setSecret(event.target.checked),
-          }),
-          "把本次导入的所有值标记为密钥",
-        ),
-        h(
-          "div",
-          { className: "dsh-env-muted", style: { marginTop: "8px" } },
-          "导入会生成一份变更计划，确认后才写入；值不会被 shell 执行，${VAR} 保持字面量。",
-        ),
-        error
-          ? h("div", { className: "dsh-env-banner", style: { marginTop: "10px" } }, error)
-          : null,
-      );
-    }
-
-    function ExportModal({ scope, onClose, onDone }) {
-      const [format, setFormat] = useState("dotenv");
-      const [includeSecrets, setIncludeSecrets] = useState(false);
-      const [askSecret, setAskSecret] = useState(false);
-      const [data, setData] = useState(null);
-      const [busy, setBusy] = useState(false);
-      const [error, setError] = useState("");
-      const load = useCallback(async () => {
-        setBusy(true);
-        setError("");
-        try {
-          setData(
-            await callTool("env_export", {
-              scope,
-              format,
-              includeSecrets,
-              inline: true,
-            }),
+        if (name === "refresh")
+          return h(
+            "svg",
+            common,
+            h("path", { d: "M20 11a8 8 0 1 0-2.3 6.3" }),
+            h("path", { d: "M20 5v6h-6" }),
           );
-        } catch (reason) {
-          setError(reason.message);
-        } finally {
-          setBusy(false);
-        }
-      }, [scope, format, includeSecrets]);
-      useEffect(() => {
-        load();
-      }, [load]);
-      const extension = format === "json" ? "json" : format === "yaml" ? "yaml" : "env";
-      const text = data?.content || "";
-      return h(
-        Modal,
-        {
-          title: `导出 ${scope}`,
-          onClose,
-          wide: true,
-          footer: h(
-            React.Fragment,
-            null,
-            h("button", { className: "dsh-env-btn", onClick: onClose }, "关闭"),
-            h(
-              "button",
-              {
-                className: "dsh-env-btn",
-                onClick: async () => {
-                  try {
-                    await navigator.clipboard.writeText(text);
-                    onDone("已复制导出内容");
-                  } catch {
-                    onDone("当前浏览器不允许写入剪贴板");
-                  }
-                },
-                disabled: !text,
-              },
-              icon("copy", 12),
-              "复制",
-            ),
-            h(
-              "button",
-              {
-                className: "dsh-env-btn primary",
-                onClick: () => {
-                  downloadText(`${scope.replace(/[^a-z0-9_-]/gi, "_")}.${extension}`, text);
-                  onDone(`已下载 ${extension} 文件`);
-                },
-                disabled: !text || busy,
-              },
-              icon("download", 12),
-              "下载",
-            ),
-          ),
-        },
-        h(
+        if (name === "plus") return h("svg", common, h("path", { d: "M12 5v14M5 12h14" }));
+        if (name === "terminal")
+          return h(
+            "svg",
+            common,
+            h("rect", {
+              x: 3,
+              y: 4,
+              width: 18,
+              height: 16,
+              rx: 2,
+            }),
+            h("path", { d: "m7 9 3 3-3 3M13 15h4" }),
+          );
+        if (name === "layers")
+          return h(
+            "svg",
+            common,
+            h("path", { d: "m12 3 9 5-9 5-9-5 9-5Z" }),
+            h("path", { d: "m3 12 9 5 9-5M3 16l9 5 9-5" }),
+          );
+        if (name === "clock")
+          return h(
+            "svg",
+            common,
+            h("circle", {
+              cx: 12,
+              cy: 12,
+              r: 9,
+            }),
+            h("path", { d: "M12 7v5l3 2" }),
+          );
+        if (name === "alert")
+          return h(
+            "svg",
+            common,
+            h("path", {
+              d: "M10.3 3.9 1.9 18a2 2 0 0 0 1.7 3h16.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z",
+            }),
+            h("path", { d: "M12 9v4M12 17h.01" }),
+          );
+        if (name === "box")
+          return h(
+            "svg",
+            common,
+            h("path", { d: "m21 8-9-5-9 5 9 5 9-5Z" }),
+            h("path", { d: "M3 8v8l9 5 9-5V8M12 13v8" }),
+          );
+        if (name === "trash")
+          return h(
+            "svg",
+            common,
+            h("path", { d: "M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13M10 11v5M14 11v5" }),
+          );
+        if (name === "x") return h("svg", common, h("path", { d: "M6 6l12 12M18 6 6 18" }));
+        if (name === "search")
+          return h(
+            "svg",
+            common,
+            h("circle", {
+              cx: 11,
+              cy: 11,
+              r: 7,
+            }),
+            h("path", { d: "m20 20-3.5-3.5" }),
+          );
+        if (name === "copy")
+          return h(
+            "svg",
+            common,
+            h("rect", {
+              x: 9,
+              y: 9,
+              width: 11,
+              height: 11,
+              rx: 2,
+            }),
+            h("path", { d: "M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1" }),
+          );
+        if (name === "chevron") return h("svg", common, h("path", { d: "m9 18 6-6-6-6" }));
+        if (name === "upload")
+          return h(
+            "svg",
+            common,
+            h("path", { d: "M12 16V4M8 8l4-4 4 4" }),
+            h("path", { d: "M4 17v2a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-2" }),
+          );
+        if (name === "download")
+          return h(
+            "svg",
+            common,
+            h("path", { d: "M12 4v12M8 12l4 4 4-4" }),
+            h("path", { d: "M4 17v2a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-2" }),
+          );
+        if (name === "lock")
+          return h(
+            "svg",
+            common,
+            h("rect", {
+              x: 4,
+              y: 10,
+              width: 16,
+              height: 11,
+              rx: 2,
+            }),
+            h("path", { d: "M8 10V7a4 4 0 0 1 8 0v3" }),
+          );
+        if (name === "wrench")
+          return h(
+            "svg",
+            common,
+            h("path", { d: "M14 6a4 4 0 0 1 5 5l-8 8-3-3 8-8" }),
+            h("path", { d: "M7 4 4 7l3 3 3-3z" }),
+          );
+        if (name === "history")
+          return h(
+            "svg",
+            common,
+            h("path", { d: "M3 12a9 9 0 1 0 3-6.7" }),
+            h("path", { d: "M3 4v5h5M12 8v4l3 2" }),
+          );
+        return h(
+          "svg",
+          common,
+          h("circle", {
+            cx: 12,
+            cy: 12,
+            r: 9,
+          }),
+        );
+      }
+      function badge(text, className) {
+        return h("span", { className: "dsh-env-badge " + (className || "") }, text);
+      }
+      function scopeLabelOf(id) {
+        const key = `scope.${String(id).split(":")[0] ?? ""}`;
+        const label = t(key);
+        return label === key ? id : label;
+      }
+      function Modal({ title, onClose, children, footer, wide }) {
+        const panel = React.useRef(null);
+        const onCloseRef = React.useRef(onClose);
+        onCloseRef.current = onClose;
+        useEffect(() => {
+          const previous = document.activeElement;
+          panel.current?.focus();
+          const handler = (event) => {
+            if (event.key === "Escape") {
+              event.stopPropagation();
+              onCloseRef.current();
+            }
+          };
+          window.addEventListener("keydown", handler);
+          return () => {
+            window.removeEventListener("keydown", handler);
+            if (previous instanceof HTMLElement) previous.focus();
+          };
+        }, []);
+        return h(
           "div",
-          { className: "dsh-env-toolbar" },
+          {
+            className: "dsh-env-overlay",
+            onMouseDown: (event) => {
+              if (event.target === event.currentTarget) onClose();
+            },
+          },
           h(
             "div",
-            { className: "dsh-env-segment", role: "group", "aria-label": "导出格式" },
-            [
-              ["dotenv", ".env"],
-              ["json", "JSON"],
-              ["yaml", "YAML"],
-            ].map(([id, label]) =>
+            {
+              className: "dsh-env-modal",
+              role: "dialog",
+              "aria-modal": "true",
+              "aria-label": title,
+              tabIndex: -1,
+              ref: panel,
+              style: wide ? { width: "760px" } : void 0,
+            },
+            h(
+              "div",
+              { className: "dsh-env-modal-head" },
+              h("div", { className: "dsh-env-modal-title" }, title),
               h(
                 "button",
                 {
-                  key: id,
-                  type: "button",
-                  className: format === id ? "active" : "",
-                  onClick: () => setFormat(id),
+                  className: "dsh-env-btn ghost",
+                  onClick: onClose,
+                  "aria-label": t("common.close"),
+                  title: t("common.close"),
                 },
-                label,
+                icon("x"),
               ),
             ),
+            h("div", { className: "dsh-env-modal-body" }, children),
+            footer ? h("div", { className: "dsh-env-modal-foot" }, footer) : null,
           ),
-          h("span", { style: { flex: 1 } }),
-          h(
-            "label",
-            { className: "dsh-env-check" },
-            h("input", {
-              type: "checkbox",
-              checked: includeSecrets,
-              onChange: (event) => {
-                if (event.target.checked) setAskSecret(true);
-                else setIncludeSecrets(false);
-              },
-            }),
-            "包含密钥明文",
-          ),
-        ),
-        askSecret
-          ? h(
-              "div",
-              { className: "dsh-env-banner", style: { marginBottom: "10px" } },
-              h("div", null, "导出文件将包含密钥明文，请确认存放位置安全。"),
-              h(
-                "div",
-                { style: { display: "flex", gap: "8px", marginTop: "8px" } },
-                h(
-                  "button",
-                  {
-                    className: "dsh-env-btn danger",
-                    onClick: () => {
-                      setAskSecret(false);
-                      setIncludeSecrets(true);
-                    },
-                  },
-                  "确认导出明文",
-                ),
-                h(
-                  "button",
-                  {
-                    className: "dsh-env-btn",
-                    onClick: () => setAskSecret(false),
-                  },
-                  "取消",
-                ),
-              ),
-            )
-          : null,
-        h(
-          "div",
-          { className: "dsh-env-muted", style: { marginBottom: "6px" } },
-          `${data?.keys ?? 0} 个键` +
-            (data?.redacted ? " · 密钥已掩码" : "") +
-            (busy ? " · 生成中…" : ""),
-        ),
-        error ? h("div", { className: "dsh-env-banner" }, error) : null,
-        h("div", { className: "dsh-env-codeblock" }, text || "（空）"),
-      );
-    }
-
-    function RuntimeSelectModal({ runtimes, onClose, onDone }) {
-      const [checked, setChecked] = useState(
-        () =>
-          new Set((runtimes || []).filter((row) => row.selected !== false).map((row) => row.id)),
-      );
-      const [busy, setBusy] = useState(false);
-      const [error, setError] = useState("");
-      const toggle = (id) => {
-        setChecked((current) => {
-          const next = new Set(current);
-          if (next.has(id)) next.delete(id);
-          else next.add(id);
-          return next;
-        });
-      };
-      const submit = async () => {
-        setBusy(true);
-        setError("");
-        try {
-          const result = await callTool("runtime_select", {
-            runtimeIds: (runtimes || []).map((row) => row.id).filter((id) => checked.has(id)),
-          });
-          onDone(`已选择 ${(result?.selected || []).length} 个运行环境`);
-        } catch (reason) {
-          setError(reason.message);
-        } finally {
-          setBusy(false);
-        }
-      };
-      return h(
-        Modal,
-        {
-          title: "自选运行环境",
-          onClose,
-          footer: h(
-            React.Fragment,
-            null,
-            h("button", { className: "dsh-env-btn", onClick: onClose, disabled: busy }, "取消"),
-            h(
-              "button",
-              { className: "dsh-env-btn primary", onClick: submit, disabled: busy },
-              busy ? h("span", { className: "dsh-env-spin" }) : null,
-              "保存",
-            ),
-          ),
-        },
-        h(
-          "div",
-          { className: "dsh-env-muted" },
-          "只记录需要管理的运行时；未安装的版本不会被自动安装，安装仍需在版本列表里手动触发。",
-        ),
-        (runtimes || []).map((row) =>
-          h(
-            "label",
-            {
-              className: "dsh-env-field",
-              key: row.id,
-              style: { flexDirection: "row", gap: "8px" },
-            },
-            h("input", {
-              type: "checkbox",
-              checked: checked.has(row.id),
-              onChange: () => toggle(row.id),
-            }),
-            h(
-              "span",
-              null,
-              `${row.displayName || row.id} · ${row.adapter || "native"} · ${
-                (row.installed || []).length ? `${row.installed.length} 个已安装` : "尚未安装"
-              }`,
-            ),
-          ),
-        ),
-        error ? h("div", { className: "dsh-env-banner" }, error) : null,
-      );
-    }
-
-    function ProjectModal({ onClose, onDone }) {
-      const [name, setName] = useState("");
-      const [origin, setOrigin] = useState("");
-      const [globs, setGlobs] = useState("");
-      const [busy, setBusy] = useState(false);
-      const [error, setError] = useState("");
-      const submit = async () => {
-        if (!name.trim() || !origin.trim()) {
-          setError("项目名与根目录都不能为空");
-          return;
-        }
-        setBusy(true);
-        setError("");
-        try {
-          await callTool("env_project", {
-            action: "bind",
-            name: name.trim(),
-            origin: origin.trim(),
-            globs: globs
-              .split(/[\n,]+/u)
-              .map((row) => row.trim())
-              .filter(Boolean),
-          });
-          onDone(`已绑定项目 ${name.trim()}`);
-        } catch (reason) {
-          setError(reason.message);
-        } finally {
-          setBusy(false);
-        }
-      };
-      return h(
-        Modal,
-        {
-          title: "绑定项目作用域",
-          onClose,
-          footer: h(
-            React.Fragment,
-            null,
-            h("button", { className: "dsh-env-btn", onClick: onClose, disabled: busy }, "取消"),
-            h(
-              "button",
-              { className: "dsh-env-btn primary", onClick: submit, disabled: busy },
-              busy ? h("span", { className: "dsh-env-spin" }) : null,
-              "保存",
-            ),
-          ),
-        },
-        h(
-          "div",
-          { className: "dsh-env-field" },
-          h("label", null, "项目名"),
-          h("input", {
-            className: "dsh-env-input",
-            value: name,
-            placeholder: "例如 dsh-env-general",
-            onChange: (event) => setName(event.target.value),
-            autoFocus: true,
-          }),
-        ),
-        h(
-          "div",
-          { className: "dsh-env-field" },
-          h("label", null, "根目录"),
-          h("input", {
-            className: "dsh-env-input",
-            value: origin,
-            placeholder: "D:\\Projects\\demo",
-            onChange: (event) => setOrigin(event.target.value),
-          }),
-        ),
-        h(
-          "div",
-          { className: "dsh-env-field" },
-          h("label", null, "子目录 glob（可选）"),
-          h("textarea", {
-            className: "dsh-env-input",
-            value: globs,
-            rows: 3,
-            placeholder: "每行一个，例如 packages/**",
-            onChange: (event) => setGlobs(event.target.value),
-          }),
-          h(
-            "div",
-            { className: "dsh-env-muted" },
-            "不填时根目录及所有子目录都命中；填写后只匹配这些相对路径。",
-          ),
-        ),
-        error ? h("div", { className: "dsh-env-banner" }, error) : null,
-      );
-    }
-
-    function App() {
-      const [data, setData] = useState(null);
-      const [scope, setScope] = useState("project");
-      const [tab, setTab] = useState("overview");
-      const [loading, setLoading] = useState(false);
-      const [error, setError] = useState("");
-      const [toast, setToast] = useState(null);
-      const [modal, setModal] = useState(null);
-      const [filter, setFilter] = useState("");
-      const [kindFilter, setKindFilter] = useState("all");
-      const [variableMode, setVariableMode] = useState("owned");
-      const [revealed, setRevealed] = useState({});
-      const [audit, setAudit] = useState(null);
-      const [auditBusy, setAuditBusy] = useState(false);
-      const [auditScoped, setAuditScoped] = useState(false);
-      const toastTimer = React.useRef(null);
-      const notify = useCallback((text, kind) => {
-        setToast({ text, kind: kind || "ok" });
-        if (toastTimer.current) clearTimeout(toastTimer.current);
-        toastTimer.current = setTimeout(() => setToast(null), 3200);
-      }, []);
-      const load = useCallback(async () => {
-        setLoading(true);
-        setError("");
-        try {
-          const next = await request(`api/dsh-env/overview?scope=${encodeURIComponent(scope)}`);
-          setData(next);
-        } catch (reason) {
-          setError(reason.message);
-        } finally {
-          setLoading(false);
-        }
-      }, [scope]);
-      useEffect(() => {
-        load();
-      }, [load]);
-      const loadAudit = useCallback(
-        async (scoped) => {
-          setAuditBusy(true);
+        );
+      }
+      function ConfirmModal({ title, message, confirmLabel, danger, onClose, onConfirm }) {
+        const [busy, setBusy] = useState(false);
+        const [error, setError] = useState("");
+        const run = async () => {
+          setBusy(true);
+          setError("");
           try {
-            setAudit(
-              await callTool("env_journal", scoped ? { scope, limit: 100 } : { limit: 100 }),
-            );
+            await onConfirm();
+            setBusy(false);
           } catch (reason) {
-            setError(reason.message);
-          } finally {
-            setAuditBusy(false);
+            setError(errorText(reason));
+            setBusy(false);
           }
-        },
-        [scope],
-      );
-      useEffect(() => {
-        if (tab === "audit") loadAudit(auditScoped);
-      }, [tab, auditScoped, loadAudit]);
-      useEffect(() => () => toastTimer.current && clearTimeout(toastTimer.current), []);
-
-      const scopes = data?.scopes || [];
-      const entries = data?.entries || [];
-      const effectiveEntries = Array.isArray(data?.effective) ? data.effective : [];
-      const filtered = useMemo(() => {
-        const query = filter.trim().toLowerCase();
-        return entries.filter(
-          (entry) =>
-            (kindFilter === "all" ||
-              (kindFilter === "secret"
-                ? entry.kind === "secret"
-                : kindFilter === "path"
-                  ? entry.kind === "path"
-                  : kindFilter === "ref"
-                    ? entry.kind === "ref"
-                    : entry.strategy === "mask")) &&
-            (!query || entry.key.toLowerCase().includes(query)),
-        );
-      }, [entries, filter, kindFilter]);
-      const filteredEffective = useMemo(() => {
-        const query = filter.trim().toLowerCase();
-        return effectiveEntries.filter(
-          (entry) =>
-            (kindFilter === "all" ||
-              (kindFilter === "secret"
-                ? entry.kind === "secret"
-                : kindFilter === "path"
-                  ? entry.kind === "path"
-                  : kindFilter === "ref"
-                    ? entry.kind === "ref"
-                    : entry.kind === "string")) &&
-            (!query ||
-              entry.key.toLowerCase().includes(query) ||
-              (entry.sources || []).join(" ").toLowerCase().includes(query)),
-        );
-      }, [effectiveEntries, filter, kindFilter]);
-      const diagnostics = data?.diagnostics || [];
-      const errors = diagnostics.filter((row) => row.severity === "error").length;
-      const warnings = diagnostics.filter((row) => row.severity === "warning").length;
-      const runtimeRows = data?.runtimes || [];
-      const selectedRuntimes = runtimeRows.filter((row) => row.selected !== false);
-      const installedCount = selectedRuntimes.reduce(
-        (total, row) => total + (row.installed ? row.installed.length : 0),
-        0,
-      );
-      const scopeLabel = scopeLabelOf(scope);
-
-      const scopeRow = (data?.scopes || []).find((row) => row.id === scope);
-      const scopeReadOnly = scopeRow ? scopeRow.readOnly === true : scope === "sys";
-
-      const planDone = (message) => {
-        setModal(null);
-        notify(message);
-        load();
-        if (tab === "audit") loadAudit(auditScoped);
-      };
-
-      const openPlan = (plan, title) => setModal({ kind: "plan", plan, title, scope });
-      const openAdd = () => setModal({ kind: "edit", scope });
-      const openEdit = (entry) => setModal({ kind: "edit", scope, initial: entry });
-      const openImport = () => setModal({ kind: "import", scope });
-      const openExport = () => setModal({ kind: "export", scope });
-      const openOverride = (entry) =>
-        setModal({
-          kind: "edit",
-          scope,
-          title: `覆盖 ${entry.key}`,
-          initial: {
-            key: entry.key,
-            value: entry.masked ? "" : entry.value,
-            kind: entry.kind,
-            inherited: true,
-          },
-        });
-      const openMask = (entry) =>
-        setModal({
-          kind: "confirm",
-          title: `屏蔽 ${entry.key}`,
-          message: `将在 ${scope} 写入 mask(${entry.key})，使下层同名变量（来自 ${(entry.sources || []).join("、") || "较低作用域"}）不再生效。更上层仍可重新定义。`,
-          confirmLabel: "生成屏蔽计划",
-          onConfirm: async () => {
-            const plan = await callTool("env_set", {
-              scope,
-              key: entry.key,
-              value: "",
-              strategy: "mask",
-              dryRun: true,
-            });
-            setModal({ kind: "plan", plan, title: `屏蔽 ${entry.key}`, scope });
-          },
-        });
-      const copyValue = async (entry) => {
-        const value =
-          revealed[entry.key] !== undefined
-            ? revealed[entry.key]
-            : entry.masked || entry.secret || entry.kind === "ref"
-              ? ""
-              : String(entry.value ?? "");
-        if (!value) {
-          notify(
-            entry.masked || entry.secret || entry.kind === "ref"
-              ? "密钥或 Vault 引用需要先点击「显示」才能复制"
-              : "该变量的值为空",
-            "error",
-          );
-          return;
-        }
-        try {
-          await navigator.clipboard.writeText(value);
-          notify(`已复制 ${entry.key}`);
-        } catch {
-          notify("当前浏览器不允许写入剪贴板", "error");
-        }
-      };
-      const openDelete = (entry) =>
-        setModal({
-          kind: "confirm",
-          title: `删除 ${entry.key}`,
-          message: `将从 ${scope} 删除 ${entry.key}，先生成计划再确认应用。`,
-          confirmLabel: "生成删除计划",
-          danger: true,
-          onConfirm: async () => {
-            const plan = await callTool("env_unset", {
-              scope,
-              keys: [entry.key],
-              dryRun: true,
-            });
-            setModal({ kind: "plan", plan, title: `删除 ${entry.key}`, scope });
-          },
-        });
-      const openVault = (entry) =>
-        setModal({
-          kind: "confirm",
-          title: `转入 Vault · ${entry.key}`,
-          message: `将 ${entry.key} 的明文存入宿主凭据库，并在 ${scope} 原位替换为引用。插件状态、审计与快照之后只保留 refId。`,
-          confirmLabel: "存入并替换",
-          onConfirm: async () => {
-            try {
-              const result = await callTool("env_vault_import", { scope, key: entry.key });
-              planDone(`已存入 Vault：${result.ref || entry.value}`);
-            } catch (reason) {
-              setError(reason.message);
-            }
-          },
-        });
-      const openSources = (keyName) => setModal({ kind: "sources", scope, keyName });
-      const runtimeRow = (runtimeId) => (data?.runtimes || []).find((row) => row.id === runtimeId);
-      const openVersions = (runtimeId) =>
-        setModal({
-          kind: "versions",
-          runtimeId,
-          locked: runtimeRow(runtimeId)?.locked,
-          onChanged: load,
-        });
-      const openProject = () => setModal({ kind: "project" });
-      const openInstall = (runtimeId) => setModal({ kind: "install", runtimeId, scope });
-      const openUse = (row) =>
-        setModal({
-          kind: "use",
-          runtimeId: row.id,
-          versions: row.installed || [],
-          locked: row.locked,
-          scope,
-        });
-      const openLock = (row) =>
-        setModal({
-          kind: "lock",
-          runtimeId: row.id,
-          versions: row.installed || [],
-          locked: row.locked,
-        });
-      const openRollback = (snapshot) =>
-        setModal({
-          kind: "confirm",
-          title: "回滚快照",
-          message: `将 ${snapshot.scope} 回滚到 revision ${snapshot.revision}（${snapshot.keys} 个键）。该操作会生成新的 revision。`,
-          confirmLabel: "回滚",
-          danger: true,
-          onConfirm: async () => {
-            await callTool("env_rollback", { snapshotRef: snapshot.ref });
-            planDone("已回滚到快照");
-          },
-        });
-      const openFix = async () => {
-        try {
-          const result = await callTool("env_diagnose", { scope, fix: true });
-          if (result.plan?.planId) {
-            setModal({ kind: "plan", plan: result.plan, title: "一键修复", scope });
-          } else {
-            notify((result.plan?.actions || []).join("；") || "当前作用域没有可自动修复的问题");
-          }
-        } catch (reason) {
-          setError(reason.message);
-        }
-      };
-      const downloadAudit = () => {
-        const payload = {
-          exportedAt: new Date().toISOString(),
-          scope: auditScoped ? scope : "all",
-          summary: audit?.summary,
-          records: audit?.records || [],
         };
-        downloadText(
-          `dsh-env-audit-${auditScoped ? scope.replace(/[^a-z0-9_-]/gi, "_") : "all"}-${Date.now()}.json`,
-          JSON.stringify(payload, null, 2),
-        );
-        notify(`已下载 ${payload.records.length} 条审计记录`);
-      };
-      const downloadAuditCsv = () => {
-        const rows = audit?.records || [];
-        const columns = [
-          "seq",
-          "ts",
-          "op",
-          "scope",
-          "actor",
-          "result",
-          "before",
-          "after",
-          "keys",
-          "warnings",
-        ];
-        const cell = (value) => {
-          const text = Array.isArray(value)
-            ? value.join(" ")
-            : value === undefined || value === null
-              ? ""
-              : String(value);
-          return /[",\n\r]/u.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
-        };
-        const lines = [columns.join(",")];
-        for (const row of rows) {
-          lines.push(columns.map((column) => cell(row[column])).join(","));
-        }
-        downloadText(
-          `dsh-env-audit-${auditScoped ? scope.replace(/[^a-z0-9_-]/gi, "_") : "all"}-${Date.now()}.csv`,
-          `${lines.join("\n")}\n`,
-        );
-        notify(`已下载 ${rows.length} 条审计记录（CSV）`);
-      };
-      const reveal = (entry) =>
-        setModal({
-          kind: "confirm",
-          title: "显示密钥",
-          message: `将在本次会话中显示 ${entry.key} 的明文。请确认当前屏幕环境可信。`,
-          confirmLabel: "显示",
-          onConfirm: async () => {
-            const value = await callTool("env_get", {
-              scope,
-              key: entry.key,
-              reveal: true,
-              confirmReveal: true,
-            });
-            setRevealed((previous) => ({ ...previous, [entry.key]: value.value }));
-            setModal(null);
-          },
-        });
-
-      const scopeChips = h(
-        "div",
-        { className: "dsh-env-scopebar" },
-        scopes.map((row) =>
-          h(
-            "button",
-            {
-              key: row.id,
-              className: "dsh-env-scope" + (row.id === scope ? " active" : ""),
-              "aria-pressed": row.id === scope,
-              onClick: () => {
-                setScope(row.id);
-                setRevealed({});
-                setKindFilter("all");
-              },
-              title: row.readOnly ? "只读作用域" : row.id,
-            },
-            row.label,
-            h("span", { className: "dsh-env-count" }, String(row.count ?? 0)),
-          ),
-        ),
-      );
-
-      const overview = h(
-        React.Fragment,
-        null,
-        h(
-          "div",
-          { className: "dsh-env-grid" },
-          h(
-            "div",
-            { className: "dsh-env-card" },
-            h("div", { className: "dsh-env-metric-label" }, icon("layers", 14), "生效变量"),
-            h(
-              "div",
-              { className: "dsh-env-metric-value" },
-              String(
-                Array.isArray(data?.effective)
-                  ? effectiveEntries.length
-                  : scopes.reduce((n, s) => n + (s.count || 0), 0),
-              ),
-            ),
-            h(
-              "div",
-              { className: "dsh-env-metric-hint" },
-              Array.isArray(data?.effective) ? "当前作用域跨层合并" : "六个作用域合计",
-            ),
-          ),
-          h(
-            "div",
-            { className: "dsh-env-card" },
-            h("div", { className: "dsh-env-metric-label" }, icon("box", 14), "运行时"),
-            h("div", { className: "dsh-env-metric-value" }, String(selectedRuntimes.length)),
-            h(
-              "div",
-              { className: "dsh-env-metric-hint" },
-              `${installedCount} 个已安装版本${runtimeRows.length > selectedRuntimes.length ? ` · ${runtimeRows.length - selectedRuntimes.length} 个未选` : ""}`,
-            ),
-          ),
-          h(
-            "div",
-            { className: "dsh-env-card" },
-            h("div", { className: "dsh-env-metric-label" }, icon("alert", 14), "诊断"),
-            h("div", { className: "dsh-env-metric-value" }, String(errors + warnings)),
-            h(
-              "div",
-              { className: "dsh-env-metric-hint" },
-              errors ? `${errors} 个错误` : warnings ? `${warnings} 个警告` : "没有阻塞项",
-            ),
-          ),
-          h(
-            "div",
-            { className: "dsh-env-card" },
-            h("div", { className: "dsh-env-metric-label" }, icon("clock", 14), "快照"),
-            h("div", { className: "dsh-env-metric-value" }, String((data?.snapshots || []).length)),
-            h("div", { className: "dsh-env-metric-hint" }, "可回滚的历史版本"),
-          ),
-        ),
-        data?.warnings?.length
-          ? h(
-              "div",
-              { className: "dsh-env-banner" },
-              "部分数据源不可用：" + data.warnings.join("；"),
-            )
-          : null,
-        h(
-          "div",
-          { className: "dsh-env-section" },
-          h("div", { className: "dsh-env-section-title" }, "运行时概览"),
-          h(
-            React.Fragment,
-            null,
-            h(
-              "button",
-              {
-                className: "dsh-env-link",
-                onClick: () => setModal({ kind: "runtime-select", runtimes: runtimeRows }),
-              },
-              "自选配置",
-            ),
-            h(
-              "button",
-              { className: "dsh-env-link", onClick: () => setTab("runtimes") },
-              "查看全部",
-            ),
-          ),
-        ),
-        selectedRuntimes.length
-          ? h(
-              "div",
-              { className: "dsh-env-runtime-grid" },
-              selectedRuntimes.map((row) =>
-                h(
-                  "div",
-                  { className: "dsh-env-runtime", key: row.id },
-                  h(
-                    "div",
-                    { className: "dsh-env-runtime-top" },
-                    h(
-                      "div",
-                      { className: "dsh-env-runtime-name" },
-                      row.displayName || row.id,
-                      badge(row.adapter || "native", "path"),
-                      row.locked ? badge(`锁定 ${row.locked}`, "lock") : null,
-                    ),
-                    h(
-                      "button",
-                      { className: "dsh-env-link", onClick: () => openVersions(row.id) },
-                      "版本",
-                    ),
-                  ),
-                  h("div", { className: "dsh-env-muted" }, row.root || "未探测到根目录"),
-                  h(
-                    "div",
-                    { className: "dsh-env-chips" },
-                    (row.installed || []).slice(0, 8).map((version) =>
-                      h(
-                        "span",
-                        {
-                          className:
-                            "dsh-env-chip" +
-                            ((row.scopeVersion || row.active) === version ? " active" : ""),
-                          key: version,
-                        },
-                        version,
-                      ),
-                    ),
-                    (row.installed || []).length === 0
-                      ? h("span", { className: "dsh-env-muted" }, "尚未安装")
-                      : null,
-                  ),
-                ),
-              ),
-            )
-          : h(
-              "div",
-              { className: "dsh-env-empty" },
-              runtimeRows.length
-                ? "未选择运行环境。点击「自选配置」勾选需要管理的运行时。"
-                : "运行时服务尚未返回数据。",
-            ),
-        h(
-          "div",
-          { className: "dsh-env-section" },
-          h("div", { className: "dsh-env-section-title" }, "项目作用域"),
-          h("button", { className: "dsh-env-link", onClick: openProject }, "绑定目录"),
-        ),
-        (data?.projects || []).length
-          ? h(
-              "div",
-              { className: "dsh-env-table" },
-              (data.projects || []).map((row) =>
-                h(
-                  "div",
-                  { className: "dsh-env-section-title", key: row.id, style: { padding: "6px 0" } },
-                  badge(row.id.replace(/^project:/u, ""), "path"),
-                  h("span", { style: { marginLeft: "8px" } }, row.origin || "—"),
-                  (row.globs || []).length
-                    ? h(
-                        "span",
-                        { className: "dsh-env-muted" },
-                        ` · ${(row.globs || []).join(", ")}`,
-                      )
-                    : null,
-                ),
-              ),
-            )
-          : h(
-              "div",
-              { className: "dsh-env-empty" },
-              "还没有绑定项目目录。子目录会继承最深匹配的项目变量。",
-            ),
-        h(
-          "div",
-          { className: "dsh-env-section" },
-          h("div", { className: "dsh-env-section-title" }, "后台任务"),
-          h("button", { className: "dsh-env-link", onClick: () => load() }, "刷新"),
-        ),
-        (data?.jobs || []).length
-          ? (data.jobs || []).slice(0, 4).map((row, index) =>
+        return h(
+          Modal,
+          {
+            title,
+            onClose,
+            footer: h(
+              React.Fragment,
+              null,
               h(
-                "div",
-                { className: "dsh-env-diag", key: row.id || index },
-                h("span", {
-                  className: "dsh-env-diag-dot " + (row.status === "failed" ? "error" : "info"),
-                }),
-                h(
-                  "div",
-                  { className: "dsh-env-diag-body" },
-                  h("div", { className: "dsh-env-diag-msg" }, row.label || row.id),
-                  h(
-                    "div",
-                    { className: "dsh-env-diag-meta" },
-                    `${row.status}${row.progress ? ` · ${row.progress}` : ""}${
-                      row.error?.message ? ` · ${row.error.message}` : ""
-                    }`,
-                  ),
-                ),
+                "button",
+                {
+                  className: "dsh-env-btn",
+                  onClick: onClose,
+                  disabled: busy,
+                },
+                "取消",
               ),
-            )
-          : h("div", { className: "dsh-env-empty" }, "没有后台安装任务。"),
-        h(
-          "div",
-          { className: "dsh-env-section" },
-          h("div", { className: "dsh-env-section-title" }, "最近诊断"),
-          h(
-            "button",
-            { className: "dsh-env-link", onClick: () => setTab("diagnostics") },
-            "打开体检",
-          ),
-        ),
-        diagnostics.length
-          ? diagnostics
-              .slice(0, 4)
-              .map((row, index) =>
-                h(
-                  "div",
-                  { className: "dsh-env-diag", key: index },
-                  h("span", { className: "dsh-env-diag-dot " + row.severity }),
-                  h(
-                    "div",
-                    { className: "dsh-env-diag-body" },
-                    h("div", { className: "dsh-env-diag-msg" }, row.message),
-                    h(
-                      "div",
-                      { className: "dsh-env-diag-meta" },
-                      `${row.scope} · ${row.code}` + (row.key ? ` · ${row.key}` : ""),
-                    ),
-                  ),
-                ),
-              )
-          : h("div", { className: "dsh-env-empty" }, "当前作用域没有诊断项。"),
-        h(
-          "div",
-          { className: "dsh-env-section" },
-          h("div", { className: "dsh-env-section-title" }, "最近变更"),
-          h("button", { className: "dsh-env-link", onClick: () => setTab("audit") }, "审计轨迹"),
-        ),
-        (data?.journal || []).length
-          ? (data.journal || [])
-              .slice(0, 4)
-              .map((row) =>
-                h(
-                  "div",
-                  { className: "dsh-env-diag", key: row.seq },
-                  h("span", { className: "dsh-env-diag-dot info" }),
-                  h(
-                    "div",
-                    { className: "dsh-env-diag-body" },
-                    h(
-                      "div",
-                      { className: "dsh-env-diag-msg" },
-                      badge(row.op, row.op === "rollback" ? "warn" : "success"),
-                      " ",
-                      (row.keys || []).slice(0, 6).join(", ") || row.after || "(无键)",
-                    ),
-                    h(
-                      "div",
-                      { className: "dsh-env-diag-meta" },
-                      `${row.scope} · ${formatTime(row.ts)} · ${row.actor || "unknown"}`,
-                    ),
-                  ),
-                ),
-              )
-          : h("div", { className: "dsh-env-empty" }, "还没有已提交的变更记录。"),
-      );
-
-      const variables = h(
-        React.Fragment,
-        null,
-        h(
-          "div",
-          { className: "dsh-env-toolbar" },
-          h("div", { className: "dsh-env-section-title" }, `${scopeLabel}变量`),
-          h(
-            "div",
-            { className: "dsh-env-segment", role: "group", "aria-label": "变量视图" },
-            h(
-              "button",
-              {
-                type: "button",
-                className: variableMode === "owned" ? "active" : "",
-                onClick: () => {
-                  setVariableMode("owned");
-                  setFilter("");
-                  setKindFilter("all");
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn " + (danger ? "danger" : "primary"),
+                  onClick: run,
+                  disabled: busy,
                 },
-              },
-              "本作用域",
-              h("span", { className: "dsh-env-count" }, String(entries.length)),
+                busy ? h("span", { className: "dsh-env-spin" }) : null,
+                confirmLabel || "确认",
+              ),
             ),
-            h(
-              "button",
-              {
-                type: "button",
-                className: variableMode === "effective" ? "active" : "",
-                disabled: !Array.isArray(data?.effective),
-                title: Array.isArray(data?.effective)
-                  ? "按作用域链合并后的生效环境"
-                  : "当前宿主未提供合并视图",
-                onClick: () => {
-                  setVariableMode("effective");
-                  setFilter("");
-                  setKindFilter("all");
-                },
-              },
-              "生效值",
-              h("span", { className: "dsh-env-count" }, String(effectiveEntries.length)),
-            ),
-          ),
-          h("span", { className: "dsh-env-muted" }, `revision ${data?.revision ?? 0}`),
-          h("span", { style: { flex: 1 } }),
-          h(
-            "div",
-            { style: { position: "relative" } },
-            h(
-              "span",
-              { style: { position: "absolute", left: "8px", top: "6px", opacity: 0.55 } },
-              icon("search", 13),
-            ),
-            h("input", {
-              className: "dsh-env-input",
-              "aria-label": "筛选变量",
-              style: { paddingLeft: "26px", width: "170px" },
-              placeholder: variableMode === "effective" ? "筛选键或来源" : "筛选变量",
-              value: filter,
-              onChange: (event) => setFilter(event.target.value),
-            }),
-          ),
-          h(
-            "select",
-            {
-              className: "dsh-env-input",
-              "aria-label": "筛选类型",
-              value: kindFilter,
-              onChange: (event) => setKindFilter(event.target.value),
-            },
-            h("option", { value: "all" }, "全部类型"),
-            h("option", { value: "secret" }, "密钥"),
-            h("option", { value: "ref" }, "Vault 引用"),
-            h("option", { value: "path" }, "PATH"),
-            variableMode === "owned" ? h("option", { value: "mask" }, "mask 屏蔽") : null,
-          ),
-          h(
-            "button",
-            {
-              className: "dsh-env-btn",
-              onClick: openImport,
-              disabled: scopeReadOnly,
-              title: scopeReadOnly ? "系统作用域只读" : "导入 .env",
-            },
-            icon("upload", 13),
-            "导入",
-          ),
-          h(
-            "button",
-            { className: "dsh-env-btn", onClick: openExport },
-            icon("download", 13),
-            "导出",
-          ),
-          h(
-            "button",
-            {
-              className: "dsh-env-btn primary",
-              onClick: openAdd,
-              disabled: scopeReadOnly,
-              title: scopeReadOnly ? "系统作用域只读" : "新增变量",
-            },
-            icon("plus", 14),
-            "新增",
-          ),
-        ),
-        variableMode === "effective"
-          ? h(
-              "div",
-              { className: "dsh-env-banner info" },
-              "生效值按 sys → user → DSH 全局 → Profile → 会话 → 项目 合并；显示来源链，写操作仍落在当前作用域。密钥值需要单独确认显示。",
-            )
-          : scopeReadOnly
+          },
+          h("div", { style: { lineHeight: 1.7 } }, message),
+          error
             ? h(
                 "div",
-                { className: "dsh-env-banner" },
-                "系统作用域是只读的；请切换到用户、Profile 或项目作用域编辑。",
+                {
+                  className: "dsh-env-banner",
+                  style: { marginTop: "10px" },
+                },
+                error,
               )
             : null,
-        variableMode === "owned"
-          ? filtered.length
-            ? h(
-                "table",
-                { className: "dsh-env-table" },
-                h(
-                  "thead",
-                  null,
-                  h(
-                    "tr",
-                    null,
-                    h("th", null, "键"),
-                    h("th", null, "值"),
-                    h("th", null, "类型"),
-                    h("th", null, "策略"),
-                    h("th", null, "操作"),
-                  ),
-                ),
-                h(
-                  "tbody",
-                  null,
-                  filtered.map((entry) =>
-                    h(
-                      "tr",
-                      { key: entry.key },
-                      h(
-                        "td",
-                        { className: "dsh-env-key" },
-                        entry.key,
-                        entry.priority
-                          ? h("span", { className: "dsh-env-muted" }, ` · P${entry.priority}`)
-                          : null,
-                      ),
-                      h(
-                        "td",
-                        {
-                          className: "dsh-env-value",
-                          title:
-                            entry.strategy === "mask"
-                              ? "mask：屏蔽下层定义"
-                              : entry.masked
-                                ? "密钥已掩码"
-                                : entry.value,
-                        },
-                        entry.strategy === "mask"
-                          ? "（屏蔽下层）"
-                          : revealed[entry.key] !== undefined
-                            ? revealed[entry.key]
-                            : entry.masked
-                              ? "****"
-                              : String(entry.value ?? ""),
-                      ),
-                      h(
-                        "td",
-                        null,
-                        entry.kind === "secret"
-                          ? badge("密钥", "secret")
-                          : entry.kind === "path"
-                            ? badge("PATH", "path")
-                            : entry.kind === "ref"
-                              ? badge("Vault", "secret")
-                              : badge(entry.kind || "string"),
-                      ),
-                      h(
-                        "td",
-                        { className: "dsh-env-muted" },
-                        entry.strategy === "mask"
-                          ? badge("mask 屏蔽", "mask")
-                          : entry.strategy || "replace",
-                      ),
-                      h(
-                        "td",
-                        null,
-                        h(
-                          "div",
-                          { className: "dsh-env-row-actions" },
-                          h(
-                            "button",
-                            {
-                              className: "dsh-env-btn ghost",
-                              onClick: () => openSources(entry.key),
-                            },
-                            "来源",
-                          ),
-                          (entry.masked || entry.kind === "ref") &&
-                            revealed[entry.key] === undefined
-                            ? h(
-                                "button",
-                                { className: "dsh-env-btn ghost", onClick: () => reveal(entry) },
-                                "显示",
-                              )
-                            : entry.strategy === "mask"
-                              ? null
-                              : h(
-                                  "button",
-                                  {
-                                    className: "dsh-env-btn ghost",
-                                    title: "复制值",
-                                    onClick: () => copyValue(entry),
-                                  },
-                                  icon("copy", 12),
-                                  "复制",
-                                ),
-                          !scopeReadOnly && !entry.masked && entry.strategy !== "mask"
-                            ? h(
-                                "button",
-                                { className: "dsh-env-btn ghost", onClick: () => openEdit(entry) },
-                                "编辑",
-                              )
-                            : null,
-                          entry.kind === "secret" && !scopeReadOnly
-                            ? h(
-                                "button",
-                                {
-                                  className: "dsh-env-btn ghost",
-                                  title: "存入宿主 Vault 并替换为引用",
-                                  onClick: () => openVault(entry),
-                                },
-                                "Vault",
-                              )
-                            : null,
-                          !scopeReadOnly
-                            ? h(
-                                "button",
-                                {
-                                  className: "dsh-env-btn ghost danger",
-                                  onClick: () => openDelete(entry),
-                                },
-                                "删除",
-                              )
-                            : null,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              )
-            : h(
-                "div",
-                { className: "dsh-env-empty" },
-                h("div", null, filter ? "没有匹配的变量。" : "该作用域还没有变量。"),
-                !scopeReadOnly
-                  ? h(
-                      "button",
-                      {
-                        className: "dsh-env-btn primary",
-                        style: { marginTop: "10px" },
-                        onClick: openAdd,
-                      },
-                      icon("plus", 14),
-                      "写入第一条",
-                    )
-                  : null,
-              )
-          : !Array.isArray(data?.effective)
-            ? h("div", { className: "dsh-env-empty" }, "当前宿主没有提供合并视图。")
-            : filteredEffective.length
-              ? h(
-                  "table",
-                  { className: "dsh-env-table" },
-                  h(
-                    "thead",
-                    null,
-                    h(
-                      "tr",
-                      null,
-                      h("th", null, "键"),
-                      h("th", null, "生效值"),
-                      h("th", null, "类型"),
-                      h("th", null, "来源链"),
-                      h("th", null, "操作"),
-                    ),
-                  ),
-                  h(
-                    "tbody",
-                    null,
-                    filteredEffective.map((entry) => {
-                      const secret = entry.secret === true || entry.kind === "secret";
-                      const rawEntry = entries.find(
-                        (row) => row.key.toLowerCase() === entry.key.toLowerCase(),
-                      );
-                      return h(
-                        "tr",
-                        { key: entry.key },
-                        h(
-                          "td",
-                          { className: "dsh-env-key" },
-                          entry.key,
-                          entry.owned ? null : badge("继承", "warn"),
-                        ),
-                        h(
-                          "td",
-                          {
-                            className: "dsh-env-value",
-                            title: secret ? "密钥已掩码" : entry.value,
-                          },
-                          revealed[entry.key] !== undefined
-                            ? revealed[entry.key]
-                            : entry.masked
-                              ? "****"
-                              : String(entry.value ?? ""),
-                        ),
-                        h(
-                          "td",
-                          null,
-                          secret
-                            ? badge("密钥", "secret")
-                            : entry.kind === "path"
-                              ? badge("PATH", "path")
-                              : badge(entry.kind || "string"),
-                        ),
-                        h(
-                          "td",
-                          null,
-                          h(
-                            "div",
-                            { className: "dsh-env-sourcechain" },
-                            (entry.sources || []).map((source) =>
-                              h(
-                                "span",
-                                { className: "dsh-env-badge path", key: source },
-                                scopeLabelOf(source),
-                              ),
-                            ),
-                          ),
-                        ),
-                        h(
-                          "td",
-                          null,
-                          h(
-                            "div",
-                            { className: "dsh-env-row-actions" },
-                            h(
-                              "button",
-                              {
-                                className: "dsh-env-btn ghost",
-                                onClick: () => openSources(entry.key),
-                              },
-                              "来源",
-                            ),
-                            (secret || entry.kind === "ref") && revealed[entry.key] === undefined
-                              ? h(
-                                  "button",
-                                  {
-                                    className: "dsh-env-btn ghost",
-                                    onClick: () => reveal(entry),
-                                  },
-                                  "显示",
-                                )
-                              : h(
-                                  "button",
-                                  {
-                                    className: "dsh-env-btn ghost",
-                                    title: "复制值",
-                                    onClick: () => copyValue(entry),
-                                  },
-                                  icon("copy", 12),
-                                  "复制",
-                                ),
-                            !scopeReadOnly && !entry.owned
-                              ? h(
-                                  "button",
-                                  {
-                                    className: "dsh-env-btn ghost",
-                                    onClick: () => openOverride(entry),
-                                  },
-                                  "覆盖",
-                                )
-                              : null,
-                            !scopeReadOnly && !entry.owned
-                              ? h(
-                                  "button",
-                                  {
-                                    className: "dsh-env-btn ghost",
-                                    title: "显式屏蔽下层定义",
-                                    onClick: () => openMask(entry),
-                                  },
-                                  "屏蔽",
-                                )
-                              : null,
-                            !scopeReadOnly && entry.owned && !secret
-                              ? h(
-                                  "button",
-                                  {
-                                    className: "dsh-env-btn ghost",
-                                    onClick: () => openEdit(rawEntry || entry),
-                                  },
-                                  "编辑",
-                                )
-                              : null,
-                            !scopeReadOnly && entry.owned
-                              ? h(
-                                  "button",
-                                  {
-                                    className: "dsh-env-btn ghost danger",
-                                    onClick: () => openDelete(rawEntry || entry),
-                                  },
-                                  "删除",
-                                )
-                              : null,
-                          ),
-                        ),
-                      );
-                    }),
-                  ),
-                )
-              : h(
-                  "div",
-                  { className: "dsh-env-empty" },
-                  filter ? "没有匹配的变量或来源。" : "当前作用域没有合并后的环境变量。",
-                ),
-      );
-
-      const runtimes = h(
-        React.Fragment,
-        null,
-        h(
-          "div",
-          { className: "dsh-env-section" },
-          h("div", { className: "dsh-env-section-title" }, "运行时与版本"),
-          h("span", { className: "dsh-env-muted" }, `${(data?.runtimes || []).length} 个运行时族`),
-          h(
-            "button",
-            {
-              className: "dsh-env-link",
-              onClick: () => setModal({ kind: "runtime-select", runtimes: data?.runtimes || [] }),
-            },
-            "自选配置",
-          ),
-        ),
-        (data?.runtimes || []).length
-          ? h(
-              "div",
-              { className: "dsh-env-runtime-grid" },
-              (data.runtimes || []).map((row) =>
-                h(
-                  "div",
-                  { className: "dsh-env-runtime", key: row.id },
-                  h(
-                    "div",
-                    { className: "dsh-env-runtime-top" },
-                    h(
-                      "div",
-                      null,
-                      h(
-                        "div",
-                        { className: "dsh-env-runtime-name" },
-                        row.displayName || row.id,
-                        badge(row.adapter || "native", "path"),
-                        row.selected === false ? badge("未选", "path") : null,
-                        row.locked ? badge(`锁定 ${row.locked}`, "lock") : null,
-                      ),
-                      h("div", { className: "dsh-env-runtime-meta" }, row.root || "未探测到根目录"),
-                    ),
-                    h(
-                      "div",
-                      { style: { display: "flex", gap: "2px", flexWrap: "wrap" } },
-                      h(
-                        "button",
-                        { className: "dsh-env-btn ghost", onClick: () => openVersions(row.id) },
-                        "版本",
-                      ),
-                      h(
-                        "button",
-                        { className: "dsh-env-btn ghost", onClick: () => openInstall(row.id) },
-                        "安装",
-                      ),
-                      h(
-                        "button",
-                        {
-                          className: "dsh-env-btn ghost",
-                          onClick: () => openLock(row),
-                          disabled: !(row.installed || []).length,
-                          title: row.locked ? `已锁定 ${row.locked}` : "锁定版本",
-                        },
-                        icon("lock", 12),
-                        row.locked ? "解锁" : "锁定",
-                      ),
-                    ),
-                  ),
-                  h(
-                    "div",
-                    null,
-                    h(
-                      "div",
-                      { className: "dsh-env-muted", style: { marginBottom: "5px" } },
-                      "已安装",
-                    ),
-                    h(
-                      "div",
-                      { className: "dsh-env-chips" },
-                      (row.installed || []).length
-                        ? row.installed.map((version) =>
-                            h(
-                              "button",
-                              {
-                                className:
-                                  "dsh-env-chip" +
-                                  ((row.scopeVersion || row.active) === version ? " active" : ""),
-                                key: version,
-                                title: row.locked === version ? "已锁定版本" : "使用此版本",
-                                onClick: () =>
-                                  setModal({
-                                    kind: "confirm",
-                                    title: `使用 ${row.id} ${version}`,
-                                    message:
-                                      row.locked && row.locked !== version
-                                        ? `${row.id} 已锁定到 ${row.locked}。切换将显式覆盖锁定，请确认。`
-                                        : `将 ${scope} 的 PATH 与 ${row.envKey} 指向 ${version}；user 作用域会同步到操作系统。`,
-                                    confirmLabel:
-                                      row.locked && row.locked !== version ? "覆盖并切换" : "切换",
-                                    danger: Boolean(row.locked && row.locked !== version),
-                                    onConfirm: async () => {
-                                      await callTool("runtime_use", {
-                                        runtimeId: row.id,
-                                        version,
-                                        scope,
-                                        force: Boolean(row.locked && row.locked !== version),
-                                      });
-                                      planDone(`已切换到 ${row.id} ${version}`);
-                                    },
-                                  }),
-                              },
-                              version,
-                            ),
-                          )
-                        : h("span", { className: "dsh-env-muted" }, "尚未安装"),
-                    ),
-                  ),
-                  h(
-                    "div",
-                    { style: { display: "flex", gap: "8px", alignItems: "center" } },
-                    h(
-                      "button",
-                      {
-                        className: "dsh-env-btn",
-                        onClick: () => openUse(row),
-                        disabled: !(row.installed || []).length,
-                      },
-                      "使用版本",
-                    ),
-                    h(
-                      "button",
-                      {
-                        className: "dsh-env-btn ghost",
-                        onClick: async () => {
-                          try {
-                            const detected = await callTool("runtime_detect", {
-                              runtimeId: row.id,
-                            });
-                            notify(
-                              detected.found ? `检测到 ${detected.found}` : "未检测到可执行文件",
-                            );
-                          } catch (reason) {
-                            notify(reason.message, "error");
-                          }
-                        },
-                      },
-                      "探测",
-                    ),
-                    row.active
-                      ? h("span", { className: "dsh-env-muted" }, `当前生效 ${row.active}`)
-                      : null,
-                  ),
-                ),
-              ),
-            )
-          : h("div", { className: "dsh-env-empty" }, "没有运行时数据。"),
-      );
-
-      const snapshots = h(
-        React.Fragment,
-        null,
-        h(
-          "div",
-          { className: "dsh-env-section" },
-          h("div", { className: "dsh-env-section-title" }, "快照与回滚"),
-          h("span", { className: "dsh-env-muted" }, "应用变更前自动保存"),
-        ),
-        (data?.snapshots || []).length
-          ? h(
-              "table",
-              { className: "dsh-env-table" },
-              h(
-                "thead",
-                null,
-                h(
-                  "tr",
-                  null,
-                  h("th", null, "引用"),
-                  h("th", null, "作用域"),
-                  h("th", null, "Revision"),
-                  h("th", null, "键数"),
-                  h("th", null, "创建时间"),
-                  h("th", null, "操作"),
-                ),
-              ),
-              h(
-                "tbody",
-                null,
-                data.snapshots.map((row) =>
-                  h(
-                    "tr",
-                    { key: row.ref },
-                    h("td", { className: "dsh-env-key" }, row.ref),
-                    h("td", null, row.scope),
-                    h("td", null, String(row.revision)),
-                    h("td", null, String(row.keys)),
-                    h(
-                      "td",
-                      { className: "dsh-env-muted" },
-                      new Date(row.createdAt).toLocaleString(),
-                    ),
-                    h(
-                      "td",
-                      null,
-                      h(
-                        "button",
-                        { className: "dsh-env-btn ghost danger", onClick: () => openRollback(row) },
-                        "回滚",
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            )
-          : h("div", { className: "dsh-env-empty" }, "还没有快照。首次应用变更后会自动生成。"),
-      );
-
-      const diagnosticsView = h(
-        React.Fragment,
-        null,
-        h(
-          "div",
-          { className: "dsh-env-section" },
-          h(
-            "div",
-            { className: "dsh-env-section-title" },
-            "环境体检",
-            errors ? badge(`${errors} 错误`, "error") : null,
-            warnings ? badge(`${warnings} 警告`, "warn") : null,
-          ),
-          h(
-            "button",
-            { className: "dsh-env-btn", onClick: openFix, disabled: scopeReadOnly },
-            icon("wrench", 12),
-            "一键修复",
-          ),
-        ),
-        diagnostics.length
-          ? diagnostics.map((row, index) =>
-              h(
-                "div",
-                { className: "dsh-env-diag", key: index },
-                h("span", { className: "dsh-env-diag-dot " + row.severity }),
-                h(
-                  "div",
-                  { className: "dsh-env-diag-body" },
-                  h("div", { className: "dsh-env-diag-msg" }, row.message),
-                  h(
-                    "div",
-                    { className: "dsh-env-diag-meta" },
-                    `${row.scope} · ${row.code}` + (row.key ? ` · ${row.key}` : ""),
-                  ),
-                  row.fix ? h("div", { className: "dsh-env-diag-meta" }, "建议：" + row.fix) : null,
-                ),
-              ),
-            )
-          : h("div", { className: "dsh-env-empty" }, "当前作用域没有诊断项。"),
-        h(
-          "div",
-          { className: "dsh-env-section" },
-          h("div", { className: "dsh-env-section-title" }, "导出当前作用域"),
-          h(
-            "button",
-            { className: "dsh-env-btn", onClick: openExport },
-            icon("download", 12),
-            "导出",
-          ),
-        ),
-        h(
-          "div",
-          { className: "dsh-env-empty" },
-          "支持 .env / JSON / YAML；默认掩码密钥，导出明文需要二次确认。",
-        ),
-      );
-
-      const auditRecords = (audit?.records || data?.journal || []).filter(Boolean);
-      const auditView = h(
-        React.Fragment,
-        null,
-        h(
-          "div",
-          { className: "dsh-env-section" },
-          h(
-            "div",
-            { className: "dsh-env-section-title" },
-            "审计轨迹",
-            badge(`${audit?.total ?? data?.journalTotal ?? 0} 条`, ""),
-          ),
-          h("span", { style: { flex: 1 } }),
-          h(
-            "div",
-            { className: "dsh-env-segment", role: "group", "aria-label": "审计范围" },
-            h(
-              "button",
-              {
-                type: "button",
-                className: auditScoped ? "" : "active",
-                onClick: () => setAuditScoped(false),
-              },
-              "全部作用域",
-            ),
-            h(
-              "button",
-              {
-                type: "button",
-                className: auditScoped ? "active" : "",
-                onClick: () => setAuditScoped(true),
-              },
-              "当前作用域",
-            ),
-          ),
-          h(
-            "button",
-            {
-              className: "dsh-env-btn ghost",
-              onClick: () => loadAudit(auditScoped),
-              disabled: auditBusy,
-            },
-            auditBusy ? h("span", { className: "dsh-env-spin" }) : icon("refresh", 12),
-            "刷新",
-          ),
-          h(
-            "button",
-            {
-              className: "dsh-env-btn ghost",
-              onClick: downloadAudit,
-              disabled: !auditRecords.length,
-            },
-            icon("download", 12),
-            "下载 JSON",
-          ),
-          h(
-            "button",
-            {
-              className: "dsh-env-btn ghost",
-              onClick: downloadAuditCsv,
-              disabled: !auditRecords.length,
-            },
-            icon("download", 12),
-            "下载 CSV",
-          ),
-        ),
-        h(
-          "div",
-          { className: "dsh-env-banner info", style: { marginBottom: "9px" } },
-          "每条记录包含作用域、revision、操作人、触碰的键与掩码 diff；密钥值不会写入审计文件。",
-        ),
-        auditRecords.length
-          ? h(
-              "table",
-              { className: "dsh-env-table" },
-              h(
-                "thead",
-                null,
-                h(
-                  "tr",
-                  null,
-                  h("th", null, "时间"),
-                  h("th", null, "操作"),
-                  h("th", null, "作用域"),
-                  h("th", null, "变更"),
-                  h("th", null, "操作人"),
-                ),
-              ),
-              h(
-                "tbody",
-                null,
-                auditRecords.map((row) => {
-                  const diff = Array.isArray(row.diff) ? row.diff : [];
-                  const added = diff.filter((item) => item.action === "add").length;
-                  const changed = diff.filter((item) => item.action === "update").length;
-                  const removed = diff.filter((item) => item.action === "remove").length;
-                  return h(
-                    "tr",
-                    { key: row.seq },
-                    h("td", { className: "dsh-env-muted" }, formatTime(row.ts)),
-                    h("td", null, badge(row.op, row.op === "rollback" ? "warn" : "success")),
-                    h("td", { className: "dsh-env-code" }, row.scope),
-                    h(
-                      "td",
-                      null,
-                      h(
-                        "div",
-                        { className: "dsh-env-chips" },
-                        added ? badge(`+${added}`, "success") : null,
-                        changed ? badge(`~${changed}`, "warn") : null,
-                        removed ? badge(`-${removed}`, "error") : null,
-                        diff.length
-                          ? null
-                          : h(
-                              "span",
-                              { className: "dsh-env-muted" },
-                              (row.keys || []).join(", ") || "—",
-                            ),
-                      ),
-                    ),
-                    h(
-                      "td",
-                      { className: "dsh-env-muted" },
-                      row.actor || "unknown",
-                      row.before ? ` · 快照 ${row.before}` : "",
-                    ),
-                  );
-                }),
-              ),
-            )
-          : h(
-              "div",
-              { className: "dsh-env-empty" },
-              auditBusy ? "正在读取审计记录…" : "还没有审计记录。应用一次变更后会出现在这里。",
-            ),
-      );
-
-      const tabs = [
-        ["overview", "总览"],
-        ["variables", "变量"],
-        ["runtimes", "运行时"],
-        ["snapshots", "快照"],
-        ["diagnostics", "体检"],
-        ["audit", "审计"],
-      ];
-
-      return h(
-        "div",
-        { className: "dsh-env-root" },
-        h(
-          "div",
-          { className: "dsh-env-head" },
-          h(
-            "div",
-            null,
-            h(
-              "div",
-              { className: "dsh-env-title" },
-              h("span", { className: "dsh-env-mark" }, icon("terminal", 17)),
-              "环境与运行时",
-              h("span", { className: "dsh-env-badge" }, "v" + (data?.version || "…")),
-            ),
-            h(
-              "div",
-              { className: "dsh-env-sub" },
-              "六层作用域叠加，PATH 与运行时版本可追踪、可回滚；web 面板只经本机回环 API 调用已注册工具。",
-            ),
-          ),
-          h(
-            "div",
-            { className: "dsh-env-actions" },
-            loading ? h("span", { className: "dsh-env-spin", style: { color: ACCENT } }) : null,
-            h(
-              "button",
-              { className: "dsh-env-btn", onClick: load, disabled: loading },
-              icon("refresh", 14),
-              "刷新",
-            ),
-          ),
-        ),
-        h(
-          "div",
-          { className: "dsh-env-tabs", role: "tablist", "aria-label": "环境面板视图" },
-          tabs.map(([id, label]) =>
-            h(
-              "button",
-              {
-                key: id,
-                type: "button",
-                role: "tab",
-                "aria-selected": tab === id,
-                className: "dsh-env-tab" + (tab === id ? " active" : ""),
-                onClick: () => setTab(id),
-              },
-              label,
-            ),
-          ),
-        ),
-        h(
-          "div",
-          { className: "dsh-env-scroll" },
-          error ? h("div", { className: "dsh-env-banner" }, error) : null,
-          scopeChips,
-          !data && !error
-            ? h("div", { className: "dsh-env-empty" }, "正在读取环境状态…")
-            : tab === "overview"
-              ? overview
-              : tab === "variables"
-                ? variables
-                : tab === "runtimes"
-                  ? runtimes
-                  : tab === "snapshots"
-                    ? snapshots
-                    : tab === "diagnostics"
-                      ? diagnosticsView
-                      : auditView,
-        ),
-        modal?.kind === "edit"
-          ? h(EditModal, {
-              scope: modal.scope,
-              initial: modal.initial,
-              title: modal.title,
-              onClose: () => setModal(null),
-              onPlan: openPlan,
-            })
-          : null,
-        modal?.kind === "plan"
-          ? h(PlanModal, {
-              plan: modal.plan,
-              title: modal.title,
-              onClose: () => setModal(null),
-              onDone: planDone,
-            })
-          : null,
-        modal?.kind === "import"
-          ? h(ImportModal, {
-              scope: modal.scope,
-              onClose: () => setModal(null),
-              onPlan: openPlan,
-            })
-          : null,
-        modal?.kind === "export"
-          ? h(ExportModal, {
-              scope: modal.scope,
-              onClose: () => setModal(null),
-              onDone: notify,
-            })
-          : null,
-        modal?.kind === "lock"
-          ? h(LockModal, {
-              runtimeId: modal.runtimeId,
-              versions: modal.versions,
-              locked: modal.locked,
-              onClose: () => setModal(null),
-              onDone: planDone,
-            })
-          : null,
-        modal?.kind === "confirm"
-          ? h(ConfirmModal, { ...modal, onClose: () => setModal(null) })
-          : null,
-        modal?.kind === "versions"
-          ? h(VersionsModal, {
-              runtimeId: modal.runtimeId,
-              locked: modal.locked,
-              onClose: () => setModal(null),
-              onChanged: load,
-            })
-          : null,
-        modal?.kind === "install"
-          ? h(InstallModal, {
-              runtimeId: modal.runtimeId,
-              onClose: () => setModal(null),
-              onDone: (result) =>
-                planDone(`已安装 ${result?.runtimeId || modal.runtimeId} ${result?.version || ""}`),
-            })
-          : null,
-        modal?.kind === "use"
-          ? h(UseModal, {
-              runtimeId: modal.runtimeId,
-              versions: modal.versions,
-              scope: modal.scope,
-              locked: modal.locked,
-              onClose: () => setModal(null),
-              onDone: planDone,
-            })
-          : null,
-        modal?.kind === "runtime-select"
-          ? h(RuntimeSelectModal, {
-              runtimes: modal.runtimes,
-              onClose: () => setModal(null),
-              onDone: (message) => {
-                setModal(null);
-                notify(message);
-                load();
-              },
-            })
-          : null,
-        modal?.kind === "project"
-          ? h(ProjectModal, {
-              onClose: () => setModal(null),
-              onDone: (message) => {
-                setModal(null);
-                notify(message);
-                load();
-              },
-            })
-          : null,
-        modal?.kind === "sources"
-          ? h(SourcesModal, {
-              scope: modal.scope,
-              keyName: modal.keyName,
-              onClose: () => setModal(null),
-            })
-          : null,
-        h(Toast, { toast }),
-      );
-    }
-
-    function InstallModal({ runtimeId, onClose, onDone }) {
-      const [version, setVersion] = useState("");
-      const [options, setOptions] = useState([]);
-      const [busy, setBusy] = useState(false);
-      const [error, setError] = useState("");
-      const listId = `dsh-env-versions-${runtimeId}`;
-      useEffect(() => {
-        let alive = true;
-        callTool("runtime_versions", { runtimeId })
-          .then((data) => {
-            if (alive) setOptions((data?.versions || []).filter((row) => !row.installed));
-          })
-          .catch(() => {});
-        return () => {
-          alive = false;
-        };
-      }, [runtimeId]);
-      const submit = async () => {
-        if (!version.trim()) {
-          setError("请输入精确版本号");
-          return;
-        }
-        setBusy(true);
-        setError("");
-        try {
-          const result = await callTool("runtime_install", {
-            runtimeId,
-            version: version.trim(),
-          });
-          onDone(result);
-        } catch (reason) {
-          setError(reason.message);
-        } finally {
-          setBusy(false);
-        }
-      };
-      return h(
-        Modal,
-        {
-          title: `安装 ${runtimeId}`,
-          onClose,
-          footer: h(
-            React.Fragment,
-            null,
-            h("button", { className: "dsh-env-btn", onClick: onClose, disabled: busy }, "取消"),
-            h(
-              "button",
-              { className: "dsh-env-btn primary", onClick: submit, disabled: busy },
-              busy ? h("span", { className: "dsh-env-spin" }) : null,
-              "安装",
-            ),
-          ),
-        },
-        h(
-          "div",
-          { className: "dsh-env-field" },
-          h("label", null, `版本（可用 ${options.length} 个远端候选）`),
-          h("input", {
-            className: "dsh-env-input",
-            value: version,
-            placeholder: "例如 24.11.0，可从下拉候选选择",
-            list: listId,
-            onChange: (event) => setVersion(event.target.value),
-            autoFocus: true,
-          }),
-          h(
-            "datalist",
-            { id: listId },
-            options
-              .slice(0, 80)
-              .map((row) =>
-                h("option", { key: row.version, value: row.version }, row.display || row.version),
-              ),
-          ),
-        ),
-        h(
-          "div",
-          { className: "dsh-env-muted" },
-          "安装交给 nvm / pyenv / rustup 或官方二进制下载；不会修改管理器全局默认版本。默认只列稳定版本。",
-        ),
-        error
-          ? h("div", { className: "dsh-env-banner", style: { marginTop: "10px" } }, error)
-          : null,
-      );
-    }
-
-    function UseModal({ runtimeId, versions, scope, locked, onClose, onDone }) {
-      const [version, setVersion] = useState(versions[0] || "");
-      const [confirm, setConfirm] = useState(false);
-      const [busy, setBusy] = useState(false);
-      const [error, setError] = useState("");
-      const needsForce = Boolean(locked) && version !== locked;
-      const submit = async () => {
-        if (needsForce && !confirm) {
-          setError("该运行时已锁定，请勾选覆盖确认");
-          return;
-        }
-        setBusy(true);
-        setError("");
-        try {
-          await callTool("runtime_use", { runtimeId, version, scope, force: needsForce });
-          onDone(`已将 ${scope} 切换到 ${runtimeId} ${version}`);
-        } catch (reason) {
-          setError(reason.message);
-          setBusy(false);
-        }
-      };
-      return h(
-        Modal,
-        {
-          title: `使用 ${runtimeId}`,
-          onClose,
-          footer: h(
-            React.Fragment,
-            null,
-            h("button", { className: "dsh-env-btn", onClick: onClose, disabled: busy }, "取消"),
-            h(
-              "button",
-              {
-                className: "dsh-env-btn primary",
-                onClick: submit,
-                disabled: busy || !version || (needsForce && !confirm),
-              },
-              busy ? h("span", { className: "dsh-env-spin" }) : null,
-              "应用",
-            ),
-          ),
-        },
-        h(
-          "div",
-          { className: "dsh-env-field" },
-          h("label", null, `目标作用域：${scope}`),
-          h(
-            "select",
-            {
-              className: "dsh-env-input",
-              value: version,
-              onChange: (event) => setVersion(event.target.value),
-            },
-            versions.map((item) => h("option", { key: item, value: item }, item)),
-          ),
-        ),
-        locked
-          ? h(
-              "div",
-              { className: "dsh-env-banner" },
-              `该运行时已锁定到 ${locked}；切换到其他版本需要显式覆盖。`,
-            )
-          : null,
-        needsForce
-          ? h(
-              "label",
-              { className: "dsh-env-check", style: { marginTop: "8px" } },
-              h("input", {
-                type: "checkbox",
-                checked: confirm,
-                onChange: (event) => setConfirm(event.target.checked),
-              }),
-              "我已确认覆盖版本锁定",
-            )
-          : null,
-        h(
-          "div",
-          { className: "dsh-env-muted", style: { marginTop: "8px" } },
-          "只修改目标作用域的 PATH 与运行时 home，不改管理器默认值。",
-        ),
-        error
-          ? h("div", { className: "dsh-env-banner", style: { marginTop: "10px" } }, error)
-          : null,
-      );
-    }
-
-    function LockModal({ runtimeId, versions, locked, onClose, onDone }) {
-      const [version, setVersion] = useState(locked || versions[0] || "");
-      const [busy, setBusy] = useState(false);
-      const [error, setError] = useState("");
-      const run = async (next) => {
-        setBusy(true);
-        setError("");
-        try {
-          await callTool("runtime_lock", { runtimeId, version: next });
-          onDone(next ? `已锁定 ${runtimeId} ${next}` : `已解除 ${runtimeId} 的锁定`);
-        } catch (reason) {
-          setError(reason.message);
-          setBusy(false);
-        }
-      };
-      return h(
-        Modal,
-        {
-          title: `版本锁定 · ${runtimeId}`,
-          onClose,
-          footer: h(
-            React.Fragment,
-            null,
-            locked
-              ? h(
-                  "button",
-                  { className: "dsh-env-btn danger", onClick: () => run(null), disabled: busy },
-                  busy ? h("span", { className: "dsh-env-spin" }) : null,
-                  "解除锁定",
-                )
-              : null,
-            h("button", { className: "dsh-env-btn", onClick: onClose, disabled: busy }, "取消"),
-            h(
-              "button",
-              {
-                className: "dsh-env-btn primary",
-                onClick: () => run(version),
-                disabled: busy || !version,
-              },
-              busy ? h("span", { className: "dsh-env-spin" }) : null,
-              locked ? "更新锁定" : "锁定版本",
-            ),
-          ),
-        },
-        h(
-          "div",
-          { className: "dsh-env-field" },
-          h("label", null, "锁定到已安装版本"),
-          h(
-            "select",
-            {
-              className: "dsh-env-input",
-              value: version,
-              onChange: (event) => setVersion(event.target.value),
-            },
-            versions.map((item) => h("option", { key: item, value: item }, item)),
-          ),
-        ),
-        h(
-          "div",
-          { className: "dsh-env-muted" },
-          "锁定后 runtime_use 切到其他版本会被拒绝，删除锁定版本也会被拒绝；需要 force 或先解锁。",
-        ),
-        error
-          ? h("div", { className: "dsh-env-banner", style: { marginTop: "10px" } }, error)
-          : null,
-      );
-    }
-
-    function apply(ctx) {
-      const disposeStyle = ensureStyles();
-      const disposers = [];
-      const renderIcon = (props) => {
-        const size = props && props.size ? props.size : 18;
+        );
+      }
+      function Toast({ toast }) {
+        if (!toast) return null;
         return h(
-          "span",
+          "div",
           {
-            style: {
-              width: size,
-              height: size,
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-            },
+            className: "dsh-env-toast" + (toast.kind === "error" ? " error" : ""),
+            role: "status",
+            "aria-live": "polite",
           },
-          icon("terminal", size - 2),
+          toast.text,
         );
-      };
-      const sidebar = ctx.slots.inject("sidebar.panellist", () => {
-        const dispose = ctx.slots.register(
-          {
-            name: "sidebar.panellist",
-            id: PANEL_ID,
-            label: () => "环境",
-            order: 64,
-          },
-          renderIcon,
-        );
-        disposers.push(dispose);
-      });
-      const main = ctx.slots.inject("main", () => {
-        const dispose = ctx.slots.register(
-          {
-            name: "main",
-            key: PANEL_ID,
-          },
-          () => h(App),
-        );
-        disposers.push(dispose);
-      });
-      return () => {
-        try {
-          sidebar?.();
-          main?.();
-        } finally {
-          for (const dispose of disposers) dispose();
-          disposeStyle();
-        }
+      }
+      function formatTime(value) {
+        if (!value) return "—";
+        const date = new Date(value);
+        if (Number.isNaN(date.getTime())) return String(value);
+        return date.toLocaleString("zh-CN", { hour12: false });
+      }
+      function downloadText(filename, text) {
+        const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = filename;
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1e3);
+      }
+      return {
+        React,
+        h,
+        useCallback,
+        useEffect,
+        useMemo,
+        useState,
+        request,
+        callTool,
+        ensureStyles,
+        icon,
+        badge,
+        scopeLabelOf,
+        t,
+        getLocale: i18n.getLocale,
+        setLocale: i18n.setLocale,
+        toggleLocale: i18n.toggle,
+        Modal,
+        ConfirmModal,
+        Toast,
+        formatTime,
+        downloadText,
+        PANEL_ID,
+        ACCENT,
       };
     }
+    // src/client/main.ts
+    function createClient(React) {
+      const ui = createUi(React);
+      const { h, ensureStyles, icon, PANEL_ID } = ui;
+      const App = createApp(ui, {
+        Toast: ui.Toast,
+        ConfirmModal: ui.ConfirmModal,
+        ...createEditModal(ui),
+        ...createPlanModal(ui),
+        ...createProjectModal(ui),
+        ...createPathPanel(ui),
+        ...createVariablesModals(ui),
+        ...createVersionsModal(ui),
+        ...createRuntimeEditor(ui),
+        ...createRuntimeSources(ui),
+        ...createRuntimeActions(ui),
+        OverviewPage: createOverviewPage(ui),
+        VariablesPage: createVariablesPage(ui),
+        RuntimePage: createRuntimePage(ui),
+        SnapshotsPage: createSnapshotsPage(ui),
+        DiagnosticsPage: createDiagnosticsPage(ui),
+        AuditPage: createAuditPage(ui),
+      });
+      function apply(ctx) {
+        const disposeStyle = ensureStyles();
+        const disposers = [];
+        const renderIcon = (props) => {
+          const size = props && props.size ? props.size : 18;
+          return h(
+            "span",
+            {
+              style: {
+                width: size,
+                height: size,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+              },
+            },
+            icon("terminal", size - 2),
+          );
+        };
+        const sidebar = ctx.slots.inject("sidebar.panellist", () => {
+          const dispose = ctx.slots.register(
+            {
+              name: "sidebar.panellist",
+              id: PANEL_ID,
+              label: () => "环境",
+              order: 64,
+            },
+            renderIcon,
+          );
+          disposers.push(dispose);
+        });
+        const main = ctx.slots.inject("main", () => {
+          const dispose = ctx.slots.register(
+            {
+              name: "main",
+              key: PANEL_ID,
+            },
+            () => h(App),
+          );
+          disposers.push(dispose);
+        });
+        return () => {
+          try {
+            sidebar?.();
+            main?.();
+          } finally {
+            for (const dispose of disposers) dispose();
+            disposeStyle();
+          }
+        };
+      }
+      return {
+        inject: ["slots", "layout"],
+        apply,
+      };
+    }
+    exports.createClient = createClient;
+    return exports;
+  })({});
 
-    return { inject: ["slots", "layout"], apply };
-  },
-});
+  window.__ModuleLoader__.load({
+    id: "dsh-env-client",
+    factory(require) {
+      const React = require("react");
+      return __DSH_ENV_CLIENT_BUNDLE__.createClient(React);
+    },
+  });
+})();

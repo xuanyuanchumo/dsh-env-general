@@ -8,6 +8,10 @@ export interface IndexEntry {
   url: string;
   sha256?: string;
   size?: number;
+  /** Node-style LTS codename, or a boolean when the index only exposes a flag. */
+  lts?: string | boolean;
+  /** Optional release channel, for example `latest` or `nightly`. */
+  channel?: string;
 }
 
 interface NodeFile {
@@ -24,7 +28,7 @@ const GO_ARCH: Record<string, string> = { x64: "amd64", arm64: "arm64", ia32: "3
 
 /** Pick the archive that matches this platform. */
 function nodeEntry(
-  raw: { version?: string; files?: unknown },
+  raw: { version?: string; lts?: unknown; files?: unknown },
   platform: NodeJS.Platform,
   arch: string,
 ): IndexEntry | undefined {
@@ -41,7 +45,14 @@ function nodeEntry(
           typeof item === "object" && item !== null && (item as NodeFile).filename === filename,
       )
     : undefined;
-  return { version, url: file?.url ?? url, sha256: file?.sha256, size: file?.size };
+  const lts = typeof raw.lts === "string" && raw.lts ? raw.lts : raw.lts === true;
+  return {
+    version,
+    url: file?.url ?? url,
+    sha256: file?.sha256,
+    size: file?.size,
+    lts: lts || undefined,
+  };
 }
 
 function goEntry(
@@ -118,6 +129,8 @@ function genericEntry(raw: Record<string, unknown>): IndexEntry | undefined {
     url,
     sha256: typeof raw.sha256 === "string" ? raw.sha256 : undefined,
     size: typeof raw.size === "number" ? raw.size : undefined,
+    lts: typeof raw.lts === "string" && raw.lts ? raw.lts : raw.lts === true ? true : undefined,
+    channel: typeof raw.channel === "string" ? raw.channel : undefined,
   };
 }
 
@@ -167,25 +180,58 @@ export function parseIndex(
   return rows;
 }
 
-/** Fetch and parse one source index. */
-export async function fetchIndex(
+/** Result of one conditional index fetch. */
+export interface IndexFetch {
+  rows: IndexEntry[];
+  etag?: string;
+  /** Server accepted If-None-Match; `rows` is empty and callers reuse their cache. */
+  notModified: boolean;
+}
+
+/** Fetch and parse one source index with optional ETag revalidation. */
+export async function fetchIndexMeta(
   source: SourceSpec,
   timeoutMs: number,
   signal?: AbortSignal,
-): Promise<IndexEntry[]> {
+  etag?: string,
+): Promise<IndexFetch> {
   const timeout = AbortSignal.timeout(timeoutMs);
   const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
   let response: Response;
   try {
-    response = await fetch(source.url, { signal: combined, redirect: "follow" });
+    response = await fetch(source.url, {
+      signal: combined,
+      redirect: "follow",
+      headers: etag ? { "if-none-match": etag } : undefined,
+    });
   } catch (error) {
     throw new EnvError(
       ErrorCode.network,
       `cannot fetch ${source.url}: ${(error as Error).message}`,
     );
   }
+  if (response.status === 304 && etag) {
+    return {
+      rows: [],
+      etag: response.headers.get("etag") ?? etag,
+      notModified: true,
+    };
+  }
   if (!response.ok) {
     throw new EnvError(ErrorCode.network, `${source.url} returned HTTP ${response.status}`);
   }
-  return parseIndex(source.format, await response.text());
+  return {
+    rows: parseIndex(source.format, await response.text()),
+    etag: response.headers.get("etag") ?? undefined,
+    notModified: false,
+  };
+}
+
+/** Fetch and parse one source index. */
+export async function fetchIndex(
+  source: SourceSpec,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<IndexEntry[]> {
+  return (await fetchIndexMeta(source, timeoutMs, signal)).rows;
 }

@@ -71,7 +71,16 @@ export declare function buildEffectiveEntries(core: CoreFace | undefined, scope:
     ref?: boolean;
 }>>;
 /** Build the first-paint payload consumed by the side panel. */
-export declare function buildOverview(tools: ToolRegistry, requestedScope: string, core?: CoreFace): Promise<Record<string, unknown>>;
+export declare function buildOverview(tools: ToolRegistry, requestedScope: string, core?: CoreFace, options?: {
+    mode?: "full" | "summary";
+}): Promise<Record<string, unknown>>;
+/** Build the PATH probe payload: saved selection plus the probed segments. */
+export declare function buildPaths(tools: ToolRegistry, options?: {
+    scope?: string;
+    sources?: string[];
+    verify?: boolean;
+    runtimeId?: string;
+}): Promise<Record<string, unknown>>;
 /** Create the exact routes this panel owns. Exported for contract tests. */
 export declare function createRoutes(ctx: Context, config: Config): Route[];
 /** Mount the browser bridge when a web server is part of this host. */

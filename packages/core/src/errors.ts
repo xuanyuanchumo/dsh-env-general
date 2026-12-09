@@ -14,6 +14,8 @@ export const ErrorCode = {
   providerFailed: "E_PROVIDER_FAILED",
   verifyFailed: "E_VERIFY_FAILED",
   checksumMismatch: "E_CHECKSUM_MISMATCH",
+  checksumRequired: "E_CHECKSUM_REQUIRED",
+  archiveUnsafe: "E_ARCHIVE_UNSAFE",
   network: "E_NETWORK",
   versionNotFound: "E_VERSION_NOT_FOUND",
   versionLocked: "E_VERSION_LOCKED",

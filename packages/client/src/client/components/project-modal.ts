@@ -1,0 +1,127 @@
+import type { AnyProps, Ui } from "../types.js";
+import { errorText } from "../types.js";
+
+export function createProjectModal(ui: Ui) {
+  const { React, h, useState, callTool, Modal } = ui;
+
+  function ProjectModal(props: AnyProps) {
+    const { onClose, onDone } = props;
+    const [name, setName] = useState("");
+    const [origin, setOrigin] = useState("");
+    const [globs, setGlobs] = useState("");
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState("");
+    const submit = async () => {
+      if (!name.trim() || !origin.trim()) {
+        setError("项目名与根目录都不能为空");
+        return;
+      }
+      setBusy(true);
+      setError("");
+      try {
+        await callTool("env_project", {
+          action: "bind",
+          name: name.trim(),
+          origin: origin.trim(),
+          globs: globs
+            .split(/[\n,]+/u)
+            .map((row: string) => row.trim())
+            .filter(Boolean),
+        });
+        onDone(`已绑定项目 ${name.trim()}`);
+      } catch (reason) {
+        setError(errorText(reason));
+      } finally {
+        setBusy(false);
+      }
+    };
+    const activate = async () => {
+      if (!origin.trim()) {
+        setError("请先填写根目录，再读取 .dshenv.toml");
+        return;
+      }
+      setBusy(true);
+      setError("");
+      try {
+        const result = await callTool("env_project", {
+          action: "activate",
+          cwd: origin.trim(),
+          apply: true,
+        });
+        onDone(
+          `已激活 ${result?.project?.id || "项目"}（${result?.file?.file || ".dshenv.toml"}）`,
+        );
+      } catch (reason) {
+        setError(errorText(reason));
+      } finally {
+        setBusy(false);
+      }
+    };
+    return h(
+      Modal,
+      {
+        title: "绑定项目作用域",
+        onClose,
+        footer: h(
+          React.Fragment,
+          null,
+          h("button", { className: "dsh-env-btn", onClick: onClose, disabled: busy }, "取消"),
+          h(
+            "button",
+            { className: "dsh-env-btn ghost", onClick: activate, disabled: busy },
+            "从 .dshenv.toml 激活",
+          ),
+          h(
+            "button",
+            { className: "dsh-env-btn primary", onClick: submit, disabled: busy },
+            busy ? h("span", { className: "dsh-env-spin" }) : null,
+            "保存",
+          ),
+        ),
+      },
+      h(
+        "div",
+        { className: "dsh-env-field" },
+        h("label", null, "项目名"),
+        h("input", {
+          className: "dsh-env-input",
+          value: name,
+          placeholder: "例如 dsh-env-general",
+          onChange: (event: any) => setName(event.target.value),
+          autoFocus: true,
+        }),
+      ),
+      h(
+        "div",
+        { className: "dsh-env-field" },
+        h("label", null, "根目录"),
+        h("input", {
+          className: "dsh-env-input",
+          value: origin,
+          placeholder: "D:\\Projects\\demo",
+          onChange: (event: any) => setOrigin(event.target.value),
+        }),
+      ),
+      h(
+        "div",
+        { className: "dsh-env-field" },
+        h("label", null, "子目录 glob（可选）"),
+        h("textarea", {
+          className: "dsh-env-input",
+          value: globs,
+          rows: 3,
+          placeholder: "每行一个，例如 packages/**",
+          onChange: (event: any) => setGlobs(event.target.value),
+        }),
+        h(
+          "div",
+          { className: "dsh-env-muted" },
+          "不填时根目录及所有子目录都命中；填写后只匹配这些相对路径。",
+        ),
+      ),
+      error ? h("div", { className: "dsh-env-banner" }, error) : null,
+    );
+  }
+
+  return { ProjectModal };
+}

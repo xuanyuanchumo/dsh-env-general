@@ -2,7 +2,8 @@ import { Service, type Context } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
 import { type ApplyResult } from "dsh-env-core";
 import { type RuntimeJobView } from "./jobs.js";
-import type { AdapterId, InstallResult, RuntimeSpec, RuntimeView, SourceProbe, SourceSpec, VersionInfo } from "./types.js";
+import { type PathProbeResult, type VersionRunner } from "./pathprobe.js";
+import type { AdapterId, InstallResult, PathResolution, PathScanSettings, RuntimeScan, RuntimeSpec, RuntimeView, SourceProbe, SourceSpec, SourceView, UpdateReport, VersionInfo } from "./types.js";
 /** Plugin configuration. */
 export interface Config {
     runtimes: RuntimeSpec[];
@@ -10,7 +11,21 @@ export interface Config {
     offline: boolean;
     dataDir?: string;
     downloadTimeoutMs: number;
+    /** Delete a `.part` older than this before resuming; 0 disables the age check. */
+    partialMaxAgeMs: number;
+    /** Delete a `.part` larger than this before resuming; 0 disables the size check. */
+    partialMaxBytes: number;
     indexTimeoutMs: number;
+    /** Timeout for one version probe, in milliseconds. */
+    probeTimeoutMs: number;
+    /** Wall-clock budget of one PATH probe, in milliseconds. */
+    probeBudgetMs: number;
+    /** What to do when an index row has no SHA-256. */
+    checksumPolicy: "off" | "warn" | "require";
+    /** TTL of the installed-version cache, in milliseconds. */
+    runtimeCacheMs: number;
+    /** TTL of remote index cache, in milliseconds. */
+    indexCacheMs: number;
 }
 /** Schemastery schema of {@link Config}. */
 export declare const Config: Schema<Config>;
@@ -23,6 +38,10 @@ export declare class EnvRuntimeService extends Service {
     private readonly locks;
     private readonly adapterCache;
     private readonly rootCache;
+    private readonly installedCache;
+    private readonly versionPathCache;
+    private readonly indexCache;
+    private readonly sourceHealth;
     private readonly jobs;
     constructor(ctx: Context, config: Config);
     private loadDoc;
@@ -48,26 +67,67 @@ export declare class EnvRuntimeService extends Service {
     spec(id: string): RuntimeSpec;
     /** Add or replace a user-defined runtime family without editing plugin code. */
     addRuntime(spec: RuntimeSpec): Promise<RuntimeView>;
+    /**
+     * Forget one user-defined family. Built-ins belong to Config, and a family
+     * with installed versions needs `force` so the caller acknowledges the
+     * leftover directories.
+     */
+    removeRuntime(id: string, options?: {
+        force?: boolean;
+    }): Promise<{
+        runtimeId: string;
+        removed: boolean;
+    }>;
     private sourcesFor;
+    private sourceKey;
+    /** Fetch one index through the TTL cache. Errors are not cached. */
+    private indexFor;
+    /** Drop cached indexes of one family. */
+    private invalidateIndexes;
+    private sourceViews;
+    /**
+     * Health-aware source ordering. A failed index drops below an untested one,
+     * a stale cache sits between them, and `defaultMirror` breaks ties between
+     * official and custom sources. Priority remains an explicit multiplier so
+     * operators can still force a preference.
+     */
+    private sourceScore;
     /** Configured plus user-added sources of one runtime. */
-    sources(runtimeId: string): Promise<SourceSpec[]>;
+    /** Effective sources, with built-in rows marked read-only for callers. */
+    sources(runtimeId: string): Promise<SourceView[]>;
     /** Installed versions found through the resolved adapter. */
-    installedVersions(spec: RuntimeSpec): Promise<string[]>;
+    installedVersions(spec: RuntimeSpec, force?: boolean): Promise<string[]>;
+    /** Drop cached installed versions and paths for one family. */
+    private invalidateRuntime;
     /** Canonical installed id for a requested version. */
     private canonicalVersion;
     /** Version directory of one installed runtime. */
     versionPath(spec: RuntimeSpec, version: string): Promise<string>;
     /** Executable path of one installed version. */
     binaryPath(spec: RuntimeSpec, version: string): Promise<string>;
+    /** Version encoded in a managed segment, or its parent for `bin` folders. */
+    private versionOfSegment;
     /** Active version recorded in a scope ledger, if any. */
     active(spec: RuntimeSpec): Promise<string | undefined>;
     /** Merge installed versions with remote index rows. */
     versions(id: string, options?: {
         prerelease?: boolean;
+        force?: boolean;
     }): Promise<{
         versions: VersionInfo[];
         warning?: string;
     }>;
+    /**
+     * Check several runtime families for newer remote versions. Checks run with a
+     * small concurrency limit so a panel action does not fan out every index at
+     * once, and one failing family never hides the other results.
+     */
+    checkUpdates(options?: {
+        runtimeIds?: string[];
+        prerelease?: boolean;
+        concurrency?: number;
+    }): Promise<UpdateReport>;
+    private updateOf;
     private lock;
     /** Install one version through its adapter. */
     install(id: string, version: string, sourceId?: string, signal?: AbortSignal, onProgress?: (line: string) => void): Promise<InstallResult>;
@@ -84,7 +144,129 @@ export declare class EnvRuntimeService extends Service {
     /** Point a scope at one installed version. */
     use(id: string, version: string, scope: string, options?: {
         force?: boolean;
-    }): Promise<ApplyResult>;
+        verify?: boolean;
+        dryRun?: boolean;
+    }): Promise<ApplyResult & {
+        verified: boolean;
+        reported?: string;
+        warnings: string[];
+        planId?: string;
+        dryRun?: boolean;
+    }>;
+    /**
+     * Point a scope at a directory discovered outside the install root, for
+     * example a JDK that `PATH` already exposes. The directory itself becomes the
+     * managed PATH segment; the home variable points at its parent when the user
+     * picked a `bin` folder.
+     */
+    usePath(id: string, dir: string, scope: string, options?: {
+        force?: boolean;
+        home?: string;
+        verify?: boolean;
+    }): Promise<ApplyResult & {
+        verified: boolean;
+        reported?: string;
+        warnings: string[];
+    }>;
+    /**
+     * Transactional activation shared by `use` and `usePath`: reconcile PATH,
+     * write the home variable, push user/sys scopes to the OS, then read back the
+     * resolved state and run the binary. A mismatch rolls the revision back.
+     */
+    private activate;
+    /** Append rollback notes to an error without losing its code. */
+    private withNotes;
+    /** Best-effort rollback and OS resync; every failure becomes a visible note. */
+    private undoActivation;
+    /**
+     * Managed PATH segments of every runtime: the literal home, the executable
+     * directory and every rendered reference (primary plus secondary segments
+     * such as CARGO_HOME/bin). Callers expand these against the activation env.
+     */
+    private managedSegments;
+    /** Expanded secondary segments (Rust cargo bin, Python Scripts) per family. */
+    private companionSegments;
+    /** Executable subdirectory of one runtime on this platform. */
+    private exeSubdir;
+    /**
+     * Environment used to expand PATH references: process env first, then every
+     * managed home as a fallback, then the authoritative scope view, then adapter
+     * extras and the activation home. The scope wins over stale ledger homes so
+     * `%VAR%\bin` expands to the value the user actually has.
+     */
+    private activationEnv;
+    /** Drop managed/duplicate entries, then prepend every new segment in order. */
+    private composePath;
+    /**
+     * PATH segments to write for one activation. The primary segment keeps the
+     * variable reference (`%JAVA_HOME%\bin`) and must expand to the executable
+     * directory; secondary segments (Rust `CARGO_HOME/bin`, Python `Scripts`)
+     * are kept only when their variables resolve and the directory exists.
+     */
+    private pathSegmentsFor;
+    /** Push changed keys of a user or sys scope into the operating system. */
+    private syncScopeKeys;
+    private snapshotRefs;
+    /** Snapshot created by the last apply, or the newest one when nothing is new. */
+    private newestSnapshot;
+    /**
+     * Verify an activation from the plugin's own resolved state: the target
+     * directory must be the first PATH segment that provides the executable, the
+     * home variable must read back, and the binary must report the expected
+     * version. Failures are raised so the caller can roll back.
+     */
+    private verifyActivation;
+    private tryVersion;
+    /** Read the selected PATH scopes plus manual roots and probe every segment. */
+    pathProbe(options?: {
+        sources?: readonly string[];
+        roots?: readonly string[];
+        verify?: boolean;
+        runtimeIds?: readonly string[];
+        scope?: string;
+        timeoutMs?: number;
+        budgetMs?: number;
+        maxVerifyRuns?: number;
+        runner?: VersionRunner;
+    }): Promise<PathProbeResult>;
+    /** Manual PATH selection persisted in `runtime.json`. */
+    pathSettings(): Promise<PathScanSettings>;
+    private pathSettingsNow;
+    private normalizeSources;
+    /** Trim, absolutize and dedupe manual roots; the list stays bounded. */
+    private cleanRoots;
+    /**
+     * Update the manual probe selection. `addRoot` and `removeRoot` mutate the
+     * directory list, everything else replaces the given field.
+     */
+    setPathSettings(patch?: {
+        sources?: readonly string[];
+        roots?: readonly string[];
+        verify?: boolean;
+        addRoot?: string;
+        removeRoot?: string;
+    }): Promise<PathScanSettings>;
+    private systemTarget;
+    /** Read the chosen PATH scopes without writing anything. */
+    private readPathScopes;
+    /**
+     * Merge root installs, manual roots and PATH hits into one version table.
+     * Rows carry their origin, the reported version and whether they win on PATH.
+     */
+    scanVersions(id: string, options?: {
+        verify?: boolean;
+        sources?: readonly string[];
+        includePath?: boolean;
+        scope?: string;
+    }): Promise<RuntimeScan>;
+    /** Directory that wins for one runtime on the effective PATH. */
+    resolveOnPath(id: string, options?: {
+        sources?: readonly string[];
+        scope?: string;
+        verify?: boolean;
+    }): Promise<PathResolution>;
+    private safeReaddir;
+    private isDirectory;
     /** Detect the version that a binary reports. */
     detect(id: string): Promise<{
         version: string;
@@ -102,6 +284,12 @@ export declare class EnvRuntimeService extends Service {
     listLocks(): Promise<Record<string, string>>;
     /** Add a custom source and persist it. */
     addSource(runtimeId: string, source: SourceSpec): Promise<SourceSpec>;
+    /** Remove one user-added source; built-in sources must be changed in Config. */
+    removeSource(runtimeId: string, sourceId: string): Promise<{
+        runtimeId: string;
+        sourceId: string;
+        removed: boolean;
+    }>;
     /** Probe every source of one runtime. */
     testSources(runtimeId: string, sourceId?: string): Promise<SourceProbe[]>;
     private core;

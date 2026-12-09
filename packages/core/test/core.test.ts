@@ -68,6 +68,19 @@ describe("scope hierarchy", () => {
     expect(chain).toEqual(["sys", "user", "dshGlobal", "project"]);
   });
 
+  it("injects the configured profile and session into the project chain", async () => {
+    const ctx = new Context();
+    const core = new EnvService(
+      ctx,
+      { ...config, activeProfile: "desktop", activeSession: "s1" },
+      { store: new MemoryStateStore() },
+    );
+    const plan = await core.planSet("profile:desktop", "FOO", "1");
+    await core.apply(plan.id);
+    const resolved = await core.resolve("project:demo");
+    expect(resolved.values.FOO?.value).toBe("1");
+  });
+
   it("rejects writes to sys", async () => {
     const core = service();
     await core.ready();
@@ -224,6 +237,54 @@ describe("plans", () => {
     expect(await core.revision("user")).toBe(0);
   });
 
+  it("does not write the PATH ledger until the plan is applied", async () => {
+    const core = service();
+    const plan = await core.planBatch(
+      "project",
+      { PATH: "/usr/local/bin" },
+      {
+        managed: { node: "/opt/node" },
+        order: ["node"],
+      },
+    );
+    expect((await core.ledger("project")).managed).toEqual({});
+    const result = await core.apply(plan.id);
+    expect(result.revision).toBe(1);
+    expect((await core.ledger("project")).managed).toEqual({ node: "/opt/node" });
+  });
+
+  it("keeps a fix ledger local until its plan is applied", async () => {
+    const core = service();
+    const seed = await core.planBatch(
+      "project",
+      { PATH: "/usr/local/bin" },
+      {
+        managed: { ghost: "/definitely/missing/dshenv" },
+        order: ["ghost"],
+      },
+    );
+    await core.apply(seed.id);
+    const fixed = await core.fixIssues("project");
+    expect(fixed.plan).toBeDefined();
+    expect((await core.ledger("project")).managed.ghost).toBe("/definitely/missing/dshenv");
+    await core.apply(fixed.plan!.id);
+    expect((await core.ledger("project")).managed.ghost).toBeUndefined();
+  });
+
+  it("drops session scopes when a new process loads the state", async () => {
+    const store = new MemoryStateStore();
+    const first = new EnvService(new Context(), config, { store });
+    await first.ready();
+    const plan = await first.planSet("session:s1", "TEMP_FLAG", "1");
+    await first.apply(plan.id);
+    expect((await first.list("session:s1")).entries).toHaveLength(1);
+
+    const second = new EnvService(new Context(), config, { store });
+    await second.ready();
+    expect((await second.listScopes()).some((scope) => scope.id === "session:s1")).toBe(false);
+    expect((await second.list("session:s1")).entries).toHaveLength(0);
+  });
+
   it("rolls back to a snapshot", async () => {
     const core = service();
     const plan = await core.planSet("project", "FOO", "one");
@@ -232,6 +293,8 @@ describe("plans", () => {
     await core.apply(next.id);
     const one = (await core.snapshots("project")).find((item) => item.entries.FOO?.value === "one");
     expect(one).toBeDefined();
+    expect(one!.ref).toMatch(/^snap-[0-9a-f]{16}$/u);
+    expect(one!.digest).toMatch(/^[0-9a-f]{64}$/u);
     const restored = await core.rollback(one!.ref);
     expect(restored.revision).toBe(3);
     expect((await core.get("FOO", "project")).value).toBe("one");
@@ -288,7 +351,10 @@ describe("diagnostics", () => {
     const second = await core.planSet("user", "PATH", "/b", { kind: "path" });
     await core.apply(second.id);
     const diagnostics = await core.diagnose("user");
-    expect(diagnostics.some((item) => item.code === "C_case")).toBe(true);
+    const ambiguity = diagnostics.find((item) => item.code === "C_amb");
+    expect(ambiguity?.legacyCode).toBe("C_case");
+    expect(ambiguity?.message).toContain("Path");
+    expect(diagnostics.some((item) => item.code === "C_case")).toBe(false);
   });
 
   it("reports duplicate PATH segments", async () => {
@@ -296,9 +362,35 @@ describe("diagnostics", () => {
     const plan = await core.planSet("user", "PATH", joinPath(["/a", "/a", "/b"]), { kind: "path" });
     await core.apply(plan.id);
     const diagnostics = await core.diagnose("user");
-    expect(diagnostics.some((item) => item.code === "C_path")).toBe(true);
+    expect(diagnostics.some((item) => item.code === "C_dup")).toBe(true);
+    expect(diagnostics.find((item) => item.code === "C_dup")?.legacyCode).toBe("C_path");
     const fix = await core.fixPath("user");
     expect(fix).toBeDefined();
+  });
+
+  it("reports cross-scope shadowing and missing managed segments with canonical codes", async () => {
+    const core = service();
+    const low = await core.planSet("dshGlobal", "SHARED", "one");
+    await core.apply(low.id);
+    const high = await core.planSet("project", "SHARED", "two");
+    await core.apply(high.id);
+    const shadow = (await core.diagnose("project")).find((item) => item.code === "C_shadow");
+    expect(shadow?.key).toBe("SHARED");
+
+    const path = await core.planBatch(
+      "user",
+      { PATH: "C:\\missing-dsh\\bin" },
+      {
+        kind: "path",
+        strategy: "replace",
+        managed: { node: "C:\\missing-dsh\\bin" },
+        order: ["node"],
+      },
+    );
+    await core.apply(path.id);
+    const missing = (await core.diagnose("user")).find((item) => item.code === "C_miss");
+    expect(missing?.legacyCode).toBe("C_missing");
+    expect(missing?.key).toBe("PATH");
   });
 
   it("stages a combined repair for duplicate PATH segments", async () => {

@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -170,6 +170,38 @@ describe("env tool workflows", () => {
     });
     await expect(run("env_project", { action: "wat" })).rejects.toMatchObject({
       code: "E_VALUE_INVALID",
+    });
+  });
+
+  it("discovers and activates a .dshenv.toml through the project tool", async () => {
+    const { core, dataDir, run } = await setup();
+    await writeFile(
+      join(dataDir, ".dshenv.toml"),
+      [
+        "[project]",
+        'name = "file-demo"',
+        'globs = ["packages/**"]',
+        "[env]",
+        'FILE_ONLY = "yes"',
+      ].join("\n"),
+    );
+    const discovered = await run("env_project", { action: "discover", cwd: dataDir });
+    expect(discovered.file).toMatchObject({
+      root: dataDir,
+      name: "file-demo",
+      globs: ["packages/**"],
+      env: { FILE_ONLY: "yes" },
+    });
+
+    const activated = await run("env_project", { action: "activate", cwd: dataDir });
+    expect(activated.project).toMatchObject({ id: "project:file-demo", origin: dataDir });
+    expect(activated.applied).toMatchObject({ applied: 1 });
+    expect((await core.resolve("project:file-demo")).values.FILE_ONLY?.value).toBe("yes");
+
+    const current = await run("env_project", { action: "current" });
+    expect(current.active).toMatchObject({
+      scope: "project:file-demo",
+      file: join(dataDir, ".dshenv.toml"),
     });
   });
 

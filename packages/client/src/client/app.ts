@@ -1,0 +1,726 @@
+import type {
+  DiagnosticView,
+  EffectiveEntryView,
+  EnvEntryView,
+  InstallResultView,
+  PlanView,
+  RuntimeView,
+  ScopeView,
+  SnapshotView,
+  UpdateCheckView,
+} from "./contracts.js";
+import type { ClientParts, ModalState, PanelModel, Ui } from "./types.js";
+import { errorText } from "./types.js";
+import { useAudit, useOverview, useToast, useUpdateReport, useVariableFilters } from "./hooks.js";
+
+export function createApp(ui: Ui, parts: ClientParts) {
+  const {
+    React,
+    h,
+    useState,
+    callTool,
+    scopeLabelOf,
+    downloadText,
+    icon,
+    ACCENT,
+    t,
+    getLocale,
+    toggleLocale,
+  } = ui;
+  const {
+    EditModal,
+    PlanModal,
+    ConfirmModal,
+    Toast,
+    SourcesModal,
+    ImportModal,
+    ExportModal,
+    VersionsModal,
+    RuntimeSelectModal,
+    RuntimeAddModal,
+    RuntimeSourcesModal,
+    ProjectModal,
+    PathPanel,
+    InstallModal,
+    UseModal,
+    LockModal,
+    OverviewPage,
+    VariablesPage,
+    RuntimePage,
+    SnapshotsPage,
+    DiagnosticsPage,
+    AuditPage,
+  } = parts;
+
+  function App() {
+    const [scope, setScope] = useState("project");
+    const [tab, setTab] = useState("overview");
+    const [locale, setLocaleState] = useState(getLocale());
+    const [modal, setModal] = useState<ModalState | null>(null);
+    const [runtimeFilter, setRuntimeFilter] = useState("");
+    const [auditScoped, setAuditScoped] = useState(false);
+    const { toast, notify } = useToast(ui);
+    const { data, loading, detailLoading, error, setError, reload } = useOverview(ui, scope);
+    const { audit, auditBusy, loadAudit } = useAudit(ui, scope, tab, auditScoped, setError);
+    const { updateReport, setUpdateReport, updateBusy, runUpdateCheck } = useUpdateReport(
+      ui,
+      notify,
+      setError,
+    );
+
+    const scopes: ScopeView[] = data?.scopes || [];
+    const entries: EnvEntryView[] = data?.entries || [];
+    const busy = loading || detailLoading;
+    const effectiveEntries: EffectiveEntryView[] = Array.isArray(data?.effective)
+      ? data.effective
+      : [];
+    const {
+      filter,
+      setFilter,
+      kindFilter,
+      setKindFilter,
+      variableMode,
+      setVariableMode,
+      revealed,
+      setRevealed,
+      filtered,
+      filteredEffective,
+    } = useVariableFilters(ui, entries, effectiveEntries);
+    const diagnostics = data?.diagnostics || [];
+    const errors = diagnostics.filter((row: DiagnosticView) => row.severity === "error").length;
+    const warnings = diagnostics.filter((row: DiagnosticView) => row.severity === "warning").length;
+    const runtimeRows: RuntimeView[] = data?.runtimes || [];
+    const selectedRuntimes = runtimeRows.filter((row: RuntimeView) => row.selected !== false);
+    const installedCount = selectedRuntimes.reduce(
+      (total: number, row: RuntimeView) => total + (row.installed ? row.installed.length : 0),
+      0,
+    );
+    const scopeLabel = scopeLabelOf(scope);
+
+    const scopeRow: ScopeView | undefined = (data?.scopes || []).find(
+      (row: ScopeView) => row.id === scope,
+    );
+    const scopeReadOnly = scopeRow ? scopeRow.readOnly === true : scope === "sys";
+
+    const planDone = (message: string) => {
+      setModal(null);
+      setUpdateReport(null);
+      notify(message);
+      reload();
+      if (tab === "audit") loadAudit(auditScoped);
+    };
+
+    const openPlan = (plan: PlanView, title: string) =>
+      setModal({ kind: "plan", plan, title, scope });
+    const openAdd = () => setModal({ kind: "edit", scope });
+    const openEdit = (entry: EnvEntryView) => setModal({ kind: "edit", scope, initial: entry });
+    const openImport = () => setModal({ kind: "import", scope });
+    const openExport = () => setModal({ kind: "export", scope });
+    const openOverride = (entry: EnvEntryView) =>
+      setModal({
+        kind: "edit",
+        scope,
+        title: `覆盖 ${entry.key}`,
+        initial: {
+          key: entry.key,
+          value: entry.masked ? "" : entry.value,
+          kind: entry.kind,
+          inherited: true,
+        },
+      });
+    const openMask = (entry: EnvEntryView) =>
+      setModal({
+        kind: "confirm",
+        title: `屏蔽 ${entry.key}`,
+        message: `将在 ${scope} 写入 mask(${entry.key})，使下层同名变量（来自 ${(entry.sources || []).join("、") || "较低作用域"}）不再生效。更上层仍可重新定义。`,
+        confirmLabel: "生成屏蔽计划",
+        onConfirm: async () => {
+          const plan = await callTool("env_set", {
+            scope,
+            key: entry.key,
+            value: "",
+            strategy: "mask",
+            dryRun: true,
+          });
+          setModal({ kind: "plan", plan, title: `屏蔽 ${entry.key}`, scope });
+        },
+      });
+    const copyValue = async (entry: EnvEntryView) => {
+      const value =
+        revealed[entry.key] !== undefined
+          ? revealed[entry.key]
+          : entry.masked || entry.secret || entry.kind === "ref"
+            ? ""
+            : String(entry.value ?? "");
+      if (!value) {
+        notify(
+          entry.masked || entry.secret || entry.kind === "ref"
+            ? "密钥或 Vault 引用需要先点击「显示」才能复制"
+            : "该变量的值为空",
+          "error",
+        );
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(value);
+        notify(`已复制 ${entry.key}`);
+      } catch {
+        notify("当前浏览器不允许写入剪贴板", "error");
+      }
+    };
+    const openDelete = (entry: EnvEntryView) =>
+      setModal({
+        kind: "confirm",
+        title: `删除 ${entry.key}`,
+        message: `将从 ${scope} 删除 ${entry.key}，先生成计划再确认应用。`,
+        confirmLabel: "生成删除计划",
+        danger: true,
+        onConfirm: async () => {
+          const plan = await callTool("env_unset", {
+            scope,
+            keys: [entry.key],
+            dryRun: true,
+          });
+          setModal({ kind: "plan", plan, title: `删除 ${entry.key}`, scope });
+        },
+      });
+    const openVault = (entry: EnvEntryView) =>
+      setModal({
+        kind: "confirm",
+        title: `转入 Vault · ${entry.key}`,
+        message: `将 ${entry.key} 的明文存入宿主凭据库，并在 ${scope} 原位替换为引用。插件状态、审计与快照之后只保留 refId。`,
+        confirmLabel: "存入并替换",
+        onConfirm: async () => {
+          try {
+            const result = await callTool("env_vault_import", { scope, key: entry.key });
+            planDone(`已存入 Vault：${result.ref || entry.value}`);
+          } catch (reason) {
+            setError(errorText(reason));
+          }
+        },
+      });
+    const openSources = (keyName: string) => setModal({ kind: "sources", scope, keyName });
+    const runtimeRow = (runtimeId: string) =>
+      (data?.runtimes || []).find((row: RuntimeView) => row.id === runtimeId);
+    const openVersions = (runtimeId: string, focusVersion?: string) =>
+      setModal({
+        kind: "versions",
+        runtimeId,
+        locked: runtimeRow(runtimeId)?.locked,
+        focusVersion,
+      });
+    const openProject = () => setModal({ kind: "project" });
+    const openInstall = (runtimeId: string) => setModal({ kind: "install", runtimeId, scope });
+    const openUse = (row: RuntimeView, initial?: string) =>
+      setModal({
+        kind: "use",
+        runtimeId: row.id,
+        versions: row.installed || [],
+        locked: row.locked,
+        scope,
+        initial,
+      });
+    const openLock = (row: RuntimeView) =>
+      setModal({
+        kind: "lock",
+        runtimeId: row.id,
+        versions: row.installed || [],
+        locked: row.locked,
+      });
+    const openRollback = (snapshot: SnapshotView) =>
+      setModal({
+        kind: "confirm",
+        title: "回滚快照",
+        message: `将 ${snapshot.scope} 回滚到 revision ${snapshot.revision}（${snapshot.keys} 个键）。该操作会生成新的 revision。`,
+        confirmLabel: "回滚",
+        danger: true,
+        onConfirm: async () => {
+          await callTool("env_rollback", { snapshotRef: snapshot.ref });
+          planDone("已回滚到快照");
+        },
+      });
+    const openFix = async () => {
+      try {
+        const result = await callTool("env_diagnose", { scope, fix: true });
+        if (result.plan?.planId) {
+          setModal({ kind: "plan", plan: result.plan, title: "一键修复", scope });
+        } else {
+          notify((result.plan?.actions || []).join("；") || "当前作用域没有可自动修复的问题");
+        }
+      } catch (reason) {
+        setError(errorText(reason));
+      }
+    };
+    const downloadAudit = () => {
+      const payload = {
+        exportedAt: new Date().toISOString(),
+        scope: auditScoped ? scope : "all",
+        summary: audit?.summary,
+        records: audit?.records || [],
+      };
+      downloadText(
+        `dsh-env-audit-${auditScoped ? scope.replace(/[^a-z0-9_-]/gi, "_") : "all"}-${Date.now()}.json`,
+        JSON.stringify(payload, null, 2),
+      );
+      notify(`已下载 ${payload.records.length} 条审计记录`);
+    };
+    const downloadAuditCsv = () => {
+      const rows = audit?.records || [];
+      const columns = [
+        "seq",
+        "ts",
+        "op",
+        "scope",
+        "actor",
+        "result",
+        "before",
+        "after",
+        "keys",
+        "warnings",
+      ];
+      const cell = (value: unknown) => {
+        const text = Array.isArray(value)
+          ? value.join(" ")
+          : value === undefined || value === null
+            ? ""
+            : String(value);
+        return /[",\n\r]/u.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+      };
+      const lines = [columns.join(",")];
+      for (const row of rows) {
+        lines.push(columns.map((column) => cell(row[column])).join(","));
+      }
+      downloadText(
+        `dsh-env-audit-${auditScoped ? scope.replace(/[^a-z0-9_-]/gi, "_") : "all"}-${Date.now()}.csv`,
+        `${lines.join("\n")}\n`,
+      );
+      notify(`已下载 ${rows.length} 条审计记录（CSV）`);
+    };
+    const reveal = (entry: EnvEntryView) =>
+      setModal({
+        kind: "confirm",
+        title: "显示密钥",
+        message: `将在本次会话中显示 ${entry.key} 的明文。请确认当前屏幕环境可信。`,
+        confirmLabel: "显示",
+        onConfirm: async () => {
+          const value = await callTool("env_get", {
+            scope,
+            key: entry.key,
+            reveal: true,
+            confirmReveal: true,
+          });
+          setRevealed((previous: Record<string, string>) => ({
+            ...previous,
+            [entry.key]: value.value,
+          }));
+          setModal(null);
+        },
+      });
+
+    const scopeChips = h(
+      "div",
+      { className: "dsh-env-scopebar" },
+      scopes.map((row: ScopeView) =>
+        h(
+          "button",
+          {
+            key: row.id,
+            className: "dsh-env-scope" + (row.id === scope ? " active" : ""),
+            "aria-pressed": row.id === scope,
+            onClick: () => {
+              setScope(row.id);
+              setRevealed({});
+              setKindFilter("all");
+            },
+            title: row.readOnly ? "只读作用域" : row.id,
+          },
+          scopeLabelOf(row.id),
+          h("span", { className: "dsh-env-count" }, String(row.count ?? 0)),
+        ),
+      ),
+    );
+
+    const updateRows = updateReport?.runtimes || [];
+    const updateCounts = {
+      update: updateRows.filter((row: UpdateCheckView) => row.status === "update").length,
+      available: updateRows.filter((row: UpdateCheckView) => row.status === "available").length,
+      current: updateRows.filter((row: UpdateCheckView) => row.status === "current").length,
+      unavailable: updateRows.filter((row: UpdateCheckView) => row.status === "unavailable").length,
+    };
+    const updateFor = (id: string) =>
+      updateRows.find((row: UpdateCheckView) => row.runtimeId === id);
+    const updateBadge = (row: RuntimeView) => {
+      const update = updateFor(row.id);
+      if (!update) return null;
+      const style = { border: "0", cursor: "pointer" };
+      if (update.status === "update") {
+        return h(
+          "button",
+          {
+            className: "dsh-env-badge warn",
+            style,
+            title: `${update.current || "未安装"} → ${update.latest || "?"}（点击查看）`,
+            onClick: () =>
+              update.latestInstalled
+                ? openUse(row, update.latest)
+                : openVersions(row.id, update.latest),
+          },
+          `${update.latestInstalled ? "可切换" : "可更新"} ${update.latest || ""}`,
+        );
+      }
+      if (update.status === "available") {
+        return h(
+          "button",
+          {
+            className: "dsh-env-badge path",
+            style,
+            title: "尚未安装任何版本，点击查看可安装版本",
+            onClick: () => openVersions(row.id, update.latest),
+          },
+          `可安装 ${update.latest || ""}`,
+        );
+      }
+      if (update.status === "unavailable") {
+        return h(
+          "button",
+          {
+            className: "dsh-env-badge error",
+            style,
+            title: `${update.warning || "版本索引不可用"}（点击检查版本源）`,
+            onClick: () => setModal({ kind: "version-sources", runtimeId: row.id }),
+          },
+          "检查失败",
+        );
+      }
+      return null;
+    };
+    const updateTime = updateReport?.checkedAt
+      ? new Date(updateReport.checkedAt).toLocaleTimeString("zh-CN", { hour12: false })
+      : "";
+    const runtimeQuery = runtimeFilter.trim().toLowerCase();
+    const visibleRuntimes = (data?.runtimes || []).filter(
+      (row: RuntimeView) =>
+        !runtimeQuery ||
+        `${row.id} ${row.displayName || ""} ${row.adapter || ""}`
+          .toLowerCase()
+          .includes(runtimeQuery),
+    );
+
+    const model: PanelModel = {
+      data,
+      detailLoading,
+      scopes,
+      entries,
+      effectiveEntries,
+      filtered,
+      filteredEffective,
+      diagnostics,
+      runtimeRows,
+      selectedRuntimes,
+      scopeRow,
+      scopeLabel,
+      scope,
+      scopeReadOnly,
+      tab,
+      audit,
+      updateReport,
+      auditScoped,
+      auditBusy,
+      updateBusy,
+      filter,
+      kindFilter,
+      runtimeFilter,
+      runtimeQuery,
+      variableMode,
+      revealed,
+      visibleRuntimes,
+      installedCount,
+      errors,
+      warnings,
+      updateTime,
+      updateCounts,
+      setModal,
+      setTab,
+      setFilter,
+      setKindFilter,
+      setRuntimeFilter,
+      setVariableMode,
+      setAuditScoped,
+      load: reload,
+      loadAudit,
+      runUpdateCheck,
+      openVersions,
+      openProject,
+      openImport,
+      openExport,
+      openAdd,
+      openSources,
+      openEdit,
+      openVault,
+      openDelete,
+      openOverride,
+      openMask,
+      openFix,
+      openInstall,
+      openLock,
+      openUse,
+      openRollback,
+      openPlan,
+      planDone,
+      reveal,
+      copyValue,
+      updateBadge,
+      downloadAudit,
+      downloadAuditCsv,
+      callTool,
+      notify,
+    };
+
+    const renderPage = () => {
+      switch (tab) {
+        case "overview":
+          return h(OverviewPage, model);
+        case "variables":
+          return h(VariablesPage, model);
+        case "runtimes":
+          return h(RuntimePage, model);
+        case "paths":
+          return h(PathPanel, {
+            scope,
+            notify,
+            onChanged: () => setUpdateReport(null),
+          });
+        case "snapshots":
+          return h(SnapshotsPage, model);
+        case "diagnostics":
+          return h(DiagnosticsPage, model);
+        case "audit":
+          return h(AuditPage, model);
+        default:
+          return null;
+      }
+    };
+
+    const tabs: Array<[string, string]> = [
+      ["overview", t("app.tab.overview")],
+      ["variables", t("app.tab.variables")],
+      ["runtimes", t("app.tab.runtimes")],
+      ["paths", "PATH"],
+      ["snapshots", t("app.tab.snapshots")],
+      ["diagnostics", t("app.tab.diagnostics")],
+      ["audit", t("app.tab.audit")],
+    ];
+
+    return h(
+      "div",
+      { className: "dsh-env-root", "data-locale": locale },
+      h(
+        "div",
+        { className: "dsh-env-head" },
+        h(
+          "div",
+          null,
+          h(
+            "div",
+            { className: "dsh-env-title" },
+            h("span", { className: "dsh-env-mark" }, icon("terminal", 17)),
+            t("app.title"),
+            h("span", { className: "dsh-env-badge" }, "v" + (data?.version || "…")),
+          ),
+          h("div", { className: "dsh-env-sub" }, t("app.subtitle")),
+        ),
+        h(
+          "div",
+          { className: "dsh-env-actions" },
+          loading || detailLoading
+            ? h("span", { className: "dsh-env-spin", style: { color: ACCENT } })
+            : null,
+          h(
+            "button",
+            {
+              className: "dsh-env-btn ghost",
+              onClick: () => {
+                const next = toggleLocale();
+                setLocaleState(next);
+              },
+              title: t("app.languageTitle"),
+            },
+            t("app.language"),
+          ),
+          h(
+            "button",
+            { className: "dsh-env-btn", onClick: reload, disabled: busy },
+            icon("refresh", 14),
+            t("app.refresh"),
+          ),
+        ),
+      ),
+      h(
+        "div",
+        { className: "dsh-env-tabs", role: "tablist", "aria-label": "环境面板视图" },
+        tabs.map(([id, label]) =>
+          h(
+            "button",
+            {
+              key: id,
+              type: "button",
+              role: "tab",
+              "aria-selected": tab === id,
+              className: "dsh-env-tab" + (tab === id ? " active" : ""),
+              onClick: () => setTab(id),
+            },
+            label,
+          ),
+        ),
+      ),
+      h(
+        "div",
+        { className: "dsh-env-scroll" },
+        error ? h("div", { className: "dsh-env-banner" }, error) : null,
+        scopeChips,
+        !data && !error ? h("div", { className: "dsh-env-empty" }, t("app.loading")) : renderPage(),
+      ),
+      modal?.kind === "edit"
+        ? h(EditModal, {
+            scope: modal.scope,
+            initial: modal.initial,
+            title: modal.title,
+            onClose: () => setModal(null),
+            onPlan: openPlan,
+          })
+        : null,
+      modal?.kind === "plan"
+        ? h(PlanModal, {
+            plan: modal.plan,
+            title: modal.title,
+            onClose: () => setModal(null),
+            onDone: planDone,
+          })
+        : null,
+      modal?.kind === "import"
+        ? h(ImportModal, {
+            scope: modal.scope,
+            onClose: () => setModal(null),
+            onPlan: openPlan,
+          })
+        : null,
+      modal?.kind === "export"
+        ? h(ExportModal, {
+            scope: modal.scope,
+            onClose: () => setModal(null),
+            onDone: notify,
+          })
+        : null,
+      modal?.kind === "lock"
+        ? h(LockModal, {
+            runtimeId: modal.runtimeId,
+            versions: modal.versions,
+            locked: modal.locked,
+            onClose: () => setModal(null),
+            onDone: planDone,
+          })
+        : null,
+      modal?.kind === "confirm"
+        ? h(ConfirmModal, { ...modal, onClose: () => setModal(null) })
+        : null,
+      modal?.kind === "versions"
+        ? h(VersionsModal, {
+            runtimeId: modal.runtimeId,
+            locked: modal.locked,
+            focusVersion: modal.focusVersion,
+            onClose: () => setModal(null),
+            onChanged: () => {
+              setUpdateReport(null);
+              reload();
+            },
+          })
+        : null,
+      modal?.kind === "install"
+        ? h(InstallModal, {
+            runtimeId: modal.runtimeId,
+            onClose: () => setModal(null),
+            onDone: (result: InstallResultView) =>
+              planDone(`已安装 ${result?.runtimeId || modal.runtimeId} ${result?.version || ""}`),
+          })
+        : null,
+      modal?.kind === "use"
+        ? h(UseModal, {
+            runtimeId: modal.runtimeId,
+            versions: modal.versions,
+            scope: modal.scope,
+            locked: modal.locked,
+            initial: modal.initial,
+            onClose: () => setModal(null),
+            onDone: planDone,
+          })
+        : null,
+      modal?.kind === "runtime-add"
+        ? h(RuntimeAddModal, {
+            initial: modal.initial,
+            onClose: () => setModal(null),
+            onDone: (message: string) => {
+              setModal(null);
+              notify(message);
+              reload();
+            },
+          })
+        : null,
+      modal?.kind === "version-sources"
+        ? h(RuntimeSourcesModal, {
+            runtimeId: modal.runtimeId,
+            onClose: () => setModal(null),
+          })
+        : null,
+      modal?.kind === "runtime-select"
+        ? h(RuntimeSelectModal, {
+            runtimes: modal.runtimes,
+            onClose: () => setModal(null),
+            onDone: (message: string) => {
+              setModal(null);
+              notify(message);
+              reload();
+            },
+          })
+        : null,
+      modal?.kind === "project"
+        ? h(ProjectModal, {
+            onClose: () => setModal(null),
+            onDone: (message: string) => {
+              setModal(null);
+              notify(message);
+              reload();
+            },
+          })
+        : null,
+      modal?.kind === "sources"
+        ? h(SourcesModal, {
+            scope: modal.scope,
+            keyName: modal.keyName,
+            onClose: () => setModal(null),
+          })
+        : null,
+      h(Toast, { toast }),
+    );
+  }
+
+  class AppBoundary extends React.Component<
+    { children: React.ReactNode },
+    { message: string | null }
+  > {
+    override state: { message: string | null } = { message: null };
+    override componentDidCatch(error: Error) {
+      this.setState({ message: error.message || String(error) });
+    }
+    override render() {
+      if (this.state.message) {
+        return h("div", { className: "dsh-env-banner" }, `环境面板渲染失败：${this.state.message}`);
+      }
+      return this.props.children;
+    }
+  }
+
+  function Root() {
+    return h(AppBoundary, null, h(App));
+  }
+  return Root;
+}

@@ -16,5 +16,10 @@ export declare function scopeRank(kind: ScopeKind): number;
 export declare function createState(): EnvState;
 /** Ensure a scope exists, creating it below its kind parent. */
 export declare function ensureScope(state: EnvState, id: string): ScopeNode;
+/** Active named scopes injected into deeper chains. */
+export interface ActiveScopes {
+    profile?: string;
+    session?: string;
+}
 /** Ordered ancestry from the weakest existing root to the scope itself. */
-export declare function scopeChain(state: EnvState, id: string): ScopeNode[];
+export declare function scopeChain(state: EnvState, id: string, active?: ActiveScopes): ScopeNode[];

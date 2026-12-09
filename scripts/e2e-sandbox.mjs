@@ -63,7 +63,10 @@ function chromePath() {
 function waitForUrl(child, timeoutMs = 90_000) {
   return new Promise((resolveUrl, reject) => {
     let output = "";
-    const timer = setTimeout(() => reject(new Error(`server did not start:\n${output}`)), timeoutMs);
+    const timer = setTimeout(
+      () => reject(new Error(`server did not start:\n${output}`)),
+      timeoutMs,
+    );
     const onData = (chunk) => {
       output += String(chunk);
       const match = output.match(/dsh web: (http:\/\/127\.0\.0\.1:\d+\/\?token=[^\s]+)/u);
@@ -91,7 +94,7 @@ async function stopServer() {
 }
 
 async function main() {
-    const chrome = chromePath();
+  const chrome = chromePath();
   if (!chrome) throw new Error("Chrome not found; set CHROME_PATH to run the browser sandbox");
   console.log(`profile=${profile}\nsandbox=${sandbox}\nchrome=${chrome}`);
 
@@ -206,7 +209,7 @@ async function main() {
   check("panel title", panel.includes("环境与运行时"));
   check("default scopes rendered", panel.includes("DSH 全局"));
 
-  for (const tab of ["总览", "变量", "运行时", "快照", "体检", "审计"]) {
+  for (const tab of ["总览", "变量", "运行时", "PATH", "快照", "体检", "审计"]) {
     const button = page.getByText(tab, { exact: true }).first();
     if (await button.count()) {
       await button.click({ force: true });
@@ -217,6 +220,37 @@ async function main() {
       check(`tab ${tab} renders`, false, "tab not found");
     }
   }
+  const runtimeTab = page.getByText("运行时", { exact: true }).first();
+  if (await runtimeTab.count()) await runtimeTab.click({ force: true });
+  await page.waitForTimeout(200);
+  const updateButton = page.getByText("检查更新", { exact: true }).first();
+  if (await updateButton.count()) {
+    await updateButton.click({ force: true });
+    await page.waitForTimeout(3000);
+    const body = await page.locator("body").innerText();
+    let badgeAction = false;
+    const failedBadge = page.getByText("检查失败", { exact: true }).first();
+    if (await failedBadge.count()) {
+      await failedBadge.click({ force: true });
+      await page.waitForTimeout(300);
+      const modalBody = await page.locator("body").innerText();
+      badgeAction = modalBody.includes("版本源");
+      if (badgeAction) await page.getByText("关闭", { exact: true }).first().click({ force: true });
+    }
+    check(
+      "batch update check",
+      body.includes("更新检查") && body.includes("检查失败") && badgeAction,
+      badgeAction ? "report and badge action shown" : "report or badge action missing",
+    );
+  }
+  const runtimeSearch = page.getByPlaceholder("搜索 id / 名称 / 适配器").first();
+  if (await runtimeSearch.count()) {
+    await runtimeSearch.fill("rust");
+    await page.waitForTimeout(250);
+    const filtered = await page.locator(".dsh-env-runtime").count();
+    check("runtime search filters", filtered === 1, `rows=${filtered}`);
+    await runtimeSearch.fill("");
+  }
   const selectButton = page.getByText("自选配置", { exact: true }).first();
   if (await selectButton.count()) {
     await selectButton.click({ force: true });
@@ -225,6 +259,29 @@ async function main() {
     const boxes = await page.locator('input[type="checkbox"]').count();
     check("runtime select modal", body.includes("自选运行环境") && boxes >= ids.length);
     await page.getByText("取消", { exact: true }).first().click({ force: true });
+  }
+  const addRuntime = page.getByText("新增自定义", { exact: true }).first();
+  if (await addRuntime.count()) {
+    await addRuntime.click({ force: true });
+    await page.waitForTimeout(300);
+    const body = await page.locator("body").innerText();
+    const inputs = await page.locator(".dsh-env-input").count();
+    check("custom runtime modal", body.includes("新增自定义运行时") && inputs >= 8);
+    await page.getByText("取消", { exact: true }).first().click({ force: true });
+  }
+  const sourceButton = page.getByText("源", { exact: true }).first();
+  if (await sourceButton.count()) {
+    await sourceButton.click({ force: true });
+    await page.waitForTimeout(300);
+    const body = await page.locator("body").innerText();
+    check(
+      "version sources modal",
+      body.includes("版本源") &&
+        body.includes("新增或覆盖用户源") &&
+        body.includes("导入用户源") &&
+        body.includes("导出用户源"),
+    );
+    await page.getByText("关闭", { exact: true }).first().click({ force: true });
   }
 
   await page.screenshot({ path: join(root, "dist", "e2e-sandbox.png"), fullPage: false });

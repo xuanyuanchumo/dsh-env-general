@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Context } from "@deepseek-ai/cordis";
@@ -68,15 +68,22 @@ const TOOL_NAMES = new Set([
   "runtime_list",
   "runtime_select",
   "runtime_versions",
+  "runtime_check_updates",
   "runtime_install",
   "runtime_remove",
   "runtime_use",
+  "runtime_use_path",
   "runtime_detect",
+  "runtime_scan",
+  "runtime_path_probe",
+  "runtime_path_config",
   "runtime_lock",
   "runtime_job",
   "runtime_add",
+  "runtime_unregister",
   "source_list",
   "source_add",
+  "source_remove",
   "source_test",
 ]);
 
@@ -136,13 +143,51 @@ function canonicalKey(key: string): string {
   return process.platform === "win32" ? key.toUpperCase() : key;
 }
 
-function json(res: ServerResponse, status: number, body: unknown): void {
+function applySecurityHeaders(res: ServerResponse): void {
+  res.setHeader(
+    "content-security-policy",
+    "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+  );
+  res.setHeader("x-content-type-options", "nosniff");
+  res.setHeader("x-frame-options", "DENY");
+  res.setHeader("referrer-policy", "no-referrer");
+  res.setHeader(
+    "permissions-policy",
+    "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
+  );
+  res.setHeader("cross-origin-resource-policy", "same-origin");
+}
+
+function json(
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  headers: Record<string, string> = {},
+): void {
   const payload = JSON.stringify(body);
   res.statusCode = status;
+  applySecurityHeaders(res);
   res.setHeader("content-type", "application/json; charset=utf-8");
   res.setHeader("cache-control", "no-store");
+  for (const [key, value] of Object.entries(headers)) res.setHeader(key, value);
   res.setHeader("content-length", Buffer.byteLength(payload));
   res.end(payload);
+}
+
+/** Serve a GET payload with a strong ETag and honor If-None-Match. */
+function conditionalJson(req: IncomingMessage, res: ServerResponse, data: unknown): void {
+  const body = { ok: true, data };
+  const tag = `"${createHash("sha1").update(JSON.stringify(body)).digest("base64url")}"`;
+  const requestTag = req.headers["if-none-match"]?.trim();
+  if (requestTag === tag || requestTag === "*") {
+    res.statusCode = 304;
+    applySecurityHeaders(res);
+    res.setHeader("etag", tag);
+    res.setHeader("cache-control", "no-store");
+    res.end();
+    return;
+  }
+  json(res, 200, body, { etag: tag });
 }
 
 function errorBody(error: unknown): { code: string; message: string } {
@@ -159,14 +204,28 @@ function isLoopback(req: IncomingMessage): boolean {
   return address === "::1" || address === "127.0.0.1" || address.startsWith("127.");
 }
 
-function isSameOrigin(req: IncomingMessage): boolean {
+/** Only the loopback names the panel is served from are valid Host values. */
+function isAllowedHost(req: IncomingMessage): boolean {
+  const raw = req.headers.host?.trim().toLowerCase();
+  if (!raw) return false;
+  const host = raw.startsWith("[") ? raw.slice(0, raw.indexOf("]") + 1) : raw.replace(/:\d+$/u, "");
+  if (host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]") {
+    return true;
+  }
+  const octets = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/u.exec(host);
+  return octets !== null && octets.slice(1).every((part) => Number(part) <= 255);
+}
+
+function isSameOrigin(req: IncomingMessage, requireOrigin = false): boolean {
   const origin = req.headers.origin;
-  if (!origin) return true;
+  if (!origin) return !requireOrigin;
   try {
-    return new URL(origin).host === req.headers.host;
+    if (new URL(origin).host !== req.headers.host) return false;
   } catch {
     return false;
   }
+  const fetchSite = req.headers["sec-fetch-site"];
+  return !fetchSite || fetchSite === "same-origin" || fetchSite === "none";
 }
 
 function guard(
@@ -175,8 +234,12 @@ function guard(
   method: "GET" | "POST",
   config: Config,
 ): boolean {
-  if (!isLoopback(req) || !isSameOrigin(req)) {
-    json(res, 403, { ok: false, error: { code: "E_FORBIDDEN", message: "loopback only" } });
+  const requireOrigin = method === "POST";
+  if (!isLoopback(req) || !isAllowedHost(req) || !isSameOrigin(req, requireOrigin)) {
+    json(res, 403, {
+      ok: false,
+      error: { code: "E_FORBIDDEN", message: "loopback only" },
+    });
     return false;
   }
   if (req.method !== method) {
@@ -318,34 +381,60 @@ export async function buildOverview(
   tools: ToolRegistry,
   requestedScope: string,
   core?: CoreFace,
+  options: { mode?: "full" | "summary" } = {},
 ): Promise<Record<string, unknown>> {
+  const summary = options.mode === "summary";
   const selectedScope = scopeOf(requestedScope);
   const warnings: string[] = [];
   const lists = await Promise.all(
     SCOPE_DEFS.map(async (scope) => {
-      const data = await safeInvoke(tools, "env_list", { scope: scope.id, limit: 500 }, warnings);
+      const data = await safeInvoke(
+        tools,
+        "env_list",
+        { scope: scope.id, limit: summary ? 0 : 2_000 },
+        warnings,
+      );
+      const entries = Array.isArray(data.entries) ? data.entries : [];
       return {
         id: scope.id,
         label: scope.label,
         readOnly: scope.readOnly,
         revision: typeof data.revision === "number" ? data.revision : 0,
-        count: Array.isArray(data.entries) ? data.entries.length : 0,
-        entries: Array.isArray(data.entries) ? data.entries : [],
+        count: typeof data.total === "number" ? data.total : entries.length,
+        entries,
         truncated: data.truncated === true,
       };
     }),
   );
   const selected = lists.find((row) => row.id === selectedScope) ?? lists[lists.length - 1]!;
-  const [runtimeData, snapshotData, diagnosticData, journalData, jobData, projectData, effective] =
-    await Promise.all([
+  let runtimeData: Record<string, unknown> = {};
+  let snapshotData: Record<string, unknown> = {};
+  let diagnosticData: Record<string, unknown> = {};
+  let projectData: Record<string, unknown> = {};
+  let currentProject: Record<string, unknown> = {};
+  if (!summary) {
+    [runtimeData, snapshotData, diagnosticData, projectData, currentProject] = await Promise.all([
       safeInvoke(tools, "runtime_list", { scope: selectedScope }, warnings),
       safeInvoke(tools, "env_rollback", { scope: selectedScope }, warnings),
       safeInvoke(tools, "env_diagnose", { scope: selectedScope }, warnings),
+      safeInvoke(tools, "env_project", { action: "list" }, warnings),
+      safeInvoke(tools, "env_project", { action: "current" }, warnings),
+    ]);
+  }
+  let journal: unknown[] = [];
+  let journalTotal = 0;
+  let jobs: unknown[] = [];
+  let effective: Awaited<ReturnType<typeof buildEffectiveEntries>> = [];
+  if (!summary) {
+    const [journalData, jobData] = await Promise.all([
       safeInvoke(tools, "env_journal", { scope: selectedScope, limit: 20 }, warnings),
       safeInvoke(tools, "runtime_job", { action: "list" }, warnings),
-      safeInvoke(tools, "env_project", { action: "list" }, warnings),
-      buildEffectiveEntries(core, selectedScope, lists, warnings),
     ]);
+    journal = Array.isArray(journalData.records) ? journalData.records : [];
+    journalTotal = typeof journalData.total === "number" ? journalData.total : 0;
+    jobs = Array.isArray(jobData.jobs) ? jobData.jobs : [];
+    effective = await buildEffectiveEntries(core, selectedScope, lists, warnings);
+  }
   let scopeNodes: Array<{ id: string; kind: string; readOnly?: boolean; origin?: string }> = [];
   try {
     scopeNodes = (await core?.listScopes?.()) ?? [];
@@ -362,18 +451,59 @@ export async function buildOverview(
     }),
     selectedScope,
     revision: selected.revision,
-    entries: selected.entries,
-    effective,
+    partial: summary,
+    entries: summary ? [] : selected.entries,
+    effective: summary ? undefined : effective,
     effectiveCount: effective.length,
-    truncated: selected.truncated,
+    truncated: summary ? false : selected.truncated,
     runtimes: Array.isArray(runtimeData.runtimes) ? runtimeData.runtimes : [],
-    jobs: Array.isArray(jobData.jobs) ? jobData.jobs : [],
+    jobs,
     projects: Array.isArray(projectData.projects) ? projectData.projects : [],
+    activeProject:
+      currentProject && typeof currentProject === "object" && "active" in currentProject
+        ? currentProject.active
+        : null,
+    projectFile:
+      currentProject && typeof currentProject === "object" && "file" in currentProject
+        ? currentProject.file
+        : null,
     snapshots: Array.isArray(snapshotData.snapshots) ? snapshotData.snapshots : [],
     diagnostics: Array.isArray(diagnosticData.diagnostics) ? diagnosticData.diagnostics : [],
-    journal: Array.isArray(journalData.records) ? journalData.records : [],
-    journalTotal: typeof journalData.total === "number" ? journalData.total : 0,
+    journal,
+    journalTotal,
     warnings,
+  };
+}
+
+/** Build the PATH probe payload: saved selection plus the probed segments. */
+export async function buildPaths(
+  tools: ToolRegistry,
+  options: { scope?: string; sources?: string[]; verify?: boolean; runtimeId?: string } = {},
+): Promise<Record<string, unknown>> {
+  const warnings: string[] = [];
+  const scope = scopeOf(options.scope ?? null);
+  const settings = await safeInvoke(tools, "runtime_path_config", { action: "show" }, warnings);
+  const probe = await safeInvoke(
+    tools,
+    "runtime_path_probe",
+    {
+      scope,
+      sources: options.sources,
+      verify: options.verify,
+      runtimeIds: options.runtimeId ? [options.runtimeId] : undefined,
+    },
+    warnings,
+  );
+  const probeWarnings = Array.isArray(probe.warnings) ? (probe.warnings as string[]) : [];
+  return {
+    scope,
+    settings: settings.settings ?? null,
+    segments: Array.isArray(probe.segments) ? probe.segments : [],
+    sources: Array.isArray(probe.sources) ? probe.sources : [],
+    conflicts: Array.isArray(probe.conflicts) ? probe.conflicts : [],
+    summary: probe.summary ?? null,
+    platform: probe.platform ?? process.platform,
+    warnings: [...warnings, ...probeWarnings],
   };
 }
 
@@ -402,8 +532,35 @@ export function createRoutes(ctx: Context, config: Config): Route[] {
             tools,
             url.searchParams.get("scope") ?? "project",
             coreOf(ctx),
+            { mode: url.searchParams.get("mode") === "summary" ? "summary" : "full" },
           );
-          json(res, 200, { ok: true, data });
+          conditionalJson(req, res, data);
+        } catch (error) {
+          json(res, 500, { ok: false, error: errorBody(error) });
+        }
+      },
+    },
+    {
+      kind: "exact",
+      path: "/api/dsh-env/paths",
+      auth: "anonymous",
+      handler: async (req, res) => {
+        if (!guard(req, res, "GET", config)) return;
+        try {
+          const url = new URL(req.url ?? "/", "http://localhost");
+          const rawSources = url.searchParams.get("sources") ?? "";
+          const sources = rawSources
+            .split(",")
+            .map((item) => item.trim())
+            .filter(Boolean);
+          const rawVerify = url.searchParams.get("verify");
+          const data = await buildPaths(tools, {
+            scope: url.searchParams.get("scope") ?? undefined,
+            sources: sources.length > 0 ? sources : undefined,
+            verify: rawVerify === null ? undefined : rawVerify !== "0" && rawVerify !== "false",
+            runtimeId: url.searchParams.get("runtimeId") ?? undefined,
+          });
+          conditionalJson(req, res, data);
         } catch (error) {
           json(res, 500, { ok: false, error: errorBody(error) });
         }

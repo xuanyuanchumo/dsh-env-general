@@ -9,23 +9,67 @@ declare module "@deepseek-ai/cordis" {
 
 export { Config, EnvRuntimeService } from "./service.js";
 export type { Config as RuntimeConfig } from "./service.js";
-export { download, extractArchive, sha256File } from "./download.js";
+export {
+  assertSafeEntryName,
+  download,
+  extractArchive,
+  partialPath,
+  sha256File,
+  sweepPartials,
+} from "./download.js";
 export { fetchIndex, parseIndex } from "./sources.js";
 export type { IndexEntry } from "./sources.js";
 export { RuntimeJobs } from "./jobs.js";
 export type { RuntimeJobContext, RuntimeJobStatus, RuntimeJobView } from "./jobs.js";
-export { compareVersions, parseVersion, sortVersions } from "./versions.js";
+export { compareVersions, parseVersion, selectVersion, sortVersions } from "./versions.js";
+export type { VersionCandidate, VersionMatch } from "./versions.js";
+export {
+  PATH_SCOPES,
+  cleanPathSegment,
+  exeDirOf,
+  exeNames,
+  exeSubdirOf,
+  expandPathValue,
+  folderVersion,
+  matchExecutables,
+  probeDirectory,
+  probePath,
+  renderPathSegment,
+  runVersionCommand,
+} from "./pathprobe.js";
+export type {
+  PathConflict,
+  PathOrigin,
+  PathProbeResult,
+  PathScopeId,
+  PathSegmentView,
+  PathValue,
+  ProbeInput,
+  RuntimeHit,
+  VersionRunner,
+} from "./pathprobe.js";
 export type {
   AdapterId,
   AdapterKind,
   InstallResult,
+  PathResolution,
+  PathScanSettings,
+  PathScope,
   RuntimeDoc,
+  RuntimeScan,
+  RuntimeScanRow,
   RuntimeSpec,
   RuntimeView,
+  ScanOrigin,
   SourceFormat,
   SourceKind,
   SourceProbe,
+  SourceHealth,
   SourceSpec,
+  SourceView,
+  UpdateCheck,
+  UpdateReport,
+  UpdateStatus,
   VersionInfo,
 } from "./types.js";
 

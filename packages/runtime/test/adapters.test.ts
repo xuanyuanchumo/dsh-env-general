@@ -85,7 +85,8 @@ describe("adapter parsers", () => {
 
   it("reports manager-specific env and bin layout", () => {
     expect(adapterEnvPatch("pyenv", "3.12.7")).toEqual({ PYENV_VERSION: "3.12.7" });
-    expect(adapterEnvPatch("rustup", "stable")).toEqual({ RUSTUP_TOOLCHAIN: "stable" });
+    expect(adapterEnvPatch("rustup", "stable")).toMatchObject({ RUSTUP_TOOLCHAIN: "stable" });
+    expect(typeof adapterEnvPatch("rustup", "stable").CARGO_HOME).toBe("string");
     expect(typeof adapterEnvPatch("sdkman", "21.0.5-tem").SDKMAN_CANDIDATES_DIR).toBe("string");
     expect(typeof adapterEnvPatch("gvm", "1.23.4").GVM_ROOT).toBe("string");
     expect(adapterBinSubdir("nvm")).toBe("");

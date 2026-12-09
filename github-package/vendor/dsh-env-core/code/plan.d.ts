@@ -1,4 +1,4 @@
-import type { ChangePlan, DiffItem, EnvEntry, EnvOp, EnvState, ScopeId, SetOptions } from "./types.js";
+import type { ChangePlan, DiffItem, EnvEntry, EnvOp, EnvState, PathLedger, ScopeId, SetOptions } from "./types.js";
 /** Validate and normalize an entry key. */
 export declare function validateKey(key: string): string;
 /** Validate a value against size and NUL constraints. */
@@ -18,4 +18,4 @@ export declare function diffValues(before: ReadonlyMap<string, {
     kind?: string;
 }>): DiffItem[];
 /** Create an immutable plan for a scope. */
-export declare function createPlan(state: EnvState, scope: ScopeId, ops: EnvOp[], diff: DiffItem[], actor: string, ttlMs?: number): ChangePlan;
+export declare function createPlan(state: EnvState, scope: ScopeId, ops: EnvOp[], diff: DiffItem[], actor: string, ttlMs?: number, ledger?: PathLedger): ChangePlan;

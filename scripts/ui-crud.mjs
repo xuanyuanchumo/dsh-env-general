@@ -25,9 +25,7 @@ await page.waitForTimeout(500);
 await page.getByText("新增", { exact: true }).first().click();
 await page.waitForTimeout(300);
 await page.getByPlaceholder("例如 NODE_OPTIONS").fill("DSH_ENV_SMOKE");
-await page
-  .getByPlaceholder("支持空格与多行；不会执行其中的命令")
-  .fill("hello-from-panel");
+await page.getByPlaceholder("支持空格与多行；不会执行其中的命令").fill("hello-from-panel");
 await page.getByText("生成变更计划", { exact: true }).click();
 await page.waitForTimeout(800);
 const planText = await page.locator("body").innerText();
@@ -35,8 +33,16 @@ console.log("PLAN_MODAL", planText.includes("应用变更"));
 await page.getByText("应用变更", { exact: true }).click();
 await page.waitForTimeout(1200);
 const body = await page.locator("body").innerText();
-console.log("HAS_ROW", body.includes("DSH_ENV_SMOKE"), "HAS_VALUE", body.includes("hello-from-panel"));
+console.log(
+  "HAS_ROW",
+  body.includes("DSH_ENV_SMOKE"),
+  "HAS_VALUE",
+  body.includes("hello-from-panel"),
+);
 console.log("HAS_TOAST", body.includes("变更已写入"));
 console.log("ERRORS", errors.slice(0, 10));
-await page.screenshot({ path: "D:/Projects/TraeProjects/dsh-env-general/dist/ui-variables.png", fullPage: false });
+await page.screenshot({
+  path: "D:/Projects/TraeProjects/dsh-env-general/dist/ui-variables.png",
+  fullPage: false,
+});
 await browser.close();

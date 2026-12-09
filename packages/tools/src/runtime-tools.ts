@@ -9,7 +9,7 @@ const runtimeIdParam = {
   required: true as const,
 };
 
-/** Build the ten runtime_* tools. */
+/** Build the sixteen runtime_* tools. */
 export function runtimeTools(ctx: Context): ToolDefinition[] {
   return [
     defineTool({
@@ -67,26 +67,59 @@ export function runtimeTools(ctx: Context): ToolDefinition[] {
           type: "boolean",
           description: "Include rc, beta and nightly versions in the remote rows.",
         },
+        refresh: {
+          type: "boolean",
+          description: "Bypass the remote index cache and fetch every source again.",
+        },
       },
       output: { schema: OUT, render: renderJson },
       async execute(args) {
         const runtime = runtimeOf(ctx);
         const result = await runtime.versions(args.runtimeId, {
           prerelease: args.prerelease === true,
+          ...(args.refresh === true ? { force: true } : {}),
         });
         return asJson({ runtimeId: args.runtimeId, ...result });
       },
     }),
 
     defineTool({
+      name: "runtime_check_updates",
+      description:
+        "Check configured runtimes for newer versions in one batch. Each row reports update, current, available or unavailable without installing anything.",
+      parameters: {
+        runtimeIds: {
+          type: "array",
+          items: { type: "string" },
+          description: "Only check these runtime ids; omit to check every configured family.",
+        },
+        prerelease: {
+          type: "boolean",
+          description: "Treat rc, beta and nightly rows as candidates.",
+        },
+      },
+      output: { schema: OUT, render: renderJson },
+      async execute(args) {
+        const runtime = runtimeOf(ctx);
+        return asJson(
+          await runtime.checkUpdates({
+            runtimeIds: args.runtimeIds,
+            prerelease: args.prerelease === true,
+          }),
+        );
+      },
+    }),
+
+    defineTool({
       name: "runtime_install",
       description:
-        "Install one runtime version through its adapter: native download, nvm, sdkman, pyenv, gvm or rustup.",
+        "Install one runtime version through its adapter: native download, nvm, sdkman, pyenv, gvm or rustup. " +
+        "Native accepts exact versions, major/minor prefixes such as 18.x, and lts/latest/stable.",
       parameters: {
         runtimeId: runtimeIdParam,
         version: {
           type: "string",
-          description: "Exact version, for example 24.11.0.",
+          description: "Exact version, prefix (18.x), or lts/latest/stable.",
           required: true,
         },
         sourceId: {
@@ -146,12 +179,203 @@ export function runtimeTools(ctx: Context): ToolDefinition[] {
           type: "boolean",
           description: "Switch even when the runtime is pinned to another version.",
         },
+        dryRun: {
+          type: "boolean",
+          description:
+            "Preview the PATH/home change as a plan without writing it. Defaults to true; " +
+            "apply the returned planId with env_apply to switch for real.",
+        },
       },
       output: { schema: OUT, render: renderJson },
       async execute(args) {
         return asJson(
           await runtimeOf(ctx).use(args.runtimeId, args.version, args.scope, {
             force: args.force === true,
+            dryRun: args.dryRun !== false,
+          }),
+        );
+      },
+    }),
+
+    defineTool({
+      name: "runtime_path_config",
+      description:
+        "Inspect or change the manual PATH probe selection: which environment scopes to scan " +
+        "(process, user, sys) plus directories the user picked by hand.",
+      parameters: {
+        action: {
+          type: "string",
+          description: "show (default), or a write through sources, roots, addRoot, removeRoot.",
+        },
+        sources: {
+          type: "array",
+          items: { type: "string" },
+          description: "Scopes to scan, in order: process, user, sys.",
+        },
+        roots: {
+          type: "array",
+          items: { type: "string" },
+          description: "Replace the manual directory list with these paths.",
+        },
+        addRoot: { type: "string", description: "Add one existing directory to the manual list." },
+        removeRoot: { type: "string", description: "Remove one directory from the manual list." },
+        verify: {
+          type: "boolean",
+          description: "Run each binary to read its version during probes. Defaults to true.",
+        },
+      },
+      output: { schema: OUT, render: renderJson },
+      async execute(args) {
+        const runtime = runtimeOf(ctx);
+        const write =
+          args.action === "set" ||
+          args.action === "addRoot" ||
+          args.action === "removeRoot" ||
+          args.sources !== undefined ||
+          args.roots !== undefined ||
+          args.addRoot !== undefined ||
+          args.removeRoot !== undefined ||
+          args.verify !== undefined;
+        const settings = write
+          ? await runtime.setPathSettings({
+              sources: args.sources,
+              roots: args.roots,
+              verify: args.verify,
+              addRoot: args.addRoot,
+              removeRoot: args.removeRoot,
+            })
+          : await runtime.pathSettings();
+        return asJson({ settings });
+      },
+    }),
+
+    defineTool({
+      name: "runtime_path_probe",
+      description:
+        "Probe PATH segments of the selected scopes and manual directories without writing " +
+        "anything: report runtime hits with per-directory versions, shadowed copies, missing " +
+        "directories and multi-version conflicts.",
+      parameters: {
+        sources: {
+          type: "array",
+          items: { type: "string" },
+          description: "Scopes to read: process, user, sys. Defaults to the saved selection.",
+        },
+        roots: {
+          type: "array",
+          items: { type: "string" },
+          description: "Probe these directories instead of the saved manual list.",
+        },
+        runtimeIds: {
+          type: "array",
+          items: { type: "string" },
+          description: "Only look for these runtimes; defaults to every configured family.",
+        },
+        verify: {
+          type: "boolean",
+          description: "Run each binary to read its version; defaults to the saved setting.",
+        },
+        scope: {
+          type: "string",
+          description: "Scope whose ledger marks plugin-owned segments, defaults to user.",
+        },
+        timeoutMs: {
+          type: "integer",
+          description: "Per-binary probe timeout in milliseconds.",
+        },
+      },
+      output: { schema: OUT, render: renderJson },
+      async execute(args) {
+        const runtime = runtimeOf(ctx);
+        const settings = await runtime.pathSettings();
+        const probe = await runtime.pathProbe({
+          sources: args.sources,
+          roots: args.roots,
+          runtimeIds: args.runtimeIds,
+          verify: args.verify,
+          scope: args.scope,
+          timeoutMs: args.timeoutMs,
+        });
+        return asJson({ settings, ...probe });
+      },
+    }),
+
+    defineTool({
+      name: "runtime_scan",
+      description:
+        "Recognise every version of one runtime across the install root, manual directories and " +
+        "PATH; mark the PATH winner and compare the folder version with the reported version.",
+      parameters: {
+        runtimeId: runtimeIdParam,
+        verify: {
+          type: "boolean",
+          description: "Execute each version to confirm the reported version.",
+        },
+        sources: {
+          type: "array",
+          items: { type: "string" },
+          description: "PATH scopes to include: process, user, sys.",
+        },
+        includePath: {
+          type: "boolean",
+          description: "Include PATH hits; defaults to true.",
+        },
+        scope: {
+          type: "string",
+          description: "Scope whose ledger marks the active row, defaults to user.",
+        },
+      },
+      output: { schema: OUT, render: renderJson },
+      async execute(args) {
+        const runtime = runtimeOf(ctx);
+        return asJson(
+          await runtime.scanVersions(args.runtimeId, {
+            verify: args.verify,
+            sources: args.sources,
+            includePath: args.includePath,
+            scope: args.scope,
+          }),
+        );
+      },
+    }),
+
+    defineTool({
+      name: "runtime_use_path",
+      description:
+        "Make a directory that PATH or a manual probe found the active version: prepend it to " +
+        "PATH, write the home variable, read back the result and roll back on mismatch.",
+      parameters: {
+        runtimeId: runtimeIdParam,
+        dir: {
+          type: "string",
+          description: "Directory holding the executable, for example .../v24.11.0 or .../jdk/bin.",
+          required: true,
+        },
+        scope: {
+          type: "string",
+          description: "Scope to change: project, session, profile, dshGlobal, user or sys.",
+          required: true,
+        },
+        home: {
+          type: "string",
+          description: "Home variable value; defaults to the parent of a bin directory.",
+        },
+        force: {
+          type: "boolean",
+          description: "Switch even when the runtime is pinned to another version.",
+        },
+        verify: {
+          type: "boolean",
+          description: "Run the binary after switching; defaults to true.",
+        },
+      },
+      output: { schema: OUT, render: renderJson },
+      async execute(args) {
+        return asJson(
+          await runtimeOf(ctx).usePath(args.runtimeId, args.dir, args.scope, {
+            home: args.home,
+            force: args.force === true,
+            verify: args.verify,
           }),
         );
       },
@@ -227,6 +451,23 @@ export function runtimeTools(ctx: Context): ToolDefinition[] {
           description: "Arguments that print a version; defaults to --version.",
         },
         adapter: { type: "string", description: "native, auto, nvm, pyenv or rustup." },
+        pathTemplate: {
+          type: "string",
+          description:
+            "PATH segment template; tokens {env}/{home} expand to the variable reference and " +
+            "{bin} to the executable subdirectory. Defaults to the variable reference.",
+        },
+        pathSegments: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Multiple PATH segments (first is primary); {env:NAME} references another variable, " +
+            "e.g. {env}/{bin} plus {env:CARGO_HOME}/{bin} for Rust.",
+        },
+        probeHidden: {
+          type: "boolean",
+          description: "Hide the console window while running the version command; default true.",
+        },
         sources: {
           type: "array",
           description: "Version indexes: {id,url,format,kind}.",
@@ -245,6 +486,9 @@ export function runtimeTools(ctx: Context): ToolDefinition[] {
           binSubdir: args.binSubdir ?? "",
           exe: args.exe,
           versionArgs: args.versionArgs?.length ? args.versionArgs : ["--version"],
+          pathTemplate: args.pathTemplate?.trim() || undefined,
+          pathSegments: (args.pathSegments ?? []).map((item) => item.trim()).filter(Boolean),
+          probeHidden: args.probeHidden ?? true,
           sources: (args.sources ?? []).map((source) => ({
             id: String((source as Record<string, unknown>).id ?? ""),
             kind: String((source as Record<string, unknown>).kind ?? "custom") as SourceKind,
@@ -253,6 +497,25 @@ export function runtimeTools(ctx: Context): ToolDefinition[] {
           })),
         };
         return asJson({ runtime: await runtime.addRuntime(spec) });
+      },
+    }),
+
+    defineTool({
+      name: "runtime_unregister",
+      description:
+        "Forget one user-added runtime family. Built-in families stay in Config; a family " +
+        "with installed versions requires force.",
+      parameters: {
+        runtimeId: runtimeIdParam,
+        force: {
+          type: "boolean",
+          description: "Forget the family even when installed versions remain on disk.",
+        },
+      },
+      output: { schema: OUT, render: renderJson },
+      async execute(args) {
+        const runtime = runtimeOf(ctx);
+        return asJson(await runtime.removeRuntime(args.runtimeId, { force: args.force }));
       },
     }),
 
@@ -287,10 +550,14 @@ export function runtimeTools(ctx: Context): ToolDefinition[] {
 
     defineTool({
       name: "source_add",
-      description: "Add a custom version index to one runtime.",
+      description: "Add or update a custom version index to one runtime.",
       parameters: {
         runtimeId: runtimeIdParam,
-        id: { type: "string", description: "Source id, unique per runtime.", required: true },
+        id: {
+          type: "string",
+          description: "Source id; re-adding the same id updates it.",
+          required: true,
+        },
         url: { type: "string", description: "HTTP(S) URL of the index.", required: true },
         format: {
           type: "string",
@@ -298,6 +565,10 @@ export function runtimeTools(ctx: Context): ToolDefinition[] {
           required: true,
         },
         kind: { type: "string", description: "official, custom or mirror. Defaults to custom." },
+        priority: {
+          type: "number",
+          description: "Higher values are tried first when installing. Defaults to 0.",
+        },
       },
       output: { schema: OUT, render: renderJson },
       async execute(args) {
@@ -307,8 +578,23 @@ export function runtimeTools(ctx: Context): ToolDefinition[] {
           url: args.url,
           format: args.format as SourceFormat,
           kind: (args.kind ?? "custom") as SourceKind,
+          priority: args.priority,
         });
         return asJson({ added: source });
+      },
+    }),
+
+    defineTool({
+      name: "source_remove",
+      description: "Remove one user-added version index; built-in sources stay in Config.",
+      parameters: {
+        runtimeId: runtimeIdParam,
+        sourceId: { type: "string", description: "Source id to remove.", required: true },
+      },
+      output: { schema: OUT, render: renderJson },
+      async execute(args) {
+        const runtime = runtimeOf(ctx);
+        return asJson(await runtime.removeSource(args.runtimeId, args.sourceId));
       },
     }),
 

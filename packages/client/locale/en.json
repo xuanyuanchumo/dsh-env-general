@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Environment & Runtimes",
+    "description": "Manage environment variables, PATH, runtime versions, snapshots and diagnostics in one panel."
+  }
+}

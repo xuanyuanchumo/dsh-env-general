@@ -20,5 +20,8 @@ console.log("MASK", await page.locator(".PsI_1q_mask").count());
 console.log("DIALOG", await page.locator('[role="dialog"]').count());
 const text = await page.locator("body").innerText();
 console.log("HAS_PREVIEW", text.includes("预览版说明"), "HAS_SELECT", text.includes("选择模型"));
-await page.screenshot({ path: "D:/Projects/TraeProjects/dsh-env-general/dist/ui-after-continue.png", fullPage: false });
+await page.screenshot({
+  path: "D:/Projects/TraeProjects/dsh-env-general/dist/ui-after-continue.png",
+  fullPage: false,
+});
 await browser.close();

@@ -1,6 +1,6 @@
 {
   "name": "dsh-env-client",
-  "version": "0.3.0",
+  "version": "0.9.0",
   "description": "Web client panel for dsh-env-general: environment, runtimes, snapshots and diagnostics.",
   "homepage": "https://github.com/xuanyuanchumo/dsh-env-general#readme",
   "bugs": {
@@ -19,7 +19,8 @@
   "files": [
     "code",
     "client.js",
-    "icon.svg"
+    "icon.svg",
+    "locale"
   ],
   "type": "module",
   "main": "code/index.js",
@@ -31,7 +32,8 @@
     },
     "./client": "./client.js",
     "./package.json": "./package.json",
-    "./icon": "./icon.svg"
+    "./icon": "./icon.svg",
+    "./locale/*.json": "./locale/*.json"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.0",
@@ -43,6 +45,7 @@
     "node": ">=24.11.0"
   },
   "dsh": {
+    "manifestVersion": 1,
     "client": {
       "platform": "web",
       "inject": [

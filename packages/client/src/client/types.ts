@@ -1,0 +1,273 @@
+import type * as ReactNS from "react";
+import type {
+  AuditData,
+  DiagnosticView,
+  EffectiveEntryView,
+  EnvEntryView,
+  OverviewData,
+  RuntimeView,
+  ScopeView,
+  UpdateReportView,
+} from "./contracts.js";
+
+export type AnyRecord = Record<string, any>;
+export type AnyProps = Record<string, any>;
+export type Handler = (...args: any[]) => any;
+export type Locale = "zh" | "en";
+
+export type ModalKind =
+  | "edit"
+  | "plan"
+  | "import"
+  | "export"
+  | "lock"
+  | "confirm"
+  | "versions"
+  | "install"
+  | "use"
+  | "runtime-add"
+  | "version-sources"
+  | "runtime-select"
+  | "project"
+  | "sources";
+
+export interface ModalState {
+  kind: ModalKind;
+  scope?: string;
+  initial?: AnyRecord | string;
+  title?: string;
+  plan?: AnyRecord;
+  runtimeId?: string;
+  versions?: string[];
+  locked?: string;
+  focusVersion?: string;
+  runtimes?: AnyRecord[];
+  keyName?: string;
+  [key: string]: any;
+}
+
+export interface PanelModel {
+  data: OverviewData | null;
+  detailLoading: boolean;
+  scopes: ScopeView[];
+  entries: EnvEntryView[];
+  effectiveEntries: EffectiveEntryView[];
+  filtered: EnvEntryView[];
+  filteredEffective: EffectiveEntryView[];
+  diagnostics: DiagnosticView[];
+  runtimeRows: RuntimeView[];
+  selectedRuntimes: RuntimeView[];
+  scopeRow?: ScopeView;
+  scopeLabel: string;
+  scope: string;
+  scopeReadOnly: boolean;
+  tab: string;
+  audit: AuditData | null;
+  updateReport: UpdateReportView | null;
+  auditScoped: boolean;
+  auditBusy: boolean;
+  updateBusy: boolean;
+  filter: string;
+  kindFilter: string;
+  runtimeFilter: string;
+  runtimeQuery: string;
+  variableMode: string;
+  revealed: Record<string, string>;
+  visibleRuntimes: RuntimeView[];
+  installedCount: number;
+  errors: number;
+  warnings: number;
+  updateTime: string;
+  updateCounts: { update: number; available: number; current: number; unavailable: number };
+  setModal: (value: ModalState | null) => void;
+  setTab: (value: string) => void;
+  setFilter: (value: string) => void;
+  setKindFilter: (value: string) => void;
+  setRuntimeFilter: (value: string) => void;
+  setVariableMode: (value: string) => void;
+  setAuditScoped: (value: boolean) => void;
+  load: Handler;
+  loadAudit: Handler;
+  runUpdateCheck: Handler;
+  openVersions: Handler;
+  openProject: Handler;
+  openImport: Handler;
+  openExport: Handler;
+  openAdd: Handler;
+  openSources: Handler;
+  openEdit: Handler;
+  openVault: Handler;
+  openDelete: Handler;
+  openOverride: Handler;
+  openMask: Handler;
+  openFix: Handler;
+  openInstall: Handler;
+  openLock: Handler;
+  openUse: Handler;
+  openRollback: Handler;
+  openPlan: Handler;
+  planDone: Handler;
+  reveal: Handler;
+  copyValue: Handler;
+  updateBadge: Handler;
+  downloadAudit: Handler;
+  downloadAuditCsv: Handler;
+  callTool: <T = any>(name: string, args?: AnyRecord) => Promise<T>;
+  notify: (text: string, kind?: ToastKind) => void;
+}
+
+export type OverviewPageProps = Pick<
+  PanelModel,
+  | "data"
+  | "detailLoading"
+  | "scopes"
+  | "selectedRuntimes"
+  | "installedCount"
+  | "effectiveEntries"
+  | "errors"
+  | "warnings"
+  | "diagnostics"
+  | "runtimeRows"
+  | "setModal"
+  | "setTab"
+  | "openVersions"
+  | "openProject"
+  | "load"
+>;
+
+export type VariablesPageProps = Pick<
+  PanelModel,
+  | "data"
+  | "detailLoading"
+  | "scopeLabel"
+  | "variableMode"
+  | "setVariableMode"
+  | "setFilter"
+  | "entries"
+  | "setKindFilter"
+  | "effectiveEntries"
+  | "filter"
+  | "kindFilter"
+  | "openImport"
+  | "scopeReadOnly"
+  | "openExport"
+  | "openAdd"
+  | "filtered"
+  | "revealed"
+  | "openSources"
+  | "reveal"
+  | "copyValue"
+  | "openEdit"
+  | "openVault"
+  | "openDelete"
+  | "openOverride"
+  | "openMask"
+  | "filteredEffective"
+>;
+
+export type RuntimePageProps = Pick<
+  PanelModel,
+  | "data"
+  | "runtimeQuery"
+  | "visibleRuntimes"
+  | "runtimeFilter"
+  | "setRuntimeFilter"
+  | "runUpdateCheck"
+  | "updateBusy"
+  | "setModal"
+  | "updateReport"
+  | "updateTime"
+  | "updateCounts"
+  | "updateBadge"
+  | "openVersions"
+  | "openInstall"
+  | "openLock"
+  | "planDone"
+  | "scope"
+  | "callTool"
+  | "openUse"
+  | "notify"
+>;
+
+export type SnapshotsPageProps = Pick<PanelModel, "data" | "openRollback">;
+
+export type DiagnosticsPageProps = Pick<
+  PanelModel,
+  "diagnostics" | "errors" | "warnings" | "scopeReadOnly" | "openFix" | "openExport"
+>;
+
+export type AuditPageProps = Pick<
+  PanelModel,
+  | "audit"
+  | "data"
+  | "auditScoped"
+  | "setAuditScoped"
+  | "loadAudit"
+  | "auditBusy"
+  | "downloadAudit"
+  | "downloadAuditCsv"
+>;
+
+export interface ClientParts {
+  EditModal: ReactNS.ComponentType<AnyProps>;
+  PlanModal: ReactNS.ComponentType<AnyProps>;
+  ConfirmModal: ReactNS.ComponentType<AnyProps>;
+  Toast: ReactNS.ComponentType<AnyProps>;
+  SourcesModal: ReactNS.ComponentType<AnyProps>;
+  ImportModal: ReactNS.ComponentType<AnyProps>;
+  ExportModal: ReactNS.ComponentType<AnyProps>;
+  VersionsModal: ReactNS.ComponentType<AnyProps>;
+  RuntimeSelectModal: ReactNS.ComponentType<AnyProps>;
+  RuntimeAddModal: ReactNS.ComponentType<AnyProps>;
+  RuntimeSourcesModal: ReactNS.ComponentType<AnyProps>;
+  ProjectModal: ReactNS.ComponentType<AnyProps>;
+  PathPanel: ReactNS.ComponentType<AnyProps>;
+  InstallModal: ReactNS.ComponentType<AnyProps>;
+  UseModal: ReactNS.ComponentType<AnyProps>;
+  LockModal: ReactNS.ComponentType<AnyProps>;
+  OverviewPage: ReactNS.ComponentType<OverviewPageProps>;
+  VariablesPage: ReactNS.ComponentType<VariablesPageProps>;
+  RuntimePage: ReactNS.ComponentType<RuntimePageProps>;
+  SnapshotsPage: ReactNS.ComponentType<SnapshotsPageProps>;
+  DiagnosticsPage: ReactNS.ComponentType<DiagnosticsPageProps>;
+  AuditPage: ReactNS.ComponentType<AuditPageProps>;
+}
+
+export type H = typeof ReactNS.createElement;
+
+export type ToastKind = "ok" | "error";
+
+export interface ToastState {
+  text: string;
+  kind: ToastKind;
+}
+
+export interface Ui {
+  React: typeof ReactNS;
+  h: H;
+  useState: typeof ReactNS.useState;
+  useEffect: typeof ReactNS.useEffect;
+  useMemo: typeof ReactNS.useMemo;
+  useCallback: typeof ReactNS.useCallback;
+  request: <T = any>(path: string, init?: RequestInit) => Promise<T>;
+  callTool: <T = any>(name: string, args?: AnyRecord) => Promise<T>;
+  ensureStyles: () => () => void;
+  icon: (name: string, size?: number) => ReactNS.ReactNode;
+  badge: (text: string, className?: string) => ReactNS.ReactNode;
+  scopeLabelOf: (id: string) => string;
+  t: (key: string, vars?: Record<string, string | number>) => string;
+  getLocale: () => Locale;
+  setLocale: (locale: Locale) => Locale;
+  toggleLocale: () => Locale;
+  Modal: ReactNS.ComponentType<AnyProps>;
+  ConfirmModal: ReactNS.ComponentType<AnyProps>;
+  Toast: ReactNS.ComponentType<AnyProps>;
+  formatTime: (value: unknown) => string;
+  downloadText: (filename: string, text: string) => void;
+  PANEL_ID: string;
+  ACCENT: string;
+}
+
+export function errorText(reason: unknown): string {
+  return reason instanceof Error ? reason.message : String(reason);
+}

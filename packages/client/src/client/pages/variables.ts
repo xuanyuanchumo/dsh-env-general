@@ -1,0 +1,536 @@
+import type { VariablesPageProps, Ui } from "../types.js";
+import { virtualWindow } from "../virtual.js";
+
+export function createVariablesPage(ui: Ui) {
+  const { React, h, icon, badge, scopeLabelOf } = ui;
+  return function VariablesPage(props: VariablesPageProps) {
+    const {
+      data,
+      detailLoading,
+      scopeLabel,
+      variableMode,
+      setVariableMode,
+      setFilter,
+      entries,
+      setKindFilter,
+      effectiveEntries,
+      filter,
+      kindFilter,
+      openImport,
+      scopeReadOnly,
+      openExport,
+      openAdd,
+      filtered,
+      revealed,
+      openSources,
+      reveal,
+      copyValue,
+      openEdit,
+      openVault,
+      openDelete,
+      openOverride,
+      openMask,
+      filteredEffective,
+    } = props;
+    const rowHeight = 34;
+    const viewport = 360;
+    const [ownedScroll, setOwnedScroll] = React.useState(0);
+    const [effectiveScroll, setEffectiveScroll] = React.useState(0);
+    const ownedWindow = virtualWindow(filtered.length, ownedScroll, rowHeight, viewport);
+    const effectiveWindow = virtualWindow(
+      filteredEffective.length,
+      effectiveScroll,
+      rowHeight,
+      viewport,
+    );
+    const spacer = (height: number, columns: number, key: string) =>
+      h(
+        "tr",
+        { key, "aria-hidden": true },
+        h("td", { colSpan: columns, style: { height, padding: 0, border: 0 } }),
+      );
+    React.useEffect(() => {
+      setOwnedScroll(0);
+      setEffectiveScroll(0);
+    }, [filter, kindFilter, variableMode]);
+    return h(
+      React.Fragment,
+      null,
+      h(
+        "div",
+        { className: "dsh-env-toolbar" },
+        h("div", { className: "dsh-env-section-title" }, `${scopeLabel}变量`),
+        h(
+          "div",
+          { className: "dsh-env-segment", role: "group", "aria-label": "变量视图" },
+          h(
+            "button",
+            {
+              type: "button",
+              className: variableMode === "owned" ? "active" : "",
+              onClick: () => {
+                setVariableMode("owned");
+                setFilter("");
+                setKindFilter("all");
+              },
+            },
+            "本作用域",
+            h("span", { className: "dsh-env-count" }, String(entries.length)),
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              className: variableMode === "effective" ? "active" : "",
+              disabled: !Array.isArray(data?.effective),
+              title: Array.isArray(data?.effective)
+                ? "按作用域链合并后的生效环境"
+                : "当前宿主未提供合并视图",
+              onClick: () => {
+                setVariableMode("effective");
+                setFilter("");
+                setKindFilter("all");
+              },
+            },
+            "生效值",
+            h("span", { className: "dsh-env-count" }, String(effectiveEntries.length)),
+          ),
+        ),
+        h("span", { className: "dsh-env-muted" }, `revision ${data?.revision ?? 0}`),
+        h("span", { style: { flex: 1 } }),
+        h(
+          "div",
+          { style: { position: "relative" } },
+          h(
+            "span",
+            { style: { position: "absolute", left: "8px", top: "6px", opacity: 0.55 } },
+            icon("search", 13),
+          ),
+          h("input", {
+            className: "dsh-env-input",
+            "aria-label": "筛选变量",
+            style: { paddingLeft: "26px", width: "170px" },
+            placeholder: variableMode === "effective" ? "筛选键或来源" : "筛选变量",
+            value: filter,
+            onChange: (event: React.ChangeEvent<HTMLInputElement>) => setFilter(event.target.value),
+          }),
+        ),
+        h(
+          "select",
+          {
+            className: "dsh-env-input",
+            "aria-label": "筛选类型",
+            value: kindFilter,
+            onChange: (event: React.ChangeEvent<HTMLSelectElement>) =>
+              setKindFilter(event.target.value),
+          },
+          h("option", { value: "all" }, "全部类型"),
+          h("option", { value: "secret" }, "密钥"),
+          h("option", { value: "ref" }, "Vault 引用"),
+          h("option", { value: "path" }, "PATH"),
+          variableMode === "owned" ? h("option", { value: "mask" }, "mask 屏蔽") : null,
+        ),
+        h(
+          "button",
+          {
+            className: "dsh-env-btn",
+            onClick: openImport,
+            disabled: scopeReadOnly,
+            title: scopeReadOnly ? "系统作用域只读" : "导入 .env",
+          },
+          icon("upload", 13),
+          "导入",
+        ),
+        h(
+          "button",
+          { className: "dsh-env-btn", onClick: openExport },
+          icon("download", 13),
+          "导出",
+        ),
+        h(
+          "button",
+          {
+            className: "dsh-env-btn primary",
+            onClick: openAdd,
+            disabled: scopeReadOnly,
+            title: scopeReadOnly ? "系统作用域只读" : "新增变量",
+          },
+          icon("plus", 14),
+          "新增",
+        ),
+      ),
+      data?.partial
+        ? h(
+            "div",
+            { className: "dsh-env-banner info" },
+            detailLoading
+              ? "总览已显示，变量明细正在后台加载；稍等即可筛选和编辑。"
+              : "变量明细未加载，请点击刷新重试。",
+          )
+        : variableMode === "effective"
+          ? h(
+              "div",
+              { className: "dsh-env-banner info" },
+              "生效值按 sys → user → DSH 全局 → Profile → 会话 → 项目 合并；显示来源链，写操作仍落在当前作用域。密钥值需要单独确认显示。",
+            )
+          : scopeReadOnly
+            ? h(
+                "div",
+                { className: "dsh-env-banner" },
+                "系统作用域是只读的；请切换到用户、Profile 或项目作用域编辑。",
+              )
+            : null,
+      variableMode === "owned"
+        ? filtered.length
+          ? h(
+              "div",
+              {
+                style: { maxHeight: `${viewport}px`, overflow: "auto" },
+                onScroll: (event: React.UIEvent<HTMLDivElement>) =>
+                  setOwnedScroll(event.currentTarget.scrollTop),
+              },
+              h(
+                "table",
+                { className: "dsh-env-table" },
+                h(
+                  "thead",
+                  { style: { position: "sticky", top: 0, zIndex: 2 } },
+                  h(
+                    "tr",
+                    null,
+                    h("th", null, "键"),
+                    h("th", null, "值"),
+                    h("th", null, "类型"),
+                    h("th", null, "策略"),
+                    h("th", null, "操作"),
+                  ),
+                ),
+                h(
+                  "tbody",
+                  null,
+                  ownedWindow.start > 0 ? spacer(ownedWindow.top, 5, "owned-top") : null,
+                  filtered.slice(ownedWindow.start, ownedWindow.end).map((entry) =>
+                    h(
+                      "tr",
+                      { key: entry.key },
+                      h(
+                        "td",
+                        { className: "dsh-env-key" },
+                        entry.key,
+                        entry.priority
+                          ? h("span", { className: "dsh-env-muted" }, ` · P${entry.priority}`)
+                          : null,
+                      ),
+                      h(
+                        "td",
+                        {
+                          className: "dsh-env-value",
+                          title:
+                            entry.strategy === "mask"
+                              ? "mask：屏蔽下层定义"
+                              : entry.masked
+                                ? "密钥已掩码"
+                                : entry.value,
+                        },
+                        entry.strategy === "mask"
+                          ? "（屏蔽下层）"
+                          : revealed[entry.key] !== undefined
+                            ? revealed[entry.key]
+                            : entry.masked
+                              ? "****"
+                              : String(entry.value ?? ""),
+                      ),
+                      h(
+                        "td",
+                        null,
+                        entry.kind === "secret"
+                          ? badge("密钥", "secret")
+                          : entry.kind === "path"
+                            ? badge("PATH", "path")
+                            : entry.kind === "ref"
+                              ? badge("Vault", "secret")
+                              : badge(entry.kind || "string"),
+                      ),
+                      h(
+                        "td",
+                        { className: "dsh-env-muted" },
+                        entry.strategy === "mask"
+                          ? badge("mask 屏蔽", "mask")
+                          : entry.strategy || "replace",
+                      ),
+                      h(
+                        "td",
+                        null,
+                        h(
+                          "div",
+                          { className: "dsh-env-row-actions" },
+                          h(
+                            "button",
+                            {
+                              className: "dsh-env-btn ghost",
+                              onClick: () => openSources(entry.key),
+                            },
+                            "来源",
+                          ),
+                          (entry.masked || entry.kind === "ref") &&
+                            revealed[entry.key] === undefined
+                            ? h(
+                                "button",
+                                { className: "dsh-env-btn ghost", onClick: () => reveal(entry) },
+                                "显示",
+                              )
+                            : entry.strategy === "mask"
+                              ? null
+                              : h(
+                                  "button",
+                                  {
+                                    className: "dsh-env-btn ghost",
+                                    title: "复制值",
+                                    onClick: () => copyValue(entry),
+                                  },
+                                  icon("copy", 12),
+                                  "复制",
+                                ),
+                          !scopeReadOnly && !entry.masked && entry.strategy !== "mask"
+                            ? h(
+                                "button",
+                                { className: "dsh-env-btn ghost", onClick: () => openEdit(entry) },
+                                "编辑",
+                              )
+                            : null,
+                          entry.kind === "secret" && !scopeReadOnly
+                            ? h(
+                                "button",
+                                {
+                                  className: "dsh-env-btn ghost",
+                                  title: "存入宿主 Vault 并替换为引用",
+                                  onClick: () => openVault(entry),
+                                },
+                                "Vault",
+                              )
+                            : null,
+                          !scopeReadOnly
+                            ? h(
+                                "button",
+                                {
+                                  className: "dsh-env-btn ghost danger",
+                                  onClick: () => openDelete(entry),
+                                },
+                                "删除",
+                              )
+                            : null,
+                        ),
+                      ),
+                    ),
+                  ),
+                  ownedWindow.end < filtered.length
+                    ? spacer(ownedWindow.bottom, 5, "owned-bottom")
+                    : null,
+                ),
+              ),
+            )
+          : h(
+              "div",
+              { className: "dsh-env-empty" },
+              h(
+                "div",
+                null,
+                data?.partial
+                  ? "变量明细正在后台加载…"
+                  : filter
+                    ? "没有匹配的变量。"
+                    : "该作用域还没有变量。",
+              ),
+              !scopeReadOnly
+                ? h(
+                    "button",
+                    {
+                      className: "dsh-env-btn primary",
+                      style: { marginTop: "10px" },
+                      onClick: openAdd,
+                    },
+                    icon("plus", 14),
+                    "写入第一条",
+                  )
+                : null,
+            )
+        : !Array.isArray(data?.effective)
+          ? h("div", { className: "dsh-env-empty" }, "当前宿主没有提供合并视图。")
+          : filteredEffective.length
+            ? h(
+                "div",
+                {
+                  style: { maxHeight: `${viewport}px`, overflow: "auto" },
+                  onScroll: (event: React.UIEvent<HTMLDivElement>) =>
+                    setEffectiveScroll(event.currentTarget.scrollTop),
+                },
+                h(
+                  "table",
+                  { className: "dsh-env-table" },
+                  h(
+                    "thead",
+                    { style: { position: "sticky", top: 0, zIndex: 2 } },
+                    h(
+                      "tr",
+                      null,
+                      h("th", null, "键"),
+                      h("th", null, "生效值"),
+                      h("th", null, "类型"),
+                      h("th", null, "来源链"),
+                      h("th", null, "操作"),
+                    ),
+                  ),
+                  h(
+                    "tbody",
+                    null,
+                    effectiveWindow.start > 0
+                      ? spacer(effectiveWindow.top, 5, "effective-top")
+                      : null,
+                    filteredEffective
+                      .slice(effectiveWindow.start, effectiveWindow.end)
+                      .map((entry) => {
+                        const secret = entry.secret === true || entry.kind === "secret";
+                        const rawEntry = entries.find(
+                          (row) => row.key.toLowerCase() === entry.key.toLowerCase(),
+                        );
+                        return h(
+                          "tr",
+                          { key: entry.key },
+                          h(
+                            "td",
+                            { className: "dsh-env-key" },
+                            entry.key,
+                            entry.owned ? null : badge("继承", "warn"),
+                          ),
+                          h(
+                            "td",
+                            {
+                              className: "dsh-env-value",
+                              title: secret ? "密钥已掩码" : entry.value,
+                            },
+                            revealed[entry.key] !== undefined
+                              ? revealed[entry.key]
+                              : entry.masked
+                                ? "****"
+                                : String(entry.value ?? ""),
+                          ),
+                          h(
+                            "td",
+                            null,
+                            secret
+                              ? badge("密钥", "secret")
+                              : entry.kind === "path"
+                                ? badge("PATH", "path")
+                                : badge(entry.kind || "string"),
+                          ),
+                          h(
+                            "td",
+                            null,
+                            h(
+                              "div",
+                              { className: "dsh-env-sourcechain" },
+                              (entry.sources || []).map((source: string) =>
+                                h(
+                                  "span",
+                                  { className: "dsh-env-badge path", key: source },
+                                  scopeLabelOf(source),
+                                ),
+                              ),
+                            ),
+                          ),
+                          h(
+                            "td",
+                            null,
+                            h(
+                              "div",
+                              { className: "dsh-env-row-actions" },
+                              h(
+                                "button",
+                                {
+                                  className: "dsh-env-btn ghost",
+                                  onClick: () => openSources(entry.key),
+                                },
+                                "来源",
+                              ),
+                              (secret || entry.kind === "ref") && revealed[entry.key] === undefined
+                                ? h(
+                                    "button",
+                                    {
+                                      className: "dsh-env-btn ghost",
+                                      onClick: () => reveal(entry),
+                                    },
+                                    "显示",
+                                  )
+                                : h(
+                                    "button",
+                                    {
+                                      className: "dsh-env-btn ghost",
+                                      title: "复制值",
+                                      onClick: () => copyValue(entry),
+                                    },
+                                    icon("copy", 12),
+                                    "复制",
+                                  ),
+                              !scopeReadOnly && !entry.owned
+                                ? h(
+                                    "button",
+                                    {
+                                      className: "dsh-env-btn ghost",
+                                      onClick: () => openOverride(entry),
+                                    },
+                                    "覆盖",
+                                  )
+                                : null,
+                              !scopeReadOnly && !entry.owned
+                                ? h(
+                                    "button",
+                                    {
+                                      className: "dsh-env-btn ghost",
+                                      title: "显式屏蔽下层定义",
+                                      onClick: () => openMask(entry),
+                                    },
+                                    "屏蔽",
+                                  )
+                                : null,
+                              !scopeReadOnly && entry.owned && !secret
+                                ? h(
+                                    "button",
+                                    {
+                                      className: "dsh-env-btn ghost",
+                                      onClick: () => openEdit(rawEntry || entry),
+                                    },
+                                    "编辑",
+                                  )
+                                : null,
+                              !scopeReadOnly && entry.owned
+                                ? h(
+                                    "button",
+                                    {
+                                      className: "dsh-env-btn ghost danger",
+                                      onClick: () => openDelete(rawEntry || entry),
+                                    },
+                                    "删除",
+                                  )
+                                : null,
+                            ),
+                          ),
+                        );
+                      }),
+                    effectiveWindow.end < filteredEffective.length
+                      ? spacer(effectiveWindow.bottom, 5, "effective-bottom")
+                      : null,
+                  ),
+                ),
+              )
+            : h(
+                "div",
+                { className: "dsh-env-empty" },
+                data?.partial
+                  ? "变量明细正在后台加载…"
+                  : filter
+                    ? "没有匹配的变量或来源。"
+                    : "当前作用域没有合并后的环境变量。",
+              ),
+    );
+  };
+}

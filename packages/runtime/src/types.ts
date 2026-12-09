@@ -18,6 +18,32 @@ export interface SourceSpec {
   kind: SourceKind;
   url: string;
   format: SourceFormat;
+  /** Higher values are tried first during install; defaults to 0. */
+  priority?: number;
+}
+
+/** Last observed state of one source index. */
+export interface SourceHealth {
+  ok: boolean;
+  /** Epoch milliseconds of the last attempt. */
+  at: number;
+  /** Response ETag, when the server supplied one. */
+  etag?: string;
+  /** The attempt failed and cached rows are being served. */
+  stale?: boolean;
+  error?: string;
+}
+
+/** Effective source row; built-in rows are read-only. */
+export interface SourceView extends SourceSpec {
+  builtin: boolean;
+  health?: SourceHealth;
+  /**
+   * Ordering score used before a download. Health dominates priority: a source
+   * that just failed ranks below an untested source even when its configured
+   * priority is higher. Higher values are tried first.
+   */
+  score: number;
 }
 
 /** One managed runtime family. */
@@ -37,6 +63,24 @@ export interface RuntimeSpec {
   /** Arguments that print a version. */
   versionArgs: string[];
   sources: SourceSpec[];
+  /**
+   * PATH segment template written by `runtime_use`. Defaults to the variable
+   * reference `<envKey>` plus the executable subdirectory, for example
+   * `%JAVA_HOME%\bin` on Windows and `$JAVA_HOME/bin` elsewhere.
+   * Tokens: `{env}` (variable reference), `{home}` (same reference), `{bin}`.
+   */
+  pathTemplate?: string;
+  /**
+   * Additional or replacement PATH segments for runtimes with more than one
+   * executable directory (Rust toolchain `bin` plus `CARGO_HOME/bin`, Python
+   * root plus `Scripts`). Templates accept `{env}`, `{home}`, `{bin}` and
+   * `{env:NAME}` for another variable. The first entry is the primary segment
+   * that version verification expects at the head of PATH; empty entries are
+   * ignored and non-existent secondary directories are skipped with a warning.
+   */
+  pathSegments?: string[];
+  /** Hide the console window while running the version command; default true. */
+  probeHidden?: boolean;
 }
 
 /** One runtime family with live adapter and install state. */
@@ -50,6 +94,10 @@ export interface RuntimeView extends RuntimeSpec {
   locked?: string;
   /** Whether this family is part of the user-selected environment. */
   selected: boolean;
+  /** True when the family was registered through runtime_add rather than Config. */
+  custom?: boolean;
+  /** Built-in plus user-added version indexes, in probe order. */
+  sources: SourceView[];
 }
 
 /** One version row. */
@@ -61,11 +109,41 @@ export interface VersionInfo {
   size?: number;
   /** Index that provided this remote row. */
   sourceId?: string;
+  /** Node-style LTS codename, or a boolean when the index only exposes a flag. */
+  lts?: string | boolean;
+  /** Optional release channel exposed by the source. */
+  channel?: string;
   installed: boolean;
   /** Directory of the installed copy. */
   path?: string;
   /** True when this version is active in at least one known scope. */
   active: boolean;
+}
+
+/** Update check state of one runtime family. */
+export type UpdateStatus = "update" | "current" | "available" | "unavailable";
+
+/** One row of a batch update check. */
+export interface UpdateCheck {
+  runtimeId: string;
+  displayName: string;
+  /** `update` means a newer version exists, `available` means none is installed yet. */
+  status: UpdateStatus;
+  /** Active version in a known scope, or the newest installed version. */
+  current?: string;
+  currentSource: "active" | "installed" | "none";
+  /** Newest version visible in the configured indexes. */
+  latest?: string;
+  /** True when the newest version is already on disk. */
+  latestInstalled?: boolean;
+  warning?: string;
+}
+
+/** Result of checking every runtime for newer versions. */
+export interface UpdateReport {
+  checkedAt: string;
+  runtimes: UpdateCheck[];
+  warnings: string[];
 }
 
 /** Result of an install. */
@@ -83,6 +161,75 @@ export interface SourceProbe {
   ok: boolean;
   count: number;
   error?: string;
+  /** Failed refresh, cached rows still available. */
+  stale?: boolean;
+}
+
+/** PATH scopes a probe may read. `process` is the inherited environment. */
+export type PathScope = "process" | "user" | "sys";
+
+/** Where a discovered version came from. */
+export type ScanOrigin = "root" | "manual" | "path";
+
+/** Manual selection kept in `runtime.json`. */
+export interface PathScanSettings {
+  /** PATH scopes the user chose to inspect. */
+  sources: PathScope[];
+  /** Extra directories the user added by hand. */
+  roots: string[];
+  /** Run each binary to read its real version. */
+  verify: boolean;
+}
+
+/** One version row found by a scan. */
+export interface RuntimeScanRow {
+  version: string;
+  display: string;
+  /** Directory of the installation, or the directory holding the binary. */
+  path: string;
+  origins: ScanOrigin[];
+  /** True when the version came from the binary itself. */
+  verified: boolean;
+  /** Version reported by the executable. */
+  reported?: string;
+  /** False when the reported version disagrees with the folder name. */
+  matches?: boolean;
+  /** Index of the PATH segment this row was found in. */
+  pathIndex?: number;
+  active: boolean;
+  error?: string;
+}
+
+/** Merged result of root, manual and PATH scans. */
+export interface RuntimeScan {
+  runtimeId: string;
+  /** Directory that currently wins on PATH. */
+  activePath?: string;
+  activeVersion?: string;
+  /** Registered install root. */
+  root: string;
+  rows: RuntimeScanRow[];
+  conflicts: Array<{
+    runtimeId: string;
+    segments: number[];
+    versions: string[];
+    message: string;
+    autoFixable: boolean;
+  }>;
+  warnings: string[];
+}
+
+/** Which directory an id resolves to on PATH. */
+export interface PathResolution {
+  runtimeId: string;
+  dir?: string;
+  exePath?: string;
+  version?: string;
+  /** True when the version came from running the binary. */
+  verified: boolean;
+  source?: "path" | "env";
+  segmentIndex?: number;
+  warnings: string[];
 }
 
 /** Persisted runtime document. */
@@ -95,4 +242,10 @@ export interface RuntimeDoc {
   selected?: string[];
   /** User-added runtime families that need no code change. */
   custom?: RuntimeSpec[];
+  /** Manual PATH probe selection: scopes plus extra directories. */
+  pathScan?: {
+    sources?: string[];
+    roots?: string[];
+    verify?: boolean;
+  };
 }

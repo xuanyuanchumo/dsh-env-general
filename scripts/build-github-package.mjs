@@ -25,6 +25,7 @@ for (const name of packages) {
 
   if (name === "client") {
     await cp(join(source, "client.js"), join(target, "client.js"));
+    await cp(join(source, "locale"), join(target, "locale"), { recursive: true });
     if (await cp(join(source, "icon.svg"), join(target, "icon.svg")).catch(() => false)) {
       // icon is optional in older builds
     }
@@ -49,7 +50,7 @@ for (const name of packages) {
       return [key, value];
     }),
   );
-  manifest.files = name === "client" ? ["code", "client.js", "icon.svg"] : ["code"];
+  manifest.files = name === "client" ? ["code", "client.js", "icon.svg", "locale"] : ["code"];
   delete manifest.scripts;
   delete manifest.devDependencies;
   manifest.dependencies = Object.fromEntries(
@@ -64,9 +65,7 @@ for (const name of packages) {
 
 const bundle = await readJson(join(root, "packages", "bundle", "package.json"));
 bundle.name = "dsh-env-general";
-bundle.dependencies = Object.fromEntries(
-  names.map((name) => [name, `file:vendor/${name}`]),
-);
+bundle.dependencies = Object.fromEntries(names.map((name) => [name, `file:vendor/${name}`]));
 bundle.files = ["cordis.patch.yml", "README.md", "LICENSE", "vendor"];
 delete bundle.scripts;
 delete bundle.devDependencies;
@@ -135,4 +134,6 @@ await access(join(output, "cordis.patch.yml"));
 await access(join(output, "LICENSE"));
 
 console.log(`github package written to ${output}`);
-console.log(`install: dsh plugin --profile desktop add github:xuanyuanchumo/dsh-env-general#path:/github-package`);
+console.log(
+  `install: dsh plugin --profile desktop add github:xuanyuanchumo/dsh-env-general#path:/github-package`,
+);

@@ -54,16 +54,20 @@ async function syncScope(
   scope: string,
   keys: readonly string[],
   options: EnvToolOptions,
+  removals: readonly string[] = [],
 ): Promise<Awaited<ReturnType<typeof syncSystemScope>> | undefined> {
   if (!syncEnabled(scope, options)) return undefined;
   const system = systemOf(ctx);
   if (!system) return undefined;
   const raw = await core.rawEntries(scope);
   const { values, warnings } = await materializeEntries(ctx, raw, keys);
-  const changes: ScopeChange[] = keys.flatMap((key) => {
-    const value = values.get(key);
-    return value === undefined ? [] : [{ key, value }];
-  });
+  const changes: ScopeChange[] = [
+    ...keys.flatMap((key) => {
+      const value = values.get(key);
+      return value === undefined ? [] : [{ key, value }];
+    }),
+    ...removals.map((key) => ({ key })),
+  ];
   const result = await syncSystemScope(system, scope, changes);
   return result && warnings.length > 0 ? { ...result, warnings } : result;
 }
@@ -77,13 +81,9 @@ async function applyPlan(
 ): Promise<Record<string, unknown>> {
   const plan = await core.getPlan(planId);
   const result = await core.apply(planId, actor);
-  const mirror = await syncScope(
-    ctx,
-    core,
-    plan.scope,
-    plan.diff.map((row) => row.key),
-    options,
-  );
+  const keys = plan.diff.filter((row) => row.action !== "remove").map((row) => row.key);
+  const removals = plan.diff.filter((row) => row.action === "remove").map((row) => row.key);
+  const mirror = await syncScope(ctx, core, plan.scope, keys, options, removals);
   return mirror ? { ...result, system: mirror } : { ...result };
 }
 
@@ -416,8 +416,11 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
               ctx,
               core,
               result.scope,
-              result.diff.filter((row) => row.action !== "unchanged").map((row) => row.key),
+              result.diff
+                .filter((row) => row.action !== "unchanged" && row.action !== "remove")
+                .map((row) => row.key),
               options,
+              result.diff.filter((row) => row.action === "remove").map((row) => row.key),
             )
           : undefined;
         return asJson(mirror ? { ...result, system: mirror } : result);
@@ -636,11 +639,13 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
       name: "env_project",
       description:
         "Bind, list or resolve project scopes by directory. A working directory matches " +
-        "the deepest project root; globs (`**`, `*`, `?`) are relative to that root.",
+        "the deepest project root; globs (`**`, `*`, `?`) are relative to that root. " +
+        "`discover` reads the nearest .dshenv.toml; `activate` binds it, copies `[env]` entries " +
+        "and starts watching the marker; `watch`/`unwatch` manage that watcher explicitly.",
       parameters: {
         action: {
           type: "string",
-          description: "bind, list or match.",
+          description: "bind, list, match, discover, activate, watch, unwatch or current.",
           required: true,
         },
         name: { type: "string", description: "Project scope name (without the project: prefix)." },
@@ -650,11 +655,50 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
           items: { type: "string" },
           description: "Relative directory globs, e.g. packages/**.",
         },
-        cwd: { type: "string", description: "Working directory to resolve for action=match." },
+        cwd: {
+          type: "string",
+          description: "Working directory to resolve for match/discover/activate.",
+        },
+        file: { type: "string", description: "Marker file name, default .dshenv.toml." },
+        apply: {
+          type: "boolean",
+          description:
+            "For activate/watch, commit the parsed [env] entries and re-apply on marker changes. Defaults to true.",
+        },
       },
       output: { schema: OUT, render: renderJson },
       async execute(args) {
         const core = coreOf(ctx);
+        if (args.action === "current") {
+          return asJson(await core.currentProject());
+        }
+        if (args.action === "discover") {
+          const cwd = args.cwd || process.cwd();
+          const file = await core.discoverProject(cwd, args.file);
+          return asJson({ cwd, file: file ?? null });
+        }
+        if (args.action === "activate") {
+          const cwd = args.cwd || process.cwd();
+          return asJson(
+            await core.activateProject(cwd, {
+              fileName: args.file,
+              apply: args.apply !== false,
+            }),
+          );
+        }
+        if (args.action === "watch") {
+          const cwd = args.cwd || process.cwd();
+          return asJson(
+            await core.watchProject(cwd, {
+              fileName: args.file,
+              apply: args.apply !== false,
+            }),
+          );
+        }
+        if (args.action === "unwatch") {
+          const cwd = args.cwd || process.cwd();
+          return asJson(await core.unwatchProject(cwd));
+        }
         if (args.action === "bind") {
           if (!args.name || !args.origin) {
             throw new EnvError(ErrorCode.valueInvalid, "name and origin are required for bind");

@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { mkdir, readFile, readdir, rm, stat, writeFile, rename } from "node:fs/promises";
-import { join, dirname, resolve as resolvePath } from "node:path";
+import { basename, dirname, join, resolve as resolvePath } from "node:path";
 import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { Service, type Context } from "@deepseek-ai/cordis";
@@ -9,13 +9,21 @@ import {
   EnvError,
   ErrorCode,
   defaultDataDir,
+  joinPath,
   keyId,
-  reconcilePath,
+  normalizeSegment,
+  splitPath,
   type ApplyResult,
   type EnvService,
 } from "dsh-env-core";
-import { syncSystemScope, type ScopeChange, type SystemTarget } from "dsh-env-system";
-import { download, extractArchive } from "./download.js";
+import {
+  sanitizeEnv,
+  syncSystemScope,
+  type ScopeChange,
+  type ScopeSyncResult,
+  type SystemTarget,
+} from "dsh-env-system";
+import { download, extractArchive, sweepPartials } from "./download.js";
 import {
   adapterAvailable,
   adapterBinSubdir,
@@ -28,24 +36,52 @@ import {
   adapterVersionPath,
   isSafeVersion,
 } from "./adapters.js";
-import { fetchIndex, type IndexEntry } from "./sources.js";
+import { fetchIndexMeta, type IndexEntry } from "./sources.js";
 import { RuntimeJobs, type RuntimeJobView } from "./jobs.js";
+import {
+  PATH_SCOPES,
+  cleanPathSegment,
+  exeDirOf,
+  exeSubdirOf,
+  expandPathValue,
+  folderVersion,
+  matchExecutables,
+  probeDirectory,
+  probePath,
+  renderPathSegment,
+  runVersionCommand,
+  type PathProbeResult,
+  type PathScopeId,
+  type PathValue,
+  type VersionRunner,
+} from "./pathprobe.js";
 import type {
   AdapterId,
   InstallResult,
+  PathResolution,
+  PathScanSettings,
+  PathScope,
   RuntimeDoc,
+  RuntimeScan,
+  RuntimeScanRow,
   RuntimeSpec,
   RuntimeView,
+  SourceHealth,
   SourceProbe,
   SourceSpec,
+  SourceView,
+  UpdateCheck,
+  UpdateReport,
   VersionInfo,
 } from "./types.js";
-import { compareVersions, parseVersion, sortVersions } from "./versions.js";
+import { compareVersions, parseVersion, selectVersion, sortVersions } from "./versions.js";
 
 const execFileAsync = promisify(execFile);
 
 const WINDOWS = process.platform === "win32";
 const EXE = WINDOWS ? ".exe" : "";
+/** Upper bound on manual probe directories kept in `runtime.json`. */
+const MAX_MANUAL_ROOTS = 64;
 
 /** Plugin configuration. */
 export interface Config {
@@ -54,7 +90,21 @@ export interface Config {
   offline: boolean;
   dataDir?: string;
   downloadTimeoutMs: number;
+  /** Delete a `.part` older than this before resuming; 0 disables the age check. */
+  partialMaxAgeMs: number;
+  /** Delete a `.part` larger than this before resuming; 0 disables the size check. */
+  partialMaxBytes: number;
   indexTimeoutMs: number;
+  /** Timeout for one version probe, in milliseconds. */
+  probeTimeoutMs: number;
+  /** Wall-clock budget of one PATH probe, in milliseconds. */
+  probeBudgetMs: number;
+  /** What to do when an index row has no SHA-256. */
+  checksumPolicy: "off" | "warn" | "require";
+  /** TTL of the installed-version cache, in milliseconds. */
+  runtimeCacheMs: number;
+  /** TTL of remote index cache, in milliseconds. */
+  indexCacheMs: number;
 }
 
 function defaultRuntimes(): RuntimeSpec[] {
@@ -95,6 +145,10 @@ function defaultRuntimes(): RuntimeSpec[] {
       binSubdir: "",
       exe: WINDOWS ? "python.exe" : "bin/python3",
       versionArgs: ["--version"],
+      // Python on Windows keeps pip and console scripts in `Scripts`, a second
+      // PATH entry beside the interpreter. POSIX has no such directory, so the
+      // segment is skipped when it does not exist.
+      pathSegments: ["{env}/{bin}", "{env}/Scripts"],
       sources: [],
     },
     {
@@ -148,6 +202,11 @@ function defaultRuntimes(): RuntimeSpec[] {
       binSubdir: "bin",
       exe: `rustc${EXE}`,
       versionArgs: ["--version"],
+      // rustup installs toolchain binaries under the toolchain root and keeps
+      // the `rustup` proxy plus cargo subcommands in CARGO_HOME/bin. Both
+      // directories matter: the first runs rustc/cargo, the second exposes
+      // rustup and `cargo <subcommand>`.
+      pathSegments: ["{env}/{bin}", "{env:CARGO_HOME}/{bin}"],
       sources: [],
     },
   ];
@@ -172,6 +231,9 @@ const RuntimeSchema: Schema<RuntimeSpec> = Schema.object({
   exe: Schema.string().required(),
   versionArgs: Schema.array(Schema.string()).default(["--version"]),
   sources: Schema.array(SourceSchema).default([]),
+  pathTemplate: Schema.string(),
+  pathSegments: Schema.array(Schema.string()).default([]),
+  probeHidden: Schema.boolean().default(true),
 });
 
 /** Schemastery schema of {@link Config}. */
@@ -181,7 +243,14 @@ export const Config: Schema<Config> = Schema.object({
   offline: Schema.boolean().default(false),
   dataDir: Schema.string(),
   downloadTimeoutMs: Schema.natural().default(180_000),
+  partialMaxAgeMs: Schema.natural().default(24 * 60 * 60 * 1000),
+  partialMaxBytes: Schema.natural().default(1024 * 1024 * 1024),
   indexTimeoutMs: Schema.natural().default(30_000),
+  probeTimeoutMs: Schema.natural().default(10_000),
+  probeBudgetMs: Schema.natural().default(15_000),
+  checksumPolicy: Schema.union(["off", "warn", "require"]).default("warn"),
+  runtimeCacheMs: Schema.natural().default(60_000),
+  indexCacheMs: Schema.natural().default(600_000),
 });
 
 /** Runtime version manager exposed as `ctx.envRuntime`. */
@@ -193,6 +262,13 @@ export class EnvRuntimeService extends Service {
   private readonly locks = new Map<string, Promise<unknown>>();
   private readonly adapterCache = new Map<string, Promise<AdapterId>>();
   private readonly rootCache = new Map<string, Promise<string>>();
+  private readonly installedCache = new Map<string, { at: number; versions: string[] }>();
+  private readonly versionPathCache = new Map<string, string>();
+  private readonly indexCache = new Map<
+    string,
+    { at: number; rows: IndexEntry[]; etag?: string }
+  >();
+  private readonly sourceHealth = new Map<string, SourceHealth>();
   private readonly jobs = new RuntimeJobs();
 
   constructor(ctx: Context, config: Config) {
@@ -232,6 +308,7 @@ export class EnvRuntimeService extends Service {
         timeout: options.timeoutMs,
         signal: options.signal,
         maxBuffer: 10 * 1024 * 1024,
+        env: sanitizeEnv(process.env),
       });
       return { stdout, stderr };
     } catch (error) {
@@ -301,6 +378,8 @@ export class EnvRuntimeService extends Service {
         active: await this.active(spec),
         locked: this.doc.locks?.[spec.id],
         selected: this.isSelected(spec.id),
+        custom: (this.doc.custom ?? []).some((item) => item.id === spec.id),
+        sources: this.sourceViews(spec),
       });
     }
     return rows;
@@ -362,6 +441,8 @@ export class EnvRuntimeService extends Service {
     }
     this.doc.custom = [...(this.doc.custom ?? []).filter((item) => item.id !== spec.id), spec];
     await this.saveDoc();
+    this.invalidateRuntime(spec.id);
+    this.invalidateIndexes(spec.id);
     return {
       ...spec,
       adapter: await this.adapter(spec),
@@ -370,41 +451,187 @@ export class EnvRuntimeService extends Service {
       active: await this.active(spec),
       locked: this.doc.locks?.[spec.id],
       selected: this.isSelected(spec.id),
+      custom: true,
+      sources: this.sourceViews(spec),
     };
+  }
+
+  /**
+   * Forget one user-defined family. Built-ins belong to Config, and a family
+   * with installed versions needs `force` so the caller acknowledges the
+   * leftover directories.
+   */
+  async removeRuntime(
+    id: string,
+    options: { force?: boolean } = {},
+  ): Promise<{ runtimeId: string; removed: boolean }> {
+    await this.loaded;
+    if (this.config.runtimes.some((item) => item.id === id)) {
+      throw new EnvError(ErrorCode.valueInvalid, `${id} is a built-in runtime`);
+    }
+    const spec = this.spec(id);
+    const installed = await this.installedVersions(spec).catch(() => [] as string[]);
+    if (installed.length > 0 && options.force !== true) {
+      throw new EnvError(
+        ErrorCode.stateInconsistent,
+        `${id} still has ${installed.length} installed version(s); pass force to forget it`,
+      );
+    }
+    this.doc.custom = (this.doc.custom ?? []).filter((item) => item.id !== id);
+    if (this.doc.locks) delete this.doc.locks[id];
+    delete this.doc.sources[id];
+    await this.saveDoc();
+    this.invalidateRuntime(id);
+    this.invalidateIndexes(id);
+    this.emit("runtime/removed-family", { runtimeId: id });
+    return { runtimeId: id, removed: true };
   }
 
   private sourcesFor(spec: RuntimeSpec): SourceSpec[] {
     return [...spec.sources, ...(this.doc.sources[spec.id] ?? [])];
   }
 
+  private sourceKey(runtimeId: string, source: SourceSpec): string {
+    return `${runtimeId}|${source.id}|${source.url}`;
+  }
+
+  /** Fetch one index through the TTL cache. Errors are not cached. */
+  private async indexFor(
+    runtimeId: string,
+    source: SourceSpec,
+    signal?: AbortSignal,
+    force = false,
+  ): Promise<IndexEntry[]> {
+    const key = this.sourceKey(runtimeId, source);
+    const cached = this.indexCache.get(key);
+    if (!force && cached && Date.now() - cached.at < this.config.indexCacheMs) {
+      return cached.rows;
+    }
+    try {
+      const result = await fetchIndexMeta(source, this.config.indexTimeoutMs, signal, cached?.etag);
+      const at = Date.now();
+      if (result.notModified && cached) {
+        this.indexCache.set(key, { at, rows: cached.rows, etag: result.etag });
+        this.sourceHealth.set(key, { ok: true, at, etag: result.etag });
+        return cached.rows;
+      }
+      this.indexCache.set(key, { at, rows: result.rows, etag: result.etag });
+      this.sourceHealth.set(key, { ok: true, at, etag: result.etag });
+      return result.rows;
+    } catch (error) {
+      const at = Date.now();
+      this.sourceHealth.set(key, {
+        ok: false,
+        at,
+        error: (error as Error).message,
+        stale: cached !== undefined,
+      });
+      if (cached) return cached.rows;
+      throw error;
+    }
+  }
+
+  /** Drop cached indexes of one family. */
+  private invalidateIndexes(runtimeId: string): void {
+    for (const key of this.indexCache.keys()) {
+      if (key.startsWith(`${runtimeId}|`)) this.indexCache.delete(key);
+    }
+    for (const key of this.sourceHealth.keys()) {
+      if (key.startsWith(`${runtimeId}|`)) this.sourceHealth.delete(key);
+    }
+  }
+
+  private sourceViews(spec: RuntimeSpec): SourceView[] {
+    return [
+      ...spec.sources.map((source) => {
+        const health = this.sourceHealth.get(this.sourceKey(spec.id, source));
+        return {
+          ...source,
+          builtin: true,
+          health,
+          score: this.sourceScore(source, health),
+        };
+      }),
+      ...(this.doc.sources[spec.id] ?? []).map((source) => {
+        const health = this.sourceHealth.get(this.sourceKey(spec.id, source));
+        return {
+          ...source,
+          builtin: false,
+          health,
+          score: this.sourceScore(source, health),
+        };
+      }),
+    ];
+  }
+
+  /**
+   * Health-aware source ordering. A failed index drops below an untested one,
+   * a stale cache sits between them, and `defaultMirror` breaks ties between
+   * official and custom sources. Priority remains an explicit multiplier so
+   * operators can still force a preference.
+   */
+  private sourceScore(source: SourceSpec, health?: SourceHealth): number {
+    const availability = health ? (health.ok ? 100 : health.stale ? 55 : 20) : 70;
+    const priority = Math.max(0, Math.min(100, source.priority ?? 0)) * 10;
+    const preferred =
+      (source.kind === "official" && this.config.defaultMirror === "official") ||
+      (source.kind === "custom" && this.config.defaultMirror === "custom")
+        ? 10
+        : 0;
+    return availability + priority + preferred;
+  }
+
   /** Configured plus user-added sources of one runtime. */
-  async sources(runtimeId: string): Promise<SourceSpec[]> {
+  /** Effective sources, with built-in rows marked read-only for callers. */
+  async sources(runtimeId: string): Promise<SourceView[]> {
     await this.loaded;
-    return this.sourcesFor(this.spec(runtimeId));
+    return this.sourceViews(this.spec(runtimeId));
   }
 
   /** Installed versions found through the resolved adapter. */
-  async installedVersions(spec: RuntimeSpec): Promise<string[]> {
+  async installedVersions(spec: RuntimeSpec, force = false): Promise<string[]> {
+    const cached = this.installedCache.get(spec.id);
+    if (!force && cached && Date.now() - cached.at < this.config.runtimeCacheMs) {
+      return [...cached.versions];
+    }
     const kind = await this.adapter(spec);
+    let versions: string[];
     if (kind !== "native") {
       try {
-        const versions = await adapterInstalled(kind, this.runCommand);
-        return versions.sort((a, b) => compareVersions(b, a));
+        versions = (await adapterInstalled(kind, this.runCommand)).sort((a, b) =>
+          compareVersions(b, a),
+        );
       } catch {
-        return [];
+        versions = [];
       }
+    } else {
+      let entries: string[];
+      try {
+        entries = await readdir(spec.root);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          this.installedCache.set(spec.id, { at: Date.now(), versions: [] });
+          return [];
+        }
+        throw error;
+      }
+      versions = entries
+        .map((entry) => parseVersion(entry))
+        .filter((version): version is string => version !== undefined)
+        .sort((a, b) => compareVersions(b, a));
     }
-    let entries: string[];
-    try {
-      entries = await readdir(spec.root);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-      throw error;
+    this.installedCache.set(spec.id, { at: Date.now(), versions });
+    return [...versions];
+  }
+
+  /** Drop cached installed versions and paths for one family. */
+  private invalidateRuntime(id: string): void {
+    this.installedCache.delete(id);
+    this.adapterCache.delete(id);
+    this.rootCache.delete(id);
+    for (const key of this.versionPathCache.keys()) {
+      if (key.startsWith(`${id}@`)) this.versionPathCache.delete(key);
     }
-    return entries
-      .map((entry) => parseVersion(entry))
-      .filter((version): version is string => version !== undefined)
-      .sort((a, b) => compareVersions(b, a));
   }
 
   /** Canonical installed id for a requested version. */
@@ -420,9 +647,16 @@ export class EnvRuntimeService extends Service {
 
   /** Version directory of one installed runtime. */
   async versionPath(spec: RuntimeSpec, version: string): Promise<string> {
+    const cacheKey = `${spec.id}@${version}`;
+    const cached = this.versionPathCache.get(cacheKey);
+    if (cached) return cached;
     const kind = await this.adapter(spec);
-    if (kind === "native") return join(spec.root, version);
-    return adapterVersionPath(kind, version, this.runCommand);
+    const path =
+      kind === "native"
+        ? join(spec.root, version)
+        : await adapterVersionPath(kind, version, this.runCommand);
+    this.versionPathCache.set(cacheKey, path);
+    return path;
   }
 
   /** Executable path of one installed version. */
@@ -432,6 +666,14 @@ export class EnvRuntimeService extends Service {
     return join(await this.versionPath(spec, version), binSubdir, spec.exe);
   }
 
+  /** Version encoded in a managed segment, or its parent for `bin` folders. */
+  private versionOfSegment(segment: string): string {
+    const parts = segment.split(/[\\/]/).filter(Boolean);
+    const base = parts.pop() ?? segment;
+    const parent = parts.pop();
+    return parseVersion(base) ?? (parent ? parseVersion(parent) : undefined) ?? base;
+  }
+
   /** Active version recorded in a scope ledger, if any. */
   async active(spec: RuntimeSpec): Promise<string | undefined> {
     const core = this.core();
@@ -439,10 +681,7 @@ export class EnvRuntimeService extends Service {
       try {
         const ledger = await core.ledger(scope);
         const managed = ledger.managed[spec.id];
-        if (managed) {
-          const base = managed.split(/[\\/]/).filter(Boolean).pop() ?? managed;
-          return parseVersion(base) ?? base;
-        }
+        if (managed) return this.versionOfSegment(managed);
       } catch {
         // Unknown scopes are normal in a fresh project.
       }
@@ -453,7 +692,7 @@ export class EnvRuntimeService extends Service {
   /** Merge installed versions with remote index rows. */
   async versions(
     id: string,
-    options: { prerelease?: boolean } = {},
+    options: { prerelease?: boolean; force?: boolean } = {},
   ): Promise<{ versions: VersionInfo[]; warning?: string }> {
     await this.loaded;
     const spec = this.spec(id);
@@ -496,12 +735,16 @@ export class EnvRuntimeService extends Service {
           warning = `no source configured for ${id}; showing installed versions only`;
         } else {
           const results = await Promise.allSettled(
-            sources.map((source) => fetchIndex(source, this.config.indexTimeoutMs)),
+            sources.map((source) => this.indexFor(id, source, undefined, options.force === true)),
           );
           for (const [index, result] of results.entries()) {
             if (result.status === "rejected") {
               warning ??= (result.reason as Error).message;
               continue;
+            }
+            const health = this.sourceHealth.get(this.sourceKey(id, sources[index]!));
+            if (health?.stale) {
+              warning ??= `索引 ${sources[index]!.id} 离线，使用缓存：${health.error ?? "unknown"}`;
             }
             for (const entry of result.value) {
               const existing = rows.get(entry.version);
@@ -515,6 +758,8 @@ export class EnvRuntimeService extends Service {
                 path: existing?.path,
                 active: active === entry.version,
                 sourceId: sources[index]?.id,
+                lts: entry.lts,
+                channel: entry.channel,
               });
             }
           }
@@ -526,6 +771,105 @@ export class EnvRuntimeService extends Service {
       (row) => row.installed || !stableOnly || !row.version.includes("-"),
     );
     return { versions: sortVersions(rowsOut), warning };
+  }
+
+  /**
+   * Check several runtime families for newer remote versions. Checks run with a
+   * small concurrency limit so a panel action does not fan out every index at
+   * once, and one failing family never hides the other results.
+   */
+  async checkUpdates(
+    options: { runtimeIds?: string[]; prerelease?: boolean; concurrency?: number } = {},
+  ): Promise<UpdateReport> {
+    await this.loaded;
+    const requested = [
+      ...new Set((options.runtimeIds ?? []).map((id) => id.trim()).filter(Boolean)),
+    ];
+    const ids = requested.length ? requested : this.allSpecs().map((spec) => spec.id);
+    const collected: Array<{ index: number; row: UpdateCheck }> = [];
+    const warnings: string[] = [];
+    let cursor = 0;
+    const limit = Math.max(1, Math.min(options.concurrency ?? 4, ids.length));
+    const worker = async (): Promise<void> => {
+      while (cursor < ids.length) {
+        const index = cursor;
+        cursor += 1;
+        const id = ids[index]!;
+        try {
+          collected.push({ index, row: await this.updateOf(id, options.prerelease === true) });
+        } catch (error) {
+          const message = (error as Error).message;
+          warnings.push(`${id}: ${message}`);
+          collected.push({
+            index,
+            row: {
+              runtimeId: id,
+              displayName: id,
+              status: "unavailable",
+              currentSource: "none",
+              warning: message,
+            },
+          });
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: limit }, () => worker()));
+    const runtimes = collected
+      .sort((left, right) => left.index - right.index)
+      .map((row) => row.row);
+    return { checkedAt: new Date().toISOString(), runtimes, warnings };
+  }
+
+  private async updateOf(id: string, prerelease: boolean): Promise<UpdateCheck> {
+    const spec = this.spec(id);
+    const { versions, warning } = await this.versions(id, { prerelease });
+    const active = versions.find((row) => row.active)?.version;
+    const installed = versions
+      .filter((row) => row.installed)
+      .map((row) => row.version)
+      .sort((a, b) => compareVersions(b, a));
+    const current = active ?? installed[0];
+    const currentSource: UpdateCheck["currentSource"] = active
+      ? "active"
+      : current
+        ? "installed"
+        : "none";
+    const latestRow = versions[0];
+    const latest = latestRow?.version;
+    const base = { runtimeId: id, displayName: spec.displayName, currentSource };
+
+    if (this.config.offline) {
+      return {
+        ...base,
+        current,
+        latest,
+        status: "unavailable",
+        warning: "offline mode skips remote indexes",
+      };
+    }
+    if (warning && !versions.some((row) => !row.installed)) {
+      return { ...base, current, latest, status: "unavailable", warning };
+    }
+    if (!latest) {
+      return { ...base, current, status: "unavailable", warning: warning ?? "no version rows" };
+    }
+    if (!current) {
+      return {
+        ...base,
+        latest,
+        latestInstalled: latestRow?.installed,
+        status: "available",
+        warning,
+      };
+    }
+    return {
+      ...base,
+      current,
+      latest,
+      latestInstalled: latestRow?.installed,
+      status: compareVersions(latest, current) > 0 ? "update" : "current",
+      warning,
+    };
   }
 
   private lock<T>(key: string, task: () => Promise<T>): Promise<T> {
@@ -549,7 +893,16 @@ export class EnvRuntimeService extends Service {
     await this.loaded;
     const spec = this.spec(id);
     const kind = await this.adapter(spec);
-    const requested = kind === "native" ? parseVersion(version) : version.trim();
+    let requested = kind === "native" ? parseVersion(version) : version.trim();
+    if (kind === "native" && !requested) {
+      const rows = await this.versions(id, { prerelease: true });
+      const picked = selectVersion(rows.versions, version);
+      if (!picked) {
+        throw new EnvError(ErrorCode.versionNotFound, `${id} has no version matching ${version}`);
+      }
+      requested = picked.row.version;
+      onProgress?.(`版本 ${version} 解析为 ${requested}（${picked.matchedBy}）`);
+    }
     if (!requested || !isSafeVersion(requested)) {
       throw new EnvError(ErrorCode.versionNotFound, `invalid version: ${version}`);
     }
@@ -589,6 +942,7 @@ export class EnvRuntimeService extends Service {
           );
         }
         this.emit("runtime/installed", { runtimeId: id, version: resolved, path: result.path });
+        this.invalidateRuntime(id);
         return {
           runtimeId: id,
           version: resolved,
@@ -598,54 +952,100 @@ export class EnvRuntimeService extends Service {
         };
       }
       const sources = this.sourcesFor(spec);
-      const candidates = sourceId ? sources.filter((item) => item.id === sourceId) : sources;
+      await sweepPartials(join(spec.root, ".cache"), {
+        maxAgeMs: this.config.partialMaxAgeMs,
+        maxBytes: this.config.partialMaxBytes,
+      });
+      const candidates = (sourceId ? sources.filter((item) => item.id === sourceId) : sources)
+        .slice()
+        .sort(
+          (a, b) =>
+            this.sourceScore(b, this.sourceHealth.get(this.sourceKey(id, b))) -
+            this.sourceScore(a, this.sourceHealth.get(this.sourceKey(id, a))),
+        );
       if (candidates.length === 0) {
         throw new EnvError(ErrorCode.versionNotFound, `no source configured for ${id}`);
       }
-      let source = candidates[0]!;
-      let entry: IndexEntry | undefined;
+      const matches: Array<{ source: SourceSpec; entry: IndexEntry }> = [];
       onProgress?.("读取远端版本索引");
       for (const candidate of candidates) {
-        const rows = await fetchIndex(candidate, this.config.indexTimeoutMs, signal);
-        const hit = rows.find((item) => item.version === requested);
-        if (hit) {
-          source = candidate;
-          entry = hit;
-          break;
+        try {
+          const rows = await this.indexFor(id, candidate, signal);
+          const hit = rows.find((item) => item.version === requested);
+          if (hit) matches.push({ source: candidate, entry: hit });
+        } catch (error) {
+          onProgress?.(`索引 ${candidate.id} 不可用：${(error as Error).message}`);
         }
       }
-      if (!entry) {
+      if (matches.length === 0) {
         throw new EnvError(
           ErrorCode.versionNotFound,
           `${id} ${requested} is not in ${candidates.map((item) => item.id).join(", ")}`,
         );
       }
-      const archiveName = entry.url.split("/").pop() ?? `runtime-${requested}`;
-      const archive = join(spec.root, ".cache", archiveName);
-      const bytes = await download(entry.url, archive, {
-        timeoutMs: this.config.downloadTimeoutMs,
-        signal,
-        expectedSha256: entry.sha256,
-        onProgress: (received, total) => {
-          const percent = total ? ` ${Math.round((received / total) * 100)}%` : "";
-          onProgress?.(`下载 ${archiveName}: ${(received / 1_048_576).toFixed(1)} MiB${percent}`);
-        },
-      });
-      await mkdir(spec.root, { recursive: true });
-      onProgress?.("解压归档");
-      await extractArchive(archive, existing);
-      onProgress?.("校验安装结果");
-      await rm(archive, { force: true });
-      const binary = await this.binaryPath(spec, requested);
-      if (!(await this.exists(binary))) {
-        await rm(existing, { recursive: true, force: true });
-        throw new EnvError(
-          ErrorCode.verifyFailed,
-          `archive did not contain ${spec.binSubdir}/${spec.exe}`,
-        );
+      const failures: string[] = [];
+      let lastError: unknown;
+      for (const match of matches) {
+        const { source, entry } = match;
+        if (!entry.sha256 && this.config.checksumPolicy === "require") {
+          failures.push(`${source.id}: 缺少 SHA-256`);
+          lastError = new EnvError(
+            ErrorCode.checksumRequired,
+            `${id} ${entry.version} has no SHA-256 in source ${source.id}`,
+          );
+          continue;
+        }
+        if (!entry.sha256 && this.config.checksumPolicy === "warn") {
+          onProgress?.(`警告：${source.id} 未提供 SHA-256，跳过校验`);
+        }
+        const archiveName = entry.url.split("/").pop() ?? `runtime-${requested}`;
+        const archive = join(spec.root, ".cache", archiveName);
+        try {
+          const bytes = await download(entry.url, archive, {
+            timeoutMs: this.config.downloadTimeoutMs,
+            signal,
+            expectedSha256: entry.sha256,
+            partialMaxAgeMs: this.config.partialMaxAgeMs,
+            partialMaxBytes: this.config.partialMaxBytes,
+            onProgress: (received, total) => {
+              const percent = total ? ` ${Math.round((received / total) * 100)}%` : "";
+              onProgress?.(
+                `下载 ${archiveName}: ${(received / 1_048_576).toFixed(1)} MiB${percent}`,
+              );
+            },
+          });
+          await mkdir(spec.root, { recursive: true });
+          onProgress?.("解压归档");
+          await extractArchive(archive, existing);
+          onProgress?.("校验安装结果");
+          await rm(archive, { force: true });
+          const binary = await this.binaryPath(spec, requested);
+          if (!(await this.exists(binary))) {
+            throw new EnvError(
+              ErrorCode.verifyFailed,
+              `archive did not contain ${spec.binSubdir}/${spec.exe}`,
+            );
+          }
+          this.emit("runtime/installed", {
+            runtimeId: id,
+            version: requested,
+            path: existing,
+          });
+          this.invalidateRuntime(id);
+          return { runtimeId: id, version: requested, path: existing, bytes, source: source.id };
+        } catch (error) {
+          lastError = error;
+          failures.push(`${source.id}: ${(error as Error).message}`);
+          await rm(archive, { force: true });
+          await rm(existing, { recursive: true, force: true });
+          onProgress?.(`源 ${source.id} 失败，尝试下一个源`);
+        }
       }
-      this.emit("runtime/installed", { runtimeId: id, version: requested, path: existing });
-      return { runtimeId: id, version: requested, path: existing, bytes, source: source.id };
+      const detail = failures.length > 0 ? ` (${failures.join("; ")})` : "";
+      if (lastError instanceof EnvError) {
+        throw new EnvError(lastError.code, `${id} ${requested} 安装失败${detail}`);
+      }
+      throw new EnvError(ErrorCode.network, `${id} ${requested} 安装失败${detail}`);
     });
   }
 
@@ -712,6 +1112,8 @@ export class EnvRuntimeService extends Service {
       }
     }
     this.emit("runtime/removed", { runtimeId: id, version: normalized });
+    this.invalidateRuntime(id);
+    this.invalidateIndexes(id);
   }
 
   /** Point a scope at one installed version. */
@@ -719,8 +1121,16 @@ export class EnvRuntimeService extends Service {
     id: string,
     version: string,
     scope: string,
-    options: { force?: boolean } = {},
-  ): Promise<ApplyResult> {
+    options: { force?: boolean; verify?: boolean; dryRun?: boolean } = {},
+  ): Promise<
+    ApplyResult & {
+      verified: boolean;
+      reported?: string;
+      warnings: string[];
+      planId?: string;
+      dryRun?: boolean;
+    }
+  > {
     await this.loaded;
     const spec = this.spec(id);
     const kind = await this.adapter(spec);
@@ -741,41 +1151,1060 @@ export class EnvRuntimeService extends Service {
     if (!(await this.exists(binary))) {
       throw new EnvError(ErrorCode.versionNotFound, `${id} ${normalized} is not installed`);
     }
+    const extra = adapterEnvPatch(kind, normalized);
+    const result = await this.activate(spec, scope, {
+      home: target,
+      segment: dirname(binary),
+      version: normalized,
+      actor: "tool:runtime_use",
+      kind,
+      extra,
+      verifyVersion: options.verify,
+      dryRun: options.dryRun,
+    });
+    this.emit("runtime/activated", {
+      runtimeId: id,
+      version: normalized,
+      scope,
+      path: target,
+      verified: result.verified,
+    });
+    return result;
+  }
+
+  /**
+   * Point a scope at a directory discovered outside the install root, for
+   * example a JDK that `PATH` already exposes. The directory itself becomes the
+   * managed PATH segment; the home variable points at its parent when the user
+   * picked a `bin` folder.
+   */
+  async usePath(
+    id: string,
+    dir: string,
+    scope: string,
+    options: { force?: boolean; home?: string; verify?: boolean } = {},
+  ): Promise<ApplyResult & { verified: boolean; reported?: string; warnings: string[] }> {
+    await this.loaded;
+    const spec = this.spec(id);
+    const kind = await this.adapter(spec);
+    const target = resolvePath(dir);
+    if (!(await this.isDirectory(target))) {
+      throw new EnvError(ErrorCode.versionNotFound, `directory not found: ${target}`);
+    }
+    const hits = await matchExecutables(target, [spec], WINDOWS);
+    if (hits.length === 0) {
+      throw new EnvError(ErrorCode.versionNotFound, `${target} does not contain ${spec.exe}`);
+    }
     const binSubdir = kind === "native" ? spec.binSubdir : adapterBinSubdir(kind);
-    const binDir = dirname(binary);
+    const binName = binSubdir ? basename(binSubdir) : "";
+    const home =
+      options.home?.trim() ||
+      (binName && normalizeSegment(basename(target), WINDOWS) === normalizeSegment(binName, WINDOWS)
+        ? dirname(target)
+        : target);
+    const folder = folderVersion(home);
+    const reported = await this.tryVersion(
+      join(target, hits[0]!.exe),
+      spec.versionArgs,
+      spec.probeHidden !== false,
+    );
+    const version = folder ?? reported ?? basename(target);
+    const folderParsed = folder ? parseVersion(folder) : undefined;
+    const reportedParsed = reported ? parseVersion(reported) : undefined;
+    const mismatch = Boolean(
+      folderParsed && reportedParsed && compareVersions(folderParsed, reportedParsed) !== 0,
+    );
+    const locked = this.doc.locks?.[id];
+    if (locked && options.force !== true) {
+      const pinned = parseVersion(locked);
+      const current = parseVersion(version);
+      if (!pinned || !current || compareVersions(pinned, current) !== 0) {
+        throw new EnvError(
+          ErrorCode.versionLocked,
+          `${id} is locked to ${locked}; switch with force or unlock it first`,
+        );
+      }
+    }
+    const result = await this.activate(spec, scope, {
+      home,
+      segment: target,
+      version,
+      actor: "tool:runtime_use_path",
+      kind,
+      extra: {},
+      verifyVersion: options.verify,
+    });
+    if (mismatch) {
+      result.warnings.push(
+        `目录名给出 ${folder}，但 ${spec.exe} 报告 ${reported}；记录采用目录版本 ${version}`,
+      );
+    }
+    this.emit("runtime/activated", {
+      runtimeId: id,
+      version,
+      scope,
+      path: target,
+      source: "path",
+      verified: result.verified,
+    });
+    return result;
+  }
+
+  /**
+   * Transactional activation shared by `use` and `usePath`: reconcile PATH,
+   * write the home variable, push user/sys scopes to the OS, then read back the
+   * resolved state and run the binary. A mismatch rolls the revision back.
+   */
+  private async activate(
+    spec: RuntimeSpec,
+    scope: string,
+    options: {
+      home: string;
+      segment: string;
+      version: string;
+      actor: string;
+      kind: AdapterId;
+      extra: Record<string, string>;
+      verifyVersion?: boolean;
+      dryRun?: boolean;
+    },
+  ): Promise<
+    ApplyResult & {
+      verified: boolean;
+      reported?: string;
+      warnings: string[];
+      planId?: string;
+      dryRun?: boolean;
+    }
+  > {
     const core = this.core();
     const resolved = await core.resolve(scope);
     const currentPath = resolved.values[keyId("PATH")]?.value ?? "";
     const ledger = await core.ledger(scope);
-    const managedPaths = Object.values(ledger.managed).flatMap((previous) => [
-      previous,
-      join(previous, binSubdir),
-    ]);
-    const next = reconcilePath(currentPath, [binDir], managedPaths, "prepend");
-    const extra = adapterEnvPatch(kind, normalized);
+    const extra = options.extra;
+    const env = this.activationEnv(resolved.values, ledger.managed, spec, options.home, extra);
+    const managedPaths = this.managedSegments(ledger.managed, env);
+    const chosen = await this.pathSegmentsFor(
+      spec,
+      options.kind,
+      options.home,
+      options.segment,
+      env,
+    );
+    const next = this.composePath(currentPath, chosen.segments, managedPaths, env);
+    const keys = ["PATH", spec.envKey, ...Object.keys(extra)];
+    const warnings: string[] = [];
+    warnings.push(...chosen.warnings);
+    if (WINDOWS && next.length > 8191) {
+      // `reg add` receives the whole value on one command line; oversized
+      // values fail late, so say it before writing.
+      warnings.push(`PATH 长度 ${next.length} 字符，可能超过系统写入上限，建议先清理重复目录`);
+    }
     const plan = await core.planBatch(
       scope,
-      { PATH: next.value, [spec.envKey]: target, ...extra },
-      { actor: "tool:runtime_use", managed: { [id]: target }, order: [id] },
+      { PATH: next, [spec.envKey]: options.home, ...extra },
+      { actor: options.actor, managed: { [spec.id]: options.home }, order: [spec.id] },
     );
-    const result = await core.apply(plan.id, "tool:runtime_use");
+    if (options.dryRun === true) {
+      return {
+        scope: plan.scope,
+        revision: plan.baseRevision,
+        applied: 0,
+        skipped: plan.ops.length,
+        diff: plan.diff,
+        verified: false,
+        warnings,
+        planId: plan.id,
+        dryRun: true,
+      };
+    }
+    const before = await this.snapshotRefs(scope);
+    const result = await core.apply(plan.id, options.actor);
+    try {
+      const sync = await this.syncScopeKeys(scope, keys);
+      if (sync && sync.written === false && sync.reason) {
+        // The profile carries the change but the OS refuses it: say so instead
+        // of reporting a clean activation.
+        warnings.push(`系统环境未写入：${sync.reason}`);
+      }
+    } catch (error) {
+      // The profile already carries the new value; leaving it beside an
+      // unwritten OS half would read back as a different world. Undo first.
+      const notes = await this.undoActivation(scope, before, keys);
+      throw this.withNotes(error, notes);
+    }
+
+    let reported: string | undefined;
+    try {
+      const verification = await this.verifyActivation(spec, scope, {
+        ...options,
+        segments: chosen.segments,
+      });
+      reported = verification.reported;
+      warnings.push(...verification.warnings);
+    } catch (error) {
+      const notes = await this.undoActivation(scope, before, keys);
+      throw this.withNotes(error, notes);
+    }
+    return { ...result, verified: reported !== undefined, reported, warnings };
+  }
+
+  /** Append rollback notes to an error without losing its code. */
+  private withNotes(error: unknown, notes: readonly string[]): unknown {
+    if (notes.length === 0) return error;
+    if (error instanceof EnvError)
+      return new EnvError(error.code, `${error.message}；${notes.join("；")}`);
+    if (error instanceof Error) {
+      error.message = `${error.message}；${notes.join("；")}`;
+      return error;
+    }
+    return error;
+  }
+
+  /** Best-effort rollback and OS resync; every failure becomes a visible note. */
+  private async undoActivation(
+    scope: string,
+    before: readonly string[],
+    keys: readonly string[],
+  ): Promise<string[]> {
+    const core = this.core();
+    const notes: string[] = [];
+    const ref = await this.newestSnapshot(scope, before);
+    if (!ref) {
+      notes.push("没有可用快照，未回滚");
+      return notes;
+    }
+    try {
+      await core.rollback?.(ref);
+      notes.push(`已回滚到快照 ${ref}`);
+    } catch (error) {
+      notes.push(`回滚到 ${ref} 失败：${(error as Error).message}`);
+    }
+    await this.syncScopeKeys(scope, keys).catch((error: Error) => {
+      notes.push(`回滚后同步系统环境失败：${error.message}`);
+    });
+    return notes;
+  }
+
+  /**
+   * Managed PATH segments of every runtime: the literal home, the executable
+   * directory and every rendered reference (primary plus secondary segments
+   * such as CARGO_HOME/bin). Callers expand these against the activation env.
+   */
+  private managedSegments(
+    managed: Record<string, string>,
+    env: Record<string, string | undefined>,
+  ): string[] {
+    const specs = this.allSpecs();
+    return Object.entries(managed).flatMap(([id, segment]) => {
+      const spec = specs.find((item) => item.id === id);
+      if (!spec) return [segment];
+      const kind = spec.adapter && spec.adapter !== "auto" ? spec.adapter : "native";
+      const sub = exeSubdirOf(spec, kind === "native" ? "" : adapterBinSubdir(kind));
+      const templates =
+        spec.pathSegments && spec.pathSegments.length > 0
+          ? spec.pathSegments
+          : [spec.pathTemplate ?? ""];
+      const rendered = templates.map((template) =>
+        renderPathSegment(spec.envKey, sub, WINDOWS, template),
+      );
+      const legacy = spec.pathTemplate
+        ? [renderPathSegment(spec.envKey, sub, WINDOWS, spec.pathTemplate)]
+        : [];
+      return [
+        segment,
+        exeDirOf(segment, sub),
+        // Earlier releases wrote the absolute executable directory; keep every
+        // reference form in the removable set so old entries do not linger.
+        ...rendered,
+        ...legacy,
+        ...rendered.map((reference) => expandPathValue(reference, env, WINDOWS)),
+        ...legacy.map((reference) => expandPathValue(reference, env, WINDOWS)),
+      ];
+    });
+  }
+
+  /** Expanded secondary segments (Rust cargo bin, Python Scripts) per family. */
+  private companionSegments(
+    managed: Record<string, string>,
+    env: Record<string, string | undefined>,
+  ): Record<string, string[]> {
+    const out: Record<string, string[]> = {};
+    for (const [id, home] of Object.entries(managed)) {
+      const spec = this.allSpecs().find((item) => item.id === id);
+      if (!spec?.pathSegments || spec.pathSegments.length < 2) continue;
+      const kind = spec.adapter && spec.adapter !== "auto" ? spec.adapter : "native";
+      const sub = exeSubdirOf(spec, kind === "native" ? "" : adapterBinSubdir(kind));
+      const scoped = { ...env, [spec.envKey]: home };
+      const list: string[] = [];
+      for (const [index, template] of spec.pathSegments.entries()) {
+        if (index === 0) continue;
+        const ref = renderPathSegment(spec.envKey, sub, WINDOWS, template);
+        const expanded = expandPathValue(ref, scoped, WINDOWS);
+        if (!expanded || expanded === ref) continue;
+        list.push(expanded);
+      }
+      if (list.length > 0) out[id] = list;
+    }
+    return out;
+  }
+
+  /** Executable subdirectory of one runtime on this platform. */
+  private exeSubdir(spec: RuntimeSpec, kind: AdapterId): string {
+    return exeSubdirOf(spec, kind === "native" ? "" : adapterBinSubdir(kind));
+  }
+
+  /**
+   * Environment used to expand PATH references: process env first, then every
+   * managed home as a fallback, then the authoritative scope view, then adapter
+   * extras and the activation home. The scope wins over stale ledger homes so
+   * `%VAR%\bin` expands to the value the user actually has.
+   */
+  private activationEnv(
+    values: Record<string, { value?: string } | undefined>,
+    managed: Record<string, string>,
+    spec: RuntimeSpec,
+    home: string,
+    extra: Record<string, string>,
+  ): Record<string, string | undefined> {
+    const env: Record<string, string | undefined> = { ...process.env };
+    for (const [id, dir] of Object.entries(managed)) {
+      const target = this.allSpecs().find((item) => item.id === id);
+      if (target) env[target.envKey] = dir;
+    }
+    for (const [key, entry] of Object.entries(values)) {
+      if (entry?.value !== undefined) env[key] = entry.value;
+    }
+    Object.assign(env, extra);
+    env[spec.envKey] = home;
+    return env;
+  }
+
+  /** Drop managed/duplicate entries, then prepend every new segment in order. */
+  private composePath(
+    current: string,
+    next: readonly string[],
+    managed: readonly string[],
+    env: Record<string, string | undefined>,
+  ): string {
+    const keyOf = (segment: string): string => {
+      const expanded = expandPathValue(cleanPathSegment(segment), env, WINDOWS);
+      return normalizeSegment(expanded, WINDOWS);
+    };
+    const managedKeys = new Set(managed.map(keyOf).filter(Boolean));
+    const nextList: string[] = [];
+    const seen = new Set<string>();
+    for (const segment of next) {
+      const key = keyOf(segment);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      nextList.push(segment);
+    }
+    const kept: string[] = [];
+    for (const segment of splitPath(current, WINDOWS)) {
+      const key = keyOf(segment);
+      if (!key || managedKeys.has(key) || seen.has(key)) continue;
+      seen.add(key);
+      kept.push(segment);
+    }
+    return joinPath([...nextList, ...kept], WINDOWS);
+  }
+
+  /**
+   * PATH segments to write for one activation. The primary segment keeps the
+   * variable reference (`%JAVA_HOME%\bin`) and must expand to the executable
+   * directory; secondary segments (Rust `CARGO_HOME/bin`, Python `Scripts`)
+   * are kept only when their variables resolve and the directory exists.
+   */
+  private async pathSegmentsFor(
+    spec: RuntimeSpec,
+    kind: AdapterId,
+    home: string,
+    segment: string,
+    env: Record<string, string | undefined>,
+  ): Promise<{ segments: string[]; warnings: string[] }> {
+    const sub = this.exeSubdir(spec, kind);
+    const templates = (spec.pathSegments ?? []).map((item) => item.trim()).filter(Boolean);
+    const primaryWarning = (rendered: string, expanded: string): string =>
+      `PATH 模板 ${rendered} 解析为 ${expanded}，与目标 ${segment} 不一致，改用字面路径`;
+    if (templates.length === 0) {
+      const rendered = renderPathSegment(spec.envKey, sub, WINDOWS, spec.pathTemplate);
+      const expanded = expandPathValue(rendered, env, WINDOWS);
+      if (normalizeSegment(expanded, WINDOWS) === normalizeSegment(segment, WINDOWS)) {
+        return { segments: [rendered], warnings: [] };
+      }
+      return { segments: [segment], warnings: [primaryWarning(rendered, expanded)] };
+    }
+    const segments: string[] = [];
+    const warnings: string[] = [];
+    const seen = new Set<string>();
+    for (const [index, template] of templates.entries()) {
+      const rendered = renderPathSegment(spec.envKey, sub, WINDOWS, template);
+      const expanded = expandPathValue(rendered, env, WINDOWS);
+      const unresolved = WINDOWS
+        ? /%[A-Za-z_][A-Za-z0-9_]*%/u.test(expanded)
+        : /\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*/u.test(expanded);
+      if (unresolved) {
+        if (index === 0) {
+          segments.push(segment);
+          seen.add(normalizeSegment(segment, WINDOWS));
+          warnings.push(primaryWarning(rendered, expanded));
+        } else {
+          warnings.push(`PATH 段 ${rendered} 的变量未定义，已跳过`);
+        }
+        continue;
+      }
+      const key = normalizeSegment(expanded, WINDOWS);
+      if (!key || seen.has(key)) continue;
+      if (index === 0) {
+        if (key !== normalizeSegment(segment, WINDOWS)) {
+          segments.push(segment);
+          seen.add(normalizeSegment(segment, WINDOWS));
+          warnings.push(primaryWarning(rendered, expanded));
+        } else {
+          segments.push(rendered);
+          seen.add(key);
+        }
+        continue;
+      }
+      if (!(await this.exists(expanded))) {
+        warnings.push(`PATH 段 ${rendered} 目录不存在，已跳过`);
+        continue;
+      }
+      segments.push(rendered);
+      seen.add(key);
+    }
+    if (segments.length === 0) segments.push(segment);
+    return { segments, warnings };
+  }
+
+  /** Push changed keys of a user or sys scope into the operating system. */
+  private async syncScopeKeys(
+    scope: string,
+    keys: readonly string[],
+  ): Promise<ScopeSyncResult | undefined> {
     const kindOfScope = scope.split(":", 1)[0];
-    if (kindOfScope === "user" || kindOfScope === "sys") {
-      const system = (
-        this.ctx as unknown as { get?: (name: string) => SystemTarget | undefined }
-      ).get?.("envSystem");
-      if (system) {
-        const raw = await core.rawEntries(scope);
-        const byKey = new Map(Object.values(raw).map((entry) => [keyId(entry.key), entry]));
-        const changes: ScopeChange[] = ["PATH", spec.envKey, ...Object.keys(extra)].map((key) => {
-          const entry = byKey.get(keyId(key));
-          return entry ? { key: entry.key, value: entry.value } : { key };
-        });
-        await syncSystemScope(system, scope, changes);
+    if (kindOfScope !== "user" && kindOfScope !== "sys") return undefined;
+    const system = this.systemTarget();
+    if (!system) return undefined;
+    const core = this.core();
+    const raw = await core.rawEntries(scope);
+    const byKey = new Map(Object.values(raw).map((entry) => [keyId(entry.key), entry]));
+    const changes: ScopeChange[] = keys.map((key) => {
+      const entry = byKey.get(keyId(key));
+      return entry ? { key: entry.key, value: entry.value } : { key };
+    });
+    return syncSystemScope(system, scope, changes);
+  }
+
+  private async snapshotRefs(scope: string): Promise<string[]> {
+    const core = this.core();
+    if (typeof (core as unknown as { snapshots?: unknown }).snapshots !== "function") return [];
+    try {
+      return (await core.snapshots(scope)).map((row) => row.ref);
+    } catch {
+      return [];
+    }
+  }
+
+  /** Snapshot created by the last apply, or the newest one when nothing is new. */
+  private async newestSnapshot(
+    scope: string,
+    before: readonly string[],
+  ): Promise<string | undefined> {
+    const after = await this.snapshotRefs(scope);
+    if (after.length === 0) return undefined;
+    if (before.length === 0) return after[0];
+    return after.find((ref) => !before.includes(ref)) ?? after[0];
+  }
+
+  /**
+   * Verify an activation from the plugin's own resolved state: the target
+   * directory must be the first PATH segment that provides the executable, the
+   * home variable must read back, and the binary must report the expected
+   * version. Failures are raised so the caller can roll back.
+   */
+  private async verifyActivation(
+    spec: RuntimeSpec,
+    scope: string,
+    options: {
+      home: string;
+      segment: string;
+      version: string;
+      verifyVersion?: boolean;
+      segments?: readonly string[];
+    },
+  ): Promise<{ reported?: string; warnings: string[] }> {
+    const core = this.core();
+    if (typeof (core as unknown as { snapshots?: unknown }).snapshots !== "function") {
+      return { warnings: ["核心未暴露快照能力，跳过写后校验"] };
+    }
+    const warnings: string[] = [];
+    const resolved = await core.resolve(scope);
+    const ledger = await core
+      .ledger(scope)
+      .catch(() => ({ managed: {} as Record<string, string> }));
+    const env = this.activationEnv(resolved.values, ledger.managed, spec, options.home, {});
+    const path = resolved.values[keyId("PATH")]?.value ?? "";
+    const wanted = normalizeSegment(options.segment, WINDOWS);
+    let winner: string | undefined;
+    for (const segment of splitPath(path, WINDOWS)) {
+      const dir = expandPathValue(cleanPathSegment(segment), env, WINDOWS);
+      if (normalizeSegment(dir, WINDOWS) === wanted) {
+        winner = dir;
+        break;
+      }
+      if ((await matchExecutables(dir, [spec], WINDOWS)).length > 0) {
+        winner = dir;
+        break;
       }
     }
-    this.emit("runtime/activated", { runtimeId: id, version: normalized, scope, path: target });
+    if (!winner) {
+      warnings.push(`PATH 中没有找到 ${spec.exe}，跳过优先级校验`);
+    } else if (normalizeSegment(winner, WINDOWS) !== wanted) {
+      throw new EnvError(ErrorCode.verifyFailed, `${spec.id}: PATH 首位仍是 ${winner}，切换未生效`);
+    }
+    const homeValue = resolved.values[keyId(spec.envKey)]?.value;
+    if (
+      homeValue !== undefined &&
+      normalizeSegment(homeValue, WINDOWS) !== normalizeSegment(options.home, WINDOWS)
+    ) {
+      throw new EnvError(
+        ErrorCode.verifyFailed,
+        `${spec.envKey} 回读为 ${homeValue}，期望 ${options.home}`,
+      );
+    }
+    const expectedSegments = options.segments ?? [options.segment];
+    const actualHead = splitPath(path, WINDOWS)
+      .slice(0, expectedSegments.length)
+      .map((segment) => normalizeSegment(expandPathValue(segment, env, WINDOWS), WINDOWS));
+    const expectedHead = expectedSegments.map((segment) =>
+      normalizeSegment(expandPathValue(segment, env, WINDOWS), WINDOWS),
+    );
+    if (
+      actualHead.length !== expectedHead.length ||
+      actualHead.some((segment, index) => segment !== expectedHead[index])
+    ) {
+      throw new EnvError(
+        ErrorCode.verifyFailed,
+        `${spec.id}: PATH 前 ${expectedSegments.length} 段为 ${actualHead.join(" ; ") || "(空)"}，期望 ${expectedHead.join(" ; ")}`,
+      );
+    }
+    if (options.verifyVersion === false) return { warnings };
+    const binary = join(options.segment, spec.exe);
+    if (!(await this.exists(binary))) {
+      warnings.push(`未找到 ${binary}，跳过版本校验`);
+      return { warnings };
+    }
+    const raw = await this.tryVersion(binary, spec.versionArgs, spec.probeHidden !== false);
+    if (raw === undefined) {
+      warnings.push(`${spec.exe} 无法执行，跳过版本校验`);
+      return { warnings };
+    }
+    const reported = parseVersion(raw);
+    if (!reported) {
+      warnings.push(`无法从输出识别版本：${raw.slice(0, 120)}`);
+      return { warnings };
+    }
+    const expected = parseVersion(options.version);
+    if (expected && compareVersions(expected, reported) !== 0) {
+      throw new EnvError(ErrorCode.verifyFailed, `${spec.id} 报告 ${reported}，期望 ${expected}`);
+    }
+    return { reported, warnings };
+  }
+
+  private async tryVersion(
+    binary: string,
+    args: readonly string[],
+    hidden = true,
+  ): Promise<string | undefined> {
+    try {
+      return await runVersionCommand(binary, args, this.config.probeTimeoutMs, { hidden });
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Read the selected PATH scopes plus manual roots and probe every segment. */
+  async pathProbe(
+    options: {
+      sources?: readonly string[];
+      roots?: readonly string[];
+      verify?: boolean;
+      runtimeIds?: readonly string[];
+      scope?: string;
+      timeoutMs?: number;
+      budgetMs?: number;
+      maxVerifyRuns?: number;
+      runner?: VersionRunner;
+    } = {},
+  ): Promise<PathProbeResult> {
+    await this.loaded;
+    const settings = this.pathSettingsNow();
+    const sources = this.normalizeSources(options.sources ?? settings.sources);
+    const roots = (options.roots ?? settings.roots).slice(0, MAX_MANUAL_ROOTS);
+    const specs =
+      options.runtimeIds && options.runtimeIds.length > 0
+        ? options.runtimeIds.map((id) => this.spec(id))
+        : this.allSpecs();
+    const read = await this.readPathScopes(sources, options.scope);
+    const managed = await this.core()
+      .ledger(options.scope ?? "user")
+      .then((ledger) => ledger.managed)
+      .catch(() => ({}));
+    const result = await probePath({
+      paths: read.values,
+      manualRoots: roots,
+      specs,
+      verify: options.verify ?? settings.verify,
+      timeoutMs: options.timeoutMs ?? this.config.probeTimeoutMs,
+      budgetMs: options.budgetMs ?? this.config.probeBudgetMs,
+      maxVerifyRuns: options.maxVerifyRuns,
+      env: read.env,
+      managed,
+      companions: this.companionSegments(managed, read.env),
+      windows: WINDOWS,
+      runner: options.runner,
+    });
+    result.warnings.unshift(...read.warnings);
     return result;
+  }
+
+  /** Manual PATH selection persisted in `runtime.json`. */
+  async pathSettings(): Promise<PathScanSettings> {
+    await this.loaded;
+    return this.pathSettingsNow();
+  }
+
+  private pathSettingsNow(): PathScanSettings {
+    const stored = this.doc.pathScan;
+    const sources = (stored?.sources ?? ["process", "user"]).filter((item): item is PathScope =>
+      PATH_SCOPES.includes(item as PathScopeId),
+    );
+    return {
+      sources: sources.length > 0 ? [...new Set(sources)] : ["process", "user"],
+      roots: [
+        ...new Set(
+          (stored?.roots ?? [])
+            .map((root) => root.trim())
+            .filter(Boolean)
+            .slice(0, MAX_MANUAL_ROOTS),
+        ),
+      ],
+      verify: stored?.verify !== false,
+    };
+  }
+
+  private normalizeSources(sources: readonly string[]): PathScope[] {
+    if (sources.length === 0) return ["process", "user"];
+    const next: PathScope[] = [];
+    for (const source of sources) {
+      if (!PATH_SCOPES.includes(source as PathScopeId)) {
+        throw new EnvError(ErrorCode.valueInvalid, `unknown PATH scope: ${source}`);
+      }
+      next.push(source as PathScope);
+    }
+    return [...new Set(next)];
+  }
+
+  /** Trim, absolutize and dedupe manual roots; the list stays bounded. */
+  private cleanRoots(roots: readonly string[]): string[] {
+    const kept: string[] = [];
+    for (const root of roots) {
+      const text = root.trim();
+      if (!text) continue;
+      const dir = resolvePath(text);
+      const key = normalizeSegment(dir, WINDOWS);
+      if (kept.some((item) => normalizeSegment(item, WINDOWS) === key)) continue;
+      if (kept.length >= MAX_MANUAL_ROOTS) {
+        throw new EnvError(
+          ErrorCode.valueInvalid,
+          `manual directories are capped at ${MAX_MANUAL_ROOTS}; remove one first`,
+        );
+      }
+      kept.push(dir);
+    }
+    return kept;
+  }
+
+  /**
+   * Update the manual probe selection. `addRoot` and `removeRoot` mutate the
+   * directory list, everything else replaces the given field.
+   */
+  async setPathSettings(
+    patch: {
+      sources?: readonly string[];
+      roots?: readonly string[];
+      verify?: boolean;
+      addRoot?: string;
+      removeRoot?: string;
+    } = {},
+  ): Promise<PathScanSettings> {
+    await this.loaded;
+    const current = this.pathSettingsNow();
+    const next: PathScanSettings = {
+      sources: patch.sources ? this.normalizeSources(patch.sources) : current.sources,
+      roots: patch.roots ? this.cleanRoots(patch.roots) : [...current.roots],
+      verify: patch.verify ?? current.verify,
+    };
+    if (patch.addRoot?.trim()) {
+      const dir = resolvePath(patch.addRoot.trim());
+      if (!(await this.isDirectory(dir))) {
+        throw new EnvError(ErrorCode.valueInvalid, `manual root is not a directory: ${dir}`);
+      }
+      next.roots = this.cleanRoots([...next.roots, dir]);
+    }
+    if (patch.removeRoot?.trim()) {
+      const dir = patch.removeRoot.trim();
+      next.roots = next.roots.filter(
+        (root) => normalizeSegment(root, WINDOWS) !== normalizeSegment(dir, WINDOWS),
+      );
+    }
+    this.doc.pathScan = {
+      sources: next.sources,
+      roots: next.roots,
+      verify: next.verify,
+    };
+    await this.saveDoc();
+    this.emit("runtime/path-settings", next);
+    return next;
+  }
+
+  private systemTarget(): SystemTarget | undefined {
+    return (this.ctx as unknown as { get?: (name: string) => SystemTarget | undefined }).get?.(
+      "envSystem",
+    );
+  }
+
+  /** Read the chosen PATH scopes without writing anything. */
+  private async readPathScopes(
+    sources: readonly PathScope[],
+    scope?: string,
+  ): Promise<{ values: PathValue[]; env: Record<string, string | undefined>; warnings: string[] }> {
+    const warnings: string[] = [];
+    const maps: Partial<Record<"user" | "sys", Record<string, string>>> = {};
+    const system = this.systemTarget();
+    if (system) {
+      for (const scope of ["sys", "user"] as const) {
+        try {
+          maps[scope] = await system.read(scope);
+        } catch (error) {
+          warnings.push(`${scope}: ${(error as Error).message}`);
+        }
+      }
+    }
+    const env: Record<string, string | undefined> = {};
+    for (const source of ["sys", "user"] as const) Object.assign(env, maps[source] ?? {});
+    Object.assign(env, process.env);
+    // A PATH entry may be written as `%JAVA_HOME%\bin`; the variable often
+    // lives only in the plugin state, so the resolved scope must win last.
+    if (scope) {
+      const resolved = await this.core()
+        .resolve(scope)
+        .catch(() => undefined);
+      for (const [key, entry] of Object.entries(resolved?.values ?? {})) {
+        if (entry?.value !== undefined) env[key] = entry.value;
+      }
+    }
+
+    const values: PathValue[] = [];
+    for (const source of sources) {
+      if (source === "process") {
+        values.push({ source, value: process.env.PATH ?? process.env.Path });
+        continue;
+      }
+      const map = maps[source];
+      if (map) {
+        const key = Object.keys(map).find((name) => keyId(name) === "PATH");
+        values.push({
+          source,
+          value: key ? map[key] : undefined,
+          available: true,
+          reason: key ? undefined : `${source} 作用域没有 PATH 变量`,
+        });
+        continue;
+      }
+      if (!WINDOWS && source === "user") {
+        let path: string | undefined;
+        try {
+          path = (await this.core().resolve("user")).values[keyId("PATH")]?.value;
+        } catch {
+          path = undefined;
+        }
+        values.push({
+          source,
+          value: path,
+          available: Boolean(path),
+          reason: path ? undefined : "用户作用域没有 PATH 记录",
+        });
+        continue;
+      }
+      values.push({
+        source,
+        available: false,
+        reason: WINDOWS ? "未组合 envSystem，无法读取该作用域" : "该平台不支持系统级 PATH",
+      });
+    }
+    return { values, env, warnings };
+  }
+
+  /**
+   * Merge root installs, manual roots and PATH hits into one version table.
+   * Rows carry their origin, the reported version and whether they win on PATH.
+   */
+  async scanVersions(
+    id: string,
+    options: {
+      verify?: boolean;
+      sources?: readonly string[];
+      includePath?: boolean;
+      scope?: string;
+    } = {},
+  ): Promise<RuntimeScan> {
+    await this.loaded;
+    const spec = this.spec(id);
+    const kind = await this.adapter(spec);
+    const settings = this.pathSettingsNow();
+    const binSubdir = kind === "native" ? spec.binSubdir : adapterBinSubdir(kind);
+    const sources = this.normalizeSources(options.sources ?? settings.sources);
+    const includePath = options.includePath !== false;
+    const probe = await this.pathProbe({
+      runtimeIds: [id],
+      sources,
+      roots: options.includePath === false ? [] : settings.roots,
+      verify: options.verify ?? settings.verify,
+      scope: options.scope,
+    });
+    const warnings = [...probe.warnings];
+    const verifyDeadline = Date.now() + this.config.probeBudgetMs;
+    let verifySkipped = 0;
+
+    const rows: RuntimeScanRow[] = [];
+    for (const version of await this.installedVersions(spec)) {
+      const path = await this.versionPath(spec, version);
+      rows.push({
+        version,
+        display: version.includes(".") ? `v${version}` : version,
+        path,
+        origins: ["root"],
+        verified: false,
+        active: false,
+      });
+    }
+    for (const root of settings.roots) {
+      for (const name of await this.safeReaddir(root)) {
+        const dir = join(root, name);
+        const version = folderVersion(dir);
+        if (!version) continue;
+        const probed = await probeDirectory(dir, [spec], { verify: false, windows: WINDOWS });
+        if (probed.hits.length === 0) continue;
+        rows.push({
+          version,
+          display: version.includes(".") ? `v${version}` : version,
+          path: dir,
+          origins: ["manual"],
+          verified: false,
+          active: false,
+        });
+      }
+    }
+    if (includePath) {
+      for (const segment of probe.segments) {
+        if (segment.duplicate || segment.companion) continue;
+        for (const hit of segment.hits) {
+          if (hit.runtimeId !== id) continue;
+          const detected = hit.version ?? folderVersion(segment.dir);
+          rows.push({
+            version: detected ?? "",
+            display: detected ? (detected.includes(".") ? `v${detected}` : detected) : "未知版本",
+            path: segment.dir,
+            origins: [segment.source === "manual" ? "manual" : "path"],
+            verified: hit.verified,
+            reported: hit.version,
+            pathIndex: segment.source === "manual" ? undefined : segment.index,
+            active: false,
+          });
+        }
+      }
+    }
+
+    const merged = new Map<string, RuntimeScanRow>();
+    for (const row of rows) {
+      const key = normalizeSegment(row.path, WINDOWS);
+      const existing = merged.get(key);
+      if (!existing) {
+        merged.set(key, row);
+        continue;
+      }
+      for (const origin of row.origins) {
+        if (!existing.origins.includes(origin)) existing.origins.push(origin);
+      }
+      existing.verified ||= row.verified;
+      existing.reported ??= row.reported;
+      existing.pathIndex ??= row.pathIndex;
+      if (!existing.version.includes(".") && row.version.includes(".")) {
+        existing.version = row.version;
+        existing.display = row.display;
+      }
+    }
+    const mergedRows = [...merged.values()];
+
+    const activeSegment = probe.segments.find(
+      (segment) =>
+        segment.source !== "manual" &&
+        !segment.duplicate &&
+        !segment.companion &&
+        segment.hits.some((hit) => hit.runtimeId === id && !hit.shadowed),
+    );
+    const activePath = activeSegment?.dir;
+    const activeVersion = activeSegment?.hits.find((hit) => hit.runtimeId === id)?.version;
+
+    for (const row of mergedRows) {
+      const exeDir = row.origins.includes("path") ? row.path : exeDirOf(row.path, binSubdir);
+      row.active = Boolean(
+        activePath && normalizeSegment(exeDir, WINDOWS) === normalizeSegment(activePath, WINDOWS),
+      );
+      if (options.verify === false) continue;
+      if (row.verified) continue;
+      if (Date.now() >= verifyDeadline) {
+        verifySkipped += 1;
+        continue;
+      }
+      // A manual directory may already be the executable folder, while a root
+      // version directory keeps its binaries one level down.
+      const candidates = row.origins.includes("path")
+        ? [row.path]
+        : [exeDirOf(row.path, binSubdir), row.path];
+      let hit: { version?: string; verified: boolean; error?: string } | undefined;
+      for (const dir of new Set(candidates)) {
+        const probed = await probeDirectory(dir, [spec], {
+          verify: true,
+          timeoutMs: this.config.probeTimeoutMs,
+          windows: WINDOWS,
+        });
+        hit = probed.hits[0];
+        if (hit) break;
+      }
+      if (!hit) {
+        row.error = `缺少 ${spec.exe}`;
+        continue;
+      }
+      row.verified = hit.verified;
+      row.reported = hit.version;
+      if (hit.error) row.error = hit.error;
+      const expected = parseVersion(row.version);
+      const reported = hit.version ? parseVersion(hit.version) : undefined;
+      if (expected && reported) {
+        row.matches = compareVersions(expected, reported) === 0;
+        if (!row.matches) {
+          warnings.push(
+            `${id} ${row.path}：目录版本 ${row.version} 与可执行文件报告的 ${hit.version} 不一致`,
+          );
+        }
+      }
+    }
+
+    if (verifySkipped > 0) {
+      warnings.push(`版本校验已超时，${verifySkipped} 个版本仅按目录名推断`);
+    }
+
+    mergedRows.sort((left, right) => compareVersions(right.version, left.version));
+    let activeRow = mergedRows.find((row) => row.active);
+    if (!activeRow) {
+      // No PATH winner: the scope ledger or env key still names the current
+      // version, so the table must not look like nothing is selected.
+      const chosen = await this.current(id, options.scope ?? "user").catch(() => undefined);
+      const wanted = chosen ? parseVersion(chosen) : undefined;
+      if (wanted) {
+        activeRow = mergedRows.find((row) => {
+          const value = parseVersion(row.version);
+          return Boolean(value && compareVersions(value, wanted) === 0);
+        });
+        if (activeRow) activeRow.active = true;
+      }
+    }
+    return {
+      runtimeId: id,
+      root: await this.root(spec),
+      activePath,
+      activeVersion: activeRow?.version || activeVersion || undefined,
+      rows: mergedRows,
+      conflicts: probe.conflicts,
+      warnings,
+    };
+  }
+
+  /** Directory that wins for one runtime on the effective PATH. */
+  async resolveOnPath(
+    id: string,
+    options: { sources?: readonly string[]; scope?: string; verify?: boolean } = {},
+  ): Promise<PathResolution> {
+    await this.loaded;
+    const spec = this.spec(id);
+    const probe = await this.pathProbe({
+      runtimeIds: [id],
+      sources: options.sources,
+      roots: [],
+      verify: options.verify !== false,
+      scope: options.scope,
+    });
+    const segment = probe.segments.find(
+      (row) =>
+        !row.duplicate &&
+        !row.companion &&
+        row.hits.some((hit) => hit.runtimeId === id && !hit.shadowed),
+    );
+    if (segment) {
+      const hit = segment.hits.find((row) => row.runtimeId === id)!;
+      return {
+        runtimeId: id,
+        dir: segment.dir,
+        exePath: join(segment.dir, hit.exe),
+        version: hit.version,
+        verified: hit.verified,
+        source: "path",
+        segmentIndex: segment.index,
+        warnings: probe.warnings,
+      };
+    }
+    const home = await this.core()
+      .resolve(options.scope ?? "user")
+      .then((view) => view.values[keyId(spec.envKey)]?.value)
+      .catch(() => undefined);
+    if (home) {
+      const dir = (await this.isDirectory(join(home, spec.binSubdir || "")))
+        ? join(home, spec.binSubdir || "")
+        : home;
+      const hits = await matchExecutables(dir, [spec], WINDOWS);
+      if (hits.length > 0) {
+        return {
+          runtimeId: id,
+          dir,
+          exePath: join(dir, hits[0]!.exe),
+          version: folderVersion(home) ?? parseVersion(home),
+          verified: false,
+          source: "env",
+          warnings: probe.warnings,
+        };
+      }
+    }
+    return { runtimeId: id, verified: false, warnings: probe.warnings };
+  }
+
+  private async safeReaddir(dir: string): Promise<string[]> {
+    try {
+      return await readdir(dir);
+    } catch {
+      return [];
+    }
+  }
+
+  private async isDirectory(path: string): Promise<boolean> {
+    try {
+      return (await stat(path)).isDirectory();
+    } catch {
+      return false;
+    }
   }
 
   /** Detect the version that a binary reports. */
@@ -792,8 +2221,8 @@ export class EnvRuntimeService extends Service {
           ? ["/d", "/s", "/c", `"${binary}" ${spec.versionArgs.map((arg) => `"${arg}"`).join(" ")}`]
           : spec.versionArgs;
         const { stdout, stderr } = await execFileAsync(command, args, {
-          windowsHide: true,
-          timeout: 15_000,
+          windowsHide: spec.probeHidden !== false,
+          timeout: this.config.probeTimeoutMs,
         });
         const raw = `${stdout} ${stderr}`.trim();
         const detected = parseVersion(raw);
@@ -801,6 +2230,12 @@ export class EnvRuntimeService extends Service {
       } catch {
         // A broken install must not hide the remaining candidates.
       }
+    }
+    const onPath = await this.resolveOnPath(id, { verify: true, scope: "user" }).catch(
+      () => undefined,
+    );
+    if (onPath?.dir && onPath.version) {
+      return { version: onPath.version, path: onPath.exePath ?? onPath.dir, raw: onPath.version };
     }
     const fromEnv = process.env[spec.envKey];
     if (fromEnv) {
@@ -816,10 +2251,7 @@ export class EnvRuntimeService extends Service {
     const core = this.core();
     const ledger = await core.ledger(scope);
     const managed = ledger.managed[id];
-    if (managed) {
-      const base = managed.split(/[\\/]/).filter(Boolean).pop() ?? managed;
-      return parseVersion(base) ?? base;
-    }
+    if (managed) return this.versionOfSegment(managed);
     const resolved = await core.resolve(scope);
     const value = resolved.values[keyId(spec.envKey)]?.value;
     return value ? (parseVersion(value) ?? value) : undefined;
@@ -868,17 +2300,46 @@ export class EnvRuntimeService extends Service {
     if (!/^https?:\/\//i.test(source.url)) {
       throw new EnvError(ErrorCode.valueInvalid, "source URL must use http or https");
     }
-    const existing = [...this.sourcesFor(spec)];
-    if (existing.some((item) => item.id === source.id)) {
+    if (spec.sources.some((item) => item.id === source.id)) {
       throw new EnvError(
         ErrorCode.valueInvalid,
-        `source ${source.id} already exists for ${runtimeId}`,
+        `source ${source.id} is built into ${runtimeId}; override it in Config`,
       );
     }
     const next = { ...source };
-    this.doc.sources[runtimeId] = [...(this.doc.sources[runtimeId] ?? []), next];
+    const userSources = this.doc.sources[runtimeId] ?? [];
+    // Re-adding the same id updates the user source instead of duplicating it.
+    this.doc.sources[runtimeId] = [...userSources.filter((item) => item.id !== source.id), next];
     await this.saveDoc();
+    this.invalidateIndexes(runtimeId);
+    this.emit("runtime/source-added", { runtimeId, source: next });
     return next;
+  }
+
+  /** Remove one user-added source; built-in sources must be changed in Config. */
+  async removeSource(
+    runtimeId: string,
+    sourceId: string,
+  ): Promise<{ runtimeId: string; sourceId: string; removed: boolean }> {
+    await this.loaded;
+    const spec = this.spec(runtimeId);
+    if (spec.sources.some((item) => item.id === sourceId)) {
+      throw new EnvError(
+        ErrorCode.valueInvalid,
+        `source ${sourceId} is built into ${runtimeId}; change it in Config`,
+      );
+    }
+    const current = this.doc.sources[runtimeId] ?? [];
+    const next = current.filter((item) => item.id !== sourceId);
+    if (next.length === current.length) {
+      throw new EnvError(ErrorCode.valueInvalid, `source ${sourceId} not found for ${runtimeId}`);
+    }
+    if (next.length > 0) this.doc.sources[runtimeId] = next;
+    else delete this.doc.sources[runtimeId];
+    await this.saveDoc();
+    this.invalidateIndexes(runtimeId);
+    this.emit("runtime/source-removed", { runtimeId, sourceId });
+    return { runtimeId, sourceId, removed: true };
   }
 
   /** Probe every source of one runtime. */
@@ -889,8 +2350,15 @@ export class EnvRuntimeService extends Service {
     const rows: SourceProbe[] = [];
     for (const source of sources) {
       try {
-        const entries = await fetchIndex(source, this.config.indexTimeoutMs);
-        rows.push({ id: source.id, ok: true, count: entries.length });
+        const entries = await this.indexFor(runtimeId, source, undefined, true);
+        const health = this.sourceHealth.get(this.sourceKey(runtimeId, source));
+        rows.push({
+          id: source.id,
+          ok: health?.ok ?? true,
+          count: entries.length,
+          ...(health?.error ? { error: health.error } : {}),
+          ...(health?.stale ? { stale: true } : {}),
+        });
       } catch (error) {
         rows.push({ id: source.id, ok: false, count: 0, error: (error as Error).message });
       }

@@ -1,3 +1,6 @@
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { Context } from "@deepseek-ai/cordis";
 import { EnvService, MemoryStateStore } from "dsh-env-core";
@@ -14,21 +17,56 @@ const options = {
 };
 
 describe("tool surface", () => {
-  it("defines exactly 30 uniquely named tools", () => {
+  it("defines exactly 37 uniquely named tools", () => {
     const names = [...envTools(ctx, options), ...runtimeTools(ctx)].map((tool) => tool.name);
-    expect(names).toHaveLength(30);
-    expect(new Set(names).size).toBe(30);
+    expect(names).toHaveLength(37);
+    expect(new Set(names).size).toBe(37);
   });
 
   it("covers the documented env and runtime prefixes", () => {
     const names = [...envTools(ctx, options), ...runtimeTools(ctx)].map((tool) => tool.name);
     expect(names.filter((name) => name.startsWith("env_"))).toHaveLength(17);
-    expect(names.filter((name) => name.startsWith("runtime_"))).toHaveLength(10);
-    expect(names.filter((name) => name.startsWith("source_"))).toHaveLength(3);
+    expect(names.filter((name) => name.startsWith("runtime_"))).toHaveLength(16);
+    expect(names.filter((name) => name.startsWith("source_"))).toHaveLength(4);
   });
 });
 
 describe("env tools against a live service", () => {
+  it("activates, watches and unwatches a project marker", async () => {
+    const root = mkdtempSync(join(tmpdir(), "dsh-env-tools-project-"));
+    writeFileSync(
+      join(root, ".dshenv.toml"),
+      "[project]\nname = 'tool-demo'\n[env]\nTOOL_FLAG = '1'\n",
+    );
+    const context = new Context();
+    const core = new EnvService(
+      context,
+      {
+        storageBackend: "json",
+        defaultProjectFile: ".dshenv.toml",
+        planTtlMs: 600_000,
+        maxSnapshots: 5,
+        journalLimit: 100,
+      },
+      { store: new MemoryStateStore() },
+    );
+    const project = envTools(context, options).find((tool) => tool.name === "env_project");
+    const activated = (await project!.execute!({ action: "activate", cwd: root }, {} as never)) as {
+      active?: { scope: string };
+    };
+    expect(activated.active?.scope).toBe("project:tool-demo");
+    const watched = (await project!.execute!({ action: "watch", cwd: root }, {} as never)) as {
+      watching?: boolean;
+      reused?: boolean;
+    };
+    expect(watched).toMatchObject({ watching: true, reused: true });
+    expect(await project!.execute!({ action: "unwatch", cwd: root }, {} as never)).toMatchObject({
+      watching: false,
+      removed: true,
+    });
+    await core.dispose();
+  });
+
   it("stages through env_set and reads through env_get", async () => {
     const context = new Context();
     const core = new EnvService(
@@ -78,11 +116,14 @@ describe("env tools against a live service", () => {
       { store: new MemoryStateStore() },
     );
     const writes: Array<{ set: Record<string, string>; unset: string[] }> = [];
+    const os: Record<string, string> = {};
     const system = {
       capabilities: () => ({ writes: ["user"] }),
-      read: async () => ({}),
+      read: async () => ({ ...os }),
       write: async (_scope: string, changes: { set: Record<string, string>; unset: string[] }) => {
         writes.push(changes);
+        for (const [key, value] of Object.entries(changes.set)) os[key] = value;
+        for (const key of changes.unset) delete os[key];
       },
     };
     context.provide("envSystem", system);
@@ -96,6 +137,18 @@ describe("env tools against a live service", () => {
     expect(result.system?.written).toBe(true);
     expect(result.system?.set).toEqual(["FOO"]);
     expect(writes).toEqual([{ set: { FOO: "bar" }, unset: [] }]);
+
+    const unset = tools.find((tool) => tool.name === "env_unset");
+    const removed = (await unset!.execute!(
+      { scope: "user", keys: ["FOO"], dryRun: false },
+      {} as never,
+    )) as { system?: { written: boolean; unset: string[] } };
+    expect(removed.system?.written).toBe(true);
+    expect(removed.system?.unset).toEqual(["FOO"]);
+    expect(writes).toEqual([
+      { set: { FOO: "bar" }, unset: [] },
+      { set: {}, unset: ["FOO"] },
+    ]);
   });
 
   it("imports a .env document and exports it as dotenv", async () => {

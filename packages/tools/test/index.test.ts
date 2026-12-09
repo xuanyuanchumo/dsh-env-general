@@ -3,8 +3,8 @@ import type { Context } from "@deepseek-ai/cordis";
 import { apply, Config, inject, name } from "../src/index.js";
 
 describe("tools plugin", () => {
-  it("registers all thirty tools through one effect and disposes them", () => {
-    const disposers = Array.from({ length: 30 }, () => vi.fn());
+  it("registers all thirty-seven tools through one effect and disposes them", () => {
+    const disposers = Array.from({ length: 37 }, () => vi.fn());
     let index = 0;
     const register = vi.fn(() => disposers[index++]!);
     let disposeAll: (() => void) | undefined;
@@ -21,7 +21,7 @@ describe("tools plugin", () => {
       syncUserScope: true,
       allowSystemWrite: false,
     });
-    expect(register).toHaveBeenCalledTimes(30);
+    expect(register).toHaveBeenCalledTimes(37);
     disposeAll?.();
     for (const dispose of disposers) expect(dispose).toHaveBeenCalledTimes(1);
   });

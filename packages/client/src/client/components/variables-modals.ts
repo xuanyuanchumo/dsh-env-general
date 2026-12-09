@@ -1,0 +1,337 @@
+import type { AnyProps, Ui } from "../types.js";
+import { errorText } from "../types.js";
+
+export function createVariablesModals(ui: Ui) {
+  const {
+    React,
+    h,
+    useCallback,
+    useEffect,
+    useState,
+    callTool,
+    icon,
+    scopeLabelOf,
+    Modal,
+    downloadText,
+  } = ui;
+
+  function SourcesModal(props: AnyProps) {
+    const { scope, keyName, onClose } = props;
+    const [data, setData] = useState<any>(null);
+    const [error, setError] = useState("");
+    useEffect(() => {
+      callTool("env_get", { scope, key: keyName })
+        .then(setData)
+        .catch((reason) => setError(errorText(reason)));
+    }, [scope, keyName]);
+    return h(
+      Modal,
+      {
+        title: `来源 · ${keyName}`,
+        onClose,
+        footer: h("button", { className: "dsh-env-btn", onClick: onClose }, "关闭"),
+      },
+      error ? h("div", { className: "dsh-env-banner" }, error) : null,
+      data
+        ? h(
+            React.Fragment,
+            null,
+            h(
+              "div",
+              { className: "dsh-env-field" },
+              h("label", null, "生效值"),
+              h(
+                "div",
+                {
+                  className: "dsh-env-value",
+                  style: { maxWidth: "none", whiteSpace: "pre-wrap" },
+                },
+                data.masked ? "****（密钥已掩码）" : data.value,
+              ),
+            ),
+            h(
+              "div",
+              { className: "dsh-env-field" },
+              h("label", null, "类型"),
+              h("div", null, data.kind),
+            ),
+            h(
+              "div",
+              { className: "dsh-env-field" },
+              h("label", null, "覆盖链（从低到高）"),
+              h(
+                "div",
+                { className: "dsh-env-chips" },
+                (data.sources || []).map((source: string) =>
+                  h(
+                    "span",
+                    { className: "dsh-env-badge path", key: source, title: source },
+                    scopeLabelOf(source),
+                  ),
+                ),
+              ),
+            ),
+          )
+        : h("div", { className: "dsh-env-muted" }, "正在解析来源…"),
+    );
+  }
+
+  function ImportModal(props: AnyProps) {
+    const { scope, onClose, onPlan } = props;
+    const [text, setText] = useState("");
+    const [secret, setSecret] = useState(false);
+    const [fileName, setFileName] = useState("");
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState("");
+    const pick = (event: any) => {
+      const file = event.target.files && event.target.files[0];
+      if (!file) return;
+      setFileName(file.name);
+      const reader = new FileReader();
+      reader.onload = () => setText(String(reader.result || ""));
+      reader.onerror = () => setError("读取文件失败");
+      reader.readAsText(file);
+    };
+    const submit = async () => {
+      if (!text.trim()) {
+        setError("请粘贴 .env 内容或选择文件");
+        return;
+      }
+      setBusy(true);
+      setError("");
+      try {
+        const plan = await callTool("env_import", {
+          scope,
+          content: text,
+          secret,
+          dryRun: true,
+        });
+        onPlan(plan, `导入 ${plan.count} 个变量到 ${scope}`);
+      } catch (reason) {
+        setError(errorText(reason));
+      } finally {
+        setBusy(false);
+      }
+    };
+    return h(
+      Modal,
+      {
+        title: `导入 .env → ${scope}`,
+        onClose,
+        wide: true,
+        footer: h(
+          React.Fragment,
+          null,
+          h("button", { className: "dsh-env-btn", onClick: onClose, disabled: busy }, "取消"),
+          h(
+            "button",
+            { className: "dsh-env-btn primary", onClick: submit, disabled: busy },
+            busy ? h("span", { className: "dsh-env-spin" }) : null,
+            "解析并生成计划",
+          ),
+        ),
+      },
+      h(
+        "div",
+        { className: "dsh-env-toolbar", style: { marginBottom: "10px" } },
+        h("span", { className: "dsh-env-muted" }, fileName ? `已读取 ${fileName}` : "选择本地文件"),
+        h(
+          "label",
+          { className: "dsh-env-btn", style: { cursor: "pointer" } },
+          icon("upload", 13),
+          "选择文件",
+          h("input", {
+            type: "file",
+            accept: ".env,.txt,text/plain",
+            style: { display: "none" },
+            onChange: pick,
+          }),
+        ),
+      ),
+      h(
+        "div",
+        { className: "dsh-env-field" },
+        h("label", null, "内容"),
+        h("textarea", {
+          className: "dsh-env-input",
+          rows: 12,
+          value: text,
+          placeholder: "FOO=bar\nexport TOKEN=******\n# 支持注释、引号与空行",
+          style: { fontFamily: 'var(--ds-font-family-code,"SFMono-Regular",Consolas,monospace)' },
+          onChange: (event: any) => setText(event.target.value),
+        }),
+      ),
+      h(
+        "label",
+        { className: "dsh-env-check" },
+        h("input", {
+          type: "checkbox",
+          checked: secret,
+          onChange: (event: any) => setSecret(event.target.checked),
+        }),
+        "把本次导入的所有值标记为密钥",
+      ),
+      h(
+        "div",
+        { className: "dsh-env-muted", style: { marginTop: "8px" } },
+        "导入会生成一份变更计划，确认后才写入；值不会被 shell 执行，${VAR} 保持字面量。",
+      ),
+      error ? h("div", { className: "dsh-env-banner", style: { marginTop: "10px" } }, error) : null,
+    );
+  }
+
+  function ExportModal(props: AnyProps) {
+    const { scope, onClose, onDone } = props;
+    const [format, setFormat] = useState("dotenv");
+    const [includeSecrets, setIncludeSecrets] = useState(false);
+    const [askSecret, setAskSecret] = useState(false);
+    const [data, setData] = useState<any>(null);
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState("");
+    const load = useCallback(async () => {
+      setBusy(true);
+      setError("");
+      try {
+        setData(
+          await callTool("env_export", {
+            scope,
+            format,
+            includeSecrets,
+            inline: true,
+          }),
+        );
+      } catch (reason) {
+        setError(errorText(reason));
+      } finally {
+        setBusy(false);
+      }
+    }, [scope, format, includeSecrets]);
+    useEffect(() => {
+      load();
+    }, [load]);
+    const extension = format === "json" ? "json" : format === "yaml" ? "yaml" : "env";
+    const text = data?.content || "";
+    return h(
+      Modal,
+      {
+        title: `导出 ${scope}`,
+        onClose,
+        wide: true,
+        footer: h(
+          React.Fragment,
+          null,
+          h("button", { className: "dsh-env-btn", onClick: onClose }, "关闭"),
+          h(
+            "button",
+            {
+              className: "dsh-env-btn",
+              onClick: async () => {
+                try {
+                  await navigator.clipboard.writeText(text);
+                  onDone("已复制导出内容");
+                } catch {
+                  onDone("当前浏览器不允许写入剪贴板");
+                }
+              },
+              disabled: !text,
+            },
+            icon("copy", 12),
+            "复制",
+          ),
+          h(
+            "button",
+            {
+              className: "dsh-env-btn primary",
+              onClick: () => {
+                downloadText(`${scope.replace(/[^a-z0-9_-]/gi, "_")}.${extension}`, text);
+                onDone(`已下载 ${extension} 文件`);
+              },
+              disabled: !text || busy,
+            },
+            icon("download", 12),
+            "下载",
+          ),
+        ),
+      },
+      h(
+        "div",
+        { className: "dsh-env-toolbar" },
+        h(
+          "div",
+          { className: "dsh-env-segment", role: "group", "aria-label": "导出格式" },
+          [
+            ["dotenv", ".env"],
+            ["json", "JSON"],
+            ["yaml", "YAML"],
+          ].map(([id, label]) =>
+            h(
+              "button",
+              {
+                key: id,
+                type: "button",
+                className: format === id ? "active" : "",
+                onClick: () => setFormat(String(id)),
+              },
+              label,
+            ),
+          ),
+        ),
+        h("span", { style: { flex: 1 } }),
+        h(
+          "label",
+          { className: "dsh-env-check" },
+          h("input", {
+            type: "checkbox",
+            checked: includeSecrets,
+            onChange: (event: any) => {
+              if (event.target.checked) setAskSecret(true);
+              else setIncludeSecrets(false);
+            },
+          }),
+          "包含密钥明文",
+        ),
+      ),
+      askSecret
+        ? h(
+            "div",
+            { className: "dsh-env-banner", style: { marginBottom: "10px" } },
+            h("div", null, "导出文件将包含密钥明文，请确认存放位置安全。"),
+            h(
+              "div",
+              { style: { display: "flex", gap: "8px", marginTop: "8px" } },
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn danger",
+                  onClick: () => {
+                    setAskSecret(false);
+                    setIncludeSecrets(true);
+                  },
+                },
+                "确认导出明文",
+              ),
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn",
+                  onClick: () => setAskSecret(false),
+                },
+                "取消",
+              ),
+            ),
+          )
+        : null,
+      h(
+        "div",
+        { className: "dsh-env-muted", style: { marginBottom: "6px" } },
+        `${data?.keys ?? 0} 个键` +
+          (data?.redacted ? " · 密钥已掩码" : "") +
+          (busy ? " · 生成中…" : ""),
+      ),
+      error ? h("div", { className: "dsh-env-banner" }, error) : null,
+      h("div", { className: "dsh-env-codeblock" }, text || "（空）"),
+    );
+  }
+
+  return { SourcesModal, ImportModal, ExportModal };
+}

@@ -61,7 +61,9 @@ describe("runtime service activation", () => {
     await service.use("go", "1.24.0", "project");
 
     expect(captured.values?.DSH_GO_HOME).toBe(versionRoot);
-    expect(captured.values?.PATH?.startsWith(join(versionRoot, "bin"))).toBe(true);
+    // PATH carries the variable reference, not the absolute install directory.
+    const head = captured.values?.PATH?.split(process.platform === "win32" ? ";" : ":")[0];
+    expect(head).toBe(process.platform === "win32" ? "%DSH_GO_HOME%\\bin" : "$DSH_GO_HOME/bin");
     expect(captured.managed).toEqual({ go: versionRoot });
   });
 

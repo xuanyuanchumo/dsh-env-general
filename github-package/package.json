@@ -1,6 +1,6 @@
 {
   "name": "dsh-env-general",
-  "version": "0.3.0",
+  "version": "0.9.0",
   "description": "Unified environment and runtime manager for DeepSeek Harness",
   "homepage": "https://github.com/xuanyuanchumo/dsh-env-general#readme",
   "bugs": {
@@ -45,6 +45,7 @@
     "node": ">=24.11.0"
   },
   "dsh": {
+    "manifestVersion": 1,
     "bundle": {
       "patch": "./cordis.patch.yml"
     }

@@ -9,6 +9,7 @@ const tools = {
     if (name === "env_list") {
       return {
         execute: async (args) => {
+          calls.push({ name: "env_list", args });
           const scope = (args as { scope: string }).scope;
           return {
             scope,
@@ -53,9 +54,27 @@ const tools = {
     }
     if (name === "env_project") {
       return {
-        execute: async () => ({
-          projects: [{ id: "project:demo", origin: "D:/work/demo", globs: ["packages/**"] }],
-        }),
+        execute: async (args: any) =>
+          args?.action === "current"
+            ? {
+                active: {
+                  scope: "project:demo",
+                  file: "D:/work/demo/.dshenv.toml",
+                  cwd: "D:/work/demo",
+                  activatedAt: "2026-12-09T00:00:00.000Z",
+                },
+                project: { id: "project:demo", origin: "D:/work/demo" },
+                file: {
+                  file: "D:/work/demo/.dshenv.toml",
+                  root: "D:/work/demo",
+                  name: "demo",
+                  globs: ["packages/**"],
+                  env: { FOO: "bar" },
+                },
+              }
+            : {
+                projects: [{ id: "project:demo", origin: "D:/work/demo", globs: ["packages/**"] }],
+              },
       };
     }
     if (name === "env_set") {
@@ -78,6 +97,7 @@ describe("client host bridge", () => {
     expect(createRoutes(ctx, config).map((route) => route.path)).toEqual([
       "/api/dsh-env/health",
       "/api/dsh-env/overview",
+      "/api/dsh-env/paths",
       "/api/dsh-env/tool",
     ]);
   });
@@ -107,7 +127,19 @@ describe("client host bridge", () => {
     expect(overview.projects).toEqual([
       { id: "project:demo", origin: "D:/work/demo", globs: ["packages/**"] },
     ]);
+    expect(overview.activeProject).toMatchObject({
+      scope: "project:demo",
+      file: "D:/work/demo/.dshenv.toml",
+    });
+    expect(overview.projectFile).toMatchObject({
+      name: "demo",
+      env: { FOO: "bar" },
+    });
     expect(overview.warnings).toEqual([]);
+    const projectList = calls
+      .filter((call) => call.name === "env_list")
+      .findLast((call) => (call.args as { scope?: string }).scope === "project");
+    expect((projectList?.args as { limit?: number } | undefined)?.limit).toBe(2000);
   });
 
   it("adds a merged effective view without leaking secrets", async () => {

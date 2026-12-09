@@ -18,6 +18,7 @@ export default {
       provider: "v8",
       reporter: ["text", "json-summary"],
       include: ["src/**/*.ts"],
+      exclude: ["src/client/**"],
       thresholds: { statements: 88, branches: 70, functions: 90, lines: 90 },
     },
   },

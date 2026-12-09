@@ -6,3 +6,19 @@ export declare function compareVersions(a: string, b: string): number;
 export declare function sortVersions<T extends {
     version: string;
 }>(rows: T[]): T[];
+/** One row accepted by {@link selectVersion}. */
+export interface VersionCandidate {
+    version: string;
+    /** Node-style LTS codename, or true when the index only exposes a flag. */
+    lts?: string | boolean;
+    channel?: string;
+}
+/** How a version request was interpreted. */
+export type VersionMatch = "exact" | "prefix" | "lts" | "latest" | "stable" | "channel";
+/** Resolve `20.11.0`, `20.x`, `lts`, `latest` or a channel against candidate rows. */
+export declare function selectVersion<T extends VersionCandidate>(rows: readonly T[], request: string, options?: {
+    prerelease?: boolean;
+}): {
+    row: T;
+    matchedBy: VersionMatch;
+} | undefined;

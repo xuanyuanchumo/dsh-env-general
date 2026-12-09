@@ -70,8 +70,8 @@ export function createState(): EnvState {
     snapshots: {},
     plans: {},
     journal: [],
+    journalSegments: {},
     seq: 0,
-    mirrors: {},
   };
 }
 
@@ -104,8 +104,20 @@ export function ensureScope(state: EnvState, id: string): ScopeNode {
   return node;
 }
 
+/** Active named scopes injected into deeper chains. */
+export interface ActiveScopes {
+  profile?: string;
+  session?: string;
+}
+
+/** Accept `desktop` or `profile:desktop` for an active scope name. */
+function qualify(kind: ScopeKind, value: string): string {
+  const trimmed = value.trim();
+  return trimmed.includes(":") ? trimmed : `${kind}:${trimmed}`;
+}
+
 /** Ordered ancestry from the weakest existing root to the scope itself. */
-export function scopeChain(state: EnvState, id: string): ScopeNode[] {
+export function scopeChain(state: EnvState, id: string, active: ActiveScopes = {}): ScopeNode[] {
   const target = ensureScope(state, id);
   const chain: ScopeNode[] = [target];
   let cursor = target.parent;
@@ -118,5 +130,21 @@ export function scopeChain(state: EnvState, id: string): ScopeNode[] {
     chain.push(node);
     cursor = node.parent;
   }
-  return chain.reverse();
+  const ordered = chain.reverse();
+  const insert = (kind: ScopeKind, value: string | undefined): void => {
+    if (!value) return;
+    const node = ensureScope(state, qualify(kind, value));
+    if (ordered.some((item) => item.id === node.id)) return;
+    const rank = scopeRank(kind);
+    const index = ordered.findIndex((item) => scopeRank(item.kind) >= rank);
+    if (index < 0) ordered.push(node);
+    else ordered.splice(index, 0, node);
+  };
+  if (target.kind !== "sys" && target.kind !== "user" && target.kind !== "dshGlobal") {
+    insert("profile", active.profile);
+  }
+  if (target.kind === "session" || target.kind === "project") {
+    insert("session", active.session);
+  }
+  return ordered;
 }

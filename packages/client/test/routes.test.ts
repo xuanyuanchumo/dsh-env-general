@@ -41,10 +41,15 @@ function request(options: {
   remoteAddress?: string;
 }): never {
   const stream = Readable.from(options.body === undefined ? [] : [Buffer.from(options.body)]);
+  const headers: Record<string, string> = {
+    host: "127.0.0.1",
+    ...(options.method === "POST" ? { origin: "http://127.0.0.1" } : {}),
+    ...options.headers,
+  };
   return Object.assign(stream, {
     method: options.method ?? "GET",
     url: options.url ?? "/",
-    headers: options.headers ?? {},
+    headers,
     socket: { remoteAddress: options.remoteAddress ?? "127.0.0.1" },
   }) as never;
 }
@@ -62,6 +67,10 @@ function jsonBody(res: FakeResponse): { ok: boolean; data?: unknown; error?: unk
   return JSON.parse(res.body) as { ok: boolean; data?: unknown; error?: unknown };
 }
 
+const pathCalls: Array<Record<string, unknown>> = [];
+let journalCalls = 0;
+let runtimeCalls = 0;
+
 const tools: ToolRegistry = {
   get(name) {
     if (name === "env_list") {
@@ -69,13 +78,69 @@ const tools: ToolRegistry = {
         execute: async (args) => {
           const scope = (args as { scope: string }).scope;
           return scope === "user"
-            ? { revision: 7, entries: [{ key: "HOME", value: "/home" }], truncated: false }
-            : { revision: 0, entries: [] };
+            ? {
+                revision: 7,
+                entries: [{ key: "HOME", value: "/home" }],
+                total: 1,
+                truncated: false,
+              }
+            : { revision: 0, entries: [], total: 0 };
         },
       };
     }
-    if (name === "runtime_list") return { execute: async () => ({ runtimes: [{ id: "node" }] }) };
-    if (name === "env_journal") return { execute: async () => ({ records: [], total: 0 }) };
+    if (name === "runtime_list") {
+      return {
+        execute: async () => {
+          runtimeCalls += 1;
+          return { runtimes: [{ id: "node" }] };
+        },
+      };
+    }
+    if (name === "env_journal")
+      return {
+        execute: async () => {
+          journalCalls += 1;
+          return { records: [], total: 0 };
+        },
+      };
+    if (name === "runtime_path_config") {
+      return {
+        execute: async (args) => {
+          const patch = args as { action?: string; addRoot?: string };
+          if (patch.action === "show" || !patch.addRoot) {
+            return { settings: { sources: ["process", "user"], roots: [], verify: true } };
+          }
+          return {
+            settings: { sources: ["process", "user"], roots: [patch.addRoot], verify: true },
+          };
+        },
+      };
+    }
+    if (name === "runtime_path_probe") {
+      return {
+        execute: async (args) => {
+          pathCalls.push(args as Record<string, unknown>);
+          return {
+            platform: "win32",
+            sources: [{ source: "user", available: true, count: 1 }],
+            segments: [
+              {
+                index: 0,
+                source: "user",
+                dir: "C:\\node\\v24.11.0",
+                exists: true,
+                isDirectory: true,
+                duplicate: false,
+                hits: [{ runtimeId: "node", exe: "node.exe", version: "24.11.0" }],
+              },
+            ],
+            conflicts: [],
+            warnings: ["示例告警"],
+            summary: { segments: 1, missing: 0, duplicates: 0, runtimes: 1, shadowed: 0 },
+          };
+        },
+      };
+    }
     if (name === "env_set") {
       return {
         execute: async (args) => ({ echo: args }),
@@ -89,6 +154,7 @@ describe("panel HTTP routes", () => {
   const routes = createRoutes({ tools } as unknown as Context, config);
   const health = routes.find((route) => route.path === "/api/dsh-env/health")!;
   const overview = routes.find((route) => route.path === "/api/dsh-env/overview")!;
+  const paths = routes.find((route) => route.path === "/api/dsh-env/paths")!;
   const tool = routes.find((route) => route.path === "/api/dsh-env/tool")!;
 
   it("serves health on a loopback GET", async () => {
@@ -97,6 +163,10 @@ describe("panel HTTP routes", () => {
     expect(jsonBody(res)).toMatchObject({ ok: true, data: { name: "dsh-env-client" } });
     expect(res.headers["cache-control"]).toBe("no-store");
     expect(res.headers["content-length"]).toBe(Buffer.byteLength(res.body));
+    expect(res.headers["content-security-policy"]).toContain("default-src 'none'");
+    expect(res.headers["x-content-type-options"]).toBe("nosniff");
+    expect(res.headers["x-frame-options"]).toBe("DENY");
+    expect(res.headers["referrer-policy"]).toBe("no-referrer");
   });
 
   it("rejects non-loopback callers and cross-origin requests", async () => {
@@ -114,6 +184,36 @@ describe("panel HTTP routes", () => {
       }),
     );
     expect(cross.statusCode).toBe(403);
+
+    const badHost = await call(health, request({ headers: { host: "evil.example" } }));
+    expect(badHost.statusCode).toBe(403);
+
+    const rebindingHost = await call(health, request({ headers: { host: "127.evil.example" } }));
+    expect(rebindingHost.statusCode).toBe(403);
+
+    const missingOrigin = await call(
+      tool,
+      request({
+        method: "POST",
+        body: JSON.stringify({ name: "env_list", args: {} }),
+        headers: { "content-type": "application/json", origin: "" },
+      }),
+    );
+    expect(missingOrigin.statusCode).toBe(403);
+
+    const crossSite = await call(
+      tool,
+      request({
+        method: "POST",
+        body: JSON.stringify({ name: "env_list", args: {} }),
+        headers: {
+          "content-type": "application/json",
+          origin: "http://127.0.0.1",
+          "sec-fetch-site": "cross-site",
+        },
+      }),
+    );
+    expect(crossSite.statusCode).toBe(403);
   });
 
   it("rejects wrong methods and non-JSON tool posts", async () => {
@@ -218,12 +318,91 @@ describe("panel HTTP routes", () => {
     expect(data.scopes[0]).not.toHaveProperty("entries");
   });
 
+  it("serves a lightweight first-paint summary", async () => {
+    journalCalls = 0;
+    runtimeCalls = 0;
+    const res = await call(
+      overview,
+      request({
+        url: "/api/dsh-env/overview?scope=user&mode=summary",
+        headers: { host: "127.0.0.1" },
+      }),
+    );
+    const data = jsonBody(res).data as {
+      partial: boolean;
+      entries: unknown[];
+      effective?: unknown[];
+      journal: unknown[];
+      jobs: unknown[];
+      scopes: Array<{ id: string; count: number }>;
+      runtimes: unknown[];
+    };
+    expect(res.statusCode).toBe(200);
+    expect(data.partial).toBe(true);
+    expect(data.entries).toEqual([]);
+    expect(data.effective).toBeUndefined();
+    expect(data.journal).toEqual([]);
+    expect(data.jobs).toEqual([]);
+    expect(data.scopes.find((scope) => scope.id === "user")?.count).toBe(1);
+    expect(data.runtimes).toEqual([]);
+    expect(journalCalls).toBe(0);
+    expect(runtimeCalls).toBe(0);
+  });
+
+  it("returns 304 for an unchanged overview ETag", async () => {
+    const first = await call(
+      overview,
+      request({ url: "/api/dsh-env/overview?scope=user", headers: { host: "127.0.0.1" } }),
+    );
+    const tag = first.headers.etag;
+    expect(typeof tag).toBe("string");
+    const second = await call(
+      overview,
+      request({
+        url: "/api/dsh-env/overview?scope=user",
+        headers: { host: "127.0.0.1", "if-none-match": String(tag) },
+      }),
+    );
+    expect(second.statusCode).toBe(304);
+    expect(second.body).toBe("");
+    expect(second.headers.etag).toBe(tag);
+    expect(second.headers["content-security-policy"]).toContain("default-src 'none'");
+  });
+
   it("falls back to project for an unknown scope", async () => {
     const res = await call(
       overview,
       request({ url: "/api/dsh-env/overview?scope=../../etc", headers: { host: "127.0.0.1" } }),
     );
     expect((jsonBody(res).data as { selectedScope: string }).selectedScope).toBe("project");
+  });
+
+  it("serves the PATH probe with the saved selection", async () => {
+    pathCalls.length = 0;
+    const res = await call(
+      paths,
+      request({
+        url: "/api/dsh-env/paths?scope=user&sources=user,sys&verify=0",
+        headers: { host: "127.0.0.1" },
+      }),
+    );
+    expect(res.statusCode).toBe(200);
+    const data = jsonBody(res).data as {
+      scope: string;
+      settings: { sources: string[] };
+      segments: Array<{ dir: string; hits: Array<{ runtimeId: string }> }>;
+      warnings: string[];
+    };
+    expect(data.scope).toBe("user");
+    expect(data.settings.sources).toEqual(["process", "user"]);
+    expect(data.segments[0]?.dir).toBe("C:\\node\\v24.11.0");
+    expect(data.segments[0]?.hits[0]?.runtimeId).toBe("node");
+    expect(data.warnings).toEqual(["示例告警"]);
+    expect(pathCalls.at(-1)).toMatchObject({
+      scope: "user",
+      sources: ["user", "sys"],
+      verify: false,
+    });
   });
 });
 
@@ -283,7 +462,7 @@ describe("overview robustness", () => {
 });
 
 describe("panel mounting", () => {
-  it("registers three exact routes and disposes them", () => {
+  it("registers four exact routes and disposes them", () => {
     const register = vi.fn((route: { path: string }) => () => route);
     const disposed: unknown[] = [];
     const fake = {
@@ -300,6 +479,7 @@ describe("panel mounting", () => {
     expect(register.mock.calls.map(([route]) => route.path)).toEqual([
       "/api/dsh-env/health",
       "/api/dsh-env/overview",
+      "/api/dsh-env/paths",
       "/api/dsh-env/tool",
     ]);
     expect(disposed).toHaveLength(1);

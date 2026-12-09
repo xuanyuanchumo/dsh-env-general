@@ -1,6 +1,6 @@
 {
   "name": "dsh-env-runtime",
-  "version": "0.3.0",
+  "version": "0.9.0",
   "description": "Runtime version manager for dsh-env-general.",
   "homepage": "https://github.com/xuanyuanchumo/dsh-env-general#readme",
   "bugs": {
@@ -34,7 +34,7 @@
     "build": "vp pack && tsc -p tsconfig.build.json",
     "check": "vp check",
     "test": "vp test run",
-    "test:coverage": "vp test run --coverage"
+    "test:coverage": "vp test run --coverage --reporter=default --reporter=json --outputFile=coverage/test-results.json"
   },
   "dependencies": {
     "dsh-env-core": "workspace:*",

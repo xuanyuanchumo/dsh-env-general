@@ -1,6 +1,6 @@
 {
   "name": "dsh-env-client",
-  "version": "0.3.0",
+  "version": "0.9.0",
   "description": "Web client panel for dsh-env-general: environment, runtimes, snapshots and diagnostics.",
   "homepage": "https://github.com/xuanyuanchumo/dsh-env-general#readme",
   "bugs": {
@@ -20,6 +20,7 @@
     "lib",
     "client.js",
     "icon.svg",
+    "locale",
     "README.md"
   ],
   "type": "module",
@@ -32,13 +33,17 @@
     },
     "./client": "./client.js",
     "./package.json": "./package.json",
-    "./icon": "./icon.svg"
+    "./icon": "./icon.svg",
+    "./locale/*.json": "./locale/*.json"
   },
   "scripts": {
-    "build": "vp pack && tsc -p tsconfig.build.json",
-    "check": "vp check",
+    "build": "tsc -p tsconfig.client.json && node ../../scripts/build-client.mjs && vp pack && tsc -p tsconfig.build.json",
+    "check": "vp check && tsc -p tsconfig.client.json",
     "test": "vp test run",
-    "test:coverage": "vp test run --coverage"
+    "test:coverage": "vp test run --coverage --reporter=default --reporter=json --outputFile=coverage/test-results.json"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.32"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.0",
@@ -50,6 +55,7 @@
     "node": ">=24.11.0"
   },
   "dsh": {
+    "manifestVersion": 1,
     "client": {
       "platform": "web",
       "inject": [

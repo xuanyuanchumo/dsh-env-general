@@ -7,6 +7,7 @@ import type {
   EnvEntry,
   EnvOp,
   EnvState,
+  PathLedger,
   ScopeId,
   SetOptions,
   Strategy,
@@ -130,6 +131,7 @@ export function createPlan(
   diff: DiffItem[],
   actor: string,
   ttlMs = 10 * 60 * 1000,
+  ledger?: PathLedger,
 ): ChangePlan {
   const now = new Date();
   const plan: ChangePlan = {
@@ -141,6 +143,7 @@ export function createPlan(
     ops,
     diff,
     actor,
+    ...(ledger ? { ledger } : {}),
   };
   return plan;
 }

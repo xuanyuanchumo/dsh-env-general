@@ -6,12 +6,16 @@ declare module "@deepseek-ai/cordis" {
     }
 }
 export { Config, EnvService } from "./service.js";
-export type { Config as EnvConfig, EnvServiceDeps, ResolveView } from "./service.js";
+export type { Config as EnvConfig, EnvServiceDeps, ProjectWatchView, ResolveView, } from "./service.js";
 export { EnvError, ErrorCode, isEnvError } from "./errors.js";
 export { SCOPE_ORDER, createState, ensureScope, normalizeScopeId, parseScopeId, scopeChain, scopeRank, } from "./scopes.js";
 export { resolveLayers, mergeLayers } from "./merge.js";
 export { interpolateValues } from "./interpolate.js";
 export { globToRegExp, matchProjectScope, projectMatches } from "./project.js";
+export { discoverProjectFile, parseProjectFile } from "./project-file.js";
+export { watchProjectDirs } from "./project-watch.js";
+export type { ProjectFileInfo } from "./project-file.js";
+export type { ProjectWatchHandle, ProjectWatchOptions } from "./project-watch.js";
 export type { MergeLayer, MergeResult } from "./merge.js";
 export { applyOps, createEntry, createPlan, diffValues, validateKey, validateValue, } from "./plan.js";
 export { diagnoseAll, diagnoseScope } from "./diagnose.js";
@@ -20,7 +24,7 @@ export type { EnvFileFormat, EnvFileRecord } from "./envfile.js";
 export { isPathKey, isWindowsPlatform, joinPath, keyId, normalizeSegment, previewPath, reconcilePath, splitPath, } from "./path.js";
 export { FileStateStore, KvStateStore, MemoryStateStore, defaultDataDir, normalizeState, openKvStore, } from "./store.js";
 export type { StateStore } from "./store.js";
-export type { ApplyResult, ChangePlan, Diagnostic, DiffItem, EntryView, EnvEntry, EnvKind, EnvOp, EnvState, JournalRecord, Mirror, PathLedger, ResolvedValue, ScopeId, ScopeKind, ScopeNode, SetOptions, Severity, Snapshot, Strategy, } from "./types.js";
+export type { ApplyResult, ChangePlan, Diagnostic, DiagnosticCode, DiffItem, EntryView, EnvEntry, EnvKind, EnvOp, EnvState, JournalRecord, JournalSegment, PathLedger, ProjectActivation, ResolvedValue, ScopeId, ScopeKind, ScopeNode, SetOptions, Severity, Snapshot, Strategy, } from "./types.js";
 /** Plugin name used in logs. */
 export declare const name = "dsh-env-core";
 /** Mount the engine service. */

@@ -46,8 +46,25 @@ export function normalizeState(raw: unknown): EnvState {
     snapshots: input.snapshots ?? {},
     plans: input.plans ?? {},
     journal: Array.isArray(input.journal) ? input.journal : [],
+    journalSegments:
+      input.journalSegments && typeof input.journalSegments === "object"
+        ? input.journalSegments
+        : {},
     seq: typeof input.seq === "number" ? input.seq : 0,
-    mirrors: input.mirrors ?? {},
+    activeProject:
+      input.activeProject &&
+      typeof input.activeProject === "object" &&
+      typeof input.activeProject.scope === "string" &&
+      typeof input.activeProject.file === "string" &&
+      typeof input.activeProject.cwd === "string" &&
+      typeof input.activeProject.activatedAt === "string"
+        ? {
+            scope: input.activeProject.scope,
+            file: input.activeProject.file,
+            cwd: input.activeProject.cwd,
+            activatedAt: input.activeProject.activatedAt,
+          }
+        : undefined,
   };
 }
 

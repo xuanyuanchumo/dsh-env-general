@@ -63,6 +63,11 @@ export interface ChangePlan {
   ops: EnvOp[];
   diff: DiffItem[];
   actor: string;
+  /**
+   * PATH ledger to install together with the plan. Kept out of `EnvState`
+   * until `apply` commits, so an abandoned plan never changes ownership.
+   */
+  ledger?: PathLedger;
 }
 
 /** One primitive operation inside a plan. */
@@ -87,14 +92,24 @@ export interface ResolvedValue {
   sources: ScopeId[];
 }
 
-/** A stored snapshot of one scope. */
+/** One stored snapshot of one scope. */
 export interface Snapshot {
   ref: string;
+  /** SHA-256 of the canonical snapshot payload; equal content shares one ref. */
+  digest?: string;
   scope: ScopeId;
   revision: number;
   createdAt: string;
   entries: Record<string, EnvEntry>;
   ledger?: PathLedger;
+}
+
+/** Archived journal records, kept after the live journal window fills. */
+export interface JournalSegment {
+  id: string;
+  from: number;
+  to: number;
+  records: JournalRecord[];
 }
 
 /** One audit journal record. */
@@ -115,17 +130,6 @@ export interface JournalRecord {
   diff?: DiffItem[];
 }
 
-/** A mirror entry for version sources. */
-export interface Mirror {
-  host: string;
-  kind: "official" | "mirror" | "custom";
-  url: string;
-  weight: number;
-  lastOkAt?: string;
-  lastLatencyMs?: number;
-  failures: number;
-}
-
 /** Persisted state of the whole plugin. */
 export interface EnvState {
   version: 1;
@@ -136,8 +140,11 @@ export interface EnvState {
   snapshots: Record<string, Snapshot>;
   plans: Record<string, ChangePlan>;
   journal: JournalRecord[];
+  /** Segments moved out of the live journal window, oldest first by seq. */
+  journalSegments?: Record<string, JournalSegment>;
   seq: number;
-  mirrors: Record<string, Mirror>;
+  /** Last project activated from a `.dshenv.toml` marker. */
+  activeProject?: ProjectActivation;
 }
 
 /** Options accepted by `set`. */
@@ -151,14 +158,27 @@ export interface SetOptions {
 /** Diagnostic severity. */
 export type Severity = "info" | "warning" | "error";
 
+/** Canonical conflict codes shared by core diagnostics and PATH probes. */
+export type DiagnosticCode = "C_shadow" | "C_amb" | "C_dup" | "C_ver" | "C_miss";
+
 /** One diagnostic row. */
 export interface Diagnostic {
-  code: string;
+  code: DiagnosticCode;
   severity: Severity;
   scope: ScopeId;
   key?: string;
   message: string;
   fix?: string;
+  /** Original v0.4 code, kept for one release when callers still match old names. */
+  legacyCode?: string;
+}
+
+/** Project metadata parsed from `.dshenv.toml`. */
+export interface ProjectActivation {
+  scope: ScopeId;
+  file: string;
+  cwd: string;
+  activatedAt: string;
 }
 
 /** View of one entry handed to tools. */

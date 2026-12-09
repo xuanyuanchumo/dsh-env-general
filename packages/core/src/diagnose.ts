@@ -16,7 +16,8 @@ export function diagnoseScope(state: EnvState, scope: ScopeId): Diagnostic[] {
       const id = keyId(entry.key);
       if (local.has(id)) {
         diagnostics.push({
-          code: "C_case",
+          code: "C_amb",
+          legacyCode: "C_case",
           severity: "error",
           scope: node.id,
           key: entry.key,
@@ -58,7 +59,8 @@ export function diagnoseScope(state: EnvState, scope: ScopeId): Diagnostic[] {
     for (const [segment, count] of counts) {
       if (count > 1) {
         diagnostics.push({
-          code: "C_path",
+          code: "C_dup",
+          legacyCode: "C_path",
           severity: "warning",
           scope,
           key: "PATH",
@@ -75,7 +77,8 @@ export function diagnoseScope(state: EnvState, scope: ScopeId): Diagnostic[] {
     for (const [runtimeId, segment] of Object.entries(ledger.managed)) {
       if (!existsSync(segment)) {
         diagnostics.push({
-          code: "C_missing",
+          code: "C_miss",
+          legacyCode: "C_missing",
           severity: "warning",
           scope: node.id,
           key: "PATH",

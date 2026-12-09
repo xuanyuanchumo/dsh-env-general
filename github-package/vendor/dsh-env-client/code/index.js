@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import Schema from "@deepseek-ai/schemastery";
 // src/index.ts
@@ -72,15 +72,22 @@ const TOOL_NAMES = /* @__PURE__ */ new Set([
 	"runtime_list",
 	"runtime_select",
 	"runtime_versions",
+	"runtime_check_updates",
 	"runtime_install",
 	"runtime_remove",
 	"runtime_use",
+	"runtime_use_path",
 	"runtime_detect",
+	"runtime_scan",
+	"runtime_path_probe",
+	"runtime_path_config",
 	"runtime_lock",
 	"runtime_job",
 	"runtime_add",
+	"runtime_unregister",
 	"source_list",
 	"source_add",
+	"source_remove",
 	"source_test"
 ]);
 function toolsOf(ctx) {
@@ -95,13 +102,41 @@ function coreOf(ctx) {
 function canonicalKey(key) {
 	return process.platform === "win32" ? key.toUpperCase() : key;
 }
-function json(res, status, body) {
+function applySecurityHeaders(res) {
+	res.setHeader("content-security-policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
+	res.setHeader("x-content-type-options", "nosniff");
+	res.setHeader("x-frame-options", "DENY");
+	res.setHeader("referrer-policy", "no-referrer");
+	res.setHeader("permissions-policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()");
+	res.setHeader("cross-origin-resource-policy", "same-origin");
+}
+function json(res, status, body, headers = {}) {
 	const payload = JSON.stringify(body);
 	res.statusCode = status;
+	applySecurityHeaders(res);
 	res.setHeader("content-type", "application/json; charset=utf-8");
 	res.setHeader("cache-control", "no-store");
+	for (const [key, value] of Object.entries(headers)) res.setHeader(key, value);
 	res.setHeader("content-length", Buffer.byteLength(payload));
 	res.end(payload);
+}
+/** Serve a GET payload with a strong ETag and honor If-None-Match. */
+function conditionalJson(req, res, data) {
+	const body = {
+		ok: true,
+		data
+	};
+	const tag = `"${createHash("sha1").update(JSON.stringify(body)).digest("base64url")}"`;
+	const requestTag = req.headers["if-none-match"]?.trim();
+	if (requestTag === tag || requestTag === "*") {
+		res.statusCode = 304;
+		applySecurityHeaders(res);
+		res.setHeader("etag", tag);
+		res.setHeader("cache-control", "no-store");
+		res.end();
+		return;
+	}
+	json(res, 200, body, { etag: tag });
 }
 function errorBody(error) {
 	const value = error;
@@ -115,17 +150,29 @@ function isLoopback(req) {
 	const address = raw.startsWith("::ffff:") ? raw.slice(7) : raw;
 	return address === "::1" || address === "127.0.0.1" || address.startsWith("127.");
 }
-function isSameOrigin(req) {
+/** Only the loopback names the panel is served from are valid Host values. */
+function isAllowedHost(req) {
+	const raw = req.headers.host?.trim().toLowerCase();
+	if (!raw) return false;
+	const host = raw.startsWith("[") ? raw.slice(0, raw.indexOf("]") + 1) : raw.replace(/:\d+$/u, "");
+	if (host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]") return true;
+	const octets = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/u.exec(host);
+	return octets !== null && octets.slice(1).every((part) => Number(part) <= 255);
+}
+function isSameOrigin(req, requireOrigin = false) {
 	const origin = req.headers.origin;
-	if (!origin) return true;
+	if (!origin) return !requireOrigin;
 	try {
-		return new URL(origin).host === req.headers.host;
+		if (new URL(origin).host !== req.headers.host) return false;
 	} catch {
 		return false;
 	}
+	const fetchSite = req.headers["sec-fetch-site"];
+	return !fetchSite || fetchSite === "same-origin" || fetchSite === "none";
 }
 function guard(req, res, method, config) {
-	if (!isLoopback(req) || !isSameOrigin(req)) {
+	const requireOrigin = method === "POST";
+	if (!isLoopback(req) || !isAllowedHost(req) || !isSameOrigin(req, requireOrigin)) {
 		json(res, 403, {
 			ok: false,
 			error: {
@@ -238,37 +285,53 @@ async function buildEffectiveEntries(core, scope, lists, warnings) {
 	}
 }
 /** Build the first-paint payload consumed by the side panel. */
-async function buildOverview(tools, requestedScope, core) {
+async function buildOverview(tools, requestedScope, core, options = {}) {
+	const summary = options.mode === "summary";
 	const selectedScope = scopeOf(requestedScope);
 	const warnings = [];
 	const lists = await Promise.all(SCOPE_DEFS.map(async (scope) => {
 		const data = await safeInvoke(tools, "env_list", {
 			scope: scope.id,
-			limit: 500
+			limit: summary ? 0 : 2e3
 		}, warnings);
+		const entries = Array.isArray(data.entries) ? data.entries : [];
 		return {
 			id: scope.id,
 			label: scope.label,
 			readOnly: scope.readOnly,
 			revision: typeof data.revision === "number" ? data.revision : 0,
-			count: Array.isArray(data.entries) ? data.entries.length : 0,
-			entries: Array.isArray(data.entries) ? data.entries : [],
+			count: typeof data.total === "number" ? data.total : entries.length,
+			entries,
 			truncated: data.truncated === true
 		};
 	}));
 	const selected = lists.find((row) => row.id === selectedScope) ?? lists[lists.length - 1];
-	const [runtimeData, snapshotData, diagnosticData, journalData, jobData, projectData, effective] = await Promise.all([
+	let runtimeData = {};
+	let snapshotData = {};
+	let diagnosticData = {};
+	let projectData = {};
+	let currentProject = {};
+	if (!summary) [runtimeData, snapshotData, diagnosticData, projectData, currentProject] = await Promise.all([
 		safeInvoke(tools, "runtime_list", { scope: selectedScope }, warnings),
 		safeInvoke(tools, "env_rollback", { scope: selectedScope }, warnings),
 		safeInvoke(tools, "env_diagnose", { scope: selectedScope }, warnings),
-		safeInvoke(tools, "env_journal", {
+		safeInvoke(tools, "env_project", { action: "list" }, warnings),
+		safeInvoke(tools, "env_project", { action: "current" }, warnings)
+	]);
+	let journal = [];
+	let journalTotal = 0;
+	let jobs = [];
+	let effective = [];
+	if (!summary) {
+		const [journalData, jobData] = await Promise.all([safeInvoke(tools, "env_journal", {
 			scope: selectedScope,
 			limit: 20
-		}, warnings),
-		safeInvoke(tools, "runtime_job", { action: "list" }, warnings),
-		safeInvoke(tools, "env_project", { action: "list" }, warnings),
-		buildEffectiveEntries(core, selectedScope, lists, warnings)
-	]);
+		}, warnings), safeInvoke(tools, "runtime_job", { action: "list" }, warnings)]);
+		journal = Array.isArray(journalData.records) ? journalData.records : [];
+		journalTotal = typeof journalData.total === "number" ? journalData.total : 0;
+		jobs = Array.isArray(jobData.jobs) ? jobData.jobs : [];
+		effective = await buildEffectiveEntries(core, selectedScope, lists, warnings);
+	}
 	let scopeNodes = [];
 	try {
 		scopeNodes = await core?.listScopes?.() ?? [];
@@ -287,18 +350,44 @@ async function buildOverview(tools, requestedScope, core) {
 		}),
 		selectedScope,
 		revision: selected.revision,
-		entries: selected.entries,
-		effective,
+		partial: summary,
+		entries: summary ? [] : selected.entries,
+		effective: summary ? void 0 : effective,
 		effectiveCount: effective.length,
-		truncated: selected.truncated,
+		truncated: summary ? false : selected.truncated,
 		runtimes: Array.isArray(runtimeData.runtimes) ? runtimeData.runtimes : [],
-		jobs: Array.isArray(jobData.jobs) ? jobData.jobs : [],
+		jobs,
 		projects: Array.isArray(projectData.projects) ? projectData.projects : [],
+		activeProject: currentProject && typeof currentProject === "object" && "active" in currentProject ? currentProject.active : null,
+		projectFile: currentProject && typeof currentProject === "object" && "file" in currentProject ? currentProject.file : null,
 		snapshots: Array.isArray(snapshotData.snapshots) ? snapshotData.snapshots : [],
 		diagnostics: Array.isArray(diagnosticData.diagnostics) ? diagnosticData.diagnostics : [],
-		journal: Array.isArray(journalData.records) ? journalData.records : [],
-		journalTotal: typeof journalData.total === "number" ? journalData.total : 0,
+		journal,
+		journalTotal,
 		warnings
+	};
+}
+/** Build the PATH probe payload: saved selection plus the probed segments. */
+async function buildPaths(tools, options = {}) {
+	const warnings = [];
+	const scope = scopeOf(options.scope ?? null);
+	const settings = await safeInvoke(tools, "runtime_path_config", { action: "show" }, warnings);
+	const probe = await safeInvoke(tools, "runtime_path_probe", {
+		scope,
+		sources: options.sources,
+		verify: options.verify,
+		runtimeIds: options.runtimeId ? [options.runtimeId] : void 0
+	}, warnings);
+	const probeWarnings = Array.isArray(probe.warnings) ? probe.warnings : [];
+	return {
+		scope,
+		settings: settings.settings ?? null,
+		segments: Array.isArray(probe.segments) ? probe.segments : [],
+		sources: Array.isArray(probe.sources) ? probe.sources : [],
+		conflicts: Array.isArray(probe.conflicts) ? probe.conflicts : [],
+		summary: probe.summary ?? null,
+		platform: probe.platform ?? process.platform,
+		warnings: [...warnings, ...probeWarnings]
 	};
 }
 /** Create the exact routes this panel owns. Exported for contract tests. */
@@ -329,10 +418,31 @@ function createRoutes(ctx, config) {
 				if (!guard(req, res, "GET", config)) return;
 				try {
 					const url = new URL(req.url ?? "/", "http://localhost");
-					json(res, 200, {
-						ok: true,
-						data: await buildOverview(tools, url.searchParams.get("scope") ?? "project", coreOf(ctx))
+					conditionalJson(req, res, await buildOverview(tools, url.searchParams.get("scope") ?? "project", coreOf(ctx), { mode: url.searchParams.get("mode") === "summary" ? "summary" : "full" }));
+				} catch (error) {
+					json(res, 500, {
+						ok: false,
+						error: errorBody(error)
 					});
+				}
+			}
+		},
+		{
+			kind: "exact",
+			path: "/api/dsh-env/paths",
+			auth: "anonymous",
+			handler: async (req, res) => {
+				if (!guard(req, res, "GET", config)) return;
+				try {
+					const url = new URL(req.url ?? "/", "http://localhost");
+					const sources = (url.searchParams.get("sources") ?? "").split(",").map((item) => item.trim()).filter(Boolean);
+					const rawVerify = url.searchParams.get("verify");
+					conditionalJson(req, res, await buildPaths(tools, {
+						scope: url.searchParams.get("scope") ?? void 0,
+						sources: sources.length > 0 ? sources : void 0,
+						verify: rawVerify === null ? void 0 : rawVerify !== "0" && rawVerify !== "false",
+						runtimeId: url.searchParams.get("runtimeId") ?? void 0
+					}));
 				} catch (error) {
 					json(res, 500, {
 						ok: false,
@@ -378,4 +488,4 @@ function apply(ctx, config) {
 		};
 	}, "dsh-env-client: routes");
 }
-export { Config, apply, buildEffectiveEntries, buildOverview, createRoutes, inject, invokeTool, name };
+export { Config, apply, buildEffectiveEntries, buildOverview, buildPaths, createRoutes, inject, invokeTool, name };

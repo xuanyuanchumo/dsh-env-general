@@ -24,6 +24,7 @@ describe("service accessors", () => {
     }
     const page = await core.list("project", { prefix: "app_", limit: 2 });
     expect(page.entries.map((entry) => entry.key)).toEqual(["APP_A", "APP_B"]);
+    expect(page.total).toBe(3);
     expect(page.truncated).toBe(true);
     expect(page.revision).toBe(4);
     expect((await core.list("project", { prefix: "app_", limit: 10 })).truncated).toBe(false);
@@ -80,6 +81,51 @@ describe("service accessors", () => {
     expect(await core.journal({ scope: "user" })).toMatchObject({
       records: [expect.objectContaining({ scope: "user" })],
     });
+  });
+
+  it("archives journal records outside the live window", async () => {
+    const store = new MemoryStateStore();
+    const core = new EnvService(new Context(), { ...config, journalLimit: 2 }, { store });
+    for (const key of ["A", "B", "C"]) {
+      await core.apply((await core.planSet("project", key, key)).id);
+    }
+    const journal = await core.journal({ limit: 500 });
+    expect(journal.total).toBe(3);
+    expect(journal.records.map((row) => row.seq)).toEqual([3, 2, 1]);
+    expect(journal.summary.byOp.apply).toBe(3);
+    const state = await store.load();
+    expect(state.journal).toHaveLength(2);
+    expect(Object.values(state.journalSegments ?? {})).toHaveLength(1);
+    expect(Object.values(state.journalSegments ?? {})[0]?.records).toHaveLength(1);
+    await core.dispose();
+  });
+
+  it("rejects a persisted journal with a sequence gap", async () => {
+    const state = createState();
+    state.journal = [
+      {
+        seq: 1,
+        ts: new Date(0).toISOString(),
+        op: "apply",
+        scope: "project",
+        actor: "test",
+        result: "ok",
+        warnings: [],
+      },
+      {
+        seq: 3,
+        ts: new Date(0).toISOString(),
+        op: "apply",
+        scope: "project",
+        actor: "test",
+        result: "ok",
+        warnings: [],
+      },
+    ];
+    state.seq = 3;
+    const core = new EnvService(new Context(), config, { store: new MemoryStateStore(state) });
+    await expect(core.ready()).rejects.toMatchObject({ code: "E_JOURNAL_GAP" });
+    await core.dispose();
   });
 
   it("closes the store on dispose", async () => {

@@ -19,6 +19,11 @@ function fakeRuntime(calls: Call[]) {
     current: record("current", "22.22.1"),
     select: record("select", [{ id: "node", selected: true }]),
     versions: record("versions", { installed: ["22.22.1"], remote: [] }),
+    checkUpdates: record("checkUpdates", {
+      checkedAt: "2026-12-09T05:00:00.000Z",
+      runtimes: [{ runtimeId: "node", status: "current" }],
+      warnings: [],
+    }),
     install: record("install", { runtimeId: "node", version: "24.11.0", installed: true }),
     installBackground: (id: string, version: string, sourceId?: string) => {
       calls.push({ method: "installBackground", args: [id, version, sourceId] });
@@ -40,13 +45,46 @@ function fakeRuntime(calls: Call[]) {
       return id === "job-1";
     },
     addRuntime: record("addRuntime", { id: "custom", selected: true }),
+    removeRuntime: async (id: string, options?: { force?: boolean }) => {
+      calls.push({ method: "removeRuntime", args: [id, options] });
+      if (!options?.force) throw new Error(`${id} still has 1 installed version(s)`);
+      return { runtimeId: id, removed: true };
+    },
     detect: record("detect", { version: "1.0.0", path: "C:\\bin\\x.exe", raw: "v1.0.0" }),
     sources: record("sources", [{ id: "official", url: "https://example.test" }]),
     addSource: async (id: string, source: Record<string, unknown>) => {
       calls.push({ method: "addSource", args: [id, source] });
       return source;
     },
+    removeSource: async (id: string, sourceId: string) => {
+      calls.push({ method: "removeSource", args: [id, sourceId] });
+      return { runtimeId: id, sourceId, removed: true };
+    },
     testSources: record("testSources", [{ sourceId: "official", ok: true, count: 3 }]),
+    pathSettings: record("pathSettings", { sources: ["process", "user"], roots: [], verify: true }),
+    setPathSettings: async (patch: Record<string, unknown>) => {
+      calls.push({ method: "setPathSettings", args: [patch] });
+      return {
+        sources: (patch.sources as string[] | undefined) ?? ["process", "user"],
+        roots: (patch.roots as string[] | undefined) ?? [],
+        verify: (patch.verify as boolean | undefined) ?? true,
+      };
+    },
+    pathProbe: record("pathProbe", {
+      platform: "win32",
+      sources: [{ source: "process", available: true, count: 2 }],
+      segments: [{ index: 0, source: "process", dir: "C:\\bin", exists: true, hits: [] }],
+      conflicts: [],
+      warnings: [],
+      summary: { segments: 2, missing: 0, duplicates: 0, runtimes: 1, shadowed: 0 },
+    }),
+    scanVersions: record("scanVersions", {
+      runtimeId: "node",
+      rows: [{ version: "22.22.1", origins: ["root"], active: false }],
+      conflicts: [],
+      warnings: [],
+    }),
+    usePath: record("usePath", { scope: "project", applied: 1, verified: true }),
   };
 }
 
@@ -106,6 +144,22 @@ describe("runtime tool surface", () => {
     });
   });
 
+  it("checks updates for selected runtimes without installing", async () => {
+    const calls: Call[] = [];
+    const ctx = contextWithRuntime(calls);
+    const result = (await tool(ctx, "runtime_check_updates").execute!(
+      { runtimeIds: ["node"], prerelease: true },
+      {} as never,
+    )) as { checkedAt: string; runtimes: Array<{ runtimeId: string }> };
+    expect(result.runtimes[0]?.runtimeId).toBe("node");
+    expect(calls).toEqual([
+      {
+        method: "checkUpdates",
+        args: [{ runtimeIds: ["node"], prerelease: true }],
+      },
+    ]);
+  });
+
   it("starts a foreground or background install", async () => {
     const calls: Call[] = [];
     const ctx = contextWithRuntime(calls);
@@ -141,7 +195,7 @@ describe("runtime tool surface", () => {
       { runtimeId: "node", version: "22.22.1", scope: "project", force: true },
       {} as never,
     );
-    expect(calls.at(-1)?.args[3]).toEqual({ force: true });
+    expect(calls.at(-1)?.args[3]).toEqual({ force: true, dryRun: true });
 
     await tool(ctx, "runtime_lock").execute!({ runtimeId: "node" }, {} as never);
     expect(calls.at(-1)?.args[1]).toBeNull();
@@ -186,6 +240,9 @@ describe("runtime tool surface", () => {
         envKey: "CUSTOM_HOME",
         root: "/sdk",
         exe: "custom",
+        pathTemplate: "{env}/sdk/bin",
+        pathSegments: ["{env}/{bin}", "{env:CARGO_HOME}/{bin}"],
+        probeHidden: false,
         sources: [{ id: "main" }],
       },
       {} as never,
@@ -196,8 +253,22 @@ describe("runtime tool surface", () => {
       adapter: "auto",
       binSubdir: "",
       versionArgs: ["--version"],
+      pathTemplate: "{env}/sdk/bin",
+      pathSegments: ["{env}/{bin}", "{env:CARGO_HOME}/{bin}"],
+      probeHidden: false,
       sources: [{ id: "main", kind: "custom", url: "", format: "json" }],
     });
+  });
+
+  it("forgets a custom runtime only with the force switch", async () => {
+    const calls: Call[] = [];
+    const ctx = contextWithRuntime(calls);
+    await expect(
+      tool(ctx, "runtime_unregister").execute!({ runtimeId: "custom" }, {} as never),
+    ).rejects.toThrow(/installed/u);
+    await expect(
+      tool(ctx, "runtime_unregister").execute!({ runtimeId: "custom", force: true }, {} as never),
+    ).resolves.toMatchObject({ removed: true });
   });
 
   it("detects a version and reports null when missing", async () => {
@@ -220,10 +291,17 @@ describe("runtime tool surface", () => {
     expect(sources.sources[0]?.id).toBe("official");
 
     const added = (await tool(ctx, "source_add").execute!(
-      { runtimeId: "node", id: "mirror", url: "https://mirror.test", format: "json" },
+      {
+        runtimeId: "node",
+        id: "mirror",
+        url: "https://mirror.test",
+        format: "json",
+        priority: 5,
+      },
       {} as never,
-    )) as { added: { kind: string } };
+    )) as { added: { kind: string; priority?: number } };
     expect(added.added.kind).toBe("custom");
+    expect(added.added.priority).toBe(5);
 
     const probes = (await tool(ctx, "source_test").execute!(
       { runtimeId: "node", sourceId: "official" },
@@ -231,6 +309,75 @@ describe("runtime tool surface", () => {
     )) as { probes: Array<{ ok: boolean }> };
     expect(probes.probes[0]?.ok).toBe(true);
     expect(calls.at(-1)?.args).toEqual(["node", "official"]);
+
+    const removed = (await tool(ctx, "source_remove").execute!(
+      { runtimeId: "node", sourceId: "mirror" },
+      {} as never,
+    )) as { removed: boolean };
+    expect(removed.removed).toBe(true);
+    expect(calls.at(-1)).toMatchObject({ method: "removeSource", args: ["node", "mirror"] });
+  });
+});
+
+describe("runtime path inspection tools", () => {
+  it("shows the saved selection and writes it back", async () => {
+    const calls: Call[] = [];
+    const ctx = contextWithRuntime(calls);
+    const shown = (await tool(ctx, "runtime_path_config").execute!({}, {} as never)) as {
+      settings: { sources: string[]; verify: boolean };
+    };
+    expect(shown.settings.sources).toEqual(["process", "user"]);
+    expect(calls.map((call) => call.method)).toEqual(["pathSettings"]);
+
+    const saved = (await tool(ctx, "runtime_path_config").execute!(
+      { action: "addRoot", addRoot: "D:\\sdk\\node", verify: false },
+      {} as never,
+    )) as { settings: { verify: boolean } };
+    expect(saved.settings.verify).toBe(false);
+    expect(calls.at(-1)).toMatchObject({
+      method: "setPathSettings",
+      args: [{ addRoot: "D:\\sdk\\node", verify: false }],
+    });
+  });
+
+  it("probes the selected scopes and merges the saved settings", async () => {
+    const calls: Call[] = [];
+    const ctx = contextWithRuntime(calls);
+    const result = (await tool(ctx, "runtime_path_probe").execute!(
+      { sources: ["user", "sys"], verify: false },
+      {} as never,
+    )) as { settings: { sources: string[] }; summary: { segments: number } };
+    expect(result.settings.sources).toEqual(["process", "user"]);
+    expect(result.summary.segments).toBe(2);
+    expect(calls.at(-1)).toMatchObject({
+      method: "pathProbe",
+      args: [{ sources: ["user", "sys"], verify: false }],
+    });
+  });
+
+  it("scans every origin and switches to a discovered directory", async () => {
+    const calls: Call[] = [];
+    const ctx = contextWithRuntime(calls);
+    const scan = (await tool(ctx, "runtime_scan").execute!(
+      { runtimeId: "node", verify: true, includePath: true },
+      {} as never,
+    )) as { runtimeId: string; rows: Array<{ version: string }> };
+    expect(scan.rows[0]?.version).toBe("22.22.1");
+
+    const switched = (await tool(ctx, "runtime_use_path").execute!(
+      { runtimeId: "node", dir: "D:\\sdk\\v24.11.0", scope: "project", verify: false },
+      {} as never,
+    )) as { verified: boolean };
+    expect(switched.verified).toBe(true);
+    expect(calls.at(-1)).toMatchObject({
+      method: "usePath",
+      args: [
+        "node",
+        "D:\\sdk\\v24.11.0",
+        "project",
+        { home: undefined, force: false, verify: false },
+      ],
+    });
   });
 });
 

@@ -1,7 +1,8 @@
 import { Service, type Context } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
+import { type ProjectFileInfo } from "./project-file.js";
 import { type StateStore } from "./store.js";
-import type { ApplyResult, ChangePlan, Diagnostic, DiffItem, EntryView, EnvEntry, EnvOp, JournalRecord, PathLedger, ScopeId, ScopeNode, SetOptions, Snapshot } from "./types.js";
+import type { ApplyResult, ChangePlan, Diagnostic, DiffItem, EntryView, EnvEntry, EnvOp, JournalRecord, PathLedger, ProjectActivation, ScopeId, ScopeNode, SetOptions, Snapshot } from "./types.js";
 /** Plugin configuration for the engine. */
 export interface Config {
     /** Root that keeps `state.json`, snapshots and the journal. */
@@ -18,6 +19,10 @@ export interface Config {
     journalLimit: number;
     /** Allow plans in the machine-wide `sys` scope (still needs an elevated provider). */
     allowSystemWrite?: boolean;
+    /** Named profile (for example `desktop`) inserted into session/project chains. */
+    activeProfile?: string;
+    /** Named session inserted into project chains. */
+    activeSession?: string;
 }
 /** Schemastery schema of {@link Config}. */
 export declare const Config: Schema<Config>;
@@ -37,6 +42,15 @@ export interface ResolveView {
         sources: ScopeId[];
     }>;
 }
+/** Result of registering a project marker watcher. */
+export interface ProjectWatchView {
+    cwd: string;
+    file?: ProjectFileInfo;
+    root?: string;
+    watching: true;
+    directories: string[];
+    reused: boolean;
+}
 /** Engine API exposed as `ctx.envCore`. */
 export declare class EnvService extends Service {
     readonly config: Config;
@@ -45,8 +59,17 @@ export declare class EnvService extends Service {
     private readonly now;
     private initialized;
     private readonly initPromise;
+    private readonly projectWatches;
+    private journalChecked;
     constructor(ctx: Context, config: Config, deps?: EnvServiceDeps);
     private init;
+    /** Active named scopes configured for this mount. */
+    private activeScopes;
+    /**
+     * Session scopes are process-local by contract. Drop any that survived a
+     * previous process before the engine becomes visible.
+     */
+    private purgeSessions;
     /** Resolve after the state document is loaded. */
     ready(): Promise<void>;
     private stamp;
@@ -64,6 +87,49 @@ export declare class EnvService extends Service {
     projects(): Promise<ScopeNode[]>;
     /** Deepest project scope matching one working directory. */
     projectFor(cwd: string): Promise<ScopeNode | undefined>;
+    /** Read the nearest `.dshenv.toml` without changing state. */
+    discoverProject(cwd: string, fileName?: string): Promise<ProjectFileInfo | undefined>;
+    /**
+     * Bind the scope described by the nearest marker and copy its `[env]` entries
+     * into the project scope. Only project configuration is written; the OS is
+     * not touched. `apply:false` returns the plan without committing it.
+     */
+    activateProject(cwd: string, options?: {
+        fileName?: string;
+        apply?: boolean;
+        watch?: boolean;
+    }): Promise<{
+        project: ScopeNode;
+        file: ProjectFileInfo;
+        plan?: ChangePlan;
+        applied?: ApplyResult;
+        active: ProjectActivation;
+    }>;
+    /**
+     * Watch the activated marker and its ancestors. The callback re-reads the
+     * nearest marker, rebinds the project and applies its `[env]` entries. This
+     * is the portable substitute for a host cwd event: a marker edit is visible
+     * while the panel stays open, and a newly created marker is picked up from
+     * any watched parent.
+     */
+    watchProject(cwd: string, options?: {
+        fileName?: string;
+        apply?: boolean;
+        debounceMs?: number;
+    }): Promise<ProjectWatchView>;
+    /** Stop watching one directory. Returns false when no watcher was installed. */
+    unwatchProject(cwd: string): Promise<{
+        cwd: string;
+        watching: false;
+        removed: boolean;
+    }>;
+    private refreshProject;
+    /** Last project activated from a marker file. */
+    currentProject(): Promise<{
+        active?: ProjectActivation;
+        project?: ScopeNode;
+        file?: ProjectFileInfo;
+    }>;
     /** Resolve every visible value of a scope. */
     resolve(scope: string, windows?: boolean): Promise<ResolveView>;
     /** List entries owned by one scope. */
@@ -75,6 +141,7 @@ export declare class EnvService extends Service {
         scope: ScopeId;
         revision: number;
         entries: EntryView[];
+        total: number;
         truncated: boolean;
     }>;
     private toView;
@@ -107,7 +174,7 @@ export declare class EnvService extends Service {
         order?: readonly string[];
     }): Promise<ChangePlan>;
     /** Stage an arbitrary set of validated operations in one revision-safe plan. */
-    planOps(scope: string, ops: EnvOp[], actor?: string): Promise<ChangePlan>;
+    planOps(scope: string, ops: EnvOp[], actor?: string, ledger?: PathLedger): Promise<ChangePlan>;
     /** Parse a `.env` document and stage every record as one plan. */
     importEnv(scope: string, content: string, options?: SetOptions & {
         actor?: string;
@@ -125,7 +192,14 @@ export declare class EnvService extends Service {
         plan?: ChangePlan;
         actions: string[];
     }>;
-    /** Recent audit records, newest first. */
+    /** Combine archived segments with the live journal window, sorted by seq. */
+    private allJournal;
+    /** Fail fast when persisted records skip a sequence number. */
+    private validateJournal;
+    /** Append one record and move the oldest window into an immutable segment. */
+    private appendJournal;
+    private segmentJournal;
+    /** Recent audit records, newest first. Archived segments remain visible. */
     journal(options?: {
         scope?: string;
         op?: string;
@@ -167,6 +241,6 @@ export declare class EnvService extends Service {
     commitExternal(scope: string, values: Record<string, string>): Promise<number>;
     /** Resolved values as a plain map, for child-process environments. */
     resolvedMap(scope: string): Promise<Record<string, string>>;
-    /** Release the store; called by the plugin disposer. */
+    /** Release the store and all project watchers; called by the plugin disposer. */
     dispose(): Promise<void>;
 }

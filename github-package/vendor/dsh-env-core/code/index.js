@@ -1,10 +1,10 @@
-import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, readFileSync, statSync, watch } from "node:fs";
+import { basename, dirname, isAbsolute as isAbsolute$1, join, resolve } from "node:path";
 import { Service } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
 import { HarnessError } from "@deepseek-ai/dsh-llm";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 // src/errors.ts
 /** Stable failure codes of dsh-env-general. */
@@ -21,6 +21,8 @@ const ErrorCode = {
 	providerFailed: "E_PROVIDER_FAILED",
 	verifyFailed: "E_VERIFY_FAILED",
 	checksumMismatch: "E_CHECKSUM_MISMATCH",
+	checksumRequired: "E_CHECKSUM_REQUIRED",
+	archiveUnsafe: "E_ARCHIVE_UNSAFE",
 	network: "E_NETWORK",
 	versionNotFound: "E_VERSION_NOT_FOUND",
 	versionLocked: "E_VERSION_LOCKED",
@@ -187,8 +189,8 @@ function createState() {
 		snapshots: {},
 		plans: {},
 		journal: [],
-		seq: 0,
-		mirrors: {}
+		journalSegments: {},
+		seq: 0
 	};
 }
 /** Ensure a scope exists, creating it below its kind parent. */
@@ -222,8 +224,13 @@ function ensureScope(state, id) {
 	};
 	return node;
 }
+/** Accept `desktop` or `profile:desktop` for an active scope name. */
+function qualify(kind, value) {
+	const trimmed = value.trim();
+	return trimmed.includes(":") ? trimmed : `${kind}:${trimmed}`;
+}
 /** Ordered ancestry from the weakest existing root to the scope itself. */
-function scopeChain(state, id) {
+function scopeChain(state, id, active = {}) {
 	const target = ensureScope(state, id);
 	const chain = [target];
 	let cursor = target.parent;
@@ -236,7 +243,19 @@ function scopeChain(state, id) {
 		chain.push(node);
 		cursor = node.parent;
 	}
-	return chain.reverse();
+	const ordered = chain.reverse();
+	const insert = (kind, value) => {
+		if (!value) return;
+		const node = ensureScope(state, qualify(kind, value));
+		if (ordered.some((item) => item.id === node.id)) return;
+		const rank = scopeRank(kind);
+		const index = ordered.findIndex((item) => scopeRank(item.kind) >= rank);
+		if (index < 0) ordered.push(node);
+		else ordered.splice(index, 0, node);
+	};
+	if (target.kind !== "sys" && target.kind !== "user" && target.kind !== "dshGlobal") insert("profile", active.profile);
+	if (target.kind === "session" || target.kind === "project") insert("session", active.session);
+	return ordered;
 }
 // src/diagnose.ts
 /** Inspect one scope for the four supported conflict classes. */
@@ -250,7 +269,8 @@ function diagnoseScope(state, scope) {
 		for (const entry of Object.values(entries)) {
 			const id = keyId(entry.key);
 			if (local.has(id)) diagnostics.push({
-				code: "C_case",
+				code: "C_amb",
+				legacyCode: "C_case",
 				severity: "error",
 				scope: node.id,
 				key: entry.key,
@@ -290,7 +310,8 @@ function diagnoseScope(state, scope) {
 			counts.set(key, (counts.get(key) ?? 0) + 1);
 		}
 		for (const [segment, count] of counts) if (count > 1) diagnostics.push({
-			code: "C_path",
+			code: "C_dup",
+			legacyCode: "C_path",
 			severity: "warning",
 			scope,
 			key: "PATH",
@@ -302,7 +323,8 @@ function diagnoseScope(state, scope) {
 		const ledger = state.ledgers[node.id];
 		if (!ledger) continue;
 		for (const [runtimeId, segment] of Object.entries(ledger.managed)) if (!existsSync(segment)) diagnostics.push({
-			code: "C_missing",
+			code: "C_miss",
+			legacyCode: "C_missing",
 			severity: "warning",
 			scope: node.id,
 			key: "PATH",
@@ -319,11 +341,11 @@ function diagnoseAll(state) {
 	return out;
 }
 // src/plan.ts
-const KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const KEY_RE$1 = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const MAX_VALUE_BYTES = 32767;
 /** Validate and normalize an entry key. */
 function validateKey(key) {
-	if (!KEY_RE.test(key)) throw new EnvError(ErrorCode.valueInvalid, `invalid environment variable name: ${key}`);
+	if (!KEY_RE$1.test(key)) throw new EnvError(ErrorCode.valueInvalid, `invalid environment variable name: ${key}`);
 	return key;
 }
 /** Validate a value against size and NUL constraints. */
@@ -394,7 +416,7 @@ function diffValues(before, after) {
 	return items;
 }
 /** Create an immutable plan for a scope. */
-function createPlan(state, scope, ops, diff, actor, ttlMs = 6e5) {
+function createPlan(state, scope, ops, diff, actor, ttlMs = 6e5, ledger) {
 	const now = /* @__PURE__ */ new Date();
 	return {
 		id: randomUUID().replace(/-/g, "").slice(0, 22),
@@ -404,7 +426,8 @@ function createPlan(state, scope, ops, diff, actor, ttlMs = 6e5) {
 		expiresAt: new Date(now.getTime() + ttlMs).toISOString(),
 		ops,
 		diff,
-		actor
+		actor,
+		...ledger ? { ledger } : {}
 	};
 }
 // src/envfile.ts
@@ -638,6 +661,245 @@ function projectMatches(node, cwd) {
 function matchProjectScope(state, cwd) {
 	return Object.values(state.scopes).filter((node) => projectMatches(node, cwd)).sort((left, right) => (right.origin?.length ?? 0) - (left.origin?.length ?? 0))[0];
 }
+// src/project-file.ts
+/**
+* Minimal `.dshenv.toml` parser and nearest-marker discovery.
+*
+* Supported subset: `[project]` (`name`, `globs`) and `[env]` string entries.
+* Arrays must stay on one line. Unknown tables or keys are rejected instead of
+* being ignored, so a typo cannot silently change the effective environment.
+* @module dsh-env-core/project-file
+*/
+const KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/u;
+const MAX_FILE_BYTES = 65536;
+const MAX_GLOBS = 64;
+const MAX_ENV = 256;
+function fail(file, line, message) {
+	throw new EnvError(ErrorCode.valueInvalid, `${file}:${line}: ${message}`);
+}
+/** Remove a trailing `#` comment while respecting both TOML quote styles. */
+function stripComment(line) {
+	let quote = "";
+	let escaped = false;
+	for (let index = 0; index < line.length; index += 1) {
+		const char = line[index];
+		if (quote === "\"") {
+			if (escaped) escaped = false;
+			else if (char === "\\") escaped = true;
+			else if (char === "\"") quote = "";
+			continue;
+		}
+		if (quote === "'") {
+			if (char === "'") quote = "";
+			continue;
+		}
+		if (char === "\"" || char === "'") {
+			quote = char;
+			continue;
+		}
+		if (char === "#") return line.slice(0, index);
+	}
+	return line;
+}
+/** Split a single-line TOML array, keeping quoted commas intact. */
+function splitArray(body, file, line) {
+	const values = [];
+	let quote = "";
+	let escaped = false;
+	let start = 0;
+	for (let index = 0; index <= body.length; index += 1) {
+		const char = body[index];
+		if (quote === "\"") {
+			if (escaped) escaped = false;
+			else if (char === "\\") escaped = true;
+			else if (char === "\"") quote = "";
+			continue;
+		}
+		if (quote === "'") {
+			if (char === "'") quote = "";
+			continue;
+		}
+		if (char === "\"" || char === "'") {
+			quote = char;
+			continue;
+		}
+		if (char === "," || index === body.length) {
+			const item = body.slice(start, index).trim();
+			if (item.length > 0) values.push(item);
+			start = index + 1;
+		}
+	}
+	if (quote !== "") fail(file, line, "unterminated string in array");
+	return values;
+}
+function parseString(raw, file, line) {
+	const text = raw.trim();
+	if (text.startsWith("\"")) {
+		if (!text.endsWith("\"") || text.length < 2) fail(file, line, "unterminated double-quoted string");
+		try {
+			return JSON.parse(text);
+		} catch {
+			fail(file, line, "invalid escape sequence in string");
+		}
+	}
+	if (text.startsWith("'")) {
+		if (!text.endsWith("'") || text.length < 2) fail(file, line, "unterminated single-quoted string");
+		return text.slice(1, -1);
+	}
+	fail(file, line, "value must be a string or a single-line string array");
+}
+function parseArray(raw, file, line) {
+	const text = raw.trim();
+	if (!text.startsWith("[") || !text.endsWith("]")) fail(file, line, "array must start with [ and end with ] on the same line");
+	return splitArray(text.slice(1, -1), file, line).map((item) => parseString(item, file, line));
+}
+/** Parse one marker payload. `file` is used for diagnostics and root calculation. */
+function parseProjectFile(text, file = ".dshenv.toml") {
+	if (Buffer.byteLength(text, "utf8") > MAX_FILE_BYTES) throw new EnvError(ErrorCode.valueInvalid, `${file}: file exceeds ${MAX_FILE_BYTES} bytes`);
+	const absolute = isAbsolute$1(file) ? file : resolve(file);
+	const project = {};
+	const env = {};
+	let table = "";
+	let tableLine = 0;
+	const lines = text.split(/\r?\n/u);
+	for (let index = 0; index < lines.length; index += 1) {
+		const line = index + 1;
+		const clean = stripComment(lines[index]).trim();
+		if (clean.length === 0) continue;
+		if (clean.startsWith("[")) {
+			const match = /^\[([A-Za-z][A-Za-z0-9_-]*)\]$/u.exec(clean);
+			if (!match) fail(absolute, line, "invalid table header");
+			const next = match[1];
+			if (next !== "project" && next !== "env") fail(absolute, line, `unsupported table: ${next}`);
+			table = next;
+			tableLine = line;
+			continue;
+		}
+		const eq = clean.indexOf("=");
+		if (eq < 1) fail(absolute, line, "expected key = value");
+		const key = clean.slice(0, eq).trim();
+		const raw = clean.slice(eq + 1).trim();
+		if (raw.length === 0) fail(absolute, line, "missing value");
+		if (table === "project") {
+			if (key === "name") {
+				if (project.name !== void 0) fail(absolute, line, "duplicate key: name");
+				project.name = parseString(raw, absolute, line);
+				continue;
+			}
+			if (key === "globs") {
+				if (project.globs !== void 0) fail(absolute, line, "duplicate key: globs");
+				project.globs = parseArray(raw, absolute, line).filter((item) => item.trim().length > 0);
+				if (project.globs.length > MAX_GLOBS) fail(absolute, line, `globs exceeds ${MAX_GLOBS} entries`);
+				continue;
+			}
+			fail(absolute, line, `unsupported [project] key: ${key}`);
+		}
+		if (table === "env") {
+			if (!KEY_RE.test(key)) fail(absolute, line, `invalid environment variable name: ${key}`);
+			if (key in env) fail(absolute, line, `duplicate environment variable: ${key}`);
+			if (Object.keys(env).length >= MAX_ENV) fail(absolute, line, `[env] exceeds ${MAX_ENV} entries`);
+			env[key] = parseString(raw, absolute, line);
+			continue;
+		}
+		fail(absolute, line, `key ${key} must be inside [project] or [env] (table opened at line ${tableLine})`);
+	}
+	const root = dirname(absolute);
+	const fallback = basename(root) || "project";
+	const name = (project.name ?? fallback).trim().replace(/[\\/:*?"<>|]+/gu, "-").replace(/\p{Cc}+/gu, "-").replace(/^-+|-+$/gu, "");
+	if (name.length === 0) fail(absolute, 1, "project name is empty after sanitizing");
+	return {
+		file: absolute,
+		root,
+		name,
+		globs: project.globs ?? [],
+		env
+	};
+}
+/** Find the nearest marker from `cwd` up to the filesystem root. */
+function discoverProjectFile(cwd, fileName = ".dshenv.toml", maxDepth = 32) {
+	let dir = resolve(cwd);
+	try {
+		if (statSync(dir).isFile()) dir = dirname(dir);
+	} catch {}
+	for (let depth = 0; depth <= maxDepth; depth += 1) {
+		const file = isAbsolute$1(fileName) ? fileName : join(dir, fileName);
+		if (existsSync(file)) return parseProjectFile(readFileSync(file, "utf8"), file);
+		const parent = dirname(dir);
+		if (parent === dir) break;
+		dir = parent;
+	}
+}
+// src/project-watch.ts
+/**
+* Watch the marker files that can change a project scope.
+*
+* A project can be entered by changing the working directory, but the host
+* does not expose that event to plugins. Watching every ancestor directory for
+* `.dshenv.toml` create/change events is portable and covers the common case:
+* the marker is edited or added while the panel is open.
+* @module dsh-env-core/project-watch
+*/
+function markerName(fileName) {
+	return fileName && !isAbsolute$1(fileName) ? fileName : ".dshenv.toml";
+}
+function markerMatches(fileName, marker) {
+	if (fileName === null) return true;
+	return String(fileName) === marker;
+}
+/**
+* Watch `cwd` and its ancestors for marker changes. Missing directories are
+* skipped instead of failing the caller: a project may be activated from a
+* path that is about to be created.
+*/
+function watchProjectDirs(cwd, options) {
+	const root = resolve(cwd);
+	const marker = markerName(options.fileName);
+	const maxDepth = Math.max(0, options.maxDepth ?? 32);
+	const debounceMs = Math.max(0, options.debounceMs ?? 250);
+	const watchers = [];
+	const directories = [];
+	let timer;
+	let closed = false;
+	const schedule = () => {
+		if (closed) return;
+		if (timer !== void 0) clearTimeout(timer);
+		timer = setTimeout(() => {
+			timer = void 0;
+			if (!closed) options.onChange(root);
+		}, debounceMs);
+		timer.unref?.();
+	};
+	let dir = root;
+	for (let depth = 0; depth <= maxDepth; depth += 1) {
+		try {
+			const watcher = watch(dir, { persistent: false }, (_event, fileName) => {
+				if (markerMatches(fileName, marker)) schedule();
+			});
+			watcher.unref?.();
+			watchers.push(watcher);
+			directories.push(dir);
+		} catch {}
+		const parent = dirname(dir);
+		if (parent === dir) break;
+		dir = parent;
+	}
+	return {
+		cwd: root,
+		directories,
+		close() {
+			if (closed) return;
+			closed = true;
+			if (timer !== void 0) {
+				clearTimeout(timer);
+				timer = void 0;
+			}
+			for (const watcher of watchers) try {
+				watcher.close();
+			} catch {}
+			watchers.length = 0;
+		}
+	};
+}
 // src/store.ts
 /** Normalize a parsed state so older documents keep loading. */
 function normalizeState(raw) {
@@ -675,8 +937,14 @@ function normalizeState(raw) {
 		snapshots: input.snapshots ?? {},
 		plans: input.plans ?? {},
 		journal: Array.isArray(input.journal) ? input.journal : [],
+		journalSegments: input.journalSegments && typeof input.journalSegments === "object" ? input.journalSegments : {},
 		seq: typeof input.seq === "number" ? input.seq : 0,
-		mirrors: input.mirrors ?? {}
+		activeProject: input.activeProject && typeof input.activeProject === "object" && typeof input.activeProject.scope === "string" && typeof input.activeProject.file === "string" && typeof input.activeProject.cwd === "string" && typeof input.activeProject.activatedAt === "string" ? {
+			scope: input.activeProject.scope,
+			file: input.activeProject.file,
+			cwd: input.activeProject.cwd,
+			activatedAt: input.activeProject.activatedAt
+		} : void 0
 	};
 }
 /** Default data directory. */
@@ -766,7 +1034,9 @@ const Config = Schema.object({
 	planTtlMs: Schema.natural().default(6e5),
 	maxSnapshots: Schema.natural().default(5),
 	journalLimit: Schema.natural().default(1e3),
-	allowSystemWrite: Schema.boolean().default(false)
+	allowSystemWrite: Schema.boolean().default(false),
+	activeProfile: Schema.string(),
+	activeSession: Schema.string()
 });
 /** Engine API exposed as `ctx.envCore`. */
 var EnvService = class extends Service {
@@ -776,6 +1046,8 @@ var EnvService = class extends Service {
 	now;
 	initialized = false;
 	initPromise;
+	projectWatches = /* @__PURE__ */ new Map();
+	journalChecked = false;
 	constructor(ctx, config, deps = {}) {
 		super(ctx, "envCore");
 		this.config = config;
@@ -793,7 +1065,33 @@ var EnvService = class extends Service {
 			}
 		}
 		this.state = await this.store.load();
+		if (this.purgeSessions()) await this.store.save(this.state);
 		this.initialized = true;
+	}
+	/** Active named scopes configured for this mount. */
+	activeScopes() {
+		return {
+			profile: this.config.activeProfile,
+			session: this.config.activeSession
+		};
+	}
+	/**
+	* Session scopes are process-local by contract. Drop any that survived a
+	* previous process before the engine becomes visible.
+	*/
+	purgeSessions() {
+		let removed = false;
+		for (const [id, node] of Object.entries(this.state.scopes)) {
+			if (node.kind !== "session") continue;
+			delete this.state.scopes[id];
+			delete this.state.entries[id];
+			delete this.state.revisions[id];
+			delete this.state.ledgers[id];
+			for (const planId of Object.keys(this.state.plans)) if (this.state.plans[planId]?.scope === id) delete this.state.plans[planId];
+			for (const [ref, snapshot] of Object.entries(this.state.snapshots)) if (snapshot.scope === id) delete this.state.snapshots[ref];
+			removed = true;
+		}
+		return removed;
 	}
 	/** Resolve after the state document is loaded. */
 	async ready() {
@@ -801,6 +1099,7 @@ var EnvService = class extends Service {
 		if (!this.initialized) throw new EnvError(ErrorCode.stateInconsistent, "engine failed to initialize");
 		const sys = ensureScope(this.state, "sys");
 		sys.readOnly = this.config.allowSystemWrite !== true;
+		this.validateJournal();
 	}
 	stamp() {
 		return this.now().toISOString();
@@ -846,11 +1145,150 @@ var EnvService = class extends Service {
 		const match = matchProjectScope(this.state, cwd);
 		return match ? structuredClone(match) : void 0;
 	}
+	/** Read the nearest `.dshenv.toml` without changing state. */
+	async discoverProject(cwd, fileName = this.config.defaultProjectFile) {
+		await this.ready();
+		return discoverProjectFile(cwd, fileName);
+	}
+	/**
+	* Bind the scope described by the nearest marker and copy its `[env]` entries
+	* into the project scope. Only project configuration is written; the OS is
+	* not touched. `apply:false` returns the plan without committing it.
+	*/
+	async activateProject(cwd, options = {}) {
+		await this.ready();
+		const found = await this.discoverProject(cwd, options.fileName);
+		if (!found) throw new EnvError(ErrorCode.valueInvalid, `no ${options.fileName ?? this.config.defaultProjectFile} found from ${cwd}`);
+		const scopeId = normalizeScopeId(`project:${found.name}`);
+		const existing = this.state.scopes[scopeId];
+		const sameOrigin = existing?.origin && (isWindowsPlatform() ? resolve(existing.origin).toLowerCase() === found.root.toLowerCase() : resolve(existing.origin) === found.root);
+		if (existing?.origin && !sameOrigin) throw new EnvError(ErrorCode.stateInconsistent, `project:${found.name} is already bound to ${existing.origin}; change [project].name in ${found.file}`);
+		const node = await this.bindProject(found.name, found.root, found.globs);
+		let plan;
+		let applied;
+		if (Object.keys(found.env).length > 0) {
+			plan = await this.planBatch(node.id, found.env, { actor: "project-file" });
+			if (options.apply !== false) applied = await this.apply(plan.id, "project-file");
+		}
+		const active = {
+			scope: node.id,
+			file: found.file,
+			cwd: resolve(cwd),
+			activatedAt: this.now().toISOString()
+		};
+		this.state.activeProject = active;
+		await this.store.save(this.state);
+		if (options.watch !== false) await this.watchProject(cwd, {
+			fileName: options.fileName,
+			apply: options.apply !== false
+		});
+		return {
+			project: structuredClone(node),
+			file: found,
+			plan,
+			applied,
+			active
+		};
+	}
+	/**
+	* Watch the activated marker and its ancestors. The callback re-reads the
+	* nearest marker, rebinds the project and applies its `[env]` entries. This
+	* is the portable substitute for a host cwd event: a marker edit is visible
+	* while the panel stays open, and a newly created marker is picked up from
+	* any watched parent.
+	*/
+	async watchProject(cwd, options = {}) {
+		await this.ready();
+		const root = resolve(cwd);
+		const fileName = options.fileName ?? this.config.defaultProjectFile;
+		const existing = this.projectWatches.get(root);
+		if (existing) {
+			const found = await this.discoverProject(root, fileName);
+			return {
+				cwd: root,
+				file: found,
+				root: found?.root,
+				watching: true,
+				directories: [...existing.directories],
+				reused: true
+			};
+		}
+		const handle = watchProjectDirs(root, {
+			fileName,
+			debounceMs: options.debounceMs,
+			onChange: (changed) => {
+				this.refreshProject(changed, {
+					fileName,
+					apply: options.apply !== false
+				});
+			}
+		});
+		this.projectWatches.set(root, handle);
+		const found = await this.discoverProject(root, fileName);
+		return {
+			cwd: root,
+			file: found,
+			root: found?.root,
+			watching: true,
+			directories: [...handle.directories],
+			reused: false
+		};
+	}
+	/** Stop watching one directory. Returns false when no watcher was installed. */
+	async unwatchProject(cwd) {
+		await this.ready();
+		const root = resolve(cwd);
+		const handle = this.projectWatches.get(root);
+		if (!handle) return {
+			cwd: root,
+			watching: false,
+			removed: false
+		};
+		handle.close();
+		this.projectWatches.delete(root);
+		return {
+			cwd: root,
+			watching: false,
+			removed: true
+		};
+	}
+	async refreshProject(cwd, options) {
+		try {
+			if (!await this.discoverProject(cwd, options.fileName)) {
+				this.emit("env/projectMissing", { cwd: resolve(cwd) });
+				return;
+			}
+			const result = await this.activateProject(cwd, {
+				fileName: options.fileName,
+				apply: options.apply !== false,
+				watch: false
+			});
+			this.emit("env/projectActivated", result.active);
+		} catch (error) {
+			this.emit("env/projectError", {
+				cwd: resolve(cwd),
+				message: error instanceof Error ? error.message : String(error)
+			});
+		}
+	}
+	/** Last project activated from a marker file. */
+	async currentProject() {
+		await this.ready();
+		const active = this.state.activeProject ? structuredClone(this.state.activeProject) : void 0;
+		if (!active) return {};
+		const node = this.state.scopes[active.scope];
+		const file = await this.discoverProject(active.cwd);
+		return {
+			active,
+			project: node ? structuredClone(node) : void 0,
+			file
+		};
+	}
 	/** Resolve every visible value of a scope. */
 	async resolve(scope, windows) {
 		await this.ready();
 		const id = normalizeScopeId(scope);
-		const merged = resolveLayers(scopeChain(this.state, id).map((node) => ({
+		const merged = resolveLayers(scopeChain(this.state, id, this.activeScopes()).map((node) => ({
 			scope: node.id,
 			entries: this.state.entries[node.id] ?? {}
 		})), windows);
@@ -880,6 +1318,7 @@ var EnvService = class extends Service {
 			scope: id,
 			revision: this.state.revisions[id] ?? 0,
 			entries,
+			total: all.length,
 			truncated: all.length > sliced.length
 		};
 	}
@@ -911,13 +1350,13 @@ var EnvService = class extends Service {
 		};
 	}
 	layersFor(id) {
-		return scopeChain(this.state, id).map((node) => ({
+		return scopeChain(this.state, id, this.activeScopes()).map((node) => ({
 			scope: node.id,
 			entries: this.state.entries[node.id] ?? {}
 		}));
 	}
 	diffFor(scope, nextEntries) {
-		const chain = scopeChain(this.state, scope);
+		const chain = scopeChain(this.state, scope, this.activeScopes());
 		const beforeLayers = chain.map((node) => ({
 			scope: node.id,
 			entries: this.state.entries[node.id] ?? {}
@@ -1015,12 +1454,13 @@ var EnvService = class extends Service {
 				strategy: keyId(key) === "PATH" ? "replace" : options.strategy
 			})
 		}));
+		let ledger;
 		if (options.managed) {
 			const previous = this.state.ledgers[id] ?? {
 				managed: {},
 				order: []
 			};
-			this.state.ledgers[id] = {
+			ledger = {
 				managed: {
 					...previous.managed,
 					...options.managed
@@ -1030,19 +1470,19 @@ var EnvService = class extends Service {
 		}
 		const nextEntries = applyOps(this.state.entries[id] ?? {}, ops);
 		const diff = this.diffFor(id, nextEntries);
-		const plan = createPlan(this.state, id, ops, diff, options.actor ?? "tool:env_set", this.config.planTtlMs);
+		const plan = createPlan(this.state, id, ops, diff, options.actor ?? "tool:env_set", this.config.planTtlMs, ledger);
 		this.savePlan(plan);
 		await this.store.save(this.state);
 		return plan;
 	}
 	/** Stage an arbitrary set of validated operations in one revision-safe plan. */
-	async planOps(scope, ops, actor = "tool:env_fix") {
+	async planOps(scope, ops, actor = "tool:env_fix", ledger) {
 		await this.ready();
 		const id = normalizeScopeId(scope);
 		if (ensureScope(this.state, id).readOnly) throw new EnvError(ErrorCode.scopeNotWritable, `scope ${id} is read-only`);
 		const nextEntries = applyOps(this.state.entries[id] ?? {}, ops);
 		const diff = this.diffFor(id, nextEntries);
-		const plan = createPlan(this.state, id, ops, diff, actor, this.config.planTtlMs);
+		const plan = createPlan(this.state, id, ops, diff, actor, this.config.planTtlMs, ledger);
 		this.savePlan(plan);
 		await this.store.save(this.state);
 		return plan;
@@ -1086,19 +1526,22 @@ var EnvService = class extends Service {
 			} else seen.set(normalized, entry.key);
 		}
 		const pathEntry = Object.values(entries).find((entry) => keyId(entry.key) === "PATH");
+		let nextLedger;
 		if (pathEntry) {
-			const ledger = this.state.ledgers[id] ?? {
+			const ledger = structuredClone(this.state.ledgers[id] ?? {
 				managed: {},
 				order: []
-			};
+			});
+			let ledgerChanged = false;
 			const missing = [];
 			for (const [runtimeId, segment] of Object.entries(ledger.managed)) if (!existsSync(segment)) {
 				missing.push(segment);
 				delete ledger.managed[runtimeId];
 				ledger.order = ledger.order.filter((item) => item !== runtimeId);
+				ledgerChanged = true;
 				actions.push(`drop dangling PATH ledger entry for ${runtimeId}: ${segment}`);
 			}
-			this.state.ledgers[id] = ledger;
+			if (ledgerChanged) nextLedger = ledger;
 			const windows = isWindowsPlatform();
 			const seenSegments = /* @__PURE__ */ new Set();
 			const next = joinPath(splitPath(pathEntry.value).filter((segment) => {
@@ -1126,21 +1569,63 @@ var EnvService = class extends Service {
 				})
 			});
 		}
-		if (ops.length === 0) return { actions };
+		if (ops.length === 0 && !nextLedger) return { actions };
 		return {
-			plan: await this.planOps(id, ops, "tool:env_fix"),
+			plan: await this.planOps(id, ops, "tool:env_fix", nextLedger),
 			actions
 		};
 	}
-	/** Recent audit records, newest first. */
+	/** Combine archived segments with the live journal window, sorted by seq. */
+	allJournal() {
+		return [...Object.values(this.state.journalSegments ?? {}).flatMap((segment) => segment.records), ...this.state.journal].sort((left, right) => left.seq - right.seq);
+	}
+	/** Fail fast when persisted records skip a sequence number. */
+	validateJournal() {
+		if (this.journalChecked) return;
+		let previous;
+		for (const record of this.allJournal()) {
+			if (previous !== void 0 && record.seq !== previous + 1) throw new EnvError(ErrorCode.journalGap, `journal gap: expected seq ${previous + 1}, found ${record.seq}`);
+			previous = record.seq;
+		}
+		this.journalChecked = true;
+	}
+	/** Append one record and move the oldest window into an immutable segment. */
+	appendJournal(record) {
+		const last = this.allJournal().at(-1);
+		if (last && record.seq !== last.seq + 1) throw new EnvError(ErrorCode.journalGap, `journal gap: expected seq ${last.seq + 1}, got ${record.seq}`);
+		this.state.journal.push(record);
+		this.segmentJournal();
+	}
+	segmentJournal() {
+		const limit = Math.max(1, this.config.journalLimit);
+		while (this.state.journal.length > limit) {
+			const moved = this.state.journal.splice(0, this.state.journal.length - limit);
+			const first = moved[0];
+			const last = moved.at(-1);
+			if (!first || !last) return;
+			const segments = this.state.journalSegments ??= {};
+			const id = `${first.seq}-${last.seq}`;
+			const existing = segments[id];
+			if (existing) {
+				existing.records.push(...moved);
+				existing.to = last.seq;
+			} else segments[id] = {
+				id,
+				from: first.seq,
+				to: last.seq,
+				records: moved
+			};
+		}
+	}
+	/** Recent audit records, newest first. Archived segments remain visible. */
 	async journal(options = {}) {
 		await this.ready();
 		const scope = options.scope ? normalizeScopeId(options.scope) : void 0;
 		const limit = Math.min(Math.max(options.limit ?? 50, 1), 500);
-		const all = this.state.journal.filter((record) => (scope ? record.scope === scope || record.scope.startsWith(`${scope}:`) : true) && (options.op ? record.op === options.op : true));
+		const all = this.allJournal().filter((record) => (scope ? record.scope === scope || record.scope.startsWith(`${scope}:`) : true) && (options.op ? record.op === options.op : true));
 		const byOp = {};
 		const byScope = {};
-		for (const record of this.state.journal) {
+		for (const record of this.allJournal()) {
 			byOp[record.op] = (byOp[record.op] ?? 0) + 1;
 			byScope[record.scope] = (byScope[record.scope] ?? 0) + 1;
 		}
@@ -1150,7 +1635,7 @@ var EnvService = class extends Service {
 			summary: {
 				byOp,
 				byScope,
-				lastAt: this.state.journal.at(-1)?.ts
+				lastAt: this.allJournal().at(-1)?.ts
 			}
 		};
 	}
@@ -1168,7 +1653,7 @@ var EnvService = class extends Service {
 			managed: {},
 			order: []
 		};
-		this.state.ledgers[id] = {
+		const ledger = {
 			managed: {
 				...previous.managed,
 				...managed
@@ -1183,7 +1668,7 @@ var EnvService = class extends Service {
 		const plan = createPlan(this.state, id, [{
 			op: "set",
 			entry
-		}], diff, actor, this.config.planTtlMs);
+		}], diff, actor, this.config.planTtlMs, ledger);
 		this.savePlan(plan);
 		await this.store.save(this.state);
 		return plan;
@@ -1212,10 +1697,11 @@ var EnvService = class extends Service {
 		const next = applyOps(before, plan.ops);
 		this.state.entries[plan.scope] = next;
 		this.state.revisions[plan.scope] = current + 1;
+		if (plan.ledger) this.state.ledgers[plan.scope] = plan.ledger;
 		delete this.state.plans[planId];
 		const keys = plan.ops.map((op) => op.op === "set" ? op.entry.key : op.key);
 		this.state.seq += 1;
-		this.state.journal.push({
+		this.appendJournal({
 			seq: this.state.seq,
 			ts: this.stamp(),
 			op: "apply",
@@ -1228,7 +1714,6 @@ var EnvService = class extends Service {
 			keys,
 			diff: plan.diff
 		});
-		if (this.state.journal.length > this.config.journalLimit) this.state.journal = this.state.journal.slice(-this.config.journalLimit);
 		await this.store.save(this.state);
 		this.emit("env/changed", {
 			scope: plan.scope,
@@ -1251,17 +1736,38 @@ var EnvService = class extends Service {
 		} catch {}
 	}
 	takeSnapshot(scope, entries) {
-		const ref = `${this.stamp().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}`;
+		const ledger = structuredClone(this.state.ledgers[scope] ?? {
+			managed: {},
+			order: []
+		});
+		const payload = JSON.stringify({
+			scope,
+			entries: Object.keys(entries).sort().map((key) => {
+				const entry = entries[key];
+				return [key, {
+					value: entry.value,
+					kind: entry.kind,
+					strategy: entry.strategy,
+					priority: entry.priority
+				}];
+			}),
+			ledger: {
+				managed: Object.keys(ledger.managed).sort().map((key) => [key, ledger.managed[key]]),
+				order: ledger.order
+			}
+		});
+		const digest = createHash("sha256").update(payload).digest("hex");
+		const ref = `snap-${digest.slice(0, 16)}`;
+		if (this.state.snapshots[ref]) return ref;
+		const createdAt = this.stamp();
 		const snapshot = {
 			ref,
+			digest,
 			scope,
 			revision: this.state.revisions[scope] ?? 0,
-			createdAt: this.stamp(),
+			createdAt,
 			entries: structuredClone(entries),
-			ledger: structuredClone(this.state.ledgers[scope] ?? {
-				managed: {},
-				order: []
-			})
+			ledger
 		};
 		this.state.snapshots[ref] = snapshot;
 		const refs = Object.values(this.state.snapshots).filter((item) => item.scope === scope).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
@@ -1283,7 +1789,7 @@ var EnvService = class extends Service {
 		if (snapshot.ledger) this.state.ledgers[scope] = structuredClone(snapshot.ledger);
 		this.state.revisions[scope] = (this.state.revisions[scope] ?? 0) + 1;
 		this.state.seq += 1;
-		this.state.journal.push({
+		this.appendJournal({
 			seq: this.state.seq,
 			ts: this.stamp(),
 			op: "rollback",
@@ -1355,7 +1861,7 @@ var EnvService = class extends Service {
 		}
 		return {
 			scope: id,
-			scopes: scopeChain(this.state, id).map((node) => node.id),
+			scopes: scopeChain(this.state, id, this.activeScopes()).map((node) => node.id),
 			values,
 			refs,
 			redacted
@@ -1384,8 +1890,10 @@ var EnvService = class extends Service {
 		for (const [key, value] of Object.entries(resolved.values)) out[key] = value.value;
 		return out;
 	}
-	/** Release the store; called by the plugin disposer. */
+	/** Release the store and all project watchers; called by the plugin disposer. */
 	async dispose() {
+		for (const handle of this.projectWatches.values()) handle.close();
+		this.projectWatches.clear();
 		await this.store.close?.();
 	}
 };
@@ -1400,4 +1908,4 @@ function apply(ctx, config) {
 	});
 	return service.ready();
 }
-export { Config, EnvError, EnvService, ErrorCode, FileStateStore, KvStateStore, MemoryStateStore, SCOPE_ORDER, apply, applyOps, createEntry, createPlan, createState, defaultDataDir, diagnoseAll, diagnoseScope, diffValues, ensureScope, formatEnvExport, globToRegExp, interpolateValues, isEnvError, isPathKey, isWindowsPlatform, joinPath, keyId, matchProjectScope, mergeLayers, name, normalizeScopeId, normalizeSegment, normalizeState, openKvStore, parseEnvFile, parseScopeId, previewPath, projectMatches, reconcilePath, resolveLayers, scopeChain, scopeRank, splitPath, toDotenv, toYaml, validateKey, validateValue };
+export { Config, EnvError, EnvService, ErrorCode, FileStateStore, KvStateStore, MemoryStateStore, SCOPE_ORDER, apply, applyOps, createEntry, createPlan, createState, defaultDataDir, diagnoseAll, diagnoseScope, diffValues, discoverProjectFile, ensureScope, formatEnvExport, globToRegExp, interpolateValues, isEnvError, isPathKey, isWindowsPlatform, joinPath, keyId, matchProjectScope, mergeLayers, name, normalizeScopeId, normalizeSegment, normalizeState, openKvStore, parseEnvFile, parseProjectFile, parseScopeId, previewPath, projectMatches, reconcilePath, resolveLayers, scopeChain, scopeRank, splitPath, toDotenv, toYaml, validateKey, validateValue, watchProjectDirs };

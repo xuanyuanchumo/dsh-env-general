@@ -8,7 +8,12 @@ declare module "@deepseek-ai/cordis" {
 }
 
 export { Config, EnvService } from "./service.js";
-export type { Config as EnvConfig, EnvServiceDeps, ResolveView } from "./service.js";
+export type {
+  Config as EnvConfig,
+  EnvServiceDeps,
+  ProjectWatchView,
+  ResolveView,
+} from "./service.js";
 export { EnvError, ErrorCode, isEnvError } from "./errors.js";
 export {
   SCOPE_ORDER,
@@ -22,6 +27,10 @@ export {
 export { resolveLayers, mergeLayers } from "./merge.js";
 export { interpolateValues } from "./interpolate.js";
 export { globToRegExp, matchProjectScope, projectMatches } from "./project.js";
+export { discoverProjectFile, parseProjectFile } from "./project-file.js";
+export { watchProjectDirs } from "./project-watch.js";
+export type { ProjectFileInfo } from "./project-file.js";
+export type { ProjectWatchHandle, ProjectWatchOptions } from "./project-watch.js";
 export type { MergeLayer, MergeResult } from "./merge.js";
 export {
   applyOps,
@@ -57,6 +66,7 @@ export type {
   ApplyResult,
   ChangePlan,
   Diagnostic,
+  DiagnosticCode,
   DiffItem,
   EntryView,
   EnvEntry,
@@ -64,8 +74,9 @@ export type {
   EnvOp,
   EnvState,
   JournalRecord,
-  Mirror,
+  JournalSegment,
   PathLedger,
+  ProjectActivation,
   ResolvedValue,
   ScopeId,
   ScopeKind,

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:http";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFile } from "node:child_process";
@@ -11,8 +11,11 @@ import { EnvService, MemoryStateStore } from "dsh-env-core";
 import {
   Config,
   EnvRuntimeService,
+  assertSafeEntryName,
   download,
   extractArchive,
+  partialPath,
+  sweepPartials,
   type RuntimeSpec,
 } from "../src/index.js";
 
@@ -32,13 +35,31 @@ async function serve(payload: string | (() => string), archive?: string) {
   const text = () => (typeof payload === "function" ? payload() : payload);
   const server = createServer(async (request, response) => {
     if (request.url === "/index.json") {
+      const etag = `"${createHash("sha1").update(text()).digest("hex").slice(0, 12)}"`;
       response.setHeader("content-type", "application/json");
+      response.setHeader("etag", etag);
+      if (request.headers["if-none-match"] === etag) {
+        response.statusCode = 304;
+        response.end();
+        return;
+      }
       response.end(text());
       return;
     }
     if (request.url === "/demo.tgz" && archive) {
+      const bytes = await readFile(archive);
+      const range = request.headers.range;
+      const match = /^bytes=(\d+)-$/u.exec(range ?? "");
+      const start = match ? Number(match[1]) : 0;
       response.setHeader("content-type", "application/gzip");
-      response.end(await readFile(archive));
+      if (start > 0 && start < bytes.length) {
+        response.statusCode = 206;
+        response.setHeader("content-range", `bytes ${start}-${bytes.length - 1}/${bytes.length}`);
+        response.setHeader("content-length", String(bytes.length - start));
+        response.end(bytes.subarray(start));
+        return;
+      }
+      response.end(bytes);
       return;
     }
     response.statusCode = 404;
@@ -88,6 +109,126 @@ describe("download and archive extraction", () => {
     expect(progress.at(-1)?.[0]).toBe(Buffer.byteLength(body));
   });
 
+  it("resumes a partial download with a Range request", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dsh-env-resume-"));
+    temporary.push(dir);
+    const body = "hello-runtime";
+    const prefix = "hello-";
+    const ranges: Array<string | undefined> = [];
+    const server = createServer((request, response) => {
+      const range = request.headers.range;
+      ranges.push(range);
+      const start = range === `bytes=${prefix.length}-` ? prefix.length : 0;
+      response.statusCode = start > 0 ? 206 : 200;
+      response.setHeader("content-length", String(body.length - start));
+      if (start > 0) {
+        response.setHeader("content-range", `bytes ${start}-${body.length - 1}/${body.length}`);
+      }
+      response.end(body.slice(start));
+    });
+    servers.push(server);
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("no port");
+    const url = `http://127.0.0.1:${address.port}/file.txt`;
+    const target = join(dir, "file.txt");
+    const part = partialPath(url, target);
+    await writeFile(part, prefix);
+    const progress: Array<[number, number | undefined]> = [];
+    const size = await download(url, target, {
+      timeoutMs: 5_000,
+      expectedSha256: createHash("sha256").update(body).digest("hex"),
+      onProgress: (received, total) => progress.push([received, total]),
+    });
+
+    expect(ranges).toEqual([`bytes=${prefix.length}-`]);
+    expect(size).toBe(Buffer.byteLength(body));
+    expect(await readFile(target, "utf8")).toBe(body);
+    await expect(stat(part)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(progress.at(-1)?.[0]).toBe(Buffer.byteLength(body));
+  });
+
+  it("restarts when a server ignores Range and returns 200", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dsh-env-ignore-range-"));
+    temporary.push(dir);
+    const body = "hello-runtime";
+    const server = createServer((_request, response) => {
+      response.setHeader("content-length", String(Buffer.byteLength(body)));
+      response.end(body);
+    });
+    servers.push(server);
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("no port");
+    const url = `http://127.0.0.1:${address.port}/file.txt`;
+    const target = join(dir, "file.txt");
+    await writeFile(partialPath(url, target), "hello-");
+    await download(url, target, {
+      timeoutMs: 5_000,
+      expectedSha256: createHash("sha256").update(body).digest("hex"),
+    });
+    expect(await readFile(target, "utf8")).toBe(body);
+  });
+
+  it("drops an expired or oversized partial instead of resuming it", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dsh-env-part-limit-"));
+    temporary.push(dir);
+    const body = "hello-runtime";
+    const ranges: Array<string | undefined> = [];
+    const server = createServer((request, response) => {
+      ranges.push(request.headers.range);
+      response.setHeader("content-length", String(Buffer.byteLength(body)));
+      response.end(body);
+    });
+    servers.push(server);
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("no port");
+    const url = `http://127.0.0.1:${address.port}/file.txt`;
+    const target = join(dir, "file.txt");
+    const part = partialPath(url, target);
+    await writeFile(part, "hello-");
+    await utimes(part, new Date(0), new Date(0));
+    await download(url, target, {
+      timeoutMs: 5_000,
+      expectedSha256: createHash("sha256").update(body).digest("hex"),
+      partialMaxAgeMs: 1_000,
+    });
+    expect(ranges.at(-1)).toBeUndefined();
+    expect(await readFile(target, "utf8")).toBe(body);
+
+    await writeFile(part, "hello-");
+    await download(url, target, {
+      timeoutMs: 5_000,
+      expectedSha256: createHash("sha256").update(body).digest("hex"),
+      partialMaxBytes: 3,
+    });
+    expect(ranges.at(-1)).toBeUndefined();
+    expect(await readFile(target, "utf8")).toBe(body);
+  });
+
+  it("sweeps stale and oversized partials in one cache directory", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dsh-env-sweep-"));
+    temporary.push(dir);
+    const stale = join(dir, "stale.part");
+    const big = join(dir, "big.part");
+    const fresh = join(dir, "fresh.part");
+    await writeFile(stale, "stale");
+    await writeFile(big, "x".repeat(2_000));
+    await writeFile(fresh, "fresh");
+    await utimes(
+      stale,
+      new Date(Date.now() - 48 * 60 * 60 * 1000),
+      new Date(Date.now() - 48 * 60 * 60 * 1000),
+    );
+
+    expect(await sweepPartials(dir, { maxAgeMs: 24 * 60 * 60 * 1000, maxBytes: 1_000 })).toBe(2);
+    await expect(stat(stale)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(stat(big)).rejects.toMatchObject({ code: "ENOENT" });
+    expect((await stat(fresh)).size).toBe(5);
+    expect(await sweepPartials(dir, { maxAgeMs: 0, maxBytes: 0 })).toBe(0);
+  });
+
   it("rejects HTTP failures and checksum mismatches", async () => {
     const dir = await mkdtemp(join(tmpdir(), "dsh-env-download-"));
     temporary.push(dir);
@@ -122,6 +263,14 @@ describe("download and archive extraction", () => {
     const target = join(dir, "installed");
     await extractArchive(archive.file, target);
     expect(await readFile(join(target, "bin", "demo"), "utf8")).toContain("demo 1.2.3");
+  });
+
+  it("rejects absolute, parent and drive-letter archive entries", () => {
+    expect(() => assertSafeEntryName("../escape")).toThrow(/parent-directory/);
+    expect(() => assertSafeEntryName("a/../../b")).toThrow(/parent-directory/);
+    expect(() => assertSafeEntryName("/etc/passwd")).toThrow(/absolute/);
+    expect(() => assertSafeEntryName("C:\\\\Windows\\\\system32")).toThrow(/absolute/);
+    expect(() => assertSafeEntryName("bin/demo")).not.toThrow();
   });
 });
 
@@ -171,6 +320,9 @@ describe("runtime service native lifecycle", () => {
 
     const second = await service.install("demo", "1.2.4");
     expect(second.version).toBe("1.2.4");
+    const ranged = await service.install("demo", "1.2.x");
+    expect(ranged.version).toBe("1.2.4");
+    expect(ranged.source).toBe("installed");
     await expect(service.install("demo", "9.9.9")).rejects.toMatchObject({
       code: "E_VERSION_NOT_FOUND",
     });
@@ -187,6 +339,11 @@ describe("runtime service native lifecycle", () => {
         ["1.2.4", true],
       ]),
     );
+
+    const preview = await service.use("demo", "1.2.3", "project", { dryRun: true });
+    expect(preview).toMatchObject({ dryRun: true, applied: 0 });
+    expect(preview.planId).toBeTruthy();
+    expect(await service.current("demo", "project")).toBeUndefined();
 
     await service.use("demo", "1.2.3", "project");
     expect(await service.current("demo", "project")).toBe("1.2.3");
@@ -205,6 +362,101 @@ describe("runtime service native lifecycle", () => {
       raw: "7.7.7",
     });
     expect(await core.ready()).toBeUndefined();
+  });
+
+  it("falls back to the next source when the first download fails", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-failover-"));
+    temporary.push(dataDir);
+    const archive = await buildArchive(dataDir);
+    let badBase = "";
+    const bad = await serve(() =>
+      JSON.stringify([{ version: "1.2.3", url: `${badBase}/missing.tgz`, sha256: archive.sha256 }]),
+    );
+    badBase = bad;
+    let goodBase = "";
+    const good = await serve(
+      () =>
+        JSON.stringify([{ version: "1.2.3", url: `${goodBase}/demo.tgz`, sha256: archive.sha256 }]),
+      archive.file,
+    );
+    goodBase = good;
+    const ctx = new Context();
+    new EnvService(
+      ctx,
+      {
+        storageBackend: "json",
+        dataDir,
+        defaultProjectFile: ".dshenv.toml",
+        planTtlMs: 600_000,
+        maxSnapshots: 5,
+        journalLimit: 100,
+      },
+      { store: new MemoryStateStore() },
+    );
+    const spec: RuntimeSpec = {
+      id: "demo",
+      displayName: "Demo",
+      adapter: "native",
+      envKey: "DSH_DEMO_HOME",
+      root: join(dataDir, "runtimes", "demo"),
+      binSubdir: "bin",
+      exe: "demo",
+      versionArgs: ["--version"],
+      sources: [
+        { id: "bad", kind: "custom", url: `${bad}/index.json`, format: "json", priority: 10 },
+        { id: "good", kind: "custom", url: `${good}/index.json`, format: "json", priority: 0 },
+      ],
+    };
+    const service = new EnvRuntimeService(ctx, Config({ dataDir, runtimes: [spec] }));
+    const result = await service.install("demo", "1.2.3");
+    expect(result.source).toBe("good");
+    expect(result.version).toBe("1.2.3");
+  });
+
+  it("reuses a partial left by an interrupted source with a Range request", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-part-"));
+    temporary.push(dataDir);
+    const archive = await buildArchive(dataDir);
+    const bytes = await readFile(archive.file);
+    const prefixBytes = Math.floor(bytes.length / 2);
+    let base = "";
+    const index = () =>
+      JSON.stringify([{ version: "1.2.3", url: `${base}/demo.tgz`, sha256: archive.sha256 }]);
+    base = await serve(index, archive.file);
+
+    const ctx = new Context();
+    new EnvService(
+      ctx,
+      {
+        storageBackend: "json",
+        dataDir,
+        defaultProjectFile: ".dshenv.toml",
+        planTtlMs: 600_000,
+        maxSnapshots: 5,
+        journalLimit: 100,
+      },
+      { store: new MemoryStateStore() },
+    );
+    const spec: RuntimeSpec = {
+      id: "demo",
+      displayName: "Demo",
+      adapter: "native",
+      envKey: "DSH_DEMO_HOME",
+      root: join(dataDir, "runtimes", "demo"),
+      binSubdir: "bin",
+      exe: "demo",
+      versionArgs: ["--version"],
+      sources: [{ id: "lifecycle", kind: "custom", url: `${base}/index.json`, format: "json" }],
+    };
+    const service = new EnvRuntimeService(ctx, Config({ dataDir, runtimes: [spec] }));
+    const archiveTarget = join(spec.root, ".cache", "demo.tgz");
+    const part = partialPath(`${base}/demo.tgz`, archiveTarget);
+    await mkdir(join(spec.root, ".cache"), { recursive: true });
+    await writeFile(part, bytes.subarray(0, prefixBytes));
+
+    const result = await service.install("demo", "1.2.3");
+    expect(result).toMatchObject({ runtimeId: "demo", version: "1.2.3", source: "lifecycle" });
+    expect(await readFile(join(spec.root, "1.2.3", "bin", "demo"), "utf8")).toContain("demo 1.2.3");
   });
 
   it("reuses an installed directory, rejects unsafe versions and supports background jobs", async () => {
@@ -256,7 +508,7 @@ describe("runtime service native lifecycle", () => {
     expect(service.jobCancel(job)).toBe(false);
   });
 
-  it("adds sources, probes them and rejects duplicates or unsafe URLs", async () => {
+  it("adds, updates, probes and removes sources while rejecting unsafe URLs", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-source-"));
     temporary.push(dataDir);
     const base = await serve(JSON.stringify([{ version: "1.0.0", url: "/x.tgz" }]));
@@ -282,7 +534,7 @@ describe("runtime service native lifecycle", () => {
       binSubdir: "",
       exe: "demo",
       versionArgs: ["--version"],
-      sources: [],
+      sources: [{ id: "official", kind: "official", url: `${base}/index.json`, format: "json" }],
     };
     const service = new EnvRuntimeService(ctx, Config({ dataDir, runtimes: [spec] }));
 
@@ -296,11 +548,165 @@ describe("runtime service native lifecycle", () => {
     expect(await service.testSources("demo", "local")).toEqual([
       { id: "local", ok: true, count: 1 },
     ]);
+    const scored = await service.sources("demo");
+    expect(scored.find((source) => source.id === "official")?.score).toBe(80);
+    expect(scored.find((source) => source.id === "local")?.score).toBe(100);
+    const customDefault = new EnvRuntimeService(
+      new Context(),
+      Config({ dataDir, runtimes: [spec], defaultMirror: "custom" }),
+    );
+    expect((await customDefault.sources("demo"))[0]?.score).toBe(70);
     await expect(
-      service.addSource("demo", { id: "local", kind: "custom", url: "https://x", format: "json" }),
+      service.addSource("demo", {
+        id: "official",
+        kind: "custom",
+        url: `${base}/index.json`,
+        format: "json",
+      }),
     ).rejects.toMatchObject({ code: "E_VALUE_INVALID" });
+    await expect(service.removeSource("demo", "official")).rejects.toMatchObject({
+      code: "E_VALUE_INVALID",
+    });
+    const updated = await service.addSource("demo", {
+      id: "local",
+      kind: "custom",
+      url: "https://x.test/index.json",
+      format: "json",
+    });
+    expect(updated.url).toBe("https://x.test/index.json");
+    expect((await service.sources("demo")).map(({ id, builtin }) => ({ id, builtin }))).toEqual([
+      { id: "official", builtin: true },
+      { id: "local", builtin: false },
+    ]);
     await expect(
       service.addSource("demo", { id: "bad", kind: "custom", url: "ftp://x", format: "json" }),
     ).rejects.toMatchObject({ code: "E_VALUE_INVALID" });
+    expect(await service.removeSource("demo", "local")).toEqual({
+      runtimeId: "demo",
+      sourceId: "local",
+      removed: true,
+    });
+    await expect(service.removeSource("demo", "local")).rejects.toMatchObject({
+      code: "E_VALUE_INVALID",
+    });
+  });
+
+  it("revalidates indexes with ETag and falls back to cached rows offline", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-etag-"));
+    temporary.push(dataDir);
+    const base = await serve(
+      JSON.stringify([
+        { version: "1.0.0", url: "/x.tgz" },
+        { version: "1.2.0", url: "/y.tgz" },
+      ]),
+    );
+    const ctx = new Context();
+    new EnvService(
+      ctx,
+      {
+        storageBackend: "json",
+        dataDir,
+        defaultProjectFile: ".dshenv.toml",
+        planTtlMs: 600_000,
+        maxSnapshots: 5,
+        journalLimit: 100,
+      },
+      { store: new MemoryStateStore() },
+    );
+    const spec: RuntimeSpec = {
+      id: "demo",
+      displayName: "Demo",
+      adapter: "native",
+      envKey: "DSH_DEMO_HOME",
+      root: join(dataDir, "rt"),
+      binSubdir: "",
+      exe: "demo",
+      versionArgs: ["--version"],
+      sources: [{ id: "official", kind: "official", url: `${base}/index.json`, format: "json" }],
+    };
+    const service = new EnvRuntimeService(ctx, Config({ dataDir, runtimes: [spec] }));
+
+    const first = await service.versions("demo", { force: true });
+    expect(first.versions.map((row) => row.version)).toEqual(
+      expect.arrayContaining(["1.0.0", "1.2.0"]),
+    );
+    expect((await service.sources("demo"))[0]?.health?.etag).toBeTruthy();
+
+    const second = await service.versions("demo", { force: true });
+    expect(second.versions.map((row) => row.version)).toEqual(
+      expect.arrayContaining(["1.0.0", "1.2.0"]),
+    );
+    expect((await service.sources("demo"))[0]?.health?.ok).toBe(true);
+
+    const server = servers.at(-1)!;
+    await new Promise<void>((done) => server.close(() => done()));
+    const offline = await service.versions("demo", { force: true });
+    expect(offline.versions.map((row) => row.version)).toEqual(
+      expect.arrayContaining(["1.0.0", "1.2.0"]),
+    );
+    expect(offline.warning).toContain("离线");
+    expect((await service.sources("demo"))[0]?.health).toMatchObject({
+      ok: false,
+      stale: true,
+    });
+  });
+
+  it("checks several runtimes in one batch and isolates failures", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-update-"));
+    temporary.push(dataDir);
+    const base = await serve(JSON.stringify([{ version: "1.2.5", url: "/x.tgz" }]));
+    const ctx = new Context();
+    ctx.provide("envCore", {
+      ledger: async () => ({ managed: {} }),
+      resolve: async () => ({ values: {} }),
+    } as never);
+    const demoRoot = join(dataDir, "runtimes", "demo");
+    await mkdir(join(demoRoot, "1.2.3", "bin"), { recursive: true });
+    await writeFile(join(demoRoot, "1.2.3", "bin", "demo"), "");
+    const config = Config({
+      dataDir,
+      runtimes: [
+        {
+          id: "demo",
+          displayName: "Demo",
+          adapter: "native",
+          envKey: "DSH_DEMO_HOME",
+          root: demoRoot,
+          binSubdir: "bin",
+          exe: "demo",
+          versionArgs: ["--version"],
+          sources: [{ id: "local", kind: "custom", url: `${base}/index.json`, format: "json" }],
+        },
+        {
+          id: "bare",
+          displayName: "Bare",
+          adapter: "native",
+          envKey: "DSH_BARE_HOME",
+          root: join(dataDir, "runtimes", "bare"),
+          binSubdir: "bin",
+          exe: "bare",
+          versionArgs: ["--version"],
+          sources: [],
+        },
+      ],
+    });
+    const service = new EnvRuntimeService(ctx, config);
+
+    const report = await service.checkUpdates({ runtimeIds: ["demo", "bare"], concurrency: 2 });
+    expect(Date.parse(report.checkedAt)).toBeGreaterThan(0);
+    expect(report.runtimes.map((row) => [row.runtimeId, row.status, row.latest])).toEqual([
+      ["demo", "update", "1.2.5"],
+      ["bare", "unavailable", undefined],
+    ]);
+    expect(report.runtimes[0]).toMatchObject({
+      current: "1.2.3",
+      currentSource: "installed",
+      latestInstalled: false,
+    });
+    expect(report.runtimes[1]?.warning).toContain("no source configured");
+
+    const unknown = await service.checkUpdates({ runtimeIds: ["missing"] });
+    expect(unknown.runtimes[0]).toMatchObject({ runtimeId: "missing", status: "unavailable" });
+    expect(unknown.warnings[0]).toContain("unknown runtime");
   });
 });

@@ -1,5 +1,6 @@
-import { randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
+import { resolve } from "node:path";
 import { Service, type Context } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
 import { EnvError, ErrorCode } from "./errors.js";
@@ -9,6 +10,8 @@ import { resolveLayers } from "./merge.js";
 import { applyOps, createEntry, createPlan, diffValues, validateKey } from "./plan.js";
 import { isWindowsPlatform, joinPath, keyId, normalizeSegment, splitPath } from "./path.js";
 import { matchProjectScope } from "./project.js";
+import { discoverProjectFile, type ProjectFileInfo } from "./project-file.js";
+import { watchProjectDirs, type ProjectWatchHandle } from "./project-watch.js";
 import { ensureScope, normalizeScopeId, scopeChain } from "./scopes.js";
 import { FileStateStore, defaultDataDir, openKvStore, type StateStore } from "./store.js";
 import type {
@@ -22,6 +25,7 @@ import type {
   EnvState,
   JournalRecord,
   PathLedger,
+  ProjectActivation,
   ScopeId,
   ScopeNode,
   SetOptions,
@@ -44,6 +48,10 @@ export interface Config {
   journalLimit: number;
   /** Allow plans in the machine-wide `sys` scope (still needs an elevated provider). */
   allowSystemWrite?: boolean;
+  /** Named profile (for example `desktop`) inserted into session/project chains. */
+  activeProfile?: string;
+  /** Named session inserted into project chains. */
+  activeSession?: string;
 }
 
 /** Schemastery schema of {@link Config}. */
@@ -55,6 +63,8 @@ export const Config: Schema<Config> = Schema.object({
   maxSnapshots: Schema.natural().default(5),
   journalLimit: Schema.natural().default(1000),
   allowSystemWrite: Schema.boolean().default(false),
+  activeProfile: Schema.string(),
+  activeSession: Schema.string(),
 });
 
 /** Where the engine keeps state. */
@@ -70,6 +80,16 @@ export interface ResolveView {
   values: Record<string, { value: string; kind: string; secret: boolean; sources: ScopeId[] }>;
 }
 
+/** Result of registering a project marker watcher. */
+export interface ProjectWatchView {
+  cwd: string;
+  file?: ProjectFileInfo;
+  root?: string;
+  watching: true;
+  directories: string[];
+  reused: boolean;
+}
+
 /** Engine API exposed as `ctx.envCore`. */
 export class EnvService extends Service {
   readonly config: Config;
@@ -78,6 +98,8 @@ export class EnvService extends Service {
   private readonly now: () => Date;
   private initialized = false;
   private readonly initPromise: Promise<void>;
+  private readonly projectWatches = new Map<string, ProjectWatchHandle>();
+  private journalChecked = false;
 
   constructor(ctx: Context, config: Config, deps: EnvServiceDeps = {}) {
     super(ctx, "envCore");
@@ -100,7 +122,36 @@ export class EnvService extends Service {
       }
     }
     this.state = await this.store.load();
+    if (this.purgeSessions()) await this.store.save(this.state);
     this.initialized = true;
+  }
+
+  /** Active named scopes configured for this mount. */
+  private activeScopes(): { profile?: string; session?: string } {
+    return { profile: this.config.activeProfile, session: this.config.activeSession };
+  }
+
+  /**
+   * Session scopes are process-local by contract. Drop any that survived a
+   * previous process before the engine becomes visible.
+   */
+  private purgeSessions(): boolean {
+    let removed = false;
+    for (const [id, node] of Object.entries(this.state.scopes)) {
+      if (node.kind !== "session") continue;
+      delete this.state.scopes[id];
+      delete this.state.entries[id];
+      delete this.state.revisions[id];
+      delete this.state.ledgers[id];
+      for (const planId of Object.keys(this.state.plans)) {
+        if (this.state.plans[planId]?.scope === id) delete this.state.plans[planId];
+      }
+      for (const [ref, snapshot] of Object.entries(this.state.snapshots)) {
+        if (snapshot.scope === id) delete this.state.snapshots[ref];
+      }
+      removed = true;
+    }
+    return removed;
   }
 
   /** Resolve after the state document is loaded. */
@@ -110,6 +161,7 @@ export class EnvService extends Service {
       throw new EnvError(ErrorCode.stateInconsistent, "engine failed to initialize");
     const sys = ensureScope(this.state, "sys");
     sys.readOnly = this.config.allowSystemWrite !== true;
+    this.validateJournal();
   }
 
   private stamp(): string {
@@ -170,11 +222,189 @@ export class EnvService extends Service {
     return match ? structuredClone(match) : undefined;
   }
 
+  /** Read the nearest `.dshenv.toml` without changing state. */
+  async discoverProject(
+    cwd: string,
+    fileName = this.config.defaultProjectFile,
+  ): Promise<ProjectFileInfo | undefined> {
+    await this.ready();
+    return discoverProjectFile(cwd, fileName);
+  }
+
+  /**
+   * Bind the scope described by the nearest marker and copy its `[env]` entries
+   * into the project scope. Only project configuration is written; the OS is
+   * not touched. `apply:false` returns the plan without committing it.
+   */
+  async activateProject(
+    cwd: string,
+    options: { fileName?: string; apply?: boolean; watch?: boolean } = {},
+  ): Promise<{
+    project: ScopeNode;
+    file: ProjectFileInfo;
+    plan?: ChangePlan;
+    applied?: ApplyResult;
+    active: ProjectActivation;
+  }> {
+    await this.ready();
+    const found = await this.discoverProject(cwd, options.fileName);
+    if (!found) {
+      throw new EnvError(
+        ErrorCode.valueInvalid,
+        `no ${options.fileName ?? this.config.defaultProjectFile} found from ${cwd}`,
+      );
+    }
+    const scopeId = normalizeScopeId(`project:${found.name}`);
+    const existing = this.state.scopes[scopeId];
+    const sameOrigin =
+      existing?.origin &&
+      (isWindowsPlatform()
+        ? resolve(existing.origin).toLowerCase() === found.root.toLowerCase()
+        : resolve(existing.origin) === found.root);
+    if (existing?.origin && !sameOrigin) {
+      throw new EnvError(
+        ErrorCode.stateInconsistent,
+        `project:${found.name} is already bound to ${existing.origin}; change [project].name in ${found.file}`,
+      );
+    }
+    const node = await this.bindProject(found.name, found.root, found.globs);
+    let plan: ChangePlan | undefined;
+    let applied: ApplyResult | undefined;
+    if (Object.keys(found.env).length > 0) {
+      plan = await this.planBatch(node.id, found.env, { actor: "project-file" });
+      if (options.apply !== false) applied = await this.apply(plan.id, "project-file");
+    }
+    const active: ProjectActivation = {
+      scope: node.id,
+      file: found.file,
+      cwd: resolve(cwd),
+      activatedAt: this.now().toISOString(),
+    };
+    this.state.activeProject = active;
+    await this.store.save(this.state);
+    if (options.watch !== false) {
+      // Activating a project opts into marker watching. The watcher only files
+      // events; it never opens a second watcher when `refreshProject` re-enters.
+      await this.watchProject(cwd, {
+        fileName: options.fileName,
+        apply: options.apply !== false,
+      });
+    }
+    return {
+      project: structuredClone(node),
+      file: found,
+      plan,
+      applied,
+      active,
+    };
+  }
+
+  /**
+   * Watch the activated marker and its ancestors. The callback re-reads the
+   * nearest marker, rebinds the project and applies its `[env]` entries. This
+   * is the portable substitute for a host cwd event: a marker edit is visible
+   * while the panel stays open, and a newly created marker is picked up from
+   * any watched parent.
+   */
+  async watchProject(
+    cwd: string,
+    options: { fileName?: string; apply?: boolean; debounceMs?: number } = {},
+  ): Promise<ProjectWatchView> {
+    await this.ready();
+    const root = resolve(cwd);
+    const fileName = options.fileName ?? this.config.defaultProjectFile;
+    const existing = this.projectWatches.get(root);
+    if (existing) {
+      const found = await this.discoverProject(root, fileName);
+      return {
+        cwd: root,
+        file: found,
+        root: found?.root,
+        watching: true,
+        directories: [...existing.directories],
+        reused: true,
+      };
+    }
+    const handle = watchProjectDirs(root, {
+      fileName,
+      debounceMs: options.debounceMs,
+      onChange: (changed) => {
+        void this.refreshProject(changed, {
+          fileName,
+          apply: options.apply !== false,
+        });
+      },
+    });
+    this.projectWatches.set(root, handle);
+    const found = await this.discoverProject(root, fileName);
+    return {
+      cwd: root,
+      file: found,
+      root: found?.root,
+      watching: true,
+      directories: [...handle.directories],
+      reused: false,
+    };
+  }
+
+  /** Stop watching one directory. Returns false when no watcher was installed. */
+  async unwatchProject(cwd: string): Promise<{ cwd: string; watching: false; removed: boolean }> {
+    await this.ready();
+    const root = resolve(cwd);
+    const handle = this.projectWatches.get(root);
+    if (!handle) return { cwd: root, watching: false, removed: false };
+    handle.close();
+    this.projectWatches.delete(root);
+    return { cwd: root, watching: false, removed: true };
+  }
+
+  private async refreshProject(
+    cwd: string,
+    options: { fileName?: string; apply?: boolean },
+  ): Promise<void> {
+    try {
+      const found = await this.discoverProject(cwd, options.fileName);
+      if (!found) {
+        this.emit("env/projectMissing", { cwd: resolve(cwd) });
+        return;
+      }
+      const result = await this.activateProject(cwd, {
+        fileName: options.fileName,
+        apply: options.apply !== false,
+        watch: false,
+      });
+      this.emit("env/projectActivated", result.active);
+    } catch (error) {
+      this.emit("env/projectError", {
+        cwd: resolve(cwd),
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  /** Last project activated from a marker file. */
+  async currentProject(): Promise<{
+    active?: ProjectActivation;
+    project?: ScopeNode;
+    file?: ProjectFileInfo;
+  }> {
+    await this.ready();
+    const active = this.state.activeProject ? structuredClone(this.state.activeProject) : undefined;
+    if (!active) return {};
+    const node = this.state.scopes[active.scope];
+    const file = await this.discoverProject(active.cwd);
+    return {
+      active,
+      project: node ? structuredClone(node) : undefined,
+      file,
+    };
+  }
+
   /** Resolve every visible value of a scope. */
   async resolve(scope: string, windows?: boolean): Promise<ResolveView> {
     await this.ready();
     const id = normalizeScopeId(scope);
-    const chain = scopeChain(this.state, id);
+    const chain = scopeChain(this.state, id, this.activeScopes());
     const layers = chain.map((node) => ({
       scope: node.id,
       entries: this.state.entries[node.id] ?? {},
@@ -196,7 +426,13 @@ export class EnvService extends Service {
   async list(
     scope: string,
     options: { prefix?: string; limit?: number; reveal?: boolean } = {},
-  ): Promise<{ scope: ScopeId; revision: number; entries: EntryView[]; truncated: boolean }> {
+  ): Promise<{
+    scope: ScopeId;
+    revision: number;
+    entries: EntryView[];
+    total: number;
+    truncated: boolean;
+  }> {
     await this.ready();
     const id = normalizeScopeId(scope);
     ensureScope(this.state, id);
@@ -212,6 +448,7 @@ export class EnvService extends Service {
       scope: id,
       revision: this.state.revisions[id] ?? 0,
       entries,
+      total: all.length,
       truncated: all.length > sliced.length,
     };
   }
@@ -253,14 +490,14 @@ export class EnvService extends Service {
   }
 
   private layersFor(id: ScopeId) {
-    return scopeChain(this.state, id).map((node) => ({
+    return scopeChain(this.state, id, this.activeScopes()).map((node) => ({
       scope: node.id,
       entries: this.state.entries[node.id] ?? {},
     }));
   }
 
   private diffFor(scope: ScopeId, nextEntries: Record<string, EnvEntry>): DiffItem[] {
-    const chain = scopeChain(this.state, scope);
+    const chain = scopeChain(this.state, scope, this.activeScopes());
     const beforeLayers = chain.map((node) => ({
       scope: node.id,
       entries: this.state.entries[node.id] ?? {},
@@ -392,9 +629,10 @@ export class EnvService extends Service {
         strategy: keyId(key) === "PATH" ? "replace" : options.strategy,
       }),
     }));
+    let ledger: PathLedger | undefined;
     if (options.managed) {
       const previous = this.state.ledgers[id] ?? { managed: {}, order: [] };
-      this.state.ledgers[id] = {
+      ledger = {
         managed: { ...previous.managed, ...options.managed },
         order: [
           ...new Set([...previous.order, ...(options.order ?? Object.keys(options.managed))]),
@@ -410,6 +648,7 @@ export class EnvService extends Service {
       diff,
       options.actor ?? "tool:env_set",
       this.config.planTtlMs,
+      ledger,
     );
     this.savePlan(plan);
     await this.store.save(this.state);
@@ -417,7 +656,12 @@ export class EnvService extends Service {
   }
 
   /** Stage an arbitrary set of validated operations in one revision-safe plan. */
-  async planOps(scope: string, ops: EnvOp[], actor = "tool:env_fix"): Promise<ChangePlan> {
+  async planOps(
+    scope: string,
+    ops: EnvOp[],
+    actor = "tool:env_fix",
+    ledger?: PathLedger,
+  ): Promise<ChangePlan> {
     await this.ready();
     const id = normalizeScopeId(scope);
     const node = ensureScope(this.state, id);
@@ -426,7 +670,7 @@ export class EnvService extends Service {
     }
     const nextEntries = applyOps(this.state.entries[id] ?? {}, ops);
     const diff = this.diffFor(id, nextEntries);
-    const plan = createPlan(this.state, id, ops, diff, actor, this.config.planTtlMs);
+    const plan = createPlan(this.state, id, ops, diff, actor, this.config.planTtlMs, ledger);
     this.savePlan(plan);
     await this.store.save(this.state);
     return plan;
@@ -479,18 +723,21 @@ export class EnvService extends Service {
     }
 
     const pathEntry = Object.values(entries).find((entry) => keyId(entry.key) === "PATH");
+    let nextLedger: PathLedger | undefined;
     if (pathEntry) {
-      const ledger = this.state.ledgers[id] ?? { managed: {}, order: [] };
+      const ledger = structuredClone(this.state.ledgers[id] ?? { managed: {}, order: [] });
+      let ledgerChanged = false;
       const missing: string[] = [];
       for (const [runtimeId, segment] of Object.entries(ledger.managed)) {
         if (!existsSync(segment)) {
           missing.push(segment);
           delete ledger.managed[runtimeId];
           ledger.order = ledger.order.filter((item) => item !== runtimeId);
+          ledgerChanged = true;
           actions.push(`drop dangling PATH ledger entry for ${runtimeId}: ${segment}`);
         }
       }
-      this.state.ledgers[id] = ledger;
+      if (ledgerChanged) nextLedger = ledger;
       const windows = isWindowsPlatform();
       const seenSegments = new Set<string>();
       const kept = splitPath(pathEntry.value).filter((segment) => {
@@ -528,12 +775,68 @@ export class EnvService extends Service {
       }
     }
 
-    if (ops.length === 0) return { actions };
-    const plan = await this.planOps(id, ops, "tool:env_fix");
+    if (ops.length === 0 && !nextLedger) return { actions };
+    const plan = await this.planOps(id, ops, "tool:env_fix", nextLedger);
     return { plan, actions };
   }
 
-  /** Recent audit records, newest first. */
+  /** Combine archived segments with the live journal window, sorted by seq. */
+  private allJournal(): JournalRecord[] {
+    const segments = Object.values(this.state.journalSegments ?? {}).flatMap(
+      (segment) => segment.records,
+    );
+    return [...segments, ...this.state.journal].sort((left, right) => left.seq - right.seq);
+  }
+
+  /** Fail fast when persisted records skip a sequence number. */
+  private validateJournal(): void {
+    if (this.journalChecked) return;
+    let previous: number | undefined;
+    for (const record of this.allJournal()) {
+      if (previous !== undefined && record.seq !== previous + 1) {
+        throw new EnvError(
+          ErrorCode.journalGap,
+          `journal gap: expected seq ${previous + 1}, found ${record.seq}`,
+        );
+      }
+      previous = record.seq;
+    }
+    this.journalChecked = true;
+  }
+
+  /** Append one record and move the oldest window into an immutable segment. */
+  private appendJournal(record: JournalRecord): void {
+    const last = this.allJournal().at(-1);
+    if (last && record.seq !== last.seq + 1) {
+      throw new EnvError(
+        ErrorCode.journalGap,
+        `journal gap: expected seq ${last.seq + 1}, got ${record.seq}`,
+      );
+    }
+    this.state.journal.push(record);
+    this.segmentJournal();
+  }
+
+  private segmentJournal(): void {
+    const limit = Math.max(1, this.config.journalLimit);
+    while (this.state.journal.length > limit) {
+      const moved = this.state.journal.splice(0, this.state.journal.length - limit);
+      const first = moved[0];
+      const last = moved.at(-1);
+      if (!first || !last) return;
+      const segments = (this.state.journalSegments ??= {});
+      const id = `${first.seq}-${last.seq}`;
+      const existing = segments[id];
+      if (existing) {
+        existing.records.push(...moved);
+        existing.to = last.seq;
+      } else {
+        segments[id] = { id, from: first.seq, to: last.seq, records: moved };
+      }
+    }
+  }
+
+  /** Recent audit records, newest first. Archived segments remain visible. */
   async journal(options: { scope?: string; op?: string; limit?: number } = {}): Promise<{
     records: JournalRecord[];
     total: number;
@@ -542,21 +845,21 @@ export class EnvService extends Service {
     await this.ready();
     const scope = options.scope ? normalizeScopeId(options.scope) : undefined;
     const limit = Math.min(Math.max(options.limit ?? 50, 1), 500);
-    const all = this.state.journal.filter(
+    const all = this.allJournal().filter(
       (record) =>
         (scope ? record.scope === scope || record.scope.startsWith(`${scope}:`) : true) &&
         (options.op ? record.op === options.op : true),
     );
     const byOp: Record<string, number> = {};
     const byScope: Record<string, number> = {};
-    for (const record of this.state.journal) {
+    for (const record of this.allJournal()) {
       byOp[record.op] = (byOp[record.op] ?? 0) + 1;
       byScope[record.scope] = (byScope[record.scope] ?? 0) + 1;
     }
     return {
       records: all.slice(-limit).reverse(),
       total: all.length,
-      summary: { byOp, byScope, lastAt: this.state.journal.at(-1)?.ts },
+      summary: { byOp, byScope, lastAt: this.allJournal().at(-1)?.ts },
     };
   }
 
@@ -573,7 +876,7 @@ export class EnvService extends Service {
     ensureScope(this.state, id);
     const entry = createEntry("PATH", value, { kind: "path", strategy: "replace", actor });
     const previous = this.state.ledgers[id] ?? { managed: {}, order: [] };
-    this.state.ledgers[id] = {
+    const ledger: PathLedger = {
       managed: { ...previous.managed, ...managed },
       order: [...new Set([...previous.order, ...order])],
     };
@@ -586,6 +889,7 @@ export class EnvService extends Service {
       diff,
       actor,
       this.config.planTtlMs,
+      ledger,
     );
     this.savePlan(plan);
     await this.store.save(this.state);
@@ -623,11 +927,12 @@ export class EnvService extends Service {
     const next = applyOps(before, plan.ops);
     this.state.entries[plan.scope] = next;
     this.state.revisions[plan.scope] = current + 1;
+    if (plan.ledger) this.state.ledgers[plan.scope] = plan.ledger;
     delete this.state.plans[planId];
     const keys = plan.ops.map((op) => (op.op === "set" ? op.entry.key : op.key));
 
     this.state.seq += 1;
-    this.state.journal.push({
+    this.appendJournal({
       seq: this.state.seq,
       ts: this.stamp(),
       op: "apply",
@@ -640,9 +945,6 @@ export class EnvService extends Service {
       keys,
       diff: plan.diff,
     });
-    if (this.state.journal.length > this.config.journalLimit) {
-      this.state.journal = this.state.journal.slice(-this.config.journalLimit);
-    }
     await this.store.save(this.state);
     this.emit("env/changed", {
       scope: plan.scope,
@@ -669,14 +971,42 @@ export class EnvService extends Service {
   }
 
   private takeSnapshot(scope: ScopeId, entries: Record<string, EnvEntry>): string {
-    const ref = `${this.stamp().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}`;
+    const ledger = structuredClone(this.state.ledgers[scope] ?? { managed: {}, order: [] });
+    const payload = JSON.stringify({
+      scope,
+      entries: Object.keys(entries)
+        .sort()
+        .map((key) => {
+          const entry = entries[key]!;
+          return [
+            key,
+            {
+              value: entry.value,
+              kind: entry.kind,
+              strategy: entry.strategy,
+              priority: entry.priority,
+            },
+          ];
+        }),
+      ledger: {
+        managed: Object.keys(ledger.managed)
+          .sort()
+          .map((key) => [key, ledger.managed[key]]),
+        order: ledger.order,
+      },
+    });
+    const digest = createHash("sha256").update(payload).digest("hex");
+    const ref = `snap-${digest.slice(0, 16)}`;
+    if (this.state.snapshots[ref]) return ref;
+    const createdAt = this.stamp();
     const snapshot: Snapshot = {
       ref,
+      digest,
       scope,
       revision: this.state.revisions[scope] ?? 0,
-      createdAt: this.stamp(),
+      createdAt,
       entries: structuredClone(entries),
-      ledger: structuredClone(this.state.ledgers[scope] ?? { managed: {}, order: [] }),
+      ledger,
     };
     this.state.snapshots[ref] = snapshot;
     const refs = Object.values(this.state.snapshots)
@@ -701,7 +1031,7 @@ export class EnvService extends Service {
     if (snapshot.ledger) this.state.ledgers[scope] = structuredClone(snapshot.ledger);
     this.state.revisions[scope] = (this.state.revisions[scope] ?? 0) + 1;
     this.state.seq += 1;
-    this.state.journal.push({
+    this.appendJournal({
       seq: this.state.seq,
       ts: this.stamp(),
       op: "rollback",
@@ -788,7 +1118,7 @@ export class EnvService extends Service {
     }
     return {
       scope: id,
-      scopes: scopeChain(this.state, id).map((node) => node.id),
+      scopes: scopeChain(this.state, id, this.activeScopes()).map((node) => node.id),
       values,
       refs,
       redacted,
@@ -823,8 +1153,10 @@ export class EnvService extends Service {
     return out;
   }
 
-  /** Release the store; called by the plugin disposer. */
+  /** Release the store and all project watchers; called by the plugin disposer. */
   async dispose(): Promise<void> {
+    for (const handle of this.projectWatches.values()) handle.close();
+    this.projectWatches.clear();
     await this.store.close?.();
   }
 }
