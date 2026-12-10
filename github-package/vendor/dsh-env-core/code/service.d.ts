@@ -264,7 +264,7 @@ export declare class EnvService extends Service {
     /** Delete snapshot blobs that no scope metadata references any more. */
     private collectSnapshotBlobs;
     /** Restore one snapshot. */
-    rollback(ref: string): Promise<ApplyResult>;
+    rollback(ref: string, actor?: string): Promise<ApplyResult>;
     /** Run diagnostics for one scope or every scope. */
     diagnose(scope?: string): Promise<Diagnostic[]>;
     /** Remove duplicate PATH segments in one scope. */

@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { Context } from "@deepseek-ai/cordis";
-import { EnvService, MemoryStateStore } from "dsh-env-core";
+import { EnvError, EnvService, MemoryStateStore } from "dsh-env-core";
 import { envTools } from "../src/env-tools.js";
 import { runtimeTools } from "../src/runtime-tools.js";
 
@@ -149,6 +149,78 @@ describe("env tools against a live service", () => {
       { set: { FOO: "bar" }, unset: [] },
       { set: {}, unset: ["FOO"] },
     ]);
+  });
+
+  it("restores plugin state when the system mirror fails", async () => {
+    const context = new Context();
+    const core = new EnvService(
+      context,
+      {
+        storageBackend: "json",
+        defaultProjectFile: ".dshenv.toml",
+        planTtlMs: 600_000,
+        maxSnapshots: 5,
+        journalLimit: 100,
+      },
+      { store: new MemoryStateStore() },
+    );
+    const os: Record<string, string> = {};
+    let fail = false;
+    const system = {
+      capabilities: () => ({ writes: ["user"] }),
+      read: async () => ({ ...os }),
+      write: async (_scope: string, changes: { set: Record<string, string>; unset: string[] }) => {
+        if (fail) throw new EnvError("E_PROVIDER_FAILED", "registry write failed");
+        for (const [key, value] of Object.entries(changes.set)) os[key] = value;
+        for (const key of changes.unset) delete os[key];
+      },
+    };
+    context.provide("envSystem", system);
+    const tools = envTools(context, options);
+    const set = tools.find((tool) => tool.name === "env_set");
+    await set!.execute!({ scope: "user", key: "FOO", value: "old", dryRun: false }, {} as never);
+
+    fail = true;
+    await expect(
+      set!.execute!({ scope: "user", key: "FOO", value: "new", dryRun: false }, {} as never),
+    ).rejects.toThrow(/plugin state was restored/u);
+    expect((await core.get("FOO", "user")).value).toBe("old");
+    expect(os.FOO).toBe("old");
+    const journal = await core.journal({ scope: "user", limit: 5 });
+    expect(journal.records[0]).toMatchObject({ op: "rollback", actor: "tool:auto-rollback" });
+  });
+
+  it("reports an inconsistent state when the compensation snapshot is missing", async () => {
+    const context = new Context();
+    const core = new EnvService(
+      context,
+      {
+        storageBackend: "json",
+        defaultProjectFile: ".dshenv.toml",
+        planTtlMs: 600_000,
+        maxSnapshots: 5,
+        journalLimit: 100,
+      },
+      { store: new MemoryStateStore() },
+    );
+    context.provide("envSystem", {
+      capabilities: () => ({ writes: ["user"] }),
+      read: async () => ({}),
+      write: async () => {
+        throw new EnvError("E_PROVIDER_FAILED", "registry write failed");
+      },
+    });
+    core.rollback = async () => {
+      throw new Error("snapshot missing");
+    };
+    const tools = envTools(context, options);
+    const set = tools.find((tool) => tool.name === "env_set");
+    await expect(
+      set!.execute!({ scope: "user", key: "FOO", value: "new", dryRun: false }, {} as never),
+    ).rejects.toMatchObject({
+      code: "E_STATE_INCONSISTENT",
+      message: expect.stringMatching(/could not be restored/u),
+    });
   });
 
   it("imports a .env document and exports it as dotenv", async () => {

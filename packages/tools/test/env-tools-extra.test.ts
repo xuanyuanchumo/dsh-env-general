@@ -36,6 +36,7 @@ async function setup() {
     { store: new MemoryStateStore() },
   );
   const secrets = new Map<string, string>();
+  let failUnset = false;
   ctx.provide("credentials", {
     resolve: async (ref) =>
       secrets.has(String(ref)) ? { value: secrets.get(String(ref))!, source: "file" } : undefined,
@@ -48,6 +49,7 @@ async function setup() {
       secrets.set(String(ref), value);
     },
     unset: async (ref) => {
+      if (failUnset) throw new Error("vault locked");
       secrets.delete(String(ref));
     },
   });
@@ -57,6 +59,9 @@ async function setup() {
     core,
     dataDir,
     secrets,
+    setFailUnset: (value: boolean) => {
+      failUnset = value;
+    },
     run: async (name: string, args: Record<string, unknown>) => {
       const found = tools.find((tool) => tool.name === name);
       if (!found?.execute) throw new Error(`missing ${name}`);
@@ -87,6 +92,14 @@ describe("env tool workflows", () => {
       ],
     });
     expect(bundle.applied).toBe(2);
+
+    const bundlePreview = await run("env_bundle", {
+      scope: "project",
+      dryRun: true,
+      changes: [{ key: "C", value: "3" }],
+    });
+    expect(bundlePreview.planId).toBeTruthy();
+    expect(bundlePreview.applied).toBeUndefined();
 
     const diff = await run("env_diff", {
       scope: "project",
@@ -208,6 +221,9 @@ describe("env tool workflows", () => {
   it("moves plaintext into the vault, lists it and removes both records", async () => {
     const { run, secrets } = await setup();
     await run("env_set", { scope: "project", key: "TOKEN", value: "plain", dryRun: false });
+    await expect(run("env_vault_remove", { scope: "project", key: "TOKEN" })).rejects.toMatchObject(
+      { code: "E_VALUE_INVALID" },
+    );
     const imported = await run("env_vault_import", { scope: "project", key: "TOKEN" });
     expect(imported.changed).toBe(true);
     expect(secrets.get(String(imported.ref))).toBe("plain");
@@ -236,11 +252,26 @@ describe("env tool workflows", () => {
     });
   });
 
+  it("keeps the variable removed when vault cleanup fails", async () => {
+    const { run, setFailUnset, secrets } = await setup();
+    await run("env_set", { scope: "project", key: "TOKEN", value: "plain", dryRun: false });
+    const imported = await run("env_vault_import", { scope: "project", key: "TOKEN" });
+    setFailUnset(true);
+    const removed = await run("env_vault_remove", { scope: "project", key: "TOKEN" });
+    expect(removed.removed).toBe(imported.ref);
+    expect(removed.warning).toMatch(/vault cleanup failed/u);
+    await expect(run("env_get", { scope: "project", key: "TOKEN" })).rejects.toMatchObject({
+      code: "E_VALUE_INVALID",
+    });
+    expect(secrets.size).toBe(1);
+    setFailUnset(false);
+  });
+
   it("refuses vault writes without a host credential provider", async () => {
     const ctx = new Context();
     const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-tools-nocred-"));
     temporary.push(dataDir);
-    new EnvService(
+    const core = new EnvService(
       ctx,
       {
         storageBackend: "json",
@@ -252,10 +283,18 @@ describe("env tool workflows", () => {
       },
       { store: new MemoryStateStore() },
     );
-    const tool = envTools(ctx, options).find((row) => row.name === "env_vault_set");
+    const tools = envTools(ctx, options);
+    const tool = tools.find((row) => row.name === "env_vault_set");
     await expect(
       tool!.execute!({ scope: "project", key: "TOKEN", value: "x" }, {} as never),
     ).rejects.toMatchObject({ code: "E_SECRET_UNAVAILABLE" });
+
+    await core.apply((await core.planSet("project", "REF", "ref-1", { kind: "ref" })).id);
+    const remover = tools.find((row) => row.name === "env_vault_remove");
+    await expect(
+      remover!.execute!({ scope: "project", key: "REF" }, {} as never),
+    ).rejects.toMatchObject({ code: "E_SECRET_UNAVAILABLE" });
+    expect((await core.get("REF", "project")).value).toBe("ref-1");
   });
 
   it("masks reveal unless approval or explicit confirmation succeeds", async () => {

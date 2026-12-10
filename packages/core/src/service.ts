@@ -293,9 +293,36 @@ export class EnvService extends Service {
     const node = await this.bindProject(found.name, found.root, found.globs);
     let plan: ChangePlan | undefined;
     let applied: ApplyResult | undefined;
-    if (Object.keys(found.env).length > 0) {
-      plan = await this.planBatch(node.id, found.env, { actor: "project-file" });
+    const enabled = Object.keys(found.env);
+    const previousManaged =
+      existing?.managed ??
+      Object.values(this.state.entries[scopeId] ?? {})
+        .filter((entry) => entry.updatedBy === "project-file")
+        .map((entry) => entry.key);
+    const nextIds = new Set(enabled.map((key) => keyId(key)));
+    const stale = previousManaged.filter((key) => !nextIds.has(keyId(key)));
+    const ops: EnvOp[] = [
+      ...enabled.map((key) => ({
+        op: "set" as const,
+        entry: createEntry(key, found.env[key]!, {
+          actor: "project-file",
+          kind: keyId(key) === "PATH" ? "path" : undefined,
+          strategy: keyId(key) === "PATH" ? "replace" : undefined,
+        }),
+      })),
+      ...stale.map((key) => ({ op: "unset" as const, key, exact: true })),
+    ];
+    if (ops.length > 0) {
+      plan = await this.planOps(node.id, ops, "project-file");
       if (options.apply !== false) applied = await this.apply(plan.id, "project-file");
+    }
+    if (options.apply !== false) {
+      // Only keys still declared by the marker remain plugin-managed. Manual
+      // project entries are preserved because they were never in this list.
+      // bindProject returns a clone, so update the node held by state.
+      const stored = ensureScope(this.state, node.id);
+      stored.managed = enabled;
+      await this.store.save(this.state);
     }
     const active: ProjectActivation = {
       scope: node.id,
@@ -1121,6 +1148,7 @@ export class EnvService extends Service {
       applied: plan.ops.filter((op) => op.op === "set").length,
       skipped: 0,
       diff: plan.diff,
+      snapshotRef: snapshot,
     };
   }
 
@@ -1251,7 +1279,7 @@ export class EnvService extends Service {
   }
 
   /** Restore one snapshot. */
-  async rollback(ref: string): Promise<ApplyResult> {
+  async rollback(ref: string, actor = "tool:env_rollback"): Promise<ApplyResult> {
     await this.ready();
     const snapshot = await this.readSnapshot(ref, true);
     const entries = snapshot.entries ?? {};
@@ -1269,7 +1297,7 @@ export class EnvService extends Service {
       scope,
       before: ref,
       after: String(this.state.revisions[scope]),
-      actor: "tool:env_rollback",
+      actor,
       result: "ok",
       warnings: [],
       keys: diff.filter((row) => row.action !== "unchanged").map((row) => row.key),

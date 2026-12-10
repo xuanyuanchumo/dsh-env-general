@@ -68,6 +68,51 @@ describe("EnvSystemService", () => {
     expect(deps.writeWindows).toHaveBeenCalledWith("sys", { set: { B: "2" }, unset: [] });
   });
 
+  it("restores previous OS values when a write fails midway", async () => {
+    const deps = fakeDeps("win32");
+    const state: Record<string, string> = { PATH: "user-path", OLD: "old", GONE: "gone" };
+    deps.readWindows = vi.fn(async () => ({ ...state }));
+    let calls = 0;
+    deps.writeWindows = vi.fn(async (_scope, changes) => {
+      calls += 1;
+      for (const [key, value] of Object.entries(changes.set)) state[key] = value;
+      for (const key of changes.unset) delete state[key];
+      if (calls === 1) throw new Error("registry write failed");
+    });
+    const service = new EnvSystemService(new Context(), config, deps);
+    await expect(
+      service.write("user", { set: { NEW: "new", OLD: "changed" }, unset: ["GONE"] }),
+    ).rejects.toThrow(/previous values were restored/u);
+    expect(state).toEqual({ PATH: "user-path", OLD: "old", GONE: "gone" });
+    expect(deps.writeWindows).toHaveBeenCalledTimes(2);
+    expect(deps.writeWindows).toHaveBeenLastCalledWith("user", {
+      set: { OLD: "old", GONE: "gone" },
+      unset: ["NEW"],
+    });
+  });
+
+  it("reports both failures when automatic OS restore also fails", async () => {
+    const deps = fakeDeps("win32");
+    deps.readWindows = vi.fn(async () => ({ KEEP: "1" }));
+    deps.writeWindows = vi.fn(async () => {
+      throw new Error("access denied");
+    });
+    const service = new EnvSystemService(new Context(), config, deps);
+    await expect(service.write("user", { set: { NEW: "1" }, unset: [] })).rejects.toMatchObject({
+      code: "E_PROVIDER_FAILED",
+      message: expect.stringMatching(/automatic restore also failed/u),
+    });
+  });
+
+  it("rejects control characters before touching the OS", async () => {
+    const deps = fakeDeps("win32");
+    const service = new EnvSystemService(new Context(), config, deps);
+    await expect(
+      service.write("user", { set: { MULTILINE: "line1\nline2" }, unset: [] }),
+    ).rejects.toMatchObject({ code: "E_VALUE_INVALID" });
+    expect(deps.writeWindows).not.toHaveBeenCalled();
+  });
+
   it("returns a sanitized or raw child environment", () => {
     process.env.DSH_ENV_TEST_SECRET = "do-not-copy";
     const sanitized = new EnvSystemService(new Context(), config, fakeDeps("linux")).childEnv();

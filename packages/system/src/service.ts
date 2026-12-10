@@ -28,6 +28,58 @@ export interface SystemWrite {
   unset: readonly string[];
 }
 
+/**
+ * Invert a failed write against the pre-write snapshot. Keys that existed
+ * before are restored; keys introduced by the failed write are removed.
+ */
+function restoreChanges(
+  changes: SystemWrite,
+  before: Record<string, string>,
+  caseInsensitive = false,
+): SystemWrite {
+  const set: Record<string, string> = {};
+  const unset: string[] = [];
+  const find = (key: string): string | undefined => {
+    if (key in before) return key;
+    if (!caseInsensitive) return undefined;
+    return Object.keys(before).find((name) => name.toLowerCase() === key.toLowerCase());
+  };
+  for (const key of Object.keys(changes.set)) {
+    const old = find(key);
+    if (old !== undefined) set[old] = before[old]!;
+    else unset.push(key);
+  }
+  for (const key of changes.unset) {
+    const old = find(key);
+    if (old !== undefined && !(old in set)) set[old] = before[old]!;
+  }
+  return { set, unset };
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * OS values are line-oriented: shell profile blocks split on newlines and
+ * `reg.exe` arguments cannot carry control bytes safely. Reject them here so a
+ * stored project value can still contain text, while an OS mirror fails before
+ * any partial write.
+ */
+function assertSafeWrite(changes: SystemWrite): void {
+  for (const [key, value] of Object.entries(changes.set)) {
+    for (const char of value) {
+      const code = char.codePointAt(0)!;
+      if (code >= 0x20 && code !== 0x7f) continue;
+      const hex = code.toString(16).toUpperCase().padStart(2, "0");
+      throw new EnvError(
+        ErrorCode.valueInvalid,
+        `value for ${key} contains control character 0x${hex}; OS values must be single-line`,
+      );
+    }
+  }
+}
+
 /** Injectable OS adapters, primarily for hermetic tests. */
 export interface EnvSystemDeps {
   platform?: NodeJS.Platform;
@@ -84,15 +136,41 @@ export class EnvSystemService extends Service {
         "system scope is disabled; set allowSystemWrite to true and run with elevation",
       );
     }
-    if (this.deps.platform === "win32") {
-      await this.deps.writeWindows(scope, changes);
-      return;
-    }
-    if (scope === "sys") {
+    if (this.deps.platform !== "win32" && scope === "sys") {
       throw new EnvError(
         ErrorCode.scopeNotWritable,
         "system scope is not supported on this platform",
       );
+    }
+    assertSafeWrite(changes);
+    const before = await this.read(scope);
+    try {
+      await this.writeRaw(scope, changes);
+    } catch (error) {
+      const restore = restoreChanges(changes, before, this.deps.platform === "win32");
+      try {
+        await this.writeRaw(scope, restore);
+      } catch (rollbackError) {
+        const first = messageOf(error);
+        const second = messageOf(rollbackError);
+        throw new EnvError(
+          ErrorCode.providerFailed,
+          `OS write failed (${first}); automatic restore also failed (${second}). ` +
+            "Inspect the scope before retrying.",
+          { cause: error },
+        );
+      }
+      const code = error instanceof EnvError ? error.code : ErrorCode.providerFailed;
+      throw new EnvError(code, `${messageOf(error)}; previous values were restored`, {
+        cause: error,
+      });
+    }
+  }
+
+  private async writeRaw(scope: "user" | "sys", changes: SystemWrite): Promise<void> {
+    if (this.deps.platform === "win32") {
+      await this.deps.writeWindows(scope, changes);
+      return;
     }
     await this.deps.writePosix(changes);
   }

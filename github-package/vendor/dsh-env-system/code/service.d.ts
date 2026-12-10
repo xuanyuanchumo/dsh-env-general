@@ -39,6 +39,7 @@ export declare class EnvSystemService extends Service {
     read(scope: "user" | "sys"): Promise<Record<string, string>>;
     /** Apply changes to one OS scope and verify them. */
     write(scope: "user" | "sys", changes: SystemWrite): Promise<void>;
+    private writeRaw;
     /** Sanitized copy of the current process environment. */
     childEnv(): NodeJS.ProcessEnv;
 }

@@ -161,6 +161,31 @@ describe("project activation", () => {
     }
   });
 
+  it("prunes stale marker keys but keeps manual project entries", async () => {
+    const root = temp();
+    const file = join(root, ".dshenv.toml");
+    writeFileSync(file, "[project]\nname = 'prune-demo'\n[env]\nTEAM_MODE = 'on'\n");
+    const core = new EnvService(new Context(), config, { store: new MemoryStateStore() });
+    try {
+      await core.activateProject(root);
+      await core.apply((await core.planSet("project:prune-demo", "MANUAL", "keep")).id);
+      writeFileSync(file, "[project]\nname = 'prune-demo'\n[env]\nNEXT_MODE = 'yes'\n");
+      const result = await core.activateProject(root);
+      expect(result.plan?.diff).toEqual(
+        expect.arrayContaining([expect.objectContaining({ key: "TEAM_MODE", action: "remove" })]),
+      );
+      await expect(core.get("TEAM_MODE", "project:prune-demo")).rejects.toMatchObject({
+        code: "E_VALUE_INVALID",
+      });
+      expect((await core.get("MANUAL", "project:prune-demo")).value).toBe("keep");
+      expect(
+        (await core.projects()).find((row) => row.id === "project:prune-demo")?.managed,
+      ).toEqual(["NEXT_MODE"]);
+    } finally {
+      await core.dispose();
+    }
+  });
+
   it("picks up a marker created after watching starts", async () => {
     const root = temp();
     const core = new EnvService(new Context(), config, { store: new MemoryStateStore() });

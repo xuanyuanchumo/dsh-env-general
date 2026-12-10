@@ -1241,9 +1241,30 @@ var EnvService = class extends Service {
 		const node = await this.bindProject(found.name, found.root, found.globs);
 		let plan;
 		let applied;
-		if (Object.keys(found.env).length > 0) {
-			plan = await this.planBatch(node.id, found.env, { actor: "project-file" });
+		const enabled = Object.keys(found.env);
+		const previousManaged = existing?.managed ?? Object.values(this.state.entries[scopeId] ?? {}).filter((entry) => entry.updatedBy === "project-file").map((entry) => entry.key);
+		const nextIds = new Set(enabled.map((key) => keyId(key)));
+		const stale = previousManaged.filter((key) => !nextIds.has(keyId(key)));
+		const ops = [...enabled.map((key) => ({
+			op: "set",
+			entry: createEntry(key, found.env[key], {
+				actor: "project-file",
+				kind: keyId(key) === "PATH" ? "path" : void 0,
+				strategy: keyId(key) === "PATH" ? "replace" : void 0
+			})
+		})), ...stale.map((key) => ({
+			op: "unset",
+			key,
+			exact: true
+		}))];
+		if (ops.length > 0) {
+			plan = await this.planOps(node.id, ops, "project-file");
 			if (options.apply !== false) applied = await this.apply(plan.id, "project-file");
+		}
+		if (options.apply !== false) {
+			const stored = ensureScope(this.state, node.id);
+			stored.managed = enabled;
+			await this.store.save(this.state);
 		}
 		const active = {
 			scope: node.id,
@@ -1914,7 +1935,8 @@ var EnvService = class extends Service {
 			revision: this.state.revisions[plan.scope] ?? 0,
 			applied: plan.ops.filter((op) => op.op === "set").length,
 			skipped: 0,
-			diff: plan.diff
+			diff: plan.diff,
+			snapshotRef: snapshot
 		};
 	}
 	emit(name, payload) {
@@ -2018,7 +2040,7 @@ var EnvService = class extends Service {
 		} catch {}
 	}
 	/** Restore one snapshot. */
-	async rollback(ref) {
+	async rollback(ref, actor = "tool:env_rollback") {
 		await this.ready();
 		const snapshot = await this.readSnapshot(ref, true);
 		const entries = snapshot.entries ?? {};
@@ -2036,7 +2058,7 @@ var EnvService = class extends Service {
 			scope,
 			before: ref,
 			after: String(this.state.revisions[scope]),
-			actor: "tool:env_rollback",
+			actor,
 			result: "ok",
 			warnings: [],
 			keys: diff.filter((row) => row.action !== "unchanged").map((row) => row.key),

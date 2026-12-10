@@ -37,6 +37,11 @@ export interface ScopeNode {
     origin?: string;
     /** Project directory globs, relative to {@link origin}. */
     globs?: string[];
+    /**
+     * Keys last written by the project marker. Marker changes remove only these
+     * stale keys, leaving variables added manually in the project scope intact.
+     */
+    managed?: string[];
 }
 /** PATH bookkeeping for one scope: which segments this plugin owns. */
 export interface PathLedger {
@@ -193,4 +198,6 @@ export interface ApplyResult {
     applied: number;
     skipped: number;
     diff: DiffItem[];
+    /** Pre-change snapshot, usable by callers for automatic compensation. */
+    snapshotRef?: string;
 }

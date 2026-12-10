@@ -42,6 +42,10 @@ function systemOf(ctx: Context): SystemTarget | undefined {
   );
 }
 
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 function syncEnabled(scope: string, options: EnvToolOptions): boolean {
   const kind = scope.split(":", 1)[0];
   if (kind === "sys") return options.allowSystemWrite === true;
@@ -83,8 +87,26 @@ async function applyPlan(
   const result = await core.apply(planId, actor);
   const keys = plan.diff.filter((row) => row.action !== "remove").map((row) => row.key);
   const removals = plan.diff.filter((row) => row.action === "remove").map((row) => row.key);
-  const mirror = await syncScope(ctx, core, plan.scope, keys, options, removals);
-  return mirror ? { ...result, system: mirror } : { ...result };
+  try {
+    const mirror = await syncScope(ctx, core, plan.scope, keys, options, removals);
+    return mirror ? { ...result, system: mirror } : { ...result };
+  } catch (error) {
+    // The core commit happens before the OS mirror so the mirror can materialize
+    // the new values. If the mirror fails, restore the pre-plan snapshot instead
+    // of leaving plugin state ahead of the operating system.
+    if (!result.snapshotRef) throw error;
+    try {
+      await core.rollback(result.snapshotRef, "tool:auto-rollback");
+    } catch (rollbackError) {
+      throw new EnvError(
+        ErrorCode.stateInconsistent,
+        `system mirror failed and the plugin snapshot could not be restored: ${messageOf(rollbackError)}`,
+        { cause: error },
+      );
+    }
+    const code = error instanceof EnvError ? error.code : ErrorCode.providerFailed;
+    throw new EnvError(code, `${messageOf(error)}; plugin state was restored`, { cause: error });
+  }
 }
 
 const scopeParam = {
@@ -792,12 +814,26 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
         if (entry.kind !== "ref") {
           throw new EnvError(ErrorCode.valueInvalid, `${entry.key} is not a vault reference`);
         }
+        if (!credentialsOf(ctx)) {
+          throw new EnvError(
+            ErrorCode.secretUnavailable,
+            "the host does not expose ctx.credentials; cannot remove this secret",
+          );
+        }
         const plan = await core.planUnset(args.scope, [entry.key], "tool:env_vault_remove");
-        await removeVaultRef(ctx, entry.value);
-        return asJson({
-          removed: entry.value,
-          ...(await applyPlan(ctx, core, plan.id, "tool:env_vault_remove", options)),
-        });
+        const applied = await applyPlan(ctx, core, plan.id, "tool:env_vault_remove", options);
+        try {
+          await removeVaultRef(ctx, entry.value);
+          return asJson({ removed: entry.value, ...applied });
+        } catch (error) {
+          // The reference is already gone. Keep the successful state change and
+          // report the orphaned secret instead of failing after commit.
+          return asJson({
+            removed: entry.value,
+            warning: `variable removed, but vault cleanup failed: ${messageOf(error)}`,
+            ...applied,
+          });
+        }
       },
     }),
 
