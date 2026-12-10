@@ -7115,6 +7115,7 @@
         const method = (init?.method ?? "GET").toUpperCase();
         const cached = method === "GET" ? responseCache.get(url) : void 0;
         const headers = new Headers(init?.headers);
+        if (!headers.has("x-dsh-env-desktop")) headers.set("x-dsh-env-desktop", "1");
         if (cached && !headers.has("if-none-match")) headers.set("if-none-match", cached.etag);
         const response = await fetch(url, {
           cache: "no-store",

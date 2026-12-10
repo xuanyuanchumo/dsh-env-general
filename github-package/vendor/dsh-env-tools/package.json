@@ -1,6 +1,6 @@
 {
   "name": "dsh-env-tools",
-  "version": "0.9.2",
+  "version": "0.9.3",
   "description": "37 model-facing tools for dsh-env-general.",
   "homepage": "https://github.com/xuanyuanchumo/dsh-env-general#readme",
   "bugs": {

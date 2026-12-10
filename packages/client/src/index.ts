@@ -231,15 +231,23 @@ function isAllowedHost(req: IncomingMessage): boolean {
   return octets !== null && octets.slice(1).every((part) => Number(part) <= 255);
 }
 
+const DESKTOP_MARKER = "x-dsh-env-desktop";
+
 function isSameOrigin(req: IncomingMessage, requireOrigin = false): boolean {
   const origin = req.headers.origin;
-  if (!origin) return !requireOrigin;
+  if (!origin) {
+    if (!requireOrigin) return true;
+    // DSH Desktop's dsh-app:// protocol drops Origin and Sec-Fetch-* while
+    // forwarding. The panel adds this custom marker, which cross-site forms
+    // and no-cors fetches cannot set. Loopback and Host checks still run first.
+    return req.headers[DESKTOP_MARKER] === "1";
+  }
   try {
     const parsed = new URL(origin);
-    // DSH Desktop loads panels from its dsh-app://app scheme. The custom
-    // protocol forwards API calls to the loopback web server, so the Origin
-    // host is "app" rather than the loopback Host. Accept only that exact
-    // scheme; non-loopback Hosts and cross-site fetches are still rejected.
+    // DSH Desktop loads panels from its dsh-app://app scheme. If a host
+    // preserves the Origin, its host is "app" rather than the loopback Host.
+    // Accept only that exact scheme; non-loopback Hosts and cross-site
+    // fetches are still rejected.
     const desktopAppOrigin = parsed.protocol === "dsh-app:" && parsed.host === "app";
     if (!desktopAppOrigin && parsed.host !== req.headers.host) return false;
   } catch {

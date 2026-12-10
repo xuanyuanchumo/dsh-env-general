@@ -382,6 +382,24 @@ describe("panel HTTP routes", () => {
     expect(jsonBody(toolResponse)).toMatchObject({ ok: true });
   });
 
+  it("accepts the DSH desktop request when the custom protocol drops Origin", async () => {
+    const toolResponse = await call(
+      tool,
+      request({
+        method: "POST",
+        body: JSON.stringify({ name: "env_list", args: { scope: "user" } }),
+        headers: {
+          host: "127.0.0.1:3000",
+          origin: "",
+          "content-type": "application/json",
+          "x-dsh-env-desktop": "1",
+        },
+      }),
+    );
+    expect(toolResponse.statusCode).toBe(200);
+    expect(jsonBody(toolResponse)).toMatchObject({ ok: true });
+  });
+
   it("rejects non-loopback callers and cross-origin requests", async () => {
     const remote = await call(
       health,
@@ -409,10 +427,25 @@ describe("panel HTTP routes", () => {
       request({
         method: "POST",
         body: JSON.stringify({ name: "env_list", args: {} }),
-        headers: { "content-type": "application/json", origin: "" },
+        headers: { host: "127.0.0.1:3000", "content-type": "application/json", origin: "" },
       }),
     );
     expect(missingOrigin.statusCode).toBe(403);
+
+    const markerCrossOrigin = await call(
+      tool,
+      request({
+        method: "POST",
+        body: JSON.stringify({ name: "env_list", args: {} }),
+        headers: {
+          host: "127.0.0.1:3000",
+          "content-type": "application/json",
+          origin: "https://evil.example",
+          "x-dsh-env-desktop": "1",
+        },
+      }),
+    );
+    expect(markerCrossOrigin.statusCode).toBe(403);
 
     const crossSite = await call(
       tool,

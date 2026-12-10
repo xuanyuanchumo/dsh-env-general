@@ -76,6 +76,10 @@ export function createUi(React: typeof ReactNS, locale?: UiLocale): Ui {
     const method = (init?.method ?? "GET").toUpperCase();
     const cached = method === "GET" ? responseCache.get(url) : undefined;
     const headers = new Headers(init?.headers);
+    // DSH Desktop's dsh-app:// protocol drops Origin and Sec-Fetch-* headers
+    // while forwarding. This marker is a custom header, so a cross-site form
+    // or no-cors fetch cannot set it; the server still requires loopback.
+    if (!headers.has("x-dsh-env-desktop")) headers.set("x-dsh-env-desktop", "1");
     if (cached && !headers.has("if-none-match")) headers.set("if-none-match", cached.etag);
     const response = await fetch(url, {
       cache: "no-store",

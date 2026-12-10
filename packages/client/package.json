@@ -1,6 +1,6 @@
 {
   "name": "dsh-env-client",
-  "version": "0.9.2",
+  "version": "0.9.3",
   "description": "Web client panel for dsh-env-general: environment, runtimes, snapshots and diagnostics.",
   "homepage": "https://github.com/xuanyuanchumo/dsh-env-general#readme",
   "bugs": {

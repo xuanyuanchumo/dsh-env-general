@@ -164,9 +164,13 @@ function isAllowedHost(req) {
 	const octets = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/u.exec(host);
 	return octets !== null && octets.slice(1).every((part) => Number(part) <= 255);
 }
+const DESKTOP_MARKER = "x-dsh-env-desktop";
 function isSameOrigin(req, requireOrigin = false) {
 	const origin = req.headers.origin;
-	if (!origin) return !requireOrigin;
+	if (!origin) {
+		if (!requireOrigin) return true;
+		return req.headers[DESKTOP_MARKER] === "1";
+	}
 	try {
 		const parsed = new URL(origin);
 		if (!(parsed.protocol === "dsh-app:" && parsed.host === "app") && parsed.host !== req.headers.host) return false;
