@@ -5,7 +5,7 @@
 
 DeepSeek Harness（DSH）的统一环境与运行时管理器。用一个插件管理六层作用域的环境变量，以及 Node、npm、pnpm、Python、Java、Maven、Go、Rust 等运行时的版本安装与切换。
 
-> 当前状态：**v0.9 续传、首屏与性质测试版**。在 v0.8 的索引 ETag、离线回退、Host/Origin 围栏之上，下载加入 URL 专属 `.part` 与 `Range` 续传（206 接续、200/416 重启，完整后校验 SHA-256，`.part` 默认 24h/1 GiB 上限并随安装清扫缓存目录），overview/paths 支持 ETag/304，首屏只取六作用域 summary 并先渲染、再后台换完整数据，变量表按可视区窗口化物化；项目 `.dshenv.toml` 支持 marker 监听与变更后重应用，面板激活前先展示 `[env]` 差异再确认，命名项目作用域 `project:<name>` 可从总览直接查看变量；API 响应补齐 CSP，源选择按健康/优先级评分，快照改为内容寻址并加入日志分段与断号检测，面板提供中英切换和主题 token；引入 `fast-check` 落地 10 条性质（各 1000 次）。真实 Chrome 8000 条基准 summary 冷 132.4 ms / 热态中位 66.3 ms（本轮 5 次采样）。client、system、tools 已达统一 90/85 覆盖率，core 语句/行 90.60/92.17、分支 79.47；runtime 分支 75.05。运行时内置 9 族（Node、npm、pnpm、Python、Java、Maven、Gradle、Go、Rust）：`runtime_update` 支持同主版本预演/一键安装并切换，旧版本保留可回退，跨主版本只提示不自动升级；npm/pnpm 走 registry packument、SHA-512 与包内 `bin` 生成启动器，并以 `pathPriority=100` 保证切换 Node 后仍排在 PATH 前面；支持主安装根 + 附加安装根，内置 native 族可图形化增删扫描根，外部版本默认只读、显式 `allowExternal` 才删除；版本表展示每个版本的安装路径，切换会同时写入 home、辅助变量（如 Go `GOROOT`、Maven `M2_HOME`、Gradle `GRADLE_HOME`）与 PATH；fnm、volta、pyenv-win 已接入自动适配。机器级环境写入默认关闭，只能由人在面板显式开启（固定确认串 + 管理员令牌检查，重启 DSH 后复位），Agent 工具没有开启入口；`sys` 配置兜底已废弃并忽略。宿主会话目录自动激活已接入 `agent/pre-step`，终端 shell `cd` 仍不跟随。六个包通过 `pnpm gate`（337 个测试 + 五包覆盖率阈值）。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §15–§35](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
+> 当前状态：**v0.9 续传、首屏与性质测试版**。在 v0.8 的索引 ETag、离线回退、Host/Origin 围栏之上，下载加入 URL 专属 `.part` 与 `Range` 续传（206 接续、200/416 重启，完整后校验 SHA-256，`.part` 默认 24h/1 GiB 上限并随安装清扫缓存目录），overview/paths 支持 ETag/304，首屏只取六作用域 summary 并先渲染、再后台换完整数据，变量表按可视区窗口化物化；项目 `.dshenv.toml` 支持 marker 监听与变更后重应用，面板激活前先展示 `[env]` 差异再确认，命名项目作用域 `project:<name>` 可从总览直接查看变量；API 响应补齐 CSP，源选择按健康/优先级评分，快照改为内容寻址并加入日志分段与断号检测，面板提供中英切换和主题 token；引入 `fast-check` 落地 10 条性质（各 1000 次）。真实 Chrome 8000 条基准 summary 冷 132.4 ms / 热态中位 66.3 ms（本轮 5 次采样）。client、system、tools 已达统一 90/85 覆盖率；core 补测后语句/行 94.81/96.00、分支 87.30，也达到统一口径；runtime 分支 75.05 仍待补。运行时内置 9 族（Node、npm、pnpm、Python、Java、Maven、Gradle、Go、Rust）：`runtime_update` 支持同主版本预演/一键安装并切换，旧版本保留可回退，跨主版本只提示不自动升级；npm/pnpm 走 registry packument、SHA-512 与包内 `bin` 生成启动器，并以 `pathPriority=100` 保证切换 Node 后仍排在 PATH 前面；支持主安装根 + 附加安装根，内置 native 族可图形化增删扫描根，外部版本默认只读、显式 `allowExternal` 才删除；版本表展示每个版本的安装路径，切换会同时写入 home、辅助变量（如 Go `GOROOT`、Maven `M2_HOME`、Gradle `GRADLE_HOME`）与 PATH；fnm、volta、pyenv-win 已接入自动适配。机器级环境写入默认关闭，只能由人在面板显式开启（固定确认串 + 管理员令牌检查，重启 DSH 后复位），Agent 工具没有开启入口；`sys` 配置兜底已废弃并忽略。宿主会话目录自动激活已接入 `agent/pre-step`，终端 shell `cd` 仍不跟随。六个包通过 `pnpm gate`（358 个测试 + 五包覆盖率阈值）。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §15–§37](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
 
 ## 解决什么问题
 
@@ -29,7 +29,7 @@ DSH 的 profile、项目与会话各自有环境需求，但环境变量和运�
 | 运行时   | 适配器模式：native / nvm / sdkman / pyenv / gvm / rustup，统一 `list / install / remove / use / detect`；一个主安装根加多个只读附加根、每版本安装路径可见，切换写 home + 辅助变量 + PATH，PATH 分段探测、版本识别与冲突标记、读回校验与自动回滚 |
 | 密钥     | `ref` 值只存 vault refId，明文由 `ctx.credentials` 在写入/导出/显示时短暂解析                                                                                                               |
 | 前端     | 左侧边栏「环境」入口；同源回环 API，只转发已注册工具；PATH 页签可勾选探测来源                                                                                                               |
-| 测试     | 337 个单元/集成测试 + 五包覆盖率阈值；真实 Chrome 首屏基准 + 沙箱 E2E + 真机只读校验                                                                                                                        |
+| 测试     | 358 个单元/集成测试 + 五包覆盖率阈值；真实 Chrome 首屏基准 + 沙箱 E2E + 真机只读校验                                                                                                                        |
 | 版本     | 根目录 `VERSION` 单一来源，`pnpm version:check` 校验全部包                                                                                                                                  |
 | 技术栈   | Vite+ 单链 + Node 24 + TypeScript 7 + Vitest 5                                                                                                                                              |
 
@@ -75,8 +75,8 @@ packages/
 ```bash
 pnpm install
 pnpm -r run check     # 每个包格式 + Lint + 类型
-pnpm -r run test      # 337 个测试
-pnpm test:coverage    # 337 个测试 + 分包含覆盖率阈值
+pnpm -r run test      # 358 个测试
+pnpm test:coverage    # 358 个测试 + 分包含覆盖率阈值
 pnpm docs:check       # 对照覆盖率和测试数，校验文档硬数字
 pnpm -r run build     # vp pack + tsc 声明
 pnpm package:github   # 生成可直装的 github-package/（需先 build）
