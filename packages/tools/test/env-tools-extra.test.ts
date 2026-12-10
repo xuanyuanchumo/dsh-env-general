@@ -1,10 +1,11 @@
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Context } from "@deepseek-ai/cordis";
-import { EnvService, MemoryStateStore } from "dsh-env-core";
+import { EnvError, EnvService, MemoryStateStore } from "dsh-env-core";
 import { envTools, type EnvToolOptions } from "../src/env-tools.js";
+import { vaultRef } from "../src/vault.js";
 
 const temporary: string[] = [];
 const options: EnvToolOptions = {
@@ -37,15 +38,26 @@ async function setup() {
   );
   const secrets = new Map<string, string>();
   let failUnset = false;
+  let failSet = false;
+  let failDescribe = false;
+  let failResolve = false;
   ctx.provide("credentials", {
-    resolve: async (ref) =>
-      secrets.has(String(ref)) ? { value: secrets.get(String(ref))!, source: "file" } : undefined,
-    describe: async (ref) => ({
-      configured: secrets.has(String(ref)),
-      source: secrets.has(String(ref)) ? "file" : undefined,
-      masked: "***",
-    }),
+    resolve: async (ref) => {
+      if (failResolve) throw new Error("vault resolve failed");
+      return secrets.has(String(ref))
+        ? { value: secrets.get(String(ref))!, source: "file" }
+        : undefined;
+    },
+    describe: async (ref) => {
+      if (failDescribe) throw new Error("vault describe failed");
+      return {
+        configured: secrets.has(String(ref)),
+        source: secrets.has(String(ref)) ? "file" : undefined,
+        masked: "***",
+      };
+    },
     set: async (ref, value) => {
+      if (failSet) throw new Error("vault write failed");
       secrets.set(String(ref), value);
     },
     unset: async (ref) => {
@@ -61,6 +73,15 @@ async function setup() {
     secrets,
     setFailUnset: (value: boolean) => {
       failUnset = value;
+    },
+    setFailSet: (value: boolean) => {
+      failSet = value;
+    },
+    setFailDescribe: (value: boolean) => {
+      failDescribe = value;
+    },
+    setFailResolve: (value: boolean) => {
+      failResolve = value;
     },
     run: async (name: string, args: Record<string, unknown>) => {
       const found = tools.find((tool) => tool.name === name);
@@ -154,6 +175,192 @@ describe("env tool workflows", () => {
     expect(auditText).toContain("seq,ts,op,scope");
     expect(auditText).toContain("apply,project");
     expect(core.config.dataDir).toBe(dataDir);
+  });
+
+  it("restores a previous vault value when a rotation fails to apply", async () => {
+    const { run, core, secrets } = await setup();
+    const first = await run("env_vault_set", {
+      scope: "project",
+      key: "TOKEN",
+      value: "old",
+    });
+    const ref = String(first.ref);
+    expect(secrets.get(ref)).toBe("old");
+
+    const spy = vi.spyOn(core, "apply").mockRejectedValueOnce(new Error("apply exploded"));
+    await expect(
+      run("env_vault_set", { scope: "project", key: "TOKEN", value: "new" }),
+    ).rejects.toMatchObject({ code: "E_PROVIDER_FAILED" });
+    expect(secrets.get(ref)).toBe("old");
+    expect((await core.get("TOKEN", "project")).value).toBe(ref);
+    spy.mockRestore();
+  });
+
+  it("removes staged secrets and keeps plaintext when vault applies fail", async () => {
+    const { run, core, secrets } = await setup();
+    const spy = vi.spyOn(core, "apply").mockRejectedValueOnce(new Error("apply exploded"));
+    await expect(
+      run("env_vault_set", { scope: "project", key: "TOKEN", value: "secret" }),
+    ).rejects.toMatchObject({ code: "E_PROVIDER_FAILED" });
+    expect(secrets.size).toBe(0);
+    expect((await run("env_list", { scope: "project" })).entries).toEqual([]);
+    spy.mockRestore();
+
+    await run("env_set", { scope: "project", key: "PLAIN", value: "keep-me", dryRun: false });
+    const importSpy = vi.spyOn(core, "apply").mockRejectedValueOnce(new Error("apply exploded"));
+    await expect(run("env_vault_import", { scope: "project", key: "PLAIN" })).rejects.toMatchObject(
+      { code: "E_PROVIDER_FAILED" },
+    );
+    expect(secrets.size).toBe(0);
+    expect((await core.get("PLAIN", "project")).value).toBe("keep-me");
+    importSpy.mockRestore();
+  });
+
+  it("keeps a staged secret when the committed state still references it", async () => {
+    const { run, core, secrets } = await setup();
+    const apply = core.apply.bind(core);
+    vi.spyOn(core, "apply").mockImplementationOnce(async (planId: string, actor?: string) => {
+      await apply(planId, actor);
+      throw new Error("post-commit failure");
+    });
+    await expect(
+      run("env_vault_set", { scope: "project", key: "TOKEN", value: "secret" }),
+    ).rejects.toMatchObject({
+      code: "E_PROVIDER_FAILED",
+      message: expect.stringContaining("reference remains configured"),
+    });
+    expect(secrets.size).toBe(1);
+    expect((await core.get("TOKEN", "project")).kind).toBe("ref");
+  });
+
+  it("reports both the apply and vault cleanup failures", async () => {
+    const { run, core, secrets, setFailUnset } = await setup();
+    setFailUnset(true);
+    const spy = vi.spyOn(core, "apply").mockRejectedValueOnce(new Error("apply exploded"));
+    await expect(
+      run("env_vault_set", { scope: "project", key: "TOKEN", value: "secret" }),
+    ).rejects.toMatchObject({
+      code: "E_PROVIDER_FAILED",
+      message: expect.stringContaining("could not be removed"),
+    });
+    expect(secrets.size).toBe(1);
+    spy.mockRestore();
+    setFailUnset(false);
+  });
+
+  it("reports a previous-value restore failure and keeps the new secret", async () => {
+    const { run, core, secrets, setFailSet } = await setup();
+    const ref = vaultRef("project", "TOKEN");
+    secrets.set(ref, "stale");
+    const spy = vi.spyOn(core, "apply").mockImplementationOnce(async () => {
+      setFailSet(true);
+      throw new Error("apply exploded");
+    });
+    await expect(
+      run("env_vault_set", { scope: "project", key: "TOKEN", value: "new" }),
+    ).rejects.toMatchObject({
+      code: "E_PROVIDER_FAILED",
+      message: expect.stringContaining("previous vault value could not be restored"),
+    });
+    expect(secrets.get(ref)).toBe("new");
+    spy.mockRestore();
+  });
+
+  it("keeps the current reference when a previous-value restore fails", async () => {
+    const { run, core, secrets, setFailSet } = await setup();
+    const first = await run("env_vault_set", {
+      scope: "project",
+      key: "TOKEN",
+      value: "old",
+    });
+    const ref = String(first.ref);
+    const spy = vi.spyOn(core, "apply").mockImplementationOnce(async () => {
+      setFailSet(true);
+      throw new Error("apply exploded");
+    });
+    await expect(
+      run("env_vault_set", { scope: "project", key: "TOKEN", value: "new" }),
+    ).rejects.toMatchObject({
+      code: "E_PROVIDER_FAILED",
+      message: expect.stringContaining("reference remains configured"),
+    });
+    expect(secrets.get(ref)).toBe("new");
+    expect((await core.get("TOKEN", "project")).value).toBe(ref);
+    spy.mockRestore();
+    setFailSet(false);
+  });
+
+  it("keeps a secret when the reference state cannot be read", async () => {
+    const { run, core, secrets } = await setup();
+    vi.spyOn(core, "rawEntries").mockRejectedValueOnce(new Error("state unavailable"));
+    const spy = vi.spyOn(core, "apply").mockRejectedValueOnce(new Error("apply exploded"));
+    await expect(
+      run("env_vault_set", { scope: "project", key: "TOKEN", value: "secret" }),
+    ).rejects.toMatchObject({
+      code: "E_PROVIDER_FAILED",
+      message: expect.stringContaining("current reference state is uncertain"),
+    });
+    expect(secrets.size).toBe(1);
+    spy.mockRestore();
+  });
+
+  it("tolerates a failed previous-value lookup and preserves the apply error code", async () => {
+    const { run, core, secrets, setFailResolve } = await setup();
+    setFailResolve(true);
+    const first = await run("env_vault_set", {
+      scope: "project",
+      key: "TOKEN",
+      value: "secret",
+    });
+    expect(first.ref).toBeTruthy();
+    expect(secrets.size).toBe(1);
+
+    const spy = vi
+      .spyOn(core, "apply")
+      .mockRejectedValueOnce(new EnvError("E_STATE_INCONSISTENT", "core unavailable"));
+    await expect(
+      run("env_vault_set", { scope: "project", key: "NEXT", value: "other" }),
+    ).rejects.toMatchObject({ code: "E_STATE_INCONSISTENT" });
+    spy.mockRestore();
+    setFailResolve(false);
+  });
+
+  it("marks refs unconfigured when the vault refuses to describe them", async () => {
+    const { run, setFailDescribe } = await setup();
+    const stored = await run("env_vault_set", {
+      scope: "project",
+      key: "TOKEN",
+      value: "secret",
+    });
+    setFailDescribe(true);
+    const list = await run("env_vault_list", { scope: "project", reveal: true });
+    expect(list.refs).toEqual([
+      expect.objectContaining({ key: "TOKEN", ref: stored.ref, configured: false }),
+    ]);
+    setFailDescribe(false);
+  });
+
+  it("mirrors the restored values when rolling back a user-scope snapshot", async () => {
+    const { ctx, run } = await setup();
+    const os: Record<string, string> = {};
+    const writes: Array<{ set: Record<string, string>; unset: string[] }> = [];
+    ctx.provide("envSystem", {
+      capabilities: () => ({ writes: ["user"] }),
+      read: async () => ({ ...os }),
+      write: async (_scope: string, changes: { set: Record<string, string>; unset: string[] }) => {
+        writes.push(changes);
+        for (const [key, value] of Object.entries(changes.set)) os[key] = value;
+        for (const key of changes.unset) delete os[key];
+      },
+    });
+    await run("env_set", { scope: "user", key: "FOO", value: "one", dryRun: false });
+    await run("env_set", { scope: "user", key: "FOO", value: "two", dryRun: false });
+    const list = await run("env_rollback", { scope: "user" });
+    const snapshots = list.snapshots as Array<{ ref: string; keys: number }>;
+    const restored = await run("env_rollback", { snapshotRef: snapshots[0]!.ref });
+    expect(restored.system).toMatchObject({ written: true, set: ["FOO"] });
+    expect(os.FOO).toBe("one");
+    expect(writes.length).toBe(3);
   });
 
   it("binds a project and resolves its nested glob", async () => {

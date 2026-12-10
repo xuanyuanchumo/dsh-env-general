@@ -139,6 +139,58 @@ async function syncScope(ctx, core, scope, keys, options, removals = []) {
 		warnings
 	} : result;
 }
+async function previousVaultValue(ctx, ref) {
+	const credentials = credentialsOf(ctx);
+	if (!credentials) return void 0;
+	try {
+		return (await credentials.resolve(ref))?.value;
+	} catch {
+		return;
+	}
+}
+async function stateUsesRef(core, scope, key, ref) {
+	try {
+		const raw = await core.rawEntries(scope);
+		const entry = Object.values(raw).find((row) => keyId(row.key) === keyId(key));
+		return entry?.kind === "ref" && entry.value === ref;
+	} catch {
+		return;
+	}
+}
+async function compensateVaultWrite(ctx, core, scope, key, ref, previous, applyError) {
+	const credentials = credentialsOf(ctx);
+	if (!credentials) return "kept";
+	if (previous !== void 0) try {
+		await credentials.set(ref, previous);
+		return "restored";
+	} catch (error) {
+		if (await stateUsesRef(core, scope, key, ref) === true) return "kept-current";
+		throw new EnvError(ErrorCode.providerFailed, `apply failed (${messageOf(applyError)}); the previous vault value could not be restored: ${messageOf(error)}`, { cause: error });
+	}
+	const referenced = await stateUsesRef(core, scope, key, ref);
+	if (referenced === true) return "kept-current";
+	if (referenced === void 0) return "kept";
+	try {
+		await credentials.unset(ref);
+		return "cleared";
+	} catch (error) {
+		throw new EnvError(ErrorCode.providerFailed, `apply failed (${messageOf(applyError)}); the staged vault value could not be removed: ${messageOf(error)}`, { cause: error });
+	}
+}
+async function applyVaultPlan(ctx, core, planId, scope, key, ref, actor, options, previous) {
+	try {
+		return await applyPlan(ctx, core, planId, actor, options);
+	} catch (error) {
+		const note = {
+			restored: "previous vault value was restored",
+			cleared: "staged vault value was removed",
+			"kept-current": "the new vault value was kept because its reference remains configured",
+			kept: "vault value was kept because the current reference state is uncertain"
+		}[await compensateVaultWrite(ctx, core, scope, key, ref, previous, error)];
+		const code = error instanceof EnvError ? error.code : ErrorCode.providerFailed;
+		throw new EnvError(code, `${messageOf(error)}; ${note}`, { cause: error });
+	}
+}
 async function applyPlan(ctx, core, planId, actor, options) {
 	const plan = await core.getPlan(planId);
 	const result = await core.apply(planId, actor);
@@ -828,10 +880,11 @@ function envTools(ctx, options) {
 					actor: "tool:env_vault_set",
 					kind: "ref"
 				});
+				const previous = await previousVaultValue(ctx, ref);
 				await storeVaultRef(ctx, ref, args.value);
 				return asJson({
 					ref,
-					...await applyPlan(ctx, core, plan.id, "tool:env_vault_set", options)
+					...await applyVaultPlan(ctx, core, plan.id, args.scope, args.key, ref, "tool:env_vault_set", options, previous)
 				});
 			}
 		}),
@@ -865,11 +918,12 @@ function envTools(ctx, options) {
 					actor: "tool:env_vault_import",
 					kind: "ref"
 				});
+				const previous = await previousVaultValue(ctx, ref);
 				await storeVaultRef(ctx, ref, entry.value);
 				return asJson({
 					ref,
 					changed: true,
-					...await applyPlan(ctx, core, plan.id, "tool:env_vault_import", options)
+					...await applyVaultPlan(ctx, core, plan.id, args.scope, entry.key, ref, "tool:env_vault_import", options, previous)
 				});
 			}
 		}),
