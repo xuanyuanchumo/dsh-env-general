@@ -38,6 +38,13 @@ export const CSS = `
 .dsh-env-muted{color:var(--dsw-alias-label-tertiary,var(--dsh-env-faint));font-size:12px}
 .dsh-env-banner{border:1px solid rgba(214,158,46,.35);background:rgba(214,158,46,.07);color:var(--dsh-env-warning-ink);border-radius:9px;padding:8px 10px;font-size:12px;margin:0 0 10px;line-height:1.5}
 .dsh-env-banner.info{border-color:rgba(47,107,255,.25);background:rgba(47,107,255,.055);color:var(--dsh-env-accent-ink)}
+.dsh-env-machine{display:flex;align-items:flex-start;gap:8px}
+.dsh-env-machine-icon{display:flex;align-items:center;padding-top:1px;color:var(--dsh-env-accent-ink)}
+.dsh-env-machine-copy{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
+.dsh-env-machine-title{display:flex;align-items:center;gap:5px;flex-wrap:wrap;font-weight:600;color:var(--dsh-env-ink)}
+.dsh-env-machine-note{font-size:11.5px;line-height:1.5;color:var(--dsh-env-muted)}
+.dsh-env-machine-error{font-size:11.5px;line-height:1.5;color:var(--dsh-env-danger-ink)}
+.dsh-env-machine-actions{display:flex;align-items:center;gap:6px;flex-shrink:0;padding-top:1px}
 .dsh-env-table{width:100%;border-collapse:separate;border-spacing:0;font-size:12px;border:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line));border-radius:11px;overflow:hidden}
 .dsh-env-table th{text-align:left;padding:8px 10px;background:rgba(31,35,41,.025);color:var(--dsw-alias-label-tertiary,var(--dsh-env-faint));font-weight:560;border-bottom:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line));white-space:nowrap}
 .dsh-env-table td{padding:8px 10px;border-bottom:1px solid var(--dsw-alias-border-l1,#eef0f3);vertical-align:middle}

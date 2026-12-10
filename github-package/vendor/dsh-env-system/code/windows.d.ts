@@ -9,6 +9,12 @@ export type WindowsScope = keyof typeof REGISTRY_PATHS;
 export type RegistryRunner = (args: readonly string[]) => Promise<string>;
 /** Map `reg.exe` failures to stable plugin error codes. */
 export declare function classifyRegistryError(error: unknown): EnvError;
+/** Run the Windows elevation probe; injectable for tests. */
+export type ElevationProbe = () => Promise<{
+    stdout: string;
+}>;
+/** Detect whether the current Windows token is elevated (UAC high integrity). */
+export declare function isElevatedWindows(probe?: ElevationProbe): Promise<boolean>;
 /** Registry value type used when writing one environment value. */
 export declare function registryValueType(value: string): "REG_EXPAND_SZ" | "REG_SZ";
 /** Parse the output of `reg query` for one environment key. */

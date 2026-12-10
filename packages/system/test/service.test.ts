@@ -11,11 +11,24 @@ function fakeDeps(platform: NodeJS.Platform): Required<EnvSystemDeps> {
     writeWindows: vi.fn(async () => undefined),
     readPosix: vi.fn(async () => ({ PATH: "/usr/bin" })),
     writePosix: vi.fn(async () => undefined),
+    isElevated: vi.fn(async () => false),
   };
 }
 
 describe("EnvSystemService", () => {
-  it("reports Windows capabilities for read and write scopes", () => {
+  it("reads machine permission from the core session opt-in and reports elevation", async () => {
+    const ctx = new Context();
+    ctx.provide("envCore", { machineWriteAllowed: () => true });
+    const deps = fakeDeps("win32");
+    deps.isElevated = vi.fn(async () => true);
+    const service = new EnvSystemService(ctx, config, deps);
+    expect(service.capabilities().writes).toEqual(["user", "sys"]);
+    await expect(service.isElevated()).resolves.toBe(true);
+    await service.write("sys", { set: { A: "1" }, unset: [] });
+    expect(deps.writeWindows).toHaveBeenCalledWith("sys", { set: { A: "1" }, unset: [] });
+  });
+
+  it("reports Windows capabilities for read and write scopes", async () => {
     const ctx = new Context();
     const service = new EnvSystemService(ctx, config, fakeDeps("win32"));
     expect(service.capabilities()).toEqual({
@@ -23,17 +36,25 @@ describe("EnvSystemService", () => {
       reads: ["user", "sys"],
       writes: ["user"],
     });
-    const elevated = new EnvSystemService(
+    await expect(service.isElevated()).resolves.toBe(false);
+    const allowedCtx = new Context();
+    allowedCtx.provide("envCore", { machineWriteAllowed: () => true });
+    const elevated = new EnvSystemService(allowedCtx, config, fakeDeps("win32"));
+    expect(elevated.capabilities().writes).toEqual(["user", "sys"]);
+    const legacy = new EnvSystemService(
       new Context(),
       { ...config, allowSystemWrite: true },
       fakeDeps("win32"),
     );
-    expect(elevated.capabilities().writes).toEqual(["user", "sys"]);
+    expect(legacy.capabilities().writes).toEqual(["user"]);
   });
 
   it("reports POSIX capabilities and reads the shell profile", async () => {
     const deps = fakeDeps("linux");
     const service = new EnvSystemService(new Context(), config, deps);
+    await expect(service.isElevated()).resolves.toBe(
+      typeof process.getuid === "function" && process.getuid() === 0,
+    );
     expect(service.capabilities()).toEqual({
       platform: "linux",
       reads: ["user"],
@@ -59,11 +80,9 @@ describe("EnvSystemService", () => {
       code: "E_SCOPE_NOT_WRITABLE",
     });
 
-    const elevated = new EnvSystemService(
-      new Context(),
-      { ...config, allowSystemWrite: true },
-      deps,
-    );
+    const ctx = new Context();
+    ctx.provide("envCore", { machineWriteAllowed: () => true });
+    const elevated = new EnvSystemService(ctx, config, deps);
     await elevated.write("sys", { set: { B: "2" }, unset: [] });
     expect(deps.writeWindows).toHaveBeenCalledWith("sys", { set: { B: "2" }, unset: [] });
   });
@@ -126,12 +145,10 @@ describe("EnvSystemService", () => {
     delete process.env.DSH_ENV_TEST_SECRET;
   });
 
-  it("rejects sys writes on POSIX even when elevation is allowed", async () => {
-    const service = new EnvSystemService(
-      new Context(),
-      { ...config, allowSystemWrite: true },
-      fakeDeps("darwin"),
-    );
+  it("rejects sys writes on POSIX even when the panel opt-in is active", async () => {
+    const ctx = new Context();
+    ctx.provide("envCore", { machineWriteAllowed: () => true });
+    const service = new EnvSystemService(ctx, config, fakeDeps("darwin"));
     await expect(service.write("sys", { set: {}, unset: [] })).rejects.toMatchObject({
       code: "E_SCOPE_NOT_WRITABLE",
     });

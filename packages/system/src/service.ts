@@ -3,11 +3,14 @@ import Schema from "@deepseek-ai/schemastery";
 import { EnvError, ErrorCode } from "dsh-env-core";
 import { readPosix, writePosix } from "./posix.js";
 import { sanitizeEnv } from "./sanitize.js";
-import { readWindows, writeWindows } from "./windows.js";
+import { readWindows, writeWindows, isElevatedWindows } from "./windows.js";
 
 /** Plugin configuration for system providers. */
 export interface Config {
-  /** Allow writes to the machine-wide scope. */
+  /**
+   * Deprecated compatibility key. Machine writes are now enabled only from
+   * the panel for the current session; this value is accepted but ignored.
+   */
   allowSystemWrite: boolean;
   /** Reconcile PATH while writing. */
   pathLedger: boolean;
@@ -87,6 +90,7 @@ export interface EnvSystemDeps {
   writeWindows?: (scope: "user" | "sys", changes: SystemWrite) => Promise<void>;
   readPosix?: () => Promise<Record<string, string>>;
   writePosix?: (changes: SystemWrite) => Promise<void>;
+  isElevated?: () => Promise<boolean>;
 }
 
 /** System provider API exposed as `ctx.envSystem`. */
@@ -103,7 +107,30 @@ export class EnvSystemService extends Service {
       writeWindows: deps.writeWindows ?? writeWindows,
       readPosix: deps.readPosix ?? readPosix,
       writePosix: deps.writePosix ?? writePosix,
+      isElevated: deps.isElevated ?? isElevatedWindows,
     };
+  }
+
+  /**
+   * The registry is writable only when a human enabled the session-only panel
+   * opt-in on the core service. The provider never turns this on by itself;
+   * the legacy `allowSystemWrite` config key is accepted but ignored.
+   */
+  private machineAllowed(): boolean {
+    const core = (
+      this.ctx as unknown as {
+        get?: (name: string) => { machineWriteAllowed?: () => boolean } | undefined;
+      }
+    ).get?.("envCore");
+    return core?.machineWriteAllowed?.() === true;
+  }
+
+  /** Whether this process has the OS privilege needed for machine writes. */
+  async isElevated(): Promise<boolean> {
+    if (this.deps.platform !== "win32") {
+      return typeof process.getuid === "function" && process.getuid() === 0;
+    }
+    return this.deps.isElevated();
   }
 
   /** Platform and supported scopes. */
@@ -112,7 +139,7 @@ export class EnvSystemService extends Service {
     return {
       platform: this.deps.platform,
       reads: windows ? ["user", "sys"] : ["user"],
-      writes: windows ? (this.config.allowSystemWrite ? ["user", "sys"] : ["user"]) : ["user"],
+      writes: windows ? (this.machineAllowed() ? ["user", "sys"] : ["user"]) : ["user"],
     };
   }
 
@@ -130,10 +157,10 @@ export class EnvSystemService extends Service {
 
   /** Apply changes to one OS scope and verify them. */
   async write(scope: "user" | "sys", changes: SystemWrite): Promise<void> {
-    if (scope === "sys" && !this.config.allowSystemWrite) {
+    if (scope === "sys" && !this.machineAllowed()) {
       throw new EnvError(
         ErrorCode.scopeNotWritable,
-        "system scope is disabled; set allowSystemWrite to true and run with elevation",
+        "system scope is disabled; enable machine writes from the panel in an elevated DSH process",
       );
     }
     if (this.deps.platform !== "win32" && scope === "sys") {

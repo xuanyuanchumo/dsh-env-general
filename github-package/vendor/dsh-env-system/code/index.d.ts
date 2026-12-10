@@ -3,7 +3,7 @@ import { Config } from "./service.js";
 export { Config, EnvSystemService } from "./service.js";
 export type { EnvSystemDeps, SystemWrite } from "./service.js";
 export { posixProfilePath, readPosix, writePosix } from "./posix.js";
-export { REGISTRY_PATHS, classifyRegistryError, parseRegQuery, readWindows, registryValueType, writeWindows, } from "./windows.js";
+export { REGISTRY_PATHS, classifyRegistryError, isElevatedWindows, parseRegQuery, readWindows, registryValueType, writeWindows, } from "./windows.js";
 export type { RegistryRunner, WindowsScope } from "./windows.js";
 export { isSecretName, sanitizeEnv } from "./sanitize.js";
 export { syncSystemScope, syncUserScope } from "./sync.js";

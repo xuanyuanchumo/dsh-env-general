@@ -2,6 +2,7 @@ import type * as ReactNS from "react";
 import type { AnyProps, AnyRecord, Locale } from "./types.js";
 import { createApp } from "./app.js";
 import { createEditModal } from "./components/edit-modal.js";
+import { createMachineModeBar } from "./components/machine-mode.js";
 import { createPathPanel } from "./components/path-panel.js";
 import { createPlanModal } from "./components/plan-modal.js";
 import { createProjectModal } from "./components/project-modal.js";
@@ -73,6 +74,7 @@ export function createClient(React: typeof ReactNS) {
       ...createRuntimeEditor(ui),
       ...createRuntimeSources(ui),
       ...createRuntimeActions(ui),
+      ...createMachineModeBar(ui),
       OverviewPage: createOverviewPage(ui),
       VariablesPage: createVariablesPage(ui),
       RuntimePage: createRuntimePage(ui),

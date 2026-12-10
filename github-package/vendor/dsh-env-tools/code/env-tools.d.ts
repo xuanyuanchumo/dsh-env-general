@@ -7,7 +7,10 @@ export interface EnvToolOptions {
     defaultScope: string;
     /** Mirror user-scope changes into the OS environment. */
     syncUserScope: boolean;
-    /** Mirror machine-scope changes into HKLM/system environment. */
+    /**
+     * Deprecated compatibility key. Machine-scope sync now follows the panel
+     * opt-in exposed by the core service; this value is accepted but ignored.
+     */
     allowSystemWrite?: boolean;
 }
 /** Build the seventeen env_* tools. */

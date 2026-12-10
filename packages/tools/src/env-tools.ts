@@ -32,7 +32,10 @@ export interface EnvToolOptions {
   defaultScope: string;
   /** Mirror user-scope changes into the OS environment. */
   syncUserScope: boolean;
-  /** Mirror machine-scope changes into HKLM/system environment. */
+  /**
+   * Deprecated compatibility key. Machine-scope sync now follows the panel
+   * opt-in exposed by the core service; this value is accepted but ignored.
+   */
   allowSystemWrite?: boolean;
 }
 
@@ -46,9 +49,12 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function syncEnabled(scope: string, options: EnvToolOptions): boolean {
+async function syncEnabled(ctx: Context, scope: string, options: EnvToolOptions): Promise<boolean> {
   const kind = scope.split(":", 1)[0];
-  if (kind === "sys") return options.allowSystemWrite === true;
+  if (kind === "sys") {
+    const core = coreOf(ctx);
+    return core.machineWriteAllowed() === true;
+  }
   return kind === "user" && options.syncUserScope;
 }
 
@@ -60,7 +66,7 @@ async function syncScope(
   options: EnvToolOptions,
   removals: readonly string[] = [],
 ): Promise<Awaited<ReturnType<typeof syncSystemScope>> | undefined> {
-  if (!syncEnabled(scope, options)) return undefined;
+  if (!(await syncEnabled(ctx, scope, options))) return undefined;
   const system = systemOf(ctx);
   if (!system) return undefined;
   const raw = await core.rawEntries(scope);
@@ -532,7 +538,7 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
           });
         }
         const result = await core.rollback(args.snapshotRef);
-        const mirror = syncEnabled(result.scope, options)
+        const mirror = (await syncEnabled(ctx, result.scope, options))
           ? await syncScope(
               ctx,
               core,

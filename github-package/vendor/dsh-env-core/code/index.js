@@ -1128,6 +1128,8 @@ var EnvService = class extends Service {
 	projectWatches = /* @__PURE__ */ new Map();
 	journalChecked = false;
 	journalDeletes = [];
+	/** Session-only human opt-in for machine-wide writes; never persisted. */
+	machineWrite = false;
 	constructor(ctx, config, deps = {}) {
 		super(ctx, "envCore");
 		this.config = config;
@@ -1187,8 +1189,32 @@ var EnvService = class extends Service {
 		await this.initPromise;
 		if (!this.initialized) throw new EnvError(ErrorCode.stateInconsistent, "engine failed to initialize");
 		const sys = ensureScope(this.state, "sys");
-		sys.readOnly = this.config.allowSystemWrite !== true;
+		sys.readOnly = !this.machineWriteAllowed();
 		this.validateJournal();
+	}
+	/** Whether machine-level writes are allowed in this session (panel opt-in only). */
+	machineWriteAllowed() {
+		return this.machineWrite === true;
+	}
+	/** Whether the session-only panel opt-in is active. */
+	machineWriteEnabled() {
+		return this.machineWrite === true;
+	}
+	/**
+	* Toggle the session-only machine-write opt-in. The panel calls this only
+	* after an explicit human confirmation and elevation check; no tool exposes
+	* it, and restarting the process always returns to the default-off state.
+	*/
+	async setMachineWriteEnabled(enabled) {
+		await this.ready();
+		const next = enabled === true;
+		if (this.machineWrite !== next) {
+			this.machineWrite = next;
+			this.state.revisions["sys"] = (this.state.revisions["sys"] ?? 0) + 1;
+		}
+		const sys = ensureScope(this.state, "sys");
+		sys.readOnly = !this.machineWriteAllowed();
+		return { enabled: this.machineWrite };
 	}
 	stamp() {
 		return this.now().toISOString();

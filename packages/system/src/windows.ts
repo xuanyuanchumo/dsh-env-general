@@ -46,6 +46,38 @@ async function reg(args: readonly string[]): Promise<string> {
   }
 }
 
+/** Run the Windows elevation probe; injectable for tests. */
+export type ElevationProbe = () => Promise<{ stdout: string }>;
+
+async function probeWindowsElevation(): Promise<{ stdout: string }> {
+  const powershell = process.env.SystemRoot
+    ? `${process.env.SystemRoot}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`
+    : "powershell.exe";
+  const { stdout } = await execFileAsync(
+    powershell,
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      "([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)",
+    ],
+    { windowsHide: true, env: cleanEnv(), timeout: 15_000 },
+  );
+  return { stdout };
+}
+
+/** Detect whether the current Windows token is elevated (UAC high integrity). */
+export async function isElevatedWindows(
+  probe: ElevationProbe = probeWindowsElevation,
+): Promise<boolean> {
+  try {
+    const { stdout } = await probe();
+    return stdout.trim().toLowerCase() === "true";
+  } catch {
+    return false;
+  }
+}
+
 /** Registry value type used when writing one environment value. */
 export function registryValueType(value: string): "REG_EXPAND_SZ" | "REG_SZ" {
   return value.includes("%") ? "REG_EXPAND_SZ" : "REG_SZ";

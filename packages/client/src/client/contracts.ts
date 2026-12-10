@@ -39,6 +39,14 @@ export interface DiagnosticView {
   [key: string]: any;
 }
 
+export interface MachineStatusView {
+  enabled: boolean;
+  panel: boolean;
+  elevated: boolean;
+  platform: string;
+  supported: boolean;
+}
+
 export interface RuntimeView {
   id: string;
   displayName?: string;

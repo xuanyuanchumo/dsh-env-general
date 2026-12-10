@@ -138,6 +138,29 @@ async function reg(args) {
 		throw classifyRegistryError(error);
 	}
 }
+async function probeWindowsElevation() {
+	const powershell = process.env.SystemRoot ? `${process.env.SystemRoot}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe` : "powershell.exe";
+	const { stdout } = await execFileAsync(powershell, [
+		"-NoProfile",
+		"-NonInteractive",
+		"-Command",
+		"([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)"
+	], {
+		windowsHide: true,
+		env: cleanEnv(),
+		timeout: 15e3
+	});
+	return { stdout };
+}
+/** Detect whether the current Windows token is elevated (UAC high integrity). */
+async function isElevatedWindows(probe = probeWindowsElevation) {
+	try {
+		const { stdout } = await probe();
+		return stdout.trim().toLowerCase() === "true";
+	} catch {
+		return false;
+	}
+}
 /** Registry value type used when writing one environment value. */
 function registryValueType(value) {
 	return value.includes("%") ? "REG_EXPAND_SZ" : "REG_SZ";
@@ -250,8 +273,22 @@ var EnvSystemService = class extends Service {
 			readWindows: deps.readWindows ?? readWindows,
 			writeWindows: deps.writeWindows ?? writeWindows,
 			readPosix: deps.readPosix ?? readPosix,
-			writePosix: deps.writePosix ?? writePosix
+			writePosix: deps.writePosix ?? writePosix,
+			isElevated: deps.isElevated ?? isElevatedWindows
 		};
+	}
+	/**
+	* The registry is writable only when a human enabled the session-only panel
+	* opt-in on the core service. The provider never turns this on by itself;
+	* the legacy `allowSystemWrite` config key is accepted but ignored.
+	*/
+	machineAllowed() {
+		return (this.ctx.get?.("envCore"))?.machineWriteAllowed?.() === true;
+	}
+	/** Whether this process has the OS privilege needed for machine writes. */
+	async isElevated() {
+		if (this.deps.platform !== "win32") return typeof process.getuid === "function" && process.getuid() === 0;
+		return this.deps.isElevated();
 	}
 	/** Platform and supported scopes. */
 	capabilities() {
@@ -259,7 +296,7 @@ var EnvSystemService = class extends Service {
 		return {
 			platform: this.deps.platform,
 			reads: windows ? ["user", "sys"] : ["user"],
-			writes: windows ? this.config.allowSystemWrite ? ["user", "sys"] : ["user"] : ["user"]
+			writes: windows ? this.machineAllowed() ? ["user", "sys"] : ["user"] : ["user"]
 		};
 	}
 	/** Read one OS scope. */
@@ -270,7 +307,7 @@ var EnvSystemService = class extends Service {
 	}
 	/** Apply changes to one OS scope and verify them. */
 	async write(scope, changes) {
-		if (scope === "sys" && !this.config.allowSystemWrite) throw new EnvError(ErrorCode.scopeNotWritable, "system scope is disabled; set allowSystemWrite to true and run with elevation");
+		if (scope === "sys" && !this.machineAllowed()) throw new EnvError(ErrorCode.scopeNotWritable, "system scope is disabled; enable machine writes from the panel in an elevated DSH process");
 		if (this.deps.platform !== "win32" && scope === "sys") throw new EnvError(ErrorCode.scopeNotWritable, "system scope is not supported on this platform");
 		assertSafeWrite(changes);
 		const before = await this.read(scope);
@@ -369,4 +406,4 @@ const name = "dsh-env-system";
 function apply(ctx, config) {
 	new EnvSystemService(ctx, config);
 }
-export { Config, EnvSystemService, REGISTRY_PATHS, apply, classifyRegistryError, isSecretName, name, parseRegQuery, posixProfilePath, readPosix, readWindows, registryValueType, sanitizeEnv, syncSystemScope, syncUserScope, writePosix, writeWindows };
+export { Config, EnvSystemService, REGISTRY_PATHS, apply, classifyRegistryError, isElevatedWindows, isSecretName, name, parseRegQuery, posixProfilePath, readPosix, readWindows, registryValueType, sanitizeEnv, syncSystemScope, syncUserScope, writePosix, writeWindows };

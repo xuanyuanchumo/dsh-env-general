@@ -21,7 +21,10 @@ export interface Config {
     journalMaxSegments: number;
     /** Drop archived journal segments older than this many days; 0 disables the age check. */
     journalRetentionDays: number;
-    /** Allow plans in the machine-wide `sys` scope (still needs an elevated provider). */
+    /**
+     * Deprecated compatibility key. Machine writes are now enabled only from
+     * the panel for the current session; this value is accepted but ignored.
+     */
     allowSystemWrite?: boolean;
     /** Named profile (for example `desktop`) inserted into session/project chains. */
     activeProfile?: string;
@@ -70,6 +73,8 @@ export declare class EnvService extends Service {
     private readonly projectWatches;
     private journalChecked;
     private readonly journalDeletes;
+    /** Session-only human opt-in for machine-wide writes; never persisted. */
+    private machineWrite;
     constructor(ctx: Context, config: Config, deps?: EnvServiceDeps);
     private init;
     /** Active named scopes configured for this mount. */
@@ -83,6 +88,18 @@ export declare class EnvService extends Service {
     private purgeSessions;
     /** Resolve after the state document is loaded. */
     ready(): Promise<void>;
+    /** Whether machine-level writes are allowed in this session (panel opt-in only). */
+    machineWriteAllowed(): boolean;
+    /** Whether the session-only panel opt-in is active. */
+    machineWriteEnabled(): boolean;
+    /**
+     * Toggle the session-only machine-write opt-in. The panel calls this only
+     * after an explicit human confirmation and elevation check; no tool exposes
+     * it, and restarting the process always returns to the default-off state.
+     */
+    setMachineWriteEnabled(enabled: boolean): Promise<{
+        enabled: boolean;
+    }>;
     private stamp;
     private get entries();
     /** Current revision of one scope. */

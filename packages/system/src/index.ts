@@ -7,6 +7,7 @@ export { posixProfilePath, readPosix, writePosix } from "./posix.js";
 export {
   REGISTRY_PATHS,
   classifyRegistryError,
+  isElevatedWindows,
   parseRegQuery,
   readWindows,
   registryValueType,

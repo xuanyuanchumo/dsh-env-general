@@ -2,7 +2,10 @@ import { Service, type Context } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
 /** Plugin configuration for system providers. */
 export interface Config {
-    /** Allow writes to the machine-wide scope. */
+    /**
+     * Deprecated compatibility key. Machine writes are now enabled only from
+     * the panel for the current session; this value is accepted but ignored.
+     */
     allowSystemWrite: boolean;
     /** Reconcile PATH while writing. */
     pathLedger: boolean;
@@ -23,12 +26,21 @@ export interface EnvSystemDeps {
     writeWindows?: (scope: "user" | "sys", changes: SystemWrite) => Promise<void>;
     readPosix?: () => Promise<Record<string, string>>;
     writePosix?: (changes: SystemWrite) => Promise<void>;
+    isElevated?: () => Promise<boolean>;
 }
 /** System provider API exposed as `ctx.envSystem`. */
 export declare class EnvSystemService extends Service {
     readonly config: Config;
     private readonly deps;
     constructor(ctx: Context, config: Config, deps?: EnvSystemDeps);
+    /**
+     * The registry is writable only when a human enabled the session-only panel
+     * opt-in on the core service. The provider never turns this on by itself;
+     * the legacy `allowSystemWrite` config key is accepted but ignored.
+     */
+    private machineAllowed;
+    /** Whether this process has the OS privilege needed for machine writes. */
+    isElevated(): Promise<boolean>;
     /** Platform and supported scopes. */
     capabilities(): {
         platform: NodeJS.Platform;

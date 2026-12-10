@@ -116,13 +116,13 @@ function systemOf(ctx) {
 function messageOf(error) {
 	return error instanceof Error ? error.message : String(error);
 }
-function syncEnabled(scope, options) {
+async function syncEnabled(ctx, scope, options) {
 	const kind = scope.split(":", 1)[0];
-	if (kind === "sys") return options.allowSystemWrite === true;
+	if (kind === "sys") return coreOf(ctx).machineWriteAllowed() === true;
 	return kind === "user" && options.syncUserScope;
 }
 async function syncScope(ctx, core, scope, keys, options, removals = []) {
-	if (!syncEnabled(scope, options)) return void 0;
+	if (!await syncEnabled(ctx, scope, options)) return void 0;
 	const system = systemOf(ctx);
 	if (!system) return void 0;
 	const { values, warnings } = await materializeEntries(ctx, await core.rawEntries(scope), keys);
@@ -539,7 +539,7 @@ function envTools(ctx, options) {
 					keys: snapshot.keyCount ?? (snapshot.entries ? Object.keys(snapshot.entries).length : 0)
 				})) });
 				const result = await core.rollback(args.snapshotRef);
-				const mirror = syncEnabled(result.scope, options) ? await syncScope(ctx, core, result.scope, result.diff.filter((row) => row.action !== "unchanged" && row.action !== "remove").map((row) => row.key), options, result.diff.filter((row) => row.action === "remove").map((row) => row.key)) : void 0;
+				const mirror = await syncEnabled(ctx, result.scope, options) ? await syncScope(ctx, core, result.scope, result.diff.filter((row) => row.action !== "unchanged" && row.action !== "remove").map((row) => row.key), options, result.diff.filter((row) => row.action === "remove").map((row) => row.key)) : void 0;
 				return asJson(mirror ? {
 					...result,
 					system: mirror

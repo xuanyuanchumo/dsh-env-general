@@ -231,6 +231,7 @@
         InstallModal,
         UseModal,
         LockModal,
+        MachineModeBar,
         OverviewPage,
         VariablesPage,
         RuntimePage,
@@ -849,6 +850,10 @@
             "div",
             { className: "dsh-env-scroll" },
             error ? h("div", { className: "dsh-env-banner" }, error) : null,
+            h(MachineModeBar, {
+              notify,
+              onChanged: reload,
+            }),
             scopeChips,
             !data && !error
               ? h("div", { className: "dsh-env-empty" }, t("app.loading"))
@@ -1186,6 +1191,195 @@
         );
       }
       return { EditModal };
+    }
+    // src/client/components/machine-mode.ts
+    /** Human-only opt-in for machine-wide environment writes. */
+    function createMachineModeBar(ui) {
+      const { React, h, useCallback, useEffect, useState, request, icon, Modal, ConfirmModal } = ui;
+      const CONFIRM = "ENABLE_MACHINE_WRITE";
+      function MachineModeBar(props) {
+        const { notify, onChanged } = props;
+        const [status, setStatus] = useState(null);
+        const [notice, setNotice] = useState(null);
+        const [error, setError] = useState("");
+        const loadStatus = useCallback(async () => {
+          try {
+            const next = await request("api/dsh-env/machine");
+            setStatus(next);
+            return next;
+          } catch (reason) {
+            setError(errorText(reason));
+            return null;
+          }
+        }, []);
+        useEffect(() => {
+          loadStatus();
+        }, [loadStatus]);
+        const toggle = async (enabled) => {
+          setError("");
+          await request("api/dsh-env/machine", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(
+              enabled
+                ? {
+                    enabled: true,
+                    confirm: CONFIRM,
+                  }
+                : { enabled: false },
+            ),
+          });
+          const next = await loadStatus();
+          setNotice(null);
+          notify(enabled ? "机器级写入已开启（本次会话）" : "机器级写入已关闭");
+          onChanged?.();
+          return next;
+        };
+        const openEnable = () => {
+          setError("");
+          setNotice(status?.elevated ? "enable" : "elevation");
+        };
+        const stateLabel = status?.enabled ? "已开启（本次会话）" : "默认关闭";
+        const stateClass = status?.enabled ? "success" : "warn";
+        return h(
+          React.Fragment,
+          null,
+          h(
+            "div",
+            { className: "dsh-env-machine dsh-env-banner info" },
+            h("span", { className: "dsh-env-machine-icon" }, icon("lock", 15)),
+            h(
+              "div",
+              { className: "dsh-env-machine-copy" },
+              h(
+                "div",
+                { className: "dsh-env-machine-title" },
+                "机器级写入",
+                h("span", { className: "dsh-env-badge " + stateClass }, stateLabel),
+                status && !status.supported
+                  ? h("span", { className: "dsh-env-badge error" }, "当前平台不可用")
+                  : null,
+                status?.enabled && !status.elevated
+                  ? h("span", { className: "dsh-env-badge error" }, "当前未提权")
+                  : null,
+              ),
+              h(
+                "div",
+                { className: "dsh-env-machine-note" },
+                status?.enabled
+                  ? "开启后 sys 作用域可写；重启 DSH 自动恢复关闭。仅面板可开启，Agent 工具无此入口。"
+                  : "默认关闭，仅由人手动开启；需要管理员权限（不会自动弹 UAC）。",
+              ),
+              error ? h("div", { className: "dsh-env-machine-error" }, error) : null,
+            ),
+            h(
+              "div",
+              { className: "dsh-env-machine-actions" },
+              !status
+                ? h("span", { className: "dsh-env-spin" })
+                : !status.supported
+                  ? h(
+                      "button",
+                      {
+                        className: "dsh-env-btn ghost",
+                        disabled: true,
+                      },
+                      "不可用",
+                    )
+                  : status.panel
+                    ? h(
+                        "button",
+                        {
+                          className: "dsh-env-btn ghost",
+                          onClick: () => setNotice("disable"),
+                        },
+                        "关闭机器级写入",
+                      )
+                    : h(
+                        "button",
+                        {
+                          className: "dsh-env-btn",
+                          onClick: openEnable,
+                        },
+                        "手动开启",
+                      ),
+            ),
+          ),
+          notice === "enable"
+            ? h(ConfirmModal, {
+                title: "开启机器级写入",
+                message:
+                  "这会允许本会话写入 HKLM 系统环境变量（当前仅 Windows），使 sys 作用域的切换真正作用于机器级环境。写入后仍做读回校验；失败会回滚。默认关闭，重启 DSH 后需要重新手动开启。是否继续？",
+                confirmLabel: "确认开启",
+                danger: true,
+                onClose: () => setNotice(null),
+                onConfirm: async () => {
+                  await toggle(true);
+                },
+              })
+            : null,
+          notice === "disable"
+            ? h(ConfirmModal, {
+                title: "关闭机器级写入",
+                message:
+                  "关闭后 sys 作用域立即恢复只读，已写入 HKLM 的值不会自动回退。需要回退时请先在 sys 作用域执行回滚，再关闭。是否继续？",
+                confirmLabel: "确认关闭",
+                danger: true,
+                onClose: () => setNotice(null),
+                onConfirm: async () => {
+                  await toggle(false);
+                },
+              })
+            : null,
+          notice === "elevation"
+            ? h(
+                Modal,
+                {
+                  title: "需要管理员权限",
+                  onClose: () => setNotice(null),
+                  footer: h(
+                    React.Fragment,
+                    null,
+                    h(
+                      "button",
+                      {
+                        className: "dsh-env-btn",
+                        onClick: () => setNotice(null),
+                      },
+                      "取消",
+                    ),
+                    h(
+                      "button",
+                      {
+                        className: "dsh-env-btn primary",
+                        onClick: async () => {
+                          if ((await loadStatus())?.elevated) setNotice("enable");
+                        },
+                      },
+                      "重新检测",
+                    ),
+                  ),
+                },
+                h(
+                  "div",
+                  { style: { lineHeight: 1.7 } },
+                  "当前 DSH 不是管理员权限，不能开启机器级写入。请关闭 DSH，右键选择“以管理员身份运行”后重新打开本面板，再点击“手动开启”。本插件不会自动弹 UAC，也不会自行提权。",
+                ),
+                error
+                  ? h(
+                      "div",
+                      {
+                        className: "dsh-env-banner",
+                        style: { marginTop: "10px" },
+                      },
+                      error,
+                    )
+                  : null,
+              )
+            : null,
+        );
+      }
+      return { MachineModeBar };
     }
     // src/client/components/path-panel.ts
     function createPathPanel(ui) {
@@ -5928,6 +6122,13 @@
 .dsh-env-muted{color:var(--dsw-alias-label-tertiary,var(--dsh-env-faint));font-size:12px}
 .dsh-env-banner{border:1px solid rgba(214,158,46,.35);background:rgba(214,158,46,.07);color:var(--dsh-env-warning-ink);border-radius:9px;padding:8px 10px;font-size:12px;margin:0 0 10px;line-height:1.5}
 .dsh-env-banner.info{border-color:rgba(47,107,255,.25);background:rgba(47,107,255,.055);color:var(--dsh-env-accent-ink)}
+.dsh-env-machine{display:flex;align-items:flex-start;gap:8px}
+.dsh-env-machine-icon{display:flex;align-items:center;padding-top:1px;color:var(--dsh-env-accent-ink)}
+.dsh-env-machine-copy{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
+.dsh-env-machine-title{display:flex;align-items:center;gap:5px;flex-wrap:wrap;font-weight:600;color:var(--dsh-env-ink)}
+.dsh-env-machine-note{font-size:11.5px;line-height:1.5;color:var(--dsh-env-muted)}
+.dsh-env-machine-error{font-size:11.5px;line-height:1.5;color:var(--dsh-env-danger-ink)}
+.dsh-env-machine-actions{display:flex;align-items:center;gap:6px;flex-shrink:0;padding-top:1px}
 .dsh-env-table{width:100%;border-collapse:separate;border-spacing:0;font-size:12px;border:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line));border-radius:11px;overflow:hidden}
 .dsh-env-table th{text-align:left;padding:8px 10px;background:rgba(31,35,41,.025);color:var(--dsw-alias-label-tertiary,var(--dsh-env-faint));font-weight:560;border-bottom:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line));white-space:nowrap}
 .dsh-env-table td{padding:8px 10px;border-bottom:1px solid var(--dsw-alias-border-l1,#eef0f3);vertical-align:middle}
@@ -6533,6 +6734,31 @@
       "replace · 覆盖上层值": "replace · override upper values",
       "replace · 整体替换": "replace · replace whole value",
       "Vault 引用": "Vault reference",
+      机器级写入: "Machine-wide writes",
+      默认关闭: "Off by default",
+      "已开启（本次会话）": "Enabled (this session)",
+      当前平台不可用: "Unavailable on this platform",
+      当前未提权: "Not elevated",
+      "默认关闭，仅由人手动开启；需要管理员权限（不会自动弹 UAC）。":
+        "Off by default and only a human can enable it; administrator rights are required (UAC is never triggered automatically).",
+      "开启后 sys 作用域可写；重启 DSH 自动恢复关闭。仅面板可开启，Agent 工具无此入口。":
+        "When enabled, the sys scope becomes writable; restarting DSH restores the default-off state. Only the panel can enable it; Agent tools have no entry point.",
+      手动开启: "Enable manually",
+      不可用: "Unavailable",
+      需要管理员权限: "Administrator rights required",
+      "当前 DSH 不是管理员权限，不能开启机器级写入。请关闭 DSH，右键选择“以管理员身份运行”后重新打开本面板，再点击“手动开启”。本插件不会自动弹 UAC，也不会自行提权。":
+        "DSH is not running as administrator, so machine-wide writes cannot be enabled. Close DSH, reopen it with “Run as administrator”, then return to this panel and click “Enable manually”. The plugin never triggers UAC or elevates itself.",
+      重新检测: "Recheck",
+      确认开启: "Enable",
+      确认关闭: "Disable",
+      开启机器级写入: "Enable machine-wide writes",
+      关闭机器级写入: "Disable machine-wide writes",
+      "这会允许本会话写入 HKLM 系统环境变量（当前仅 Windows），使 sys 作用域的切换真正作用于机器级环境。写入后仍做读回校验；失败会回滚。默认关闭，重启 DSH 后需要重新手动开启。是否继续？":
+        "This lets the current session write HKLM system environment variables (Windows only), so sys-scope switches really affect the machine environment. Writes are still read back and rolled back on failure. Off by default; after a DSH restart it must be enabled again manually. Continue?",
+      "关闭后 sys 作用域立即恢复只读，已写入 HKLM 的值不会自动回退。需要回退时请先在 sys 作用域执行回滚，再关闭。是否继续？":
+        "After disabling, the sys scope becomes read-only immediately; values already written to HKLM are not reverted automatically. Roll them back in the sys scope before disabling. Continue?",
+      "机器级写入已开启（本次会话）": "Machine-wide writes enabled (this session)",
+      机器级写入已关闭: "Machine-wide writes disabled",
     });
     Object.assign(TEXT_EN, TEXT_EXTRA);
     var TEXT_PATTERNS = [
@@ -7044,6 +7270,7 @@
           ...createRuntimeEditor(ui),
           ...createRuntimeSources(ui),
           ...createRuntimeActions(ui),
+          ...createMachineModeBar(ui),
           OverviewPage: createOverviewPage(ui),
           VariablesPage: createVariablesPage(ui),
           RuntimePage: createRuntimePage(ui),

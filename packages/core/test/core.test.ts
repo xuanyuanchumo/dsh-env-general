@@ -512,7 +512,37 @@ describe("project scopes", () => {
 });
 
 describe("machine scope", () => {
-  it("opens sys writes only when allowSystemWrite is enabled", async () => {
+  it("keeps sys read-only until a session-only human opt-in", async () => {
+    const store = new MemoryStateStore();
+    const core = new EnvService(new Context(), config, { store });
+    expect((await core.listScopes()).find((node) => node.id === "sys")?.readOnly).toBe(true);
+    await expect(core.planSet("sys", "FOO", "bar")).rejects.toMatchObject({
+      code: "E_SCOPE_NOT_WRITABLE",
+    });
+
+    await core.setMachineWriteEnabled(true);
+    expect(core.machineWriteEnabled()).toBe(true);
+    expect((await core.listScopes()).find((node) => node.id === "sys")?.readOnly).toBe(false);
+    await expect(core.planSet("sys", "FOO", "bar")).resolves.toMatchObject({ scope: "sys" });
+
+    await core.setMachineWriteEnabled(false);
+    expect(core.machineWriteEnabled()).toBe(false);
+    expect((await core.listScopes()).find((node) => node.id === "sys")?.readOnly).toBe(true);
+    await expect(core.planSet("sys", "FOO", "bar")).rejects.toMatchObject({
+      code: "E_SCOPE_NOT_WRITABLE",
+    });
+
+    await core.setMachineWriteEnabled(true);
+    const persisted = await store.load();
+    ensureScope(persisted, "sys").readOnly = false;
+    await store.save(persisted);
+    const restarted = new EnvService(new Context(), config, { store });
+    await restarted.ready();
+    expect(restarted.machineWriteEnabled()).toBe(false);
+    expect((await restarted.listScopes()).find((node) => node.id === "sys")?.readOnly).toBe(true);
+  });
+
+  it("ignores allowSystemWrite config and requires the panel opt-in", async () => {
     const ctx = new Context();
     const core = new EnvService(
       ctx,
@@ -520,9 +550,15 @@ describe("machine scope", () => {
       { store: new MemoryStateStore() },
     );
     await core.ready();
+    expect(core.machineWriteEnabled()).toBe(false);
+    expect((await core.listScopes()).find((node) => node.id === "sys")?.readOnly).toBe(true);
+    await expect(core.planSet("sys", "FOO", "bar")).rejects.toMatchObject({
+      code: "E_SCOPE_NOT_WRITABLE",
+    });
+
+    await core.setMachineWriteEnabled(true);
     const plan = await core.planSet("sys", "FOO", "bar");
     expect(plan.scope).toBe("sys");
-    expect((await core.listScopes()).find((node) => node.id === "sys")?.readOnly).toBe(false);
   });
 });
 

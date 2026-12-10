@@ -96,6 +96,7 @@ describe("client host bridge", () => {
   it("exposes only the panel routes", () => {
     expect(createRoutes(ctx, config).map((route) => route.path)).toEqual([
       "/api/dsh-env/health",
+      "/api/dsh-env/machine",
       "/api/dsh-env/overview",
       "/api/dsh-env/paths",
       "/api/dsh-env/tool",

@@ -9,6 +9,7 @@ export interface Config {
   revealRequiresApproval: boolean;
   defaultScope: string;
   syncUserScope: boolean;
+  /** Deprecated compatibility key; machine sync follows the panel opt-in. */
   allowSystemWrite: boolean;
 }
 

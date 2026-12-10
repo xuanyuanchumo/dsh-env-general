@@ -100,6 +100,9 @@ function webServerOf(ctx) {
 function coreOf(ctx) {
 	return ctx.get?.("envCore", false) ?? void 0;
 }
+function systemOf(ctx) {
+	return ctx.get?.("envSystem", false) ?? void 0;
+}
 function canonicalKey(key) {
 	return process.platform === "win32" ? key.toUpperCase() : key;
 }
@@ -406,6 +409,27 @@ async function buildPaths(tools, options = {}) {
 		warnings: [...warnings, ...probeWarnings]
 	};
 }
+/** Human-only machine-write status. The opt-in lives in the current process. */
+async function buildMachineStatus(ctx) {
+	const core = coreOf(ctx);
+	const system = systemOf(ctx);
+	const panel = core?.machineWriteEnabled?.() === true;
+	let elevated = false;
+	try {
+		elevated = await system?.isElevated?.() === true;
+	} catch {
+		elevated = false;
+	}
+	const platform = system?.capabilities?.()?.platform ?? process.platform;
+	const supported = platform === "win32" && typeof core?.setMachineWriteEnabled === "function" && typeof system?.isElevated === "function";
+	return {
+		enabled: panel,
+		panel,
+		elevated,
+		platform,
+		supported
+	};
+}
 /** Create the exact routes this panel owns. Exported for contract tests. */
 function createRoutes(ctx, config) {
 	const tools = toolsOf(ctx);
@@ -425,6 +449,87 @@ function createRoutes(ctx, config) {
 						platform: process.platform
 					}
 				});
+			}
+		},
+		{
+			kind: "exact",
+			path: "/api/dsh-env/machine",
+			auth: "anonymous",
+			handler: async (req, res) => {
+				if (req.method === "GET") {
+					if (!guard(req, res, "GET", config)) return;
+					try {
+						json(res, 200, {
+							ok: true,
+							data: await buildMachineStatus(ctx)
+						});
+					} catch (error) {
+						json(res, 500, {
+							ok: false,
+							error: errorBody(error)
+						});
+					}
+					return;
+				}
+				if (!guard(req, res, "POST", config)) return;
+				try {
+					const body = JSON.parse(await readBody(req, config.maxBodyBytes));
+					if (typeof body.enabled !== "boolean") throw new Error("enabled must be a boolean");
+					const core = coreOf(ctx);
+					const system = systemOf(ctx);
+					if (!core?.setMachineWriteEnabled || !system?.isElevated) {
+						json(res, 501, {
+							ok: false,
+							error: {
+								code: "E_SCOPE_NOT_WRITABLE",
+								message: "the host did not expose a machine-write controller"
+							}
+						});
+						return;
+					}
+					if (body.enabled === true) {
+						if ((system.capabilities?.()?.platform ?? process.platform) !== "win32") {
+							json(res, 501, {
+								ok: false,
+								error: {
+									code: "E_SCOPE_NOT_WRITABLE",
+									message: "machine-wide writes are supported only on Windows"
+								}
+							});
+							return;
+						}
+						if (body.confirm !== "ENABLE_MACHINE_WRITE") {
+							json(res, 400, {
+								ok: false,
+								error: {
+									code: "E_CONFIRMATION_REQUIRED",
+									message: "explicit human confirmation is required"
+								}
+							});
+							return;
+						}
+						if (!await system.isElevated()) {
+							json(res, 403, {
+								ok: false,
+								error: {
+									code: "E_ELEVATION_REQUIRED",
+									message: "restart DSH as administrator, then enable machine writes again; no automatic UAC is attempted"
+								}
+							});
+							return;
+						}
+					}
+					await core.setMachineWriteEnabled(body.enabled);
+					json(res, 200, {
+						ok: true,
+						data: await buildMachineStatus(ctx)
+					});
+				} catch (error) {
+					json(res, 400, {
+						ok: false,
+						error: errorBody(error)
+					});
+				}
 			}
 		},
 		{

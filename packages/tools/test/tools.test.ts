@@ -318,9 +318,9 @@ describe("env tools against a live service", () => {
     ]);
   });
 
-  it("writes the machine scope through the system provider when enabled", async () => {
+  it("writes the machine scope through the system provider when the panel opt-in is active", async () => {
     const context = new Context();
-    new EnvService(
+    const core = new EnvService(
       context,
       {
         storageBackend: "json",
@@ -332,6 +332,7 @@ describe("env tools against a live service", () => {
       },
       { store: new MemoryStateStore() },
     );
+    await core.setMachineWriteEnabled(true);
     const writes: string[] = [];
     context.provide("envSystem", {
       capabilities: () => ({ writes: ["user", "sys"] }),

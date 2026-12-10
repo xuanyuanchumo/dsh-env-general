@@ -227,6 +227,7 @@ export interface ClientParts {
   InstallModal: ReactNS.ComponentType<AnyProps>;
   UseModal: ReactNS.ComponentType<AnyProps>;
   LockModal: ReactNS.ComponentType<AnyProps>;
+  MachineModeBar: ReactNS.ComponentType<AnyProps>;
   OverviewPage: ReactNS.ComponentType<OverviewPageProps>;
   VariablesPage: ReactNS.ComponentType<VariablesPageProps>;
   RuntimePage: ReactNS.ComponentType<RuntimePageProps>;

@@ -37,6 +37,11 @@ export interface CoreFace {
         readOnly?: boolean;
         origin?: string;
     }>>;
+    machineWriteEnabled?: () => boolean;
+    machineWriteAllowed?: () => boolean;
+    setMachineWriteEnabled?: (enabled: boolean) => Promise<{
+        enabled: boolean;
+    }>;
 }
 /** One exact HTTP route accepted by the host web server. */
 interface Route {

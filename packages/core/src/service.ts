@@ -56,7 +56,10 @@ export interface Config {
   journalMaxSegments: number;
   /** Drop archived journal segments older than this many days; 0 disables the age check. */
   journalRetentionDays: number;
-  /** Allow plans in the machine-wide `sys` scope (still needs an elevated provider). */
+  /**
+   * Deprecated compatibility key. Machine writes are now enabled only from
+   * the panel for the current session; this value is accepted but ignored.
+   */
   allowSystemWrite?: boolean;
   /** Named profile (for example `desktop`) inserted into session/project chains. */
   activeProfile?: string;
@@ -118,6 +121,8 @@ export class EnvService extends Service {
   private readonly projectWatches = new Map<string, ProjectWatchHandle>();
   private journalChecked = false;
   private readonly journalDeletes: string[] = [];
+  /** Session-only human opt-in for machine-wide writes; never persisted. */
+  private machineWrite = false;
 
   constructor(ctx: Context, config: Config, deps: EnvServiceDeps = {}) {
     super(ctx, "envCore");
@@ -188,8 +193,36 @@ export class EnvService extends Service {
     if (!this.initialized)
       throw new EnvError(ErrorCode.stateInconsistent, "engine failed to initialize");
     const sys = ensureScope(this.state, "sys");
-    sys.readOnly = this.config.allowSystemWrite !== true;
+    sys.readOnly = !this.machineWriteAllowed();
     this.validateJournal();
+  }
+
+  /** Whether machine-level writes are allowed in this session (panel opt-in only). */
+  machineWriteAllowed(): boolean {
+    return this.machineWrite === true;
+  }
+
+  /** Whether the session-only panel opt-in is active. */
+  machineWriteEnabled(): boolean {
+    return this.machineWrite === true;
+  }
+
+  /**
+   * Toggle the session-only machine-write opt-in. The panel calls this only
+   * after an explicit human confirmation and elevation check; no tool exposes
+   * it, and restarting the process always returns to the default-off state.
+   */
+  async setMachineWriteEnabled(enabled: boolean): Promise<{ enabled: boolean }> {
+    await this.ready();
+    const next = enabled === true;
+    if (this.machineWrite !== next) {
+      this.machineWrite = next;
+      // Invalidate scope-derived caches (the overview includes sys readOnly).
+      this.state.revisions["sys"] = (this.state.revisions["sys"] ?? 0) + 1;
+    }
+    const sys = ensureScope(this.state, "sys");
+    sys.readOnly = !this.machineWriteAllowed();
+    return { enabled: this.machineWrite };
   }
 
   private stamp(): string {

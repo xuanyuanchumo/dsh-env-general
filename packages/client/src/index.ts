@@ -109,6 +109,15 @@ export interface CoreFace {
   listScopes?: () => Promise<
     Array<{ id: string; kind: string; readOnly?: boolean; origin?: string }>
   >;
+  machineWriteEnabled?: () => boolean;
+  machineWriteAllowed?: () => boolean;
+  setMachineWriteEnabled?: (enabled: boolean) => Promise<{ enabled: boolean }>;
+}
+
+/** Optional face of the system provider used for capability checks. */
+interface SystemFace {
+  isElevated?: () => Promise<boolean>;
+  capabilities?: () => { platform?: string; writes?: string[] };
 }
 
 /** One exact HTTP route accepted by the host web server. */
@@ -138,6 +147,10 @@ function webServerOf(ctx: Context): WebServerFace | undefined {
 
 function coreOf(ctx: Context): CoreFace | undefined {
   return (ctx.get?.("envCore", false) as CoreFace | undefined) ?? undefined;
+}
+
+function systemOf(ctx: Context): SystemFace | undefined {
+  return (ctx.get?.("envSystem", false) as SystemFace | undefined) ?? undefined;
 }
 
 function canonicalKey(key: string): string {
@@ -530,6 +543,31 @@ export async function buildPaths(
   };
 }
 
+/** Human-only machine-write status. The opt-in lives in the current process. */
+async function buildMachineStatus(ctx: Context): Promise<Record<string, unknown>> {
+  const core = coreOf(ctx);
+  const system = systemOf(ctx);
+  const panel = core?.machineWriteEnabled?.() === true;
+  let elevated = false;
+  try {
+    elevated = (await system?.isElevated?.()) === true;
+  } catch {
+    elevated = false;
+  }
+  const platform = system?.capabilities?.()?.platform ?? process.platform;
+  const supported =
+    platform === "win32" &&
+    typeof core?.setMachineWriteEnabled === "function" &&
+    typeof system?.isElevated === "function";
+  return {
+    enabled: panel,
+    panel,
+    elevated,
+    platform,
+    supported,
+  };
+}
+
 /** Create the exact routes this panel owns. Exported for contract tests. */
 export function createRoutes(ctx: Context, config: Config): Route[] {
   const tools = toolsOf(ctx);
@@ -542,6 +580,80 @@ export function createRoutes(ctx: Context, config: Config): Route[] {
       handler: (req, res) => {
         if (!guard(req, res, "GET", config)) return;
         json(res, 200, { ok: true, data: { name, version: VERSION, platform: process.platform } });
+      },
+    },
+    {
+      kind: "exact",
+      path: "/api/dsh-env/machine",
+      auth: "anonymous",
+      handler: async (req, res) => {
+        if (req.method === "GET") {
+          if (!guard(req, res, "GET", config)) return;
+          try {
+            json(res, 200, { ok: true, data: await buildMachineStatus(ctx) });
+          } catch (error) {
+            json(res, 500, { ok: false, error: errorBody(error) });
+          }
+          return;
+        }
+        if (!guard(req, res, "POST", config)) return;
+        try {
+          const body = JSON.parse(await readBody(req, config.maxBodyBytes)) as {
+            enabled?: unknown;
+            confirm?: unknown;
+          };
+          if (typeof body.enabled !== "boolean") throw new Error("enabled must be a boolean");
+          const core = coreOf(ctx);
+          const system = systemOf(ctx);
+          if (!core?.setMachineWriteEnabled || !system?.isElevated) {
+            json(res, 501, {
+              ok: false,
+              error: {
+                code: "E_SCOPE_NOT_WRITABLE",
+                message: "the host did not expose a machine-write controller",
+              },
+            });
+            return;
+          }
+          if (body.enabled === true) {
+            const platform = system.capabilities?.()?.platform ?? process.platform;
+            if (platform !== "win32") {
+              json(res, 501, {
+                ok: false,
+                error: {
+                  code: "E_SCOPE_NOT_WRITABLE",
+                  message: "machine-wide writes are supported only on Windows",
+                },
+              });
+              return;
+            }
+            if (body.confirm !== "ENABLE_MACHINE_WRITE") {
+              json(res, 400, {
+                ok: false,
+                error: {
+                  code: "E_CONFIRMATION_REQUIRED",
+                  message: "explicit human confirmation is required",
+                },
+              });
+              return;
+            }
+            if (!(await system.isElevated())) {
+              json(res, 403, {
+                ok: false,
+                error: {
+                  code: "E_ELEVATION_REQUIRED",
+                  message:
+                    "restart DSH as administrator, then enable machine writes again; no automatic UAC is attempted",
+                },
+              });
+              return;
+            }
+          }
+          await core.setMachineWriteEnabled(body.enabled);
+          json(res, 200, { ok: true, data: await buildMachineStatus(ctx) });
+        } catch (error) {
+          json(res, 400, { ok: false, error: errorBody(error) });
+        }
       },
     },
     {

@@ -384,6 +384,31 @@ const TEXT_EN_3: Record<string, string> = {
   "replace · 覆盖上层值": "replace · override upper values",
   "replace · 整体替换": "replace · replace whole value",
   "Vault 引用": "Vault reference",
+  机器级写入: "Machine-wide writes",
+  默认关闭: "Off by default",
+  "已开启（本次会话）": "Enabled (this session)",
+  当前平台不可用: "Unavailable on this platform",
+  当前未提权: "Not elevated",
+  "默认关闭，仅由人手动开启；需要管理员权限（不会自动弹 UAC）。":
+    "Off by default and only a human can enable it; administrator rights are required (UAC is never triggered automatically).",
+  "开启后 sys 作用域可写；重启 DSH 自动恢复关闭。仅面板可开启，Agent 工具无此入口。":
+    "When enabled, the sys scope becomes writable; restarting DSH restores the default-off state. Only the panel can enable it; Agent tools have no entry point.",
+  手动开启: "Enable manually",
+  不可用: "Unavailable",
+  需要管理员权限: "Administrator rights required",
+  "当前 DSH 不是管理员权限，不能开启机器级写入。请关闭 DSH，右键选择“以管理员身份运行”后重新打开本面板，再点击“手动开启”。本插件不会自动弹 UAC，也不会自行提权。":
+    "DSH is not running as administrator, so machine-wide writes cannot be enabled. Close DSH, reopen it with “Run as administrator”, then return to this panel and click “Enable manually”. The plugin never triggers UAC or elevates itself.",
+  重新检测: "Recheck",
+  确认开启: "Enable",
+  确认关闭: "Disable",
+  开启机器级写入: "Enable machine-wide writes",
+  关闭机器级写入: "Disable machine-wide writes",
+  "这会允许本会话写入 HKLM 系统环境变量（当前仅 Windows），使 sys 作用域的切换真正作用于机器级环境。写入后仍做读回校验；失败会回滚。默认关闭，重启 DSH 后需要重新手动开启。是否继续？":
+    "This lets the current session write HKLM system environment variables (Windows only), so sys-scope switches really affect the machine environment. Writes are still read back and rolled back on failure. Off by default; after a DSH restart it must be enabled again manually. Continue?",
+  "关闭后 sys 作用域立即恢复只读，已写入 HKLM 的值不会自动回退。需要回退时请先在 sys 作用域执行回滚，再关闭。是否继续？":
+    "After disabling, the sys scope becomes read-only immediately; values already written to HKLM are not reverted automatically. Roll them back in the sys scope before disabling. Continue?",
+  "机器级写入已开启（本次会话）": "Machine-wide writes enabled (this session)",
+  机器级写入已关闭: "Machine-wide writes disabled",
 };
 Object.assign(TEXT_EN, TEXT_EN_3);
 Object.assign(TEXT_EN, TEXT_EXTRA);
