@@ -288,3 +288,134 @@ describe("env tool workflows", () => {
     expect((listed.entries as Array<{ value: string }>)[0]?.value).toBe("****");
   });
 });
+
+describe("env tool export and audit branches", () => {
+  it("lists and restores snapshots through env_rollback", async () => {
+    const { run } = await setup();
+    await run("env_set", { scope: "project", key: "FOO", value: "one", dryRun: false });
+    await run("env_set", { scope: "project", key: "FOO", value: "two", dryRun: false });
+    const list = await run("env_rollback", { scope: "project" });
+    const snapshots = list.snapshots as Array<{ ref: string; keys: number }>;
+    expect(snapshots.length).toBeGreaterThan(0);
+    const ref = snapshots.find((row) => row.keys === 1)!.ref;
+    const restored = await run("env_rollback", { snapshotRef: ref });
+    expect(restored.revision).toBeGreaterThan(0);
+  });
+
+  it("stages a diagnosis repair only when a scope is given", async () => {
+    const { run } = await setup();
+    const path = process.platform === "win32" ? "C:\\a;C:\\a;C:\\b" : "/a:/a:/b";
+    await run("env_set", { scope: "user", key: "PATH", value: path, kind: "path", dryRun: false });
+    const all = await run("env_diagnose", {});
+    expect(all.plan).toBeUndefined();
+    const fixed = await run("env_diagnose", { scope: "user", fix: true });
+    expect(fixed.plan).toBeDefined();
+    expect((fixed.plan as { actions: string[] }).actions.length).toBeGreaterThan(0);
+  });
+
+  it("exports dotenv, yaml and clear-text secrets with vault fallbacks", async () => {
+    const { run, core, dataDir } = await setup();
+    await run("env_set", { scope: "project", key: "PLAIN", value: "1", dryRun: false });
+    await run("env_set", {
+      scope: "project",
+      key: "TOKEN",
+      value: "s",
+      secret: true,
+      dryRun: false,
+    });
+    const dotenv = await run("env_export", { scope: "project", format: "dotenv" });
+    expect(dotenv.content).toContain("PLAIN=1");
+    const yaml = await run("env_export", {
+      scope: "project",
+      format: "yaml",
+      includeSecrets: true,
+    });
+    expect(yaml.content).toContain('TOKEN: "s"');
+    await expect(run("env_export", { scope: "project", format: "toml" })).rejects.toMatchObject({
+      code: "E_VALUE_INVALID",
+    });
+
+    const refPlan = await run("env_vault_set", { scope: "project", key: "REF", value: "vaulted" });
+    if (refPlan.planId) await run("env_apply", { planId: refPlan.planId });
+    const withRef = await run("env_export", {
+      scope: "project",
+      format: "dotenv",
+      includeSecrets: true,
+      inline: true,
+    });
+    expect(withRef.content).toContain("REF=vaulted");
+    await run("env_vault_remove", { scope: "project", key: "REF" });
+    await core.apply(
+      (await core.planSet("project", "BOGUS", "DSH_ENV_PROJECT_BOGUS", { kind: "ref" })).id,
+    );
+    const missing = await run("env_export", {
+      scope: "project",
+      format: "dotenv",
+      includeSecrets: true,
+      inline: true,
+    });
+    expect(missing.warnings).toEqual(expect.arrayContaining([expect.stringContaining("BOGUS")]));
+    expect(missing.content).toContain("@DSH_ENV_PROJECT_BOGUS");
+    expect(dataDir).toBeTruthy();
+  });
+
+  it("exports the audit trail as csv and writes it to disk", async () => {
+    const { run } = await setup();
+    await run("env_set", { scope: "project", key: "FOO", value: "1", dryRun: false });
+    const csv = await run("env_journal", { scope: "project", format: "csv", limit: 5 });
+    expect(csv.format).toBe("csv");
+    expect(typeof csv.csv).toBe("string");
+    const exported = await run("env_journal", { format: "json", export: true, limit: 5 });
+    expect(exported.path).toMatch(/audit-/u);
+    const file = await readFile(exported.path as string, "utf8");
+    expect(file).toContain('"records"');
+  });
+});
+
+describe("env tool edge branches", () => {
+  it("masks unrevealed refs with empty or unconfigured addresses", async () => {
+    const { run, core } = await setup();
+    await core.apply((await core.planSet("project", "EMPTY_REF", "", { kind: "ref" })).id);
+    await core.apply(
+      (await core.planSet("project", "MISSING_REF", "DSH_ENV_PROJECT_MISSING", { kind: "ref" })).id,
+    );
+    const empty = await run("env_get", {
+      scope: "project",
+      key: "EMPTY_REF",
+      reveal: true,
+      confirmReveal: true,
+    });
+    expect(empty).toMatchObject({ masked: true, secret: true });
+    const missing = await run("env_get", {
+      scope: "project",
+      key: "MISSING_REF",
+      reveal: true,
+      confirmReveal: true,
+    });
+    expect(missing).toMatchObject({ masked: true, secret: true, ref: "DSH_ENV_PROJECT_MISSING" });
+    expect(missing.warning).toContain("not configured");
+  });
+
+  it("unstages and lists clean scope repairs", async () => {
+    const { run } = await setup();
+    await run("env_set", { scope: "project", key: "A", value: "1" });
+    const unset = await run("env_unset", { scope: "project", keys: ["A"] });
+    expect(unset.planId).toBeTruthy();
+    const rollback = await run("env_rollback", {});
+    expect(Array.isArray(rollback.snapshots)).toBe(true);
+    const clean = await run("env_diagnose", { scope: "profile", fix: true });
+    expect(clean.plan).toEqual({ actions: [] });
+  });
+
+  it("writes csv audits and yaml exports to disk with default formats", async () => {
+    const { run } = await setup();
+    await run("env_set", { scope: "project", key: "FOO", value: "1", dryRun: false });
+    const csv = await run("env_journal", { format: "csv", export: true, limit: 3 });
+    expect(csv.path).toMatch(/\.csv$/u);
+    const yaml = await run("env_export", { scope: "project", format: "yaml" });
+    expect(yaml.path).toMatch(/\.yaml$/u);
+    const json = await run("env_export", { scope: "project" });
+    expect(json.format).toBe("json");
+    expect(json.path).toMatch(/\.json$/u);
+  });
+});

@@ -13,16 +13,22 @@ export interface Config {
     defaultProjectFile: string;
     /** Plans expire after this many milliseconds. */
     planTtlMs: number;
-    /** Snapshots kept per scope. */
+    /** Snapshot files kept per scope. */
     maxSnapshots: number;
     /** Journal records kept in memory. */
     journalLimit: number;
+    /** Archived journal segments kept on disk (oldest are pruned first). */
+    journalMaxSegments: number;
+    /** Drop archived journal segments older than this many days; 0 disables the age check. */
+    journalRetentionDays: number;
     /** Allow plans in the machine-wide `sys` scope (still needs an elevated provider). */
     allowSystemWrite?: boolean;
     /** Named profile (for example `desktop`) inserted into session/project chains. */
     activeProfile?: string;
     /** Named session inserted into project chains. */
     activeSession?: string;
+    /** Follow the host session working directory and bind/clear the active project automatically. */
+    autoProjectActivation?: boolean;
 }
 /** Schemastery schema of {@link Config}. */
 export declare const Config: Schema<Config>;
@@ -55,12 +61,15 @@ export interface ProjectWatchView {
 export declare class EnvService extends Service {
     readonly config: Config;
     private store;
+    private blobs;
+    private readonly dataDir;
     private state;
     private readonly now;
     private initialized;
     private readonly initPromise;
     private readonly projectWatches;
     private journalChecked;
+    private readonly journalDeletes;
     constructor(ctx: Context, config: Config, deps?: EnvServiceDeps);
     private init;
     /** Active named scopes configured for this mount. */
@@ -123,6 +132,26 @@ export declare class EnvService extends Service {
         watching: false;
         removed: boolean;
     }>;
+    /** Clear the active project without deleting its scope or entries. */
+    deactivateProject(): Promise<boolean>;
+    /**
+     * Align the active project with one host working directory. A marker found
+     * from `cwd` activates the project; leaving every marker clears the active
+     * project while keeping the project scope for later reuse. This method never
+     * throws for a missing marker, so a host pre-step hook can call it directly.
+     */
+    syncProjectDirectory(cwd: string, options?: {
+        fileName?: string;
+        apply?: boolean;
+        watch?: boolean;
+    }): Promise<{
+        action: "activated" | "deactivated" | "unchanged" | "none";
+        cwd: string;
+        active?: ProjectActivation;
+        file?: ProjectFileInfo;
+        previous?: ProjectActivation;
+    }>;
+    private sameProjectRoot;
     private refreshProject;
     /** Last project activated from a marker file. */
     currentProject(): Promise<{
@@ -164,7 +193,7 @@ export declare class EnvService extends Service {
     planUnset(scope: string, keys: readonly string[], actor?: string): Promise<ChangePlan>;
     /** Compute the diff a patch would produce without storing a plan. */
     preview(scope: string, patch: Record<string, string | null>, options?: SetOptions): Promise<DiffItem[]>;
-    /** Snapshots, newest first. */
+    /** Snapshots, newest first. Payloads are hydrated from their blobs. */
     snapshots(scope?: string): Promise<Snapshot[]>;
     /** Ledger of PATH segments managed in one scope. */
     ledger(scope: string): Promise<PathLedger>;
@@ -199,6 +228,11 @@ export declare class EnvService extends Service {
     /** Append one record and move the oldest window into an immutable segment. */
     private appendJournal;
     private segmentJournal;
+    /** Drop archived segments beyond the count/age window; queue their files. */
+    private pruneJournalSegments;
+    /** Mirror archived segments to `<data>/journal/<id>.ndjson`; failures only warn. */
+    private flushJournal;
+    private deleteJournalFiles;
     /** Recent audit records, newest first. Archived segments remain visible. */
     journal(options?: {
         scope?: string;
@@ -220,7 +254,15 @@ export declare class EnvService extends Service {
     /** Apply a staged plan. */
     apply(planId: string, actor?: string): Promise<ApplyResult>;
     private emit;
-    private takeSnapshot;
+    private snapshotBlob;
+    private readSnapshot;
+    /**
+     * Persist a content-addressed snapshot. Entries go to a blob when the store
+     * provides one, keeping the state document small; otherwise they stay inline.
+     */
+    private prepareSnapshot;
+    /** Delete snapshot blobs that no scope metadata references any more. */
+    private collectSnapshotBlobs;
     /** Restore one snapshot. */
     rollback(ref: string): Promise<ApplyResult>;
     /** Run diagnostics for one scope or every scope. */

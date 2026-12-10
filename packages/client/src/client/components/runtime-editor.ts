@@ -95,12 +95,18 @@ export function createRuntimeEditor(ui: Ui) {
       displayName: initial?.displayName || "",
       envKey: initial?.envKey || "",
       root: initial?.root || "",
+      installRoots: (initial?.installRoots || []).join("\n"),
       exe: initial?.exe || "",
       binSubdir: initial?.binSubdir ?? "bin",
       adapter: initial?.adapter || "",
       versionArgs: (initial?.versionArgs || ["--version"]).join("\n"),
+      env: (initial?.env || []).map((row: AnyRecord) => `${row.key}=${row.value}`).join("\n"),
       pathTemplate: initial?.pathTemplate || "",
       pathSegments: (initial?.pathSegments || []).join("\n"),
+      pathPriority: initial?.pathPriority ?? 0,
+      launchers: (initial?.launchers || [])
+        .map((row: AnyRecord) => `${row.name}=${row.script}`)
+        .join("\n"),
       probeHidden: initial?.probeHidden !== false,
     }));
     const [busy, setBusy] = useState(false);
@@ -120,11 +126,37 @@ export function createRuntimeEditor(ui: Ui) {
       setBusy(true);
       setError("");
       try {
+        const env = String(form.env)
+          .split(/\n+/u)
+          .map((row: string) => row.trim())
+          .filter(Boolean)
+          .map((row: string) => {
+            const index = row.indexOf("=");
+            if (index <= 0) throw new Error(`附加环境变量格式应为 KEY=VALUE：${row}`);
+            return { key: row.slice(0, index).trim(), value: row.slice(index + 1).trim() };
+          });
+        const pathPriority = Number(String(form.pathPriority || "0").trim());
+        if (!Number.isInteger(pathPriority) || pathPriority < 0) {
+          throw new Error("PATH 优先级必须是非负整数");
+        }
+        const launchers = String(form.launchers)
+          .split(/\n+/u)
+          .map((row: string) => row.trim())
+          .filter(Boolean)
+          .map((row: string) => {
+            const index = row.indexOf("=");
+            if (index <= 0) throw new Error(`命令入口格式应为 名称=脚本：${row}`);
+            return { name: row.slice(0, index).trim(), script: row.slice(index + 1).trim() };
+          });
         await callTool("runtime_add", {
           runtimeId: form.runtimeId.trim(),
           displayName: form.displayName.trim(),
           envKey: form.envKey.trim(),
           root: form.root.trim(),
+          installRoots: String(form.installRoots)
+            .split(/\n+/u)
+            .map((row: string) => row.trim())
+            .filter(Boolean),
           exe: form.exe.trim(),
           binSubdir: form.binSubdir.trim(),
           adapter: form.adapter.trim() || undefined,
@@ -132,11 +164,14 @@ export function createRuntimeEditor(ui: Ui) {
             .split(/[\n,]+/u)
             .map((row: AnyRecord) => row.trim())
             .filter(Boolean),
+          env,
           pathTemplate: form.pathTemplate.trim() || undefined,
           pathSegments: form.pathSegments
             .split(/[\n,]+/u)
             .map((row: AnyRecord) => row.trim())
             .filter(Boolean),
+          pathPriority,
+          launchers,
           probeHidden: form.probeHidden,
           sources: initial
             ? (initial.sources || [])
@@ -208,6 +243,26 @@ export function createRuntimeEditor(ui: Ui) {
       h(
         "div",
         { className: "dsh-env-field" },
+        h("label", null, "附加安装根（每行一个）"),
+        h("textarea", {
+          ...field("installRoots"),
+          rows: 2,
+          placeholder: "D:\\Vendor\\SDK\n/opt/sdk",
+        }),
+      ),
+      h(
+        "div",
+        { className: "dsh-env-field" },
+        h("label", null, "附加环境变量（每行 KEY=VALUE）"),
+        h("textarea", {
+          ...field("env"),
+          rows: 2,
+          placeholder: "SDK_ROOT={home}\nSDK_MODE={version}",
+        }),
+      ),
+      h(
+        "div",
+        { className: "dsh-env-field" },
         h("label", null, "可执行文件（相对版本根）"),
         h("input", { ...field("exe"), placeholder: "bin\\mytool.exe" }),
       ),
@@ -246,6 +301,27 @@ export function createRuntimeEditor(ui: Ui) {
         }),
       ),
       h(
+        "div",
+        { className: "dsh-env-field" },
+        h("label", null, "PATH 优先级（可选）"),
+        h("input", {
+          ...field("pathPriority"),
+          type: "number",
+          min: 0,
+          placeholder: "0；包管理器可设 100 以排在 Node 前面",
+        }),
+      ),
+      h(
+        "div",
+        { className: "dsh-env-field" },
+        h("label", null, "命令入口（每行 名称=脚本，可选）"),
+        h("textarea", {
+          ...field("launchers"),
+          rows: 2,
+          placeholder: "npm=bin/npm-cli.js\nnpx=bin/npx-cli.js",
+        }),
+      ),
+      h(
         "label",
         { className: "dsh-env-check" },
         h("input", {
@@ -260,5 +336,67 @@ export function createRuntimeEditor(ui: Ui) {
     );
   }
 
-  return { RuntimeSelectModal, RuntimeAddModal };
+  function RuntimeRootModal(props: AnyProps) {
+    const { initial, onClose, onDone } = props;
+    const [root, setRoot] = useState(initial?.rootOverride || initial?.root || "");
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState("");
+    const submit = async () => {
+      setBusy(true);
+      setError("");
+      try {
+        await callTool("runtime_set_root", {
+          runtimeId: initial.id,
+          root: root.trim(),
+        });
+        onDone(
+          root.trim()
+            ? `已把 ${initial.id} 的安装根改为 ${root.trim()}`
+            : `已恢复 ${initial.id} 的默认安装根`,
+        );
+      } catch (reason) {
+        setError(errorText(reason));
+      } finally {
+        setBusy(false);
+      }
+    };
+    return h(
+      Modal,
+      {
+        title: `安装根 · ${initial.displayName || initial.id}`,
+        onClose,
+        footer: h(
+          React.Fragment,
+          null,
+          h("button", { className: "dsh-env-btn", onClick: onClose, disabled: busy }, "取消"),
+          h(
+            "button",
+            { className: "dsh-env-btn primary", onClick: submit, disabled: busy },
+            busy ? h("span", { className: "dsh-env-spin" }) : null,
+            "保存",
+          ),
+        ),
+      },
+      h(
+        "div",
+        { className: "dsh-env-muted" },
+        `当前生效根：${initial.root || "—"}。覆盖只影响后续安装与扫描，旧根里的版本不会自动移动；` +
+          "清空并保存可恢复 Config 中的默认值。",
+      ),
+      h(
+        "div",
+        { className: "dsh-env-field" },
+        h("label", null, "新安装根目录"),
+        h("input", {
+          className: "dsh-env-input",
+          value: root,
+          placeholder: "D:\\SDK 或 ~/sdk；留空恢复默认",
+          onChange: (event: any) => setRoot(event.target.value),
+        }),
+      ),
+      error ? h("div", { className: "dsh-env-banner" }, error) : null,
+    );
+  }
+
+  return { RuntimeSelectModal, RuntimeAddModal, RuntimeRootModal };
 }

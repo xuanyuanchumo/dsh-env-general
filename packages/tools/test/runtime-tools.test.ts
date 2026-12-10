@@ -30,6 +30,7 @@ function fakeRuntime(calls: Call[]) {
       return "job-1";
     },
     remove: record("remove", undefined),
+    setInstallRoot: record("setInstallRoot", { id: "node", root: "D:\\sdk\\node" }),
     use: record("use", { scope: "project", applied: 1 }),
     lockVersion: record("lockVersion", { runtimeId: "node", locked: null }),
     jobList: () => {
@@ -190,6 +191,10 @@ describe("runtime tool surface", () => {
       {} as never,
     )) as { removed: boolean };
     expect(removed.removed).toBe(true);
+    expect(calls[0]).toEqual({
+      method: "remove",
+      args: ["node", "18.0.0", { allowExternal: false }],
+    });
 
     await tool(ctx, "runtime_use").execute!(
       { runtimeId: "node", version: "22.22.1", scope: "project", force: true },
@@ -199,6 +204,25 @@ describe("runtime tool surface", () => {
 
     await tool(ctx, "runtime_lock").execute!({ runtimeId: "node" }, {} as never);
     expect(calls.at(-1)?.args[1]).toBeNull();
+  });
+
+  it("changes a built-in install root and allows explicit external removal", async () => {
+    const calls: Call[] = [];
+    const ctx = contextWithRuntime(calls);
+    await tool(ctx, "runtime_set_root").execute!(
+      { runtimeId: "node", root: " D:\\sdk\\node " },
+      {} as never,
+    );
+    expect(calls.at(-1)).toEqual({
+      method: "setInstallRoot",
+      args: ["node", "D:\\sdk\\node"],
+    });
+
+    await tool(ctx, "runtime_remove").execute!(
+      { runtimeId: "node", version: "18.0.0", allowExternal: true },
+      {} as never,
+    );
+    expect(calls.at(-1)?.args[2]).toEqual({ allowExternal: true });
   });
 
   it("lists, gets and cancels jobs with validation", async () => {
@@ -239,9 +263,16 @@ describe("runtime tool surface", () => {
         displayName: "Custom",
         envKey: "CUSTOM_HOME",
         root: "/sdk",
+        installRoots: ["/opt/sdk"],
         exe: "custom",
+        env: [{ key: "CUSTOM_ROOT", value: "{home}" }],
         pathTemplate: "{env}/sdk/bin",
         pathSegments: ["{env}/{bin}", "{env:CARGO_HOME}/{bin}"],
+        pathPriority: 100,
+        launchers: [
+          { name: "custom", script: "bin/custom.js" },
+          { name: " ", script: "bin/ignored.js" },
+        ],
         probeHidden: false,
         sources: [{ id: "main" }],
       },
@@ -252,9 +283,13 @@ describe("runtime tool surface", () => {
       id: "custom",
       adapter: "auto",
       binSubdir: "",
+      installRoots: ["/opt/sdk"],
+      env: [{ key: "CUSTOM_ROOT", value: "{home}" }],
       versionArgs: ["--version"],
       pathTemplate: "{env}/sdk/bin",
       pathSegments: ["{env}/{bin}", "{env:CARGO_HOME}/{bin}"],
+      pathPriority: 100,
+      launchers: [{ name: "custom", script: "bin/custom.js" }],
       probeHidden: false,
       sources: [{ id: "main", kind: "custom", url: "", format: "json" }],
     });
@@ -387,5 +422,49 @@ describe("runtime tool failures", () => {
     await expect(tool(ctx, "runtime_list").execute!({}, {} as never)).rejects.toMatchObject({
       code: "E_STATE_INCONSISTENT",
     });
+  });
+});
+
+describe("runtime tool defaults", () => {
+  it("fills registration defaults and tolerates missing job ids", async () => {
+    const calls: Call[] = [];
+    const ctx = contextWithRuntime(calls);
+    await tool(ctx, "runtime_add").execute!(
+      {
+        runtimeId: "custom",
+        displayName: "Custom",
+        envKey: "CUSTOM_HOME",
+        root: "D:\\sdk\\custom",
+        exe: "custom.exe",
+      },
+      {} as never,
+    );
+    const spec = calls.findLast((call) => call.method === "addRuntime")!.args[0] as Record<
+      string,
+      unknown
+    >;
+    expect(spec).toMatchObject({
+      adapter: "auto",
+      binSubdir: "",
+      versionArgs: ["--version"],
+      probeHidden: true,
+      pathSegments: [],
+      sources: [],
+    });
+
+    await tool(ctx, "runtime_versions").execute!({ runtimeId: "node" }, {} as never);
+    const versions = calls.findLast((call) => call.method === "versions")!;
+    expect(versions.args[1]).toMatchObject({ prerelease: false });
+    await tool(ctx, "runtime_versions").execute!(
+      { runtimeId: "node", prerelease: true, refresh: true },
+      {} as never,
+    );
+    expect(calls.at(-1)?.args[1]).toMatchObject({ prerelease: true, force: true });
+
+    const job = (await tool(ctx, "runtime_job").execute!(
+      { action: "get", jobId: "missing" },
+      {} as never,
+    )) as { job: unknown };
+    expect(job.job).toBeNull();
   });
 });

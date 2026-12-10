@@ -406,7 +406,8 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
               scope: snapshot.scope,
               revision: snapshot.revision,
               createdAt: snapshot.createdAt,
-              keys: Object.keys(snapshot.entries).length,
+              keys:
+                snapshot.keyCount ?? (snapshot.entries ? Object.keys(snapshot.entries).length : 0),
             })),
           });
         }

@@ -203,6 +203,7 @@
         React,
         h,
         useState,
+        useEffect,
         callTool,
         scopeLabelOf,
         downloadText,
@@ -223,6 +224,7 @@
         VersionsModal,
         RuntimeSelectModal,
         RuntimeAddModal,
+        RuntimeRootModal,
         RuntimeSourcesModal,
         ProjectModal,
         PathPanel,
@@ -240,6 +242,10 @@
         const [scope, setScope] = useState("project");
         const [tab, setTab] = useState("overview");
         const [locale, setLocaleState] = useState(getLocale());
+        useEffect(() => {
+          if (!ui.subscribeLocale) return;
+          return ui.subscribeLocale(() => setLocaleState(getLocale()));
+        }, []);
         const [modal, setModal] = useState(null);
         const [runtimeFilter, setRuntimeFilter] = useState("");
         const [auditScoped, setAuditScoped] = useState(false);
@@ -900,6 +906,17 @@
           modal?.kind === "runtime-add"
             ? h(RuntimeAddModal, {
                 initial: modal.initial,
+                onClose: () => setModal(null),
+                onDone: (message) => {
+                  setModal(null);
+                  notify(message);
+                  reload();
+                },
+              })
+            : null,
+          modal?.kind === "runtime-root"
+            ? h(RuntimeRootModal, {
+                initial: modal.row,
                 onClose: () => setModal(null),
                 onDone: (message) => {
                   setModal(null);
@@ -2318,12 +2335,18 @@
           displayName: initial?.displayName || "",
           envKey: initial?.envKey || "",
           root: initial?.root || "",
+          installRoots: (initial?.installRoots || []).join("\n"),
           exe: initial?.exe || "",
           binSubdir: initial?.binSubdir ?? "bin",
           adapter: initial?.adapter || "",
           versionArgs: (initial?.versionArgs || ["--version"]).join("\n"),
+          env: (initial?.env || []).map((row) => `${row.key}=${row.value}`).join("\n"),
           pathTemplate: initial?.pathTemplate || "",
           pathSegments: (initial?.pathSegments || []).join("\n"),
+          pathPriority: initial?.pathPriority ?? 0,
+          launchers: (initial?.launchers || [])
+            .map((row) => `${row.name}=${row.script}`)
+            .join("\n"),
           probeHidden: initial?.probeHidden !== false,
         }));
         const [busy, setBusy] = useState(false);
@@ -2349,11 +2372,42 @@
           setBusy(true);
           setError("");
           try {
+            const env = String(form.env)
+              .split(/\n+/u)
+              .map((row) => row.trim())
+              .filter(Boolean)
+              .map((row) => {
+                const index = row.indexOf("=");
+                if (index <= 0) throw new Error(`附加环境变量格式应为 KEY=VALUE：${row}`);
+                return {
+                  key: row.slice(0, index).trim(),
+                  value: row.slice(index + 1).trim(),
+                };
+              });
+            const pathPriority = Number(String(form.pathPriority || "0").trim());
+            if (!Number.isInteger(pathPriority) || pathPriority < 0)
+              throw new Error("PATH 优先级必须是非负整数");
+            const launchers = String(form.launchers)
+              .split(/\n+/u)
+              .map((row) => row.trim())
+              .filter(Boolean)
+              .map((row) => {
+                const index = row.indexOf("=");
+                if (index <= 0) throw new Error(`命令入口格式应为 名称=脚本：${row}`);
+                return {
+                  name: row.slice(0, index).trim(),
+                  script: row.slice(index + 1).trim(),
+                };
+              });
             await callTool("runtime_add", {
               runtimeId: form.runtimeId.trim(),
               displayName: form.displayName.trim(),
               envKey: form.envKey.trim(),
               root: form.root.trim(),
+              installRoots: String(form.installRoots)
+                .split(/\n+/u)
+                .map((row) => row.trim())
+                .filter(Boolean),
               exe: form.exe.trim(),
               binSubdir: form.binSubdir.trim(),
               adapter: form.adapter.trim() || void 0,
@@ -2361,11 +2415,14 @@
                 .split(/[\n,]+/u)
                 .map((row) => row.trim())
                 .filter(Boolean),
+              env,
               pathTemplate: form.pathTemplate.trim() || void 0,
               pathSegments: form.pathSegments
                 .split(/[\n,]+/u)
                 .map((row) => row.trim())
                 .filter(Boolean),
+              pathPriority,
+              launchers,
               probeHidden: form.probeHidden,
               sources: initial
                 ? (initial.sources || [])
@@ -2463,6 +2520,26 @@
           h(
             "div",
             { className: "dsh-env-field" },
+            h("label", null, "附加安装根（每行一个）"),
+            h("textarea", {
+              ...field("installRoots"),
+              rows: 2,
+              placeholder: "D:\\Vendor\\SDK\n/opt/sdk",
+            }),
+          ),
+          h(
+            "div",
+            { className: "dsh-env-field" },
+            h("label", null, "附加环境变量（每行 KEY=VALUE）"),
+            h("textarea", {
+              ...field("env"),
+              rows: 2,
+              placeholder: "SDK_ROOT={home}\nSDK_MODE={version}",
+            }),
+          ),
+          h(
+            "div",
+            { className: "dsh-env-field" },
             h("label", null, "可执行文件（相对版本根）"),
             h("input", {
               ...field("exe"),
@@ -2516,6 +2593,27 @@
             }),
           ),
           h(
+            "div",
+            { className: "dsh-env-field" },
+            h("label", null, "PATH 优先级（可选）"),
+            h("input", {
+              ...field("pathPriority"),
+              type: "number",
+              min: 0,
+              placeholder: "0；包管理器可设 100 以排在 Node 前面",
+            }),
+          ),
+          h(
+            "div",
+            { className: "dsh-env-field" },
+            h("label", null, "命令入口（每行 名称=脚本，可选）"),
+            h("textarea", {
+              ...field("launchers"),
+              rows: 2,
+              placeholder: "npm=bin/npm-cli.js\nnpx=bin/npx-cli.js",
+            }),
+          ),
+          h(
             "label",
             { className: "dsh-env-check" },
             h("input", {
@@ -2532,9 +2630,82 @@
           error ? h("div", { className: "dsh-env-banner" }, error) : null,
         );
       }
+      function RuntimeRootModal(props) {
+        const { initial, onClose, onDone } = props;
+        const [root, setRoot] = useState(initial?.rootOverride || initial?.root || "");
+        const [busy, setBusy] = useState(false);
+        const [error, setError] = useState("");
+        const submit = async () => {
+          setBusy(true);
+          setError("");
+          try {
+            await callTool("runtime_set_root", {
+              runtimeId: initial.id,
+              root: root.trim(),
+            });
+            onDone(
+              root.trim()
+                ? `已把 ${initial.id} 的安装根改为 ${root.trim()}`
+                : `已恢复 ${initial.id} 的默认安装根`,
+            );
+          } catch (reason) {
+            setError(errorText(reason));
+          } finally {
+            setBusy(false);
+          }
+        };
+        return h(
+          Modal,
+          {
+            title: `安装根 · ${initial.displayName || initial.id}`,
+            onClose,
+            footer: h(
+              React.Fragment,
+              null,
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn",
+                  onClick: onClose,
+                  disabled: busy,
+                },
+                "取消",
+              ),
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn primary",
+                  onClick: submit,
+                  disabled: busy,
+                },
+                busy ? h("span", { className: "dsh-env-spin" }) : null,
+                "保存",
+              ),
+            ),
+          },
+          h(
+            "div",
+            { className: "dsh-env-muted" },
+            `当前生效根：${initial.root || "—"}。覆盖只影响后续安装与扫描，旧根里的版本不会自动移动；清空并保存可恢复 Config 中的默认值。`,
+          ),
+          h(
+            "div",
+            { className: "dsh-env-field" },
+            h("label", null, "新安装根目录"),
+            h("input", {
+              className: "dsh-env-input",
+              value: root,
+              placeholder: "D:\\SDK 或 ~/sdk；留空恢复默认",
+              onChange: (event) => setRoot(event.target.value),
+            }),
+          ),
+          error ? h("div", { className: "dsh-env-banner" }, error) : null,
+        );
+      }
       return {
         RuntimeSelectModal,
         RuntimeAddModal,
+        RuntimeRootModal,
       };
     }
     // src/client/components/runtime-sources.ts
@@ -3505,13 +3676,16 @@
         useEffect(() => {
           load(prerelease);
         }, [load, prerelease]);
+        const allVersions = data?.versions || [];
         const remove = async (version) => {
           setBusy(true);
           setError("");
           try {
+            const row = allVersions.find((item) => item.version === version);
             await callTool("runtime_remove", {
               runtimeId,
               version,
+              allowExternal: row?.external === true,
             });
             setPendingRemove(null);
             setNotice(`已删除 ${version}`);
@@ -3585,7 +3759,6 @@
             setError(errorText(reason));
           }
         };
-        const allVersions = data?.versions || [];
         const versionQuery = versionFilter.trim().toLowerCase();
         const versions = allVersions.filter(
           (row) =>
@@ -3703,6 +3876,7 @@
                         null,
                         h("th", null, "版本"),
                         h("th", null, "状态"),
+                        h("th", null, "安装路径"),
                         h("th", null, "来源"),
                         h("th", null, "操作"),
                       ),
@@ -3746,6 +3920,24 @@
                           ),
                           h(
                             "td",
+                            {
+                              className: "dsh-env-muted",
+                              style: {
+                                maxWidth: "260px",
+                                wordBreak: "break-all",
+                              },
+                            },
+                            row.path || "—",
+                            row.external
+                              ? h(
+                                  "span",
+                                  { style: { marginLeft: "5px" } },
+                                  badge("外部安装", "path"),
+                                )
+                              : null,
+                          ),
+                          h(
+                            "td",
                             { className: "dsh-env-muted" },
                             row.url ? "远端索引" : row.installed ? "本地" : "—",
                           ),
@@ -3761,8 +3953,11 @@
                                     {
                                       className: "dsh-env-btn ghost danger",
                                       disabled: busy || locked === row.version,
-                                      title:
-                                        locked === row.version ? "已锁定，请先解锁" : "删除此版本",
+                                      title: row.external
+                                        ? "外部安装：确认后会删除该目录，请先确认没有其他工具在使用"
+                                        : locked === row.version
+                                          ? "已锁定，请先解锁"
+                                          : "删除此版本",
                                       onClick: () => setPendingRemove(row.version),
                                     },
                                     "删除",
@@ -3803,7 +3998,7 @@
           pendingRemove
             ? h(ConfirmModal, {
                 title: `删除 ${runtimeId} ${pendingRemove}`,
-                message: `将删除已安装版本 ${pendingRemove}。当前激活版本与锁定版本不会被删除；已写入其他作用域 PATH 的引用需要单独切换。`,
+                message: `将删除已安装版本 ${pendingRemove}。${allVersions.find((item) => item.version === pendingRemove)?.external ? "这是附加安装根中的外部副本，删除后目录会永久消失；" : ""}当前激活版本与锁定版本不会被删除；已写入其他作用域 PATH 的引用需要单独切换。`,
                 confirmLabel: "确认删除",
                 danger: true,
                 onClose: () => setPendingRemove(null),
@@ -3813,6 +4008,94 @@
         );
       }
       return { VersionsModal };
+    }
+    // src/client/i18n.ts
+    var MESSAGES = {
+      zh: {
+        "app.title": "环境与运行时",
+        "app.subtitle":
+          "六层作用域叠加，PATH 与运行时版本可追踪、可回滚；PATH 可分段探测，来源（系统/用户/手动目录）可勾选。",
+        "app.refresh": "刷新",
+        "app.loading": "正在读取环境状态…",
+        "app.tab.overview": "总览",
+        "app.tab.variables": "变量",
+        "app.tab.runtimes": "运行时",
+        "app.tab.paths": "PATH",
+        "app.tab.snapshots": "快照",
+        "app.tab.diagnostics": "体检",
+        "app.tab.audit": "审计",
+        "app.language": "EN",
+        "app.languageTitle": "Switch to English",
+        "common.close": "关闭",
+        "scope.sys": "系统",
+        "scope.user": "当前用户",
+        "scope.dshGlobal": "DSH 全局",
+        "scope.profile": "Profile",
+        "scope.session": "会话",
+        "scope.project": "项目",
+      },
+      en: {
+        "app.title": "Environment & runtimes",
+        "app.subtitle":
+          "Six stacked scopes with traceable, reversible PATH and runtime versions; PATH can be segmented and sources (system/user/manual) selected.",
+        "app.refresh": "Refresh",
+        "app.loading": "Reading environment state…",
+        "app.tab.overview": "Overview",
+        "app.tab.variables": "Variables",
+        "app.tab.runtimes": "Runtimes",
+        "app.tab.paths": "PATH",
+        "app.tab.snapshots": "Snapshots",
+        "app.tab.diagnostics": "Diagnostics",
+        "app.tab.audit": "Audit",
+        "app.language": "中文",
+        "app.languageTitle": "切换到中文",
+        "common.close": "Close",
+        "scope.sys": "System",
+        "scope.user": "Current user",
+        "scope.dshGlobal": "DSH global",
+        "scope.profile": "Profile",
+        "scope.session": "Session",
+        "scope.project": "Project",
+      },
+    };
+    /** Accept a browser language tag or a saved preference. */
+    function normalizeLocale(value) {
+      return String(value ?? "")
+        .toLowerCase()
+        .startsWith("en")
+        ? "en"
+        : "zh";
+    }
+    /** Translate one key, substituting `{name}` placeholders. */
+    function translate(locale, key, vars = {}) {
+      return (MESSAGES[locale][key] ?? MESSAGES.zh[key] ?? key).replace(
+        /\{([A-Za-z0-9_]+)\}/gu,
+        (match, name) => (name in vars ? String(vars[name]) : match),
+      );
+    }
+    /** Build a locale store that persists the choice when storage is available. */
+    function createI18n(options = {}) {
+      let current;
+      try {
+        current = normalizeLocale(
+          options.storage?.getItem("dsh-env.locale") ?? options.language ?? "zh",
+        );
+      } catch {
+        current = normalizeLocale(options.language);
+      }
+      const save = (next) => {
+        current = next;
+        try {
+          options.storage?.setItem("dsh-env.locale", next);
+        } catch {}
+        return current;
+      };
+      return {
+        getLocale: () => current,
+        setLocale: save,
+        toggle: () => save(current === "zh" ? "en" : "zh"),
+        t: (key, vars) => translate(current, key, vars),
+      };
     }
     // src/client/pages/audit.ts
     function createAuditPage(ui) {
@@ -4544,6 +4827,7 @@
                             badge(row.adapter || "native", "path"),
                             row.selected === false ? badge("未选", "path") : null,
                             row.custom ? badge("自定义", "path") : null,
+                            row.rootOverride ? badge("根已覆盖", "path") : null,
                             row.locked ? badge(`锁定 ${row.locked}`, "lock") : null,
                             updateBadge(row),
                           ),
@@ -4551,6 +4835,19 @@
                             "div",
                             { className: "dsh-env-runtime-meta" },
                             row.root || "未探测到根目录",
+                          ),
+                          h(
+                            "div",
+                            { className: "dsh-env-runtime-meta" },
+                            h("span", null, "环境变量"),
+                            ` ${row.envKey || "—"}`,
+                            (row.env || []).length
+                              ? ` · ${(row.env || []).map((item) => item.key).join(" / ")}`
+                              : "",
+                            (row.launchers || []).length
+                              ? ` · 命令入口 ${(row.launchers || []).map((item) => item.name).join(" / ")}`
+                              : "",
+                            Number(row.pathPriority) > 0 ? ` · PATH 优先 ${row.pathPriority}` : "",
                           ),
                         ),
                         h(
@@ -4590,6 +4887,21 @@
                             },
                             "源",
                           ),
+                          !row.custom && row.adapter === "native"
+                            ? h(
+                                "button",
+                                {
+                                  className: "dsh-env-btn ghost",
+                                  onClick: () =>
+                                    setModal({
+                                      kind: "runtime-root",
+                                      row,
+                                    }),
+                                  title: row.rootOverride ? "当前使用覆盖根" : "修改内置族的安装根",
+                                },
+                                "安装根",
+                              )
+                            : null,
                           h(
                             "button",
                             {
@@ -5430,64 +5742,64 @@
     var PANEL_ID = "dsh-env-general";
     var ACCENT = "var(--dsh-env-accent, #4f7cff)";
     var CSS = `
-.dsh-env-root{--dsh-env-accent:#4f7cff;--dsh-env-accent-strong:#2f6bff;--dsh-env-accent-soft:#7c5cff;--dsh-env-danger:#d33a3a;--dsh-env-success:#128047;--dsh-env-warning:#8a5b00;--dsh-env-radius:12px;--dsh-env-gap:10px;height:100%;min-height:0;display:flex;flex-direction:column;background:var(--dsw-alias-bg-base,#fff);color:var(--dsw-alias-label-primary,#1f2329);font-family:var(--dsw-font-family,system-ui,-apple-system,"Segoe UI",sans-serif);overflow:hidden}
-@media (prefers-color-scheme:dark){.dsh-env-root{--dsh-env-accent:#8aa4ff;--dsh-env-accent-strong:#6f8fff;--dsh-env-accent-soft:#a78bfa;--dsh-env-danger:#ff7b7b;--dsh-env-success:#5dd39e;--dsh-env-warning:#f0c36a}}
+.dsh-env-root{--dsh-env-accent:#4f7cff;--dsh-env-accent-strong:#2f6bff;--dsh-env-accent-soft:#7c5cff;--dsh-env-danger:#d33a3a;--dsh-env-success:#128047;--dsh-env-warning:#8a5b00;--dsh-env-ink:#1f2329;--dsh-env-muted:#5b626b;--dsh-env-faint:#8a9099;--dsh-env-line:#e5e7eb;--dsh-env-line-strong:#d0d5dd;--dsh-env-accent-ink:#245be0;--dsh-env-danger-ink:#b23636;--dsh-env-warning-ink:#8a5b00;--dsh-env-success-ink:#128047;--dsh-env-radius:12px;--dsh-env-gap:10px;height:100%;min-height:0;display:flex;flex-direction:column;background:var(--dsw-alias-bg-base,#fff);color:var(--dsw-alias-label-primary,#1f2329);font-family:var(--dsw-font-family,system-ui,-apple-system,"Segoe UI",sans-serif);overflow:hidden}
+@media (prefers-color-scheme:dark){.dsh-env-root{--dsh-env-accent:#8aa4ff;--dsh-env-accent-strong:#6f8fff;--dsh-env-accent-soft:#a78bfa;--dsh-env-danger:#ff7b7b;--dsh-env-success:#5dd39e;--dsh-env-warning:#f0c36a;--dsh-env-ink:#e6e9ef;--dsh-env-muted:#aab2bd;--dsh-env-faint:#8b94a3;--dsh-env-line:#303844;--dsh-env-line-strong:#3b4451;--dsh-env-accent-ink:#8aa4ff;--dsh-env-danger-ink:#ff7b7b;--dsh-env-warning-ink:#f0c36a;--dsh-env-success-ink:#5dd39e}}
 .dsh-env-scroll{min-height:0;flex:1;overflow:auto;padding:0 20px 24px}
-.dsh-env-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;padding:18px 20px 12px;border-bottom:1px solid var(--dsw-alias-border-l1,#e5e7eb)}
+.dsh-env-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;padding:18px 20px 12px;border-bottom:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line))}
 .dsh-env-title{display:flex;align-items:center;gap:10px;font-size:16px;font-weight:650;letter-spacing:.01em}
 .dsh-env-mark{width:28px;height:28px;border-radius:8px;display:flex;align-items:center;justify-content:center;color:#fff;background:linear-gradient(135deg,var(--dsh-env-accent),var(--dsh-env-accent-soft));box-shadow:0 4px 10px rgba(79,124,255,.24)}
-.dsh-env-sub{font-size:12px;color:var(--dsw-alias-label-tertiary,#8a9099);margin-top:5px;line-height:1.55}
+.dsh-env-sub{font-size:12px;color:var(--dsw-alias-label-tertiary,var(--dsh-env-faint));margin-top:5px;line-height:1.55}
 .dsh-env-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}
-.dsh-env-btn{border:1px solid var(--dsw-alias-border-l1,#e5e7eb);background:var(--dsw-alias-bg-base,#fff);color:var(--dsw-alias-label-primary,#1f2329);border-radius:8px;padding:6px 11px;font-size:12px;line-height:18px;cursor:pointer;display:inline-flex;align-items:center;gap:5px;white-space:nowrap;transition:background .15s,border-color .15s,opacity .15s}
-.dsh-env-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(31,35,41,.05));border-color:var(--dsw-alias-border-l2,#d0d5dd)}
+.dsh-env-btn{border:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line));background:var(--dsw-alias-bg-base,#fff);color:var(--dsw-alias-label-primary,#1f2329);border-radius:8px;padding:6px 11px;font-size:12px;line-height:18px;cursor:pointer;display:inline-flex;align-items:center;gap:5px;white-space:nowrap;transition:background .15s,border-color .15s,opacity .15s}
+.dsh-env-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(31,35,41,.05));border-color:var(--dsw-alias-border-l2,var(--dsh-env-line-strong))}
 .dsh-env-btn:disabled{opacity:.45;cursor:not-allowed}
 .dsh-env-btn.primary{background:var(--dsh-env-accent-strong);border-color:var(--dsh-env-accent-strong);color:#fff}
 .dsh-env-btn.primary:hover{background:var(--dsh-env-accent-strong);filter:brightness(.92)}
 .dsh-env-btn.danger{color:#d33a3a;border-color:rgba(211,58,58,.3)}
 .dsh-env-btn.danger:hover{background:rgba(211,58,58,.07)}
-.dsh-env-btn.ghost{border-color:transparent;background:transparent;padding:4px 6px;color:var(--dsw-alias-label-secondary,#5b626b)}
+.dsh-env-btn.ghost{border-color:transparent;background:transparent;padding:4px 6px;color:var(--dsw-alias-label-secondary,var(--dsh-env-muted))}
 .dsh-env-btn.ghost:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(31,35,41,.06))}
-.dsh-env-tabs{display:flex;gap:2px;padding:10px 20px 0;border-bottom:1px solid var(--dsw-alias-border-l1,#e5e7eb);flex:0 0 auto}
-.dsh-env-tab{border:0;background:transparent;padding:7px 10px 9px;font-size:13px;color:var(--dsw-alias-label-secondary,#5b626b);cursor:pointer;border-bottom:2px solid transparent;margin-bottom:-1px}
+.dsh-env-tabs{display:flex;gap:2px;padding:10px 20px 0;border-bottom:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line));flex:0 0 auto}
+.dsh-env-tab{border:0;background:transparent;padding:7px 10px 9px;font-size:13px;color:var(--dsw-alias-label-secondary,var(--dsh-env-muted));cursor:pointer;border-bottom:2px solid transparent;margin-bottom:-1px}
 .dsh-env-tab.active{color:var(--dsh-env-accent-strong);border-bottom-color:var(--dsh-env-accent-strong);font-weight:600}
 .dsh-env-scopebar{display:flex;gap:6px;flex-wrap:wrap;padding:12px 0 14px;align-items:center}
-.dsh-env-scope{border:1px solid var(--dsw-alias-border-l1,#e5e7eb);background:transparent;color:var(--dsw-alias-label-secondary,#5b626b);border-radius:999px;padding:4px 10px;font-size:12px;cursor:pointer;display:inline-flex;align-items:center;gap:6px}
+.dsh-env-scope{border:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line));background:transparent;color:var(--dsw-alias-label-secondary,var(--dsh-env-muted));border-radius:999px;padding:4px 10px;font-size:12px;cursor:pointer;display:inline-flex;align-items:center;gap:6px}
 .dsh-env-scope:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(31,35,41,.05))}
-.dsh-env-scope.active{border-color:rgba(47,107,255,.45);background:rgba(47,107,255,.08);color:#245be0;font-weight:600}
-.dsh-env-count{font-size:10px;min-width:16px;height:16px;padding:0 4px;border-radius:8px;display:inline-flex;align-items:center;justify-content:center;background:rgba(31,35,41,.07);color:var(--dsw-alias-label-tertiary,#8a9099)}
-.dsh-env-scope.active .dsh-env-count{background:rgba(47,107,255,.14);color:#245be0}
+.dsh-env-scope.active{border-color:rgba(47,107,255,.45);background:rgba(47,107,255,.08);color:var(--dsh-env-accent-ink);font-weight:600}
+.dsh-env-count{font-size:10px;min-width:16px;height:16px;padding:0 4px;border-radius:8px;display:inline-flex;align-items:center;justify-content:center;background:rgba(31,35,41,.07);color:var(--dsw-alias-label-tertiary,var(--dsh-env-faint))}
+.dsh-env-scope.active .dsh-env-count{background:rgba(47,107,255,.14);color:var(--dsh-env-accent-ink)}
 .dsh-env-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-bottom:14px}
-.dsh-env-card{border:1px solid var(--dsw-alias-border-l1,#e5e7eb);border-radius:12px;padding:13px 14px;background:var(--dsw-alias-bg-base,#fff);box-shadow:0 1px 1px rgba(16,24,40,.02)}
-.dsh-env-metric-label{font-size:12px;color:var(--dsw-alias-label-tertiary,#8a9099);display:flex;align-items:center;gap:6px}
+.dsh-env-card{border:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line));border-radius:12px;padding:13px 14px;background:var(--dsw-alias-bg-base,#fff);box-shadow:0 1px 1px rgba(16,24,40,.02)}
+.dsh-env-metric-label{font-size:12px;color:var(--dsw-alias-label-tertiary,var(--dsh-env-faint));display:flex;align-items:center;gap:6px}
 .dsh-env-metric-value{font-size:24px;font-weight:680;line-height:1.25;margin-top:7px;letter-spacing:-.02em}
-.dsh-env-metric-hint{font-size:11px;color:var(--dsw-alias-label-tertiary,#8a9099);margin-top:2px}
+.dsh-env-metric-hint{font-size:11px;color:var(--dsw-alias-label-tertiary,var(--dsh-env-faint));margin-top:2px}
 .dsh-env-section{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:16px 0 8px}
 .dsh-env-section-title{font-size:13px;font-weight:650;display:flex;align-items:center;gap:7px}
-.dsh-env-muted{color:var(--dsw-alias-label-tertiary,#8a9099);font-size:12px}
-.dsh-env-banner{border:1px solid rgba(214,158,46,.35);background:rgba(214,158,46,.07);color:#8a5b00;border-radius:9px;padding:8px 10px;font-size:12px;margin:0 0 10px;line-height:1.5}
-.dsh-env-banner.info{border-color:rgba(47,107,255,.25);background:rgba(47,107,255,.055);color:#245be0}
-.dsh-env-table{width:100%;border-collapse:separate;border-spacing:0;font-size:12px;border:1px solid var(--dsw-alias-border-l1,#e5e7eb);border-radius:11px;overflow:hidden}
-.dsh-env-table th{text-align:left;padding:8px 10px;background:rgba(31,35,41,.025);color:var(--dsw-alias-label-tertiary,#8a9099);font-weight:560;border-bottom:1px solid var(--dsw-alias-border-l1,#e5e7eb);white-space:nowrap}
+.dsh-env-muted{color:var(--dsw-alias-label-tertiary,var(--dsh-env-faint));font-size:12px}
+.dsh-env-banner{border:1px solid rgba(214,158,46,.35);background:rgba(214,158,46,.07);color:var(--dsh-env-warning-ink);border-radius:9px;padding:8px 10px;font-size:12px;margin:0 0 10px;line-height:1.5}
+.dsh-env-banner.info{border-color:rgba(47,107,255,.25);background:rgba(47,107,255,.055);color:var(--dsh-env-accent-ink)}
+.dsh-env-table{width:100%;border-collapse:separate;border-spacing:0;font-size:12px;border:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line));border-radius:11px;overflow:hidden}
+.dsh-env-table th{text-align:left;padding:8px 10px;background:rgba(31,35,41,.025);color:var(--dsw-alias-label-tertiary,var(--dsh-env-faint));font-weight:560;border-bottom:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line));white-space:nowrap}
 .dsh-env-table td{padding:8px 10px;border-bottom:1px solid var(--dsw-alias-border-l1,#eef0f3);vertical-align:middle}
 .dsh-env-table tr:last-child td{border-bottom:0}
 .dsh-env-table tbody tr:hover{background:rgba(47,107,255,.035)}
 .dsh-env-key{font-family:var(--ds-font-family-code,"SFMono-Regular",Consolas,monospace);font-size:12px;font-weight:600;white-space:nowrap}
-.dsh-env-value{font-family:var(--ds-font-family-code,"SFMono-Regular",Consolas,monospace);font-size:11.5px;max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dsw-alias-label-secondary,#5b626b)}
-.dsh-env-badge{display:inline-flex;align-items:center;border-radius:5px;padding:1px 6px;font-size:10.5px;line-height:17px;background:rgba(31,35,41,.06);color:var(--dsw-alias-label-secondary,#5b626b);white-space:nowrap}
-.dsh-env-badge.secret{background:rgba(211,58,58,.08);color:#b23636}
-.dsh-env-badge.path{background:rgba(47,107,255,.08);color:#245be0}
-.dsh-env-badge.success{background:rgba(24,160,88,.1);color:#128047}
-.dsh-env-badge.warn{background:rgba(214,158,46,.13);color:#8a5b00}
-.dsh-env-badge.error{background:rgba(211,58,58,.1);color:#b23636}
+.dsh-env-value{font-family:var(--ds-font-family-code,"SFMono-Regular",Consolas,monospace);font-size:11.5px;max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dsw-alias-label-secondary,var(--dsh-env-muted))}
+.dsh-env-badge{display:inline-flex;align-items:center;border-radius:5px;padding:1px 6px;font-size:10.5px;line-height:17px;background:rgba(31,35,41,.06);color:var(--dsw-alias-label-secondary,var(--dsh-env-muted));white-space:nowrap}
+.dsh-env-badge.secret{background:rgba(211,58,58,.08);color:var(--dsh-env-danger-ink)}
+.dsh-env-badge.path{background:rgba(47,107,255,.08);color:var(--dsh-env-accent-ink)}
+.dsh-env-badge.success{background:rgba(24,160,88,.1);color:var(--dsh-env-success-ink)}
+.dsh-env-badge.warn{background:rgba(214,158,46,.13);color:var(--dsh-env-warning-ink)}
+.dsh-env-badge.error{background:rgba(211,58,58,.1);color:var(--dsh-env-danger-ink)}
 .dsh-env-badge.mask{background:rgba(124,92,255,.12);color:#5b3fc4}
 .dsh-env-badge.lock{background:rgba(214,158,46,.15);color:#7a5200}
-.dsh-env-codeblock{font-family:var(--ds-font-family-code,"SFMono-Regular",Consolas,monospace);font-size:11.5px;line-height:1.6;white-space:pre;overflow:auto;max-height:260px;border:1px solid var(--dsw-alias-border-l1,#e5e7eb);border-radius:9px;padding:9px 10px;background:rgba(31,35,41,.025);color:var(--dsw-alias-label-secondary,#5b626b)}
+.dsh-env-codeblock{font-family:var(--ds-font-family-code,"SFMono-Regular",Consolas,monospace);font-size:11.5px;line-height:1.6;white-space:pre;overflow:auto;max-height:260px;border:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line));border-radius:9px;padding:9px 10px;background:rgba(31,35,41,.025);color:var(--dsw-alias-label-secondary,var(--dsh-env-muted))}
 .dsh-env-toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:9px}
-.dsh-env-segment{display:inline-flex;border:1px solid var(--dsw-alias-border-l1,#e5e7eb);border-radius:8px;padding:2px;background:rgba(31,35,41,.025)}
-.dsh-env-segment button{border:0;background:transparent;border-radius:6px;padding:3px 8px;font-size:11.5px;color:var(--dsw-alias-label-secondary,#5b626b);cursor:pointer;display:inline-flex;align-items:center;gap:5px}
-.dsh-env-segment button.active{background:var(--dsw-alias-bg-base,#fff);color:#245be0;box-shadow:0 1px 3px rgba(16,24,40,.12);font-weight:600}
-.dsh-env-count{font-size:10px;line-height:15px;padding:0 4px;border-radius:8px;background:rgba(31,35,41,.06);color:var(--dsw-alias-label-tertiary,#8a9099);font-variant-numeric:tabular-nums}
-.dsh-env-segment button.active .dsh-env-count{background:rgba(47,107,255,.1);color:#245be0}
+.dsh-env-segment{display:inline-flex;border:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line));border-radius:8px;padding:2px;background:rgba(31,35,41,.025)}
+.dsh-env-segment button{border:0;background:transparent;border-radius:6px;padding:3px 8px;font-size:11.5px;color:var(--dsw-alias-label-secondary,var(--dsh-env-muted));cursor:pointer;display:inline-flex;align-items:center;gap:5px}
+.dsh-env-segment button.active{background:var(--dsw-alias-bg-base,#fff);color:var(--dsh-env-accent-ink);box-shadow:0 1px 3px rgba(16,24,40,.12);font-weight:600}
+.dsh-env-count{font-size:10px;line-height:15px;padding:0 4px;border-radius:8px;background:rgba(31,35,41,.06);color:var(--dsw-alias-label-tertiary,var(--dsh-env-faint));font-variant-numeric:tabular-nums}
+.dsh-env-segment button.active .dsh-env-count{background:rgba(47,107,255,.1);color:var(--dsh-env-accent-ink)}
 .dsh-env-segment button:disabled{opacity:.45;cursor:not-allowed}
 .dsh-env-sourcechain{display:flex;gap:4px;flex-wrap:wrap}
 .dsh-env-sourcechain .dsh-env-badge{font-size:10px;line-height:16px}
@@ -5495,149 +5807,660 @@
 .dsh-env-input{border:1px solid var(--dsw-alias-border-l1,#dfe3e8);border-radius:8px;background:var(--dsw-alias-bg-base,#fff);color:var(--dsw-alias-label-primary,#1f2329);padding:6px 9px;font-size:12px;line-height:18px;outline:none;min-width:0}
 .dsh-env-input:focus{border-color:var(--dsh-env-accent-strong);box-shadow:0 0 0 2px rgba(47,107,255,.12)}
 .dsh-env-input.grow{flex:1}
-.dsh-env-check{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--dsw-alias-label-secondary,#5b626b);cursor:pointer}
-.dsh-env-empty{border:1px dashed var(--dsw-alias-border-l2,#d0d5dd);border-radius:12px;padding:30px 16px;text-align:center;color:var(--dsw-alias-label-tertiary,#8a9099);font-size:12px;line-height:1.6}
+.dsh-env-check{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--dsw-alias-label-secondary,var(--dsh-env-muted));cursor:pointer}
+.dsh-env-empty{border:1px dashed var(--dsw-alias-border-l2,var(--dsh-env-line-strong));border-radius:12px;padding:30px 16px;text-align:center;color:var(--dsw-alias-label-tertiary,var(--dsh-env-faint));font-size:12px;line-height:1.6}
 .dsh-env-runtime-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
-.dsh-env-runtime{border:1px solid var(--dsw-alias-border-l1,#e5e7eb);border-radius:12px;padding:12px 13px;display:flex;flex-direction:column;gap:8px}
+.dsh-env-runtime{border:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line));border-radius:12px;padding:12px 13px;display:flex;flex-direction:column;gap:8px}
 .dsh-env-runtime-top{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}
 .dsh-env-runtime-name{font-size:13px;font-weight:650;display:flex;align-items:center;gap:6px}
-.dsh-env-runtime-meta{font-size:11px;color:var(--dsw-alias-label-tertiary,#8a9099);line-height:1.55;word-break:break-all}
+.dsh-env-runtime-meta{font-size:11px;color:var(--dsw-alias-label-tertiary,var(--dsh-env-faint));line-height:1.55;word-break:break-all}
 .dsh-env-chips{display:flex;gap:5px;flex-wrap:wrap}
-.dsh-env-chip{font-family:var(--ds-font-family-code,"SFMono-Regular",Consolas,monospace);font-size:10.5px;border:1px solid var(--dsw-alias-border-l1,#e5e7eb);border-radius:5px;padding:1px 5px;color:var(--dsw-alias-label-secondary,#5b626b);background:transparent;cursor:pointer}
-.dsh-env-chip.active{border-color:rgba(24,160,88,.4);background:rgba(24,160,88,.08);color:#128047}
+.dsh-env-chip{font-family:var(--ds-font-family-code,"SFMono-Regular",Consolas,monospace);font-size:10.5px;border:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line));border-radius:5px;padding:1px 5px;color:var(--dsw-alias-label-secondary,var(--dsh-env-muted));background:transparent;cursor:pointer}
+.dsh-env-chip.active{border-color:rgba(24,160,88,.4);background:rgba(24,160,88,.08);color:var(--dsh-env-success-ink)}
 .dsh-env-chip:hover{background:rgba(31,35,41,.04)}
-.dsh-env-diag{display:flex;align-items:flex-start;gap:9px;border:1px solid var(--dsw-alias-border-l1,#e5e7eb);border-radius:10px;padding:9px 11px;margin-bottom:7px}
-.dsh-env-diag-dot{width:7px;height:7px;border-radius:50%;margin-top:6px;flex:0 0 auto;background:#8a9099}
+.dsh-env-diag{display:flex;align-items:flex-start;gap:9px;border:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line));border-radius:10px;padding:9px 11px;margin-bottom:7px}
+.dsh-env-diag-dot{width:7px;height:7px;border-radius:50%;margin-top:6px;flex:0 0 auto;background:var(--dsh-env-faint)}
 .dsh-env-diag-dot.error{background:#d33a3a}.dsh-env-diag-dot.warning{background:#d69e2e}.dsh-env-diag-dot.info{background:#2f6bff}
 .dsh-env-diag-body{min-width:0;flex:1}
 .dsh-env-diag-msg{font-size:12px;line-height:1.55}
-.dsh-env-diag-meta{font-size:11px;color:var(--dsw-alias-label-tertiary,#8a9099);margin-top:3px;line-height:1.5;word-break:break-word}
+.dsh-env-diag-meta{font-size:11px;color:var(--dsw-alias-label-tertiary,var(--dsh-env-faint));margin-top:3px;line-height:1.5;word-break:break-word}
 .dsh-env-overlay{position:fixed;inset:0;z-index:12000;background:rgba(16,24,40,.38);display:flex;align-items:center;justify-content:center;padding:20px}
 .dsh-env-modal{width:620px;max-width:94vw;max-height:86vh;display:flex;flex-direction:column;background:var(--dsw-alias-bg-base,#fff);color:var(--dsw-alias-label-primary,#1f2329);border-radius:14px;box-shadow:0 24px 70px rgba(16,24,40,.26);overflow:hidden}
-.dsh-env-modal-head{display:flex;align-items:center;justify-content:space-between;padding:14px 16px;border-bottom:1px solid var(--dsw-alias-border-l1,#e5e7eb)}
+.dsh-env-modal-head{display:flex;align-items:center;justify-content:space-between;padding:14px 16px;border-bottom:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line))}
 .dsh-env-modal-title{font-size:14px;font-weight:650}
 .dsh-env-modal-body{padding:14px 16px;overflow:auto;min-height:0;font-size:12.5px;line-height:1.6}
-.dsh-env-modal-foot{display:flex;justify-content:flex-end;gap:8px;padding:11px 16px;border-top:1px solid var(--dsw-alias-border-l1,#e5e7eb)}
+.dsh-env-modal-foot{display:flex;justify-content:flex-end;gap:8px;padding:11px 16px;border-top:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line))}
 .dsh-env-field{display:flex;flex-direction:column;gap:5px;margin-bottom:10px}
-.dsh-env-field label{font-size:11.5px;color:var(--dsw-alias-label-secondary,#5b626b)}
+.dsh-env-field label{font-size:11.5px;color:var(--dsw-alias-label-secondary,var(--dsh-env-muted))}
 .dsh-env-field .dsh-env-input{width:100%;box-sizing:border-box}
 .dsh-env-diff{width:100%;border-collapse:collapse;font-size:12px}
 .dsh-env-diff td{padding:5px 6px;border-bottom:1px solid rgba(31,35,41,.07);vertical-align:top}
-.dsh-env-diff td:first-child{font-family:var(--ds-font-family-code,"SFMono-Regular",Consolas,monospace);white-space:nowrap;color:var(--dsw-alias-label-secondary,#5b626b)}
-.dsh-env-diff .add{color:#128047}.dsh-env-diff .remove{color:#b23636}
+.dsh-env-diff td:first-child{font-family:var(--ds-font-family-code,"SFMono-Regular",Consolas,monospace);white-space:nowrap;color:var(--dsw-alias-label-secondary,var(--dsh-env-muted))}
+.dsh-env-diff .add{color:var(--dsh-env-success-ink)}.dsh-env-diff .remove{color:var(--dsh-env-danger-ink)}
 .dsh-env-toast{position:fixed;right:22px;bottom:22px;z-index:13000;max-width:360px;padding:9px 13px;border-radius:9px;background:#1f2329;color:#fff;font-size:12px;line-height:1.5;box-shadow:0 10px 30px rgba(16,24,40,.25)}
-.dsh-env-toast.error{background:#b23636}
+.dsh-env-toast.error{background:var(--dsh-env-danger-ink)}
 .dsh-env-spin{width:13px;height:13px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;display:inline-block;animation:dsh-env-spin .7s linear infinite}
 @keyframes dsh-env-spin{to{transform:rotate(360deg)}}
 .dsh-env-link{border:0;background:transparent;padding:0;color:var(--dsh-env-accent-strong);font-size:12px;cursor:pointer}
 .dsh-env-kbd{font-family:var(--ds-font-family-code,monospace);font-size:10.5px;background:rgba(31,35,41,.06);padding:1px 4px;border-radius:4px}
-.dsh-env-code{font-family:var(--ds-font-family-code,"SFMono-Regular",Consolas,monospace);font-size:12px;color:var(--dsw-alias-label-secondary,#5b626b)}
+.dsh-env-code{font-family:var(--ds-font-family-code,"SFMono-Regular",Consolas,monospace);font-size:12px;color:var(--dsw-alias-label-secondary,var(--dsh-env-muted))}
 .dsh-env-icon{display:block}
 @media (max-width:900px){.dsh-env-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.dsh-env-runtime-grid{grid-template-columns:1fr}}
 @media (max-width:560px){.dsh-env-grid{grid-template-columns:1fr 1fr}.dsh-env-value{max-width:160px}.dsh-env-head{padding:14px 14px 10px}.dsh-env-scroll{padding:0 14px 20px}.dsh-env-tabs{padding-left:14px}}
 `;
-    // src/client/i18n.ts
-    var MESSAGES = {
-      zh: {
-        "app.title": "环境与运行时",
-        "app.subtitle":
-          "六层作用域叠加，PATH 与运行时版本可追踪、可回滚；PATH 可分段探测，来源（系统/用户/手动目录）可勾选。",
-        "app.refresh": "刷新",
-        "app.loading": "正在读取环境状态…",
-        "app.tab.overview": "总览",
-        "app.tab.variables": "变量",
-        "app.tab.runtimes": "运行时",
-        "app.tab.paths": "PATH",
-        "app.tab.snapshots": "快照",
-        "app.tab.diagnostics": "体检",
-        "app.tab.audit": "审计",
-        "app.language": "EN",
-        "app.languageTitle": "Switch to English",
-        "common.close": "关闭",
-        "scope.sys": "系统",
-        "scope.user": "当前用户",
-        "scope.dshGlobal": "DSH 全局",
-        "scope.profile": "Profile",
-        "scope.session": "会话",
-        "scope.project": "项目",
-      },
-      en: {
-        "app.title": "Environment & runtimes",
-        "app.subtitle":
-          "Six stacked scopes with traceable, reversible PATH and runtime versions; PATH can be segmented and sources (system/user/manual) selected.",
-        "app.refresh": "Refresh",
-        "app.loading": "Reading environment state…",
-        "app.tab.overview": "Overview",
-        "app.tab.variables": "Variables",
-        "app.tab.runtimes": "Runtimes",
-        "app.tab.paths": "PATH",
-        "app.tab.snapshots": "Snapshots",
-        "app.tab.diagnostics": "Diagnostics",
-        "app.tab.audit": "Audit",
-        "app.language": "中文",
-        "app.languageTitle": "切换到中文",
-        "common.close": "Close",
-        "scope.sys": "System",
-        "scope.user": "Current user",
-        "scope.dshGlobal": "DSH global",
-        "scope.profile": "Profile",
-        "scope.session": "Session",
-        "scope.project": "Project",
-      },
+    // src/client/text-more.ts
+    /** Additional sentence-level patterns for dynamic UI text. */
+    var TEXT_EXTRA = {
+      "导入会生成一份变更计划，确认后才写入；值不会被 shell 执行，${VAR} 保持字面量。":
+        "Import builds a change plan and writes only after confirmation; values are never executed by the shell, and ${VAR} stays literal.",
     };
-    /** Accept a browser language tag or a saved preference. */
-    function normalizeLocale(value) {
-      return String(value ?? "")
-        .toLowerCase()
-        .startsWith("en")
-        ? "en"
-        : "zh";
-    }
-    /** Translate one key, substituting `{name}` placeholders. */
-    function translate(locale, key, vars = {}) {
-      return (MESSAGES[locale][key] ?? MESSAGES.zh[key] ?? key).replace(
-        /\{([A-Za-z0-9_]+)\}/gu,
-        (match, name) => (name in vars ? String(vars[name]) : match),
-      );
-    }
-    /** Build a locale store that persists the choice when storage is available. */
-    function createI18n(options = {}) {
-      let current;
-      try {
-        current = normalizeLocale(
-          options.storage?.getItem("dsh-env.locale") ?? options.language ?? "zh",
-        );
-      } catch {
-        current = normalizeLocale(options.language);
-      }
-      const save = (next) => {
-        current = next;
-        try {
-          options.storage?.setItem("dsh-env.locale", next);
-        } catch {}
-        return current;
-      };
-      return {
-        getLocale: () => current,
-        setLocale: save,
-        toggle: () => save(current === "zh" ? "en" : "zh"),
-        t: (key, vars) => translate(current, key, vars),
-      };
+    var TEXT_MORE_PATTERNS = [
+      [/^(.+) 已安装$/u, "$1 installed"],
+      [/^(.+) 已最新$/u, "$1 up to date"],
+      [/^(.+) 可安装$/u, "$1 available"],
+      [/^(.+) 可更新$/u, "$1 updatable"],
+      [/^(.+) 检查失败$/u, "$1 checks failed"],
+      [/^(.+) 版本源$/u, "$1 version sources"],
+      [/^(.+) 版本$/u, "$1 version"],
+      [/^(.+) 错误$/u, "$1 errors"],
+      [/^(.+) 警告$/u, "$1 warnings"],
+      [/^可安装 (.+)$/u, "Install $1"],
+      [/^编辑自定义运行时 (.+)$/u, "Edit custom runtime $1"],
+      [/^编辑用户源 (.+)$/u, "Edit user source $1"],
+      [/^已删除版本源 (.+)$/u, "Deleted version source $1"],
+      [/^命中 (\d+) 个运行时$/u, "$1 runtime matches"],
+      [/^切换到 (.+) (.+)$/u, "Switch to $1 $2"],
+      [/^缺失 (.+)$/u, "Missing $1"],
+      [/^使用 (.+)$/u, "Use $1"],
+      [/^锁定 (.+)$/u, "Lock $1"],
+      [/^已安装 (.+)$/u, "Installed $1"],
+      [/^已锁定 (.+)$/u, "Locked $1"],
+      [/^已导出 (\d+) 个用户源$/u, "Exported $1 user sources"],
+      [/^已导入 (\d+) 个源$/u, "Imported $1 sources"],
+      [/^已读取 (.+)$/u, "Read $1"],
+      [/^已复制 (\d+) 段探测 PATH$/u, "Copied $1 probed PATH segments"],
+      [/^已复制 (.+)$/u, "Copied $1"],
+      [/^已删除 (.+)$/u, "Deleted $1"],
+      [/^已移除 (.+)$/u, "Removed $1"],
+      [/^已注销 (.+)$/u, "Unregistered $1"],
+      [/^已选择 (\d+) 个运行环境$/u, "Selected $1 runtimes"],
+      [/^已下载 (\d+) 条审计记录（CSV）$/u, "Downloaded $1 audit records (CSV)"],
+      [/^已下载 (\d+) 条审计记录$/u, "Downloaded $1 audit records"],
+      [/^重复 (.+)$/u, "Duplicate $1"],
+      [/^注销 (.+)$/u, "Unregister $1"],
+      [/^导入 (\d+) 个变量到 (.+)$/u, "Import $1 variables into $2"],
+      [/^(\d+) 个已安装版本 · (\d+) 个未选$/u, "$1 installed versions · $2 unselected"],
+      [/^(\d+) 个已安装版本(.*)$/u, "$1 installed versions$2"],
+      [/^共 (\d+) 段$/u, "$1 segments total"],
+      [
+        /^将 (.+) 的明文存入宿主凭据库，并在 (.+) 原位替换为引用。插件状态、审计与快照之后只保留 refId。$/u,
+        "Store the plaintext of $1 in the host credential vault and replace it in place at $2 with a reference. Plugin state, audit, and snapshots keep only the refId.",
+      ],
+      [
+        /^将 (.+) 回滚到 revision (.+)（(.+) 个键）。该操作会生成新的 revision。$/u,
+        "Roll back $1 to revision $2 ($3 keys). This creates a new revision.",
+      ],
+      [
+        /^将把 (.+) 放到 (.+) 作用域 PATH 的首位，并写入对应的 home 变量。写入后会读回校验并运行一次版本检查，失败会自动回滚到操作前的快照。$/u,
+        "Put $1 first in the $2 scope PATH and write its home variable. The write is read back, a version check runs, and any failure rolls back to the pre-operation snapshot.",
+      ],
+      [
+        /^将在 (.+) 写入 mask\((.+)\)，使下层同名变量（来自 (.+)）不再生效。更上层仍可重新定义。$/u,
+        "Write mask($2) at $1 so lower variables of the same name (from $3) no longer apply. Higher layers may still redefine them.",
+      ],
+      [/^，(\d+) 个失败$/u, ", $1 failed"],
+      [/^· 快照 (.+)$/u, "· snapshot $1"],
+      [/^(\d+) \/ (\d+) 个运行时族$/u, "$1 / $2 runtime families"],
+      [/^(.+) → (.+)（点击查看）$/u, "$1 → $2 (click to view)"],
+      [/^(.+)（点击检查版本源）$/u, "$1 (click to check version sources)"],
+      [
+        /^(.+) 已锁定到 (.+)。切换将显式覆盖锁定，请确认。$/u,
+        "$1 is locked to $2. Switching overrides the lock explicitly; confirm.",
+      ],
+      [/^(.+)版本源 (.+)$/u, "$1 version sources $2"],
+      [/^(.+)变量$/u, "$1 variables"],
+      [/^(.+)自定义运行时 (.+)$/u, "$1 custom runtime $2"],
+      [/^把 (.+) 切到此目录$/u, "Switch $1 to this directory"],
+      [/^版本（可用 (\d+) 个远端候选）$/u, "Version ($1 remote candidates available)"],
+      [/^被遮蔽 (.+)$/u, "Shadowed $1"],
+      [/^编辑用户源 (.+)$/u, "Edit user source $1"],
+      [/^冲突 (.+)$/u, "Conflict $1"],
+      [/^当前生效 (.+)$/u, "Active $1"],
+      [/^导入 \.env → (.+)$/u, "Import .env → $1"],
+      [
+        /^读取来源（可手动勾选）· 写入作用域 (.+)$/u,
+        "Read sources (select manually) · write scope $1",
+      ],
+      [
+        /^该运行时已锁定到 (.+)；切换到其他版本需要显式覆盖。$/u,
+        "This runtime is locked to $1; switching to another version requires an explicit override.",
+      ],
+      [
+        /^该族仍有 (\d+) 个已安装版本，注销只从插件账本移除，不会删除磁盘文件；确认继续？$/u,
+        "This family still has $1 installed versions. Unregistering only removes it from the plugin ledger and does not delete files. Continue?",
+      ],
+      [/^更新检查 (.+)：$/u, "Update check $1:"],
+      [/^环境面板渲染失败：(.+)$/u, "Environment panel render failed: $1"],
+      [/^检测到 (.+)$/u, "Detected $1"],
+      [
+        /^检查完成：(\d+) 个可更新，(\d+) 个可安装，(\d+) 个已最新$/u,
+        "Check complete: $1 updatable, $2 available, $3 up to date",
+      ],
+      [
+        /^将 (.+) 的 PATH 与 (.+) 指向 (.+)；user 作用域会同步到操作系统。$/u,
+        "Point $1's PATH and $2 to $3; the user scope syncs to the OS.",
+      ],
+      [
+        /^将从 (.+) 删除 (.+)，先生成计划再确认应用。$/u,
+        "Delete $2 from $1; review the plan before applying.",
+      ],
+      [
+        /^将删除已安装版本 (.+)。当前激活版本与锁定版本不会被删除；已写入其他作用域 PATH 的引用需要单独切换。$/u,
+        "Delete installed version $1. The active and locked versions are kept; PATH references in other scopes need separate switching.",
+      ],
+      [
+        /^将在本次会话中显示 (.+) 的明文。请确认当前屏幕环境可信。$/u,
+        "Show the plaintext of $1 in this session. Confirm the screen environment is trusted.",
+      ],
+      [
+        /^接口返回了非 JSON 内容（HTTP (.+)）$/u,
+        "The endpoint returned non-JSON content (HTTP $1)",
+      ],
+      [
+        /^接口返回了非对象内容（HTTP (.+)）$/u,
+        "The endpoint returned a non-object value (HTTP $1)",
+      ],
+      [/^来源 · (.+)$/u, "Sources · $1"],
+      [/^命中 (\d+) 个运行时$/u, "$1 runtime matches"],
+      [/^目标作用域：(.+)$/u, "Target scope: $1"],
+      [/^请求失败（HTTP (.+)）$/u, "Request failed (HTTP $1)"],
+      [/^失败：(.+)$/u, "Failed: $1"],
+      [/^使用 (.+) (.+)$/u, "Use $1 $2"],
+      [/^探测来源已更新：(.+)$/u, "Probed sources updated: $1"],
+      [/^跳过内置 id：(.+)$/u, "Skip built-in id: $1"],
+      [
+        /^已定位到 (.+)；清空筛选可查看全部版本。$/u,
+        "Located $1; clear the filter to see all versions.",
+      ],
+      [/^已激活 (.+)（(.+)）$/u, "Activated $1 ($2)"],
+      [/^已加入手动目录 (.+)$/u, "Added manual directory $1"],
+      [/^已将 (.+) 切换到 (.+) (.+)$/u, "Switched $1 to $2 $3"],
+      [/^已解除 (.+) 的锁定$/u, "Unlocked $1"],
+      [/^已切到 (.+) (.+)(.*)$/u, "Switched to $1 $2$3"],
+      [/^已下载 (.+) 文件$/u, "Downloaded $1 files"],
+      [
+        /^正在编辑 (.+)；修改后保存会覆盖该用户源。$/u,
+        "Editing $1; saving overwrites this user source.",
+      ],
+      [/^转入 Vault · (.+)$/u, "Moved to Vault · $1"],
+      [/^最近探测 (.+)$/u, "Last probed $1"],
+      [/^JSON 解析失败：(.+)$/u, "JSON parse failed: $1"],
+    ];
+    // src/client/text.ts
+    /**
+     * Literal UI text catalogue used by the panel renderer.
+     *
+     * The panel historically used Chinese literals inline. To translate the whole
+     * UI without touching every call site, `createUi` passes text nodes through
+     * `translateText`; keys below are the exact literals, values are English.
+     * Dynamic strings with interpolated values are handled by `translateText`.
+     */
+    var TEXT_EN = {
+      "· 密钥已掩码": " · secret masked",
+      "· 生成中…": " · generating…",
+      "（空）": "(empty)",
+      "（屏蔽下层）": "(masks lower)",
+      "(无键)": "(no keys)",
+      "****（密钥已掩码）": "**** (secret masked)",
+      安装: "Install",
+      安装根目录: "Install root",
+      安装路径: "Install path",
+      环境变量: "Environment variables",
+      "附加安装根（每行一个）": "Additional install roots (one per line)",
+      "附加环境变量（每行 KEY=VALUE）": "Additional environment variables (KEY=VALUE per line)",
+      外部安装: "External install",
+      "外部安装根只读；请手动管理该目录":
+        "External install roots are read-only; manage that directory manually",
+      "安装交给 nvm / pyenv / rustup 或官方二进制下载；不会修改管理器全局默认版本。默认只列稳定版本。":
+        "Installation delegates to nvm / pyenv / rustup or official binaries; manager defaults are untouched. Only stable versions are listed by default.",
+      "安装仍在后台运行，可稍后刷新或取消":
+        "Installation is still running; refresh or cancel later",
+      安装失败: "Installation failed",
+      安装已取消: "Installation cancelled",
+      安装中: "Installing",
+      按作用域链合并后的生效环境: "Effective environment after scope-chain merge",
+      把本次导入的所有值标记为密钥: "Mark every imported value as secret",
+      版本: "Version",
+      版本参数: "Version arguments",
+      版本来自可执行文件: "Version from executable",
+      版本来自目录名: "Version from directory name",
+      绑定目录: "Bind directory",
+      绑定项目作用域: "Bind project scope",
+      包含密钥明文: "Contains plaintext secrets",
+      保存: "Save",
+      保存修改: "Save changes",
+      保存源: "Save source",
+      被遮蔽: "Shadowed",
+      本地: "Local",
+      本作用域: "This scope",
+      编辑: "Edit",
+      编辑环境变量: "Edit environment variable",
+      变更: "Change",
+      变更已写入: "Change committed",
+      变量: "Variables",
+      变量名: "Variable name",
+      变量名不能为空: "Variable name is required",
+      "变量明细未加载，请点击刷新重试。": "Variable details are not loaded; refresh to retry.",
+      "变量明细正在后台加载…": "Variable details are loading in the background…",
+      变量视图: "Variable view",
+      "标记为密钥（工具输出中始终掩码）": "Mark as secret (always masked in tool output)",
+      "不改插件代码即可登记一个新族；同 id 再次保存会覆盖。PATH 模板留空时使用 home 变量引用。":
+        "Register a runtime family without changing plugin code; saving the same id overwrites it. Leave the PATH template empty to use the home variable.",
+      "不填时根目录及所有子目录都命中；填写后只匹配这些相对路径。":
+        "Empty means the root and all subdirectories match; otherwise only these relative paths match.",
+      "部分数据源不可用：": "Some data sources are unavailable: ",
+      操作: "Actions",
+      操作人: "Actor",
+      测试: "Test",
+      策略: "Strategy",
+      插件: "Plugin",
+      查看全部: "View all",
+      创建时间: "Created",
+      "从 .dshenv.toml 激活": "Activate from .dshenv.toml",
+      存入并替换: "Store and replace",
+      "存入宿主 Vault 并替换为引用": "Store in host Vault and replace with a reference",
+      "存在更高版本，可手动切换": "A newer version exists; switch manually",
+      打开体检: "Open diagnostics",
+      当前浏览器不允许写入剪贴板: "This browser does not allow clipboard writes",
+      "当前宿主没有提供合并视图。": "The host does not provide a merged view.",
+      当前宿主未提供合并视图: "The host does not provide a merged view",
+      "当前项目：": "Current project: ",
+      当前用户: "Current user",
+      当前作用域: "Current scope",
+      当前作用域跨层合并: "Current scope, cross-layer merge",
+      "当前作用域没有合并后的环境变量。": "The current scope has no merged environment variables.",
+      当前作用域没有可自动修复的问题: "The current scope has no auto-fixable issues",
+      "当前作用域没有诊断项。": "The current scope has no diagnostics.",
+      导出: "Export",
+      导出当前作用域: "Export current scope",
+      导出格式: "Export format",
+      "导出文件将包含密钥明文，请确认存放位置安全。":
+        "The exported file contains plaintext secrets; store it safely.",
+      导出用户源: "Export user sources",
+      导入: "Import",
+      "导入 .env": "Import .env",
+      "导入内容需要一个非空的数组，或 { sources: [...] }":
+        "Import expects a non-empty array or { sources: [...] }",
+      导入用户源: "Import user sources",
+      读取文件失败: "Could not read the file",
+      段: "Segments",
+      非目录: "Not a directory",
+      复制: "Copy",
+      "复制 PATH": "Copy PATH",
+      "复制当前探测到的 PATH 段": "Copy the detected PATH segments",
+      复制值: "Copy value",
+      覆盖: "Override",
+      覆盖并切换: "Override and switch",
+      "覆盖链（从低到高）": "Override chain (low to high)",
+      该变量的值为空: "This variable is empty",
+      "该键来自上层作用域；保存会在当前作用域建立覆盖值，不会改动上层。":
+        "This key comes from an upper scope; saving creates an override in the current scope without changing the upper scope.",
+      "该运行时已锁定，请勾选覆盖确认": "This runtime is locked; check the override box to confirm",
+      "该作用域还没有变量。": "This scope has no variables yet.",
+      格式: "Format",
+      根目录: "Root directory",
+      更新: "Update",
+      更新锁定: "Update lock",
+      关闭: "Close",
+      "还没有绑定项目目录。子目录会继承最深匹配的项目变量。":
+        "No project directory is bound yet. Subdirectories inherit the deepest matching project variables.",
+      "还没有快照。首次应用变更后会自动生成。":
+        "No snapshots yet. The first applied change creates one automatically.",
+      "还没有审计记录。应用一次变更后会出现在这里。":
+        "No audit records yet. Applied changes appear here.",
+      "还没有已提交的变更记录。": "No committed changes yet.",
+      后台任务: "Background jobs",
+      "后台任务未返回 jobId": "The background job did not return a jobId",
+      环境: "Environment",
+      环境面板视图: "Environment panel views",
+      环境体检: "Environment diagnostics",
+      环境与运行时: "Environment & runtimes",
+      缓存: "Cache",
+      回滚: "Rollback",
+      回滚快照: "Roll back snapshot",
+      会话: "Session",
+      "会在应用前校验 revision，过期计划不会静默覆盖。":
+        "Revision is checked before apply; stale plans never overwrite silently.",
+      计划: "Plan",
+      继承: "Inherited",
+      加入: "Add",
+      检查更新: "Check updates",
+      检查失败: "Check failed",
+      "检查中…": "Checking…",
+      "建议：": "Suggestion: ",
+      键: "Key",
+      键数: "Keys",
+      接口返回了非对象内容: "The API returned non-object content",
+      解除锁定: "Unlock",
+      解锁: "Unlock",
+      解析并生成计划: "Parse and build plan",
+    };
+    Object.assign(TEXT_EN, {
+      进程: "Process",
+      就绪: "Ready",
+      可安装: "Available",
+      可回滚的历史版本: "Rollback-able versions",
+      "可执行文件（相对版本根）": "Executable (relative to version root)",
+      可执行子目录: "Executable subdirectory",
+      快照: "Snapshots",
+      快照与回滚: "Snapshots & rollback",
+      来源: "Source",
+      来源链: "Source chain",
+      类型: "Type",
+      "例如 24.11.0，可从下拉候选选择": "e.g. 24.11.0; choose from the candidates",
+      "例如 dsh-env-general": "e.g. dsh-env-general",
+      "例如 mirror": "e.g. mirror",
+      "例如 My SDK": "e.g. My SDK",
+      "例如 my-sdk": "e.g. my-sdk",
+      "例如 NODE_OPTIONS": "e.g. NODE_OPTIONS",
+      "六层作用域叠加，PATH 与运行时版本可追踪、可回滚；PATH 可分段探测，来源（系统/用户/手动目录）可勾选。":
+        "Six scope layers with traceable, rollback-able PATH and runtime versions; PATH can be probed per segment from system, user, or manual roots.",
+      六个作用域合计: "Six scopes combined",
+      "没有读到 PATH 分段。请勾选至少一个来源，或手动加入目录。":
+        "No PATH segments were read. Select at least one source or add a directory manually.",
+      "没有后台安装任务。": "No background install jobs.",
+      "没有可导出的用户源。": "No user sources to export.",
+      "没有可用版本。": "No versions available.",
+      "没有匹配的版本。": "No matching versions.",
+      "没有匹配的变量。": "No matching variables.",
+      "没有匹配的变量或来源。": "No matching variables or sources.",
+      "没有匹配的运行时。": "No matching runtimes.",
+      "没有实际差异。": "No effective differences.",
+      "没有运行时数据。": "No runtime data.",
+      没有阻塞项: "No blockers",
+      "每条记录包含作用域、revision、操作人、触碰的键与掩码 diff；密钥值不会写入审计文件。":
+        "Each record contains scope, revision, actor, touched keys, and a masked diff; secret values are never written to audit files.",
+      "每行一个，例如 packages/**": "One per line, e.g. packages/**",
+      密钥: "Secret",
+      "密钥或 Vault 引用需要先点击「显示」才能复制":
+        "Secrets and Vault references require Reveal before copying",
+      密钥已掩码: "Secret masked",
+      目录: "Directory",
+      内容: "Content",
+      内置: "Built-in",
+      "内置 id 自动跳过，其余按 id 覆盖保存。":
+        "Built-in ids are skipped; other entries are saved by id.",
+      "内置源只读；同 id 再保存会覆盖用户源。探测只发 HTTP 请求，不写磁盘。":
+        "Built-in sources are read-only; saving the same id overwrites the user source. Probing only sends HTTP requests and writes nothing.",
+      "批量读取版本索引，只检查不安装": "Read version indexes in bulk; check only, never install",
+      屏蔽: "Mask",
+      切换: "Switch",
+      切换并校验: "Switch and verify",
+      切换到中文: "Switch to Chinese",
+      请输入精确版本号: "Enter an exact version",
+      "请先填写根目录，再读取 .dshenv.toml":
+        "Fill in the root directory before reading .dshenv.toml",
+      "请粘贴 .env 内容或选择文件": "Paste .env content or choose a file",
+      取消: "Cancel",
+      取消编辑: "Cancel editing",
+      全部类型: "All types",
+      全部作用域: "All scopes",
+      "缺少 id 或 url": "Missing id or url",
+      缺失: "Missing",
+      确认: "Confirm",
+      确认变更: "Confirm change",
+      确认导出明文: "Confirm plaintext export",
+      确认删除: "Confirm deletion",
+      筛选版本号: "Filter versions",
+      筛选变量: "Filter variables",
+      筛选键或来源: "Filter keys or sources",
+      筛选类型: "Filter types",
+      删除: "Delete",
+      删除此版本: "Delete this version",
+      尚未安装: "Not installed",
+      "尚未安装任何版本，点击查看可安装版本": "No versions installed; open available versions",
+      设为当前: "Set current",
+      审计: "Audit",
+      审计范围: "Audit scope",
+      审计轨迹: "Audit trail",
+      生成变更计划: "Build change plan",
+      生成屏蔽计划: "Build mask plan",
+      生成删除计划: "Build delete plan",
+      生效: "Effective",
+      生效变量: "Effective variables",
+      生效值: "Effective value",
+      "生效值按 sys → user → DSH 全局 → Profile → 会话 → 项目 合并；显示来源链，写操作仍落在当前作用域。密钥值需要单独确认显示。":
+        "Effective values merge sys → user → DSH global → Profile → session → project. The source chain is shown; writes still land in the current scope. Secret values require explicit reveal.",
+      失败: "Failed",
+      时间: "Time",
+      使用版本: "Use version",
+      使用此版本: "Use this version",
+      "适配器（可选）": "Adapter (optional)",
+      手动: "Manual",
+      "手动加入目录，例如 D:\\\\sdk\\\\nodejs\\\\v24.11.0":
+        "Add a directory manually, e.g. D:\\\\sdk\\\\nodejs\\\\v24.11.0",
+      首位已是最新版本: "The first entry is already the newest",
+      刷新: "Refresh",
+      "搜索 id / 名称 / 适配器": "Search id / name / adapter",
+      锁定: "Lock",
+      锁定版本: "Lock version",
+      锁定到已安装版本: "Lock to an installed version",
+      "锁定后 runtime_use 切到其他版本会被拒绝，删除锁定版本也会被拒绝；需要 force 或先解锁。":
+        "While locked, runtime_use to another version and deletion are rejected; use force or unlock first.",
+      探测: "Probe",
+      探测版本时隐藏控制台窗口: "Hide the console window during version probing",
+      探测全部: "Probe all",
+      "探测只读；切换会改写所选作用域的 PATH 与运行时 home 变量，写入后立即读回校验，失败自动回滚。":
+        "Probing is read-only. Switching rewrites PATH and runtime home variables in the selected scope, reads them back, and rolls back on failure.",
+      体检: "Diagnostics",
+      同: "Same",
+      未检测到可执行文件: "No executable detected",
+      未探测到根目录: "Root directory not detected",
+      未选: "Unselected",
+      "未选择运行环境。点击「自选配置」勾选需要管理的运行时。":
+        "No runtimes selected. Open Custom selection to choose the runtimes to manage.",
+      我已确认覆盖版本锁定: "I confirm overriding the version lock",
+      无: "None",
+      系统: "System",
+      "系统作用域是只读的；请切换到用户、Profile 或项目作用域编辑。":
+        "The system scope is read-only; switch to user, Profile, or project scope to edit.",
+      系统作用域只读: "System scope is read-only",
+      下载: "Download",
+      "下载 CSV": "Download CSV",
+      "下载 JSON": "Download JSON",
+      显示: "Reveal",
+    });
+    Object.assign(TEXT_EN, {
+      显示密钥: "Reveal secret",
+      显示名: "Display name",
+      显示预发布版本: "Show prereleases",
+      显式屏蔽下层定义: "Explicitly mask lower definitions",
+      项目: "Project",
+      项目名: "Project name",
+      项目名与根目录都不能为空: "Project name and root directory are required",
+      项目作用域: "Project scope",
+      写入第一条: "Add the first entry",
+      新增: "Add",
+      新增变量: "Add variable",
+      新增环境变量: "Add environment variable",
+      新增或覆盖用户源: "Add or overwrite a user source",
+      新增自定义: "Add custom",
+      新增自定义运行时: "Add custom runtime",
+      选择本地文件: "Choose a local file",
+      选择文件: "Choose file",
+      一键修复: "Fix all",
+      已安装: "Installed",
+      已复制导出内容: "Export content copied",
+      已关闭版本校验: "Version verification disabled",
+      已回滚到快照: "Rolled back to snapshot",
+      已开启版本校验: "Version verification enabled",
+      已排队: "Queued",
+      已请求取消安装: "Install cancellation requested",
+      "已锁定，请先解锁": "Locked; unlock first",
+      已锁定版本: "Locked version",
+      已探测版本源: "Version sources probed",
+      已在前段探测: "Already found earlier in PATH",
+      引用: "Reference",
+      应用: "Apply",
+      应用变更: "Apply change",
+      应用变更前自动保存: "Save automatically before applying",
+      用户: "User",
+      源: "Source",
+      "源 id": "Source id",
+      "源 id 与 URL 都不能为空": "Source id and URL are required",
+      远端索引: "Remote index",
+      运行时: "Runtimes",
+      "运行时 id": "Runtime id",
+      "运行时 id、显示名、home 变量、根目录与可执行文件都不能为空":
+        "Runtime id, display name, home variable, root, and executable are required",
+      "运行时服务尚未返回数据。": "The runtime service has not returned data.",
+      运行时概览: "Runtime overview",
+      运行时命中: "Runtime matches",
+      运行时与版本: "Runtimes & versions",
+      "暂无版本源。": "No version sources yet.",
+      诊断: "Diagnostics",
+      正常: "OK",
+      "正在读取 PATH…": "Reading PATH…",
+      "正在读取版本索引…": "Reading version indexes…",
+      "正在读取环境状态…": "Reading environment state…",
+      "正在读取审计记录…": "Reading audit records…",
+      "正在加载后台任务…": "Loading background jobs…",
+      "正在加载快照…": "Loading snapshots…",
+      "正在加载项目…": "Loading project…",
+      "正在加载运行时…": "Loading runtimes…",
+      "正在加载诊断…": "Loading diagnostics…",
+      "正在加载最近变更…": "Loading recent changes…",
+      "正在解析来源…": "Resolving sources…",
+      "支持 .env / JSON / YAML；默认掩码密钥，导出明文需要二次确认。":
+        "Supports .env / JSON / YAML; secrets are masked by default and plaintext export needs confirmation.",
+      "支持空格与多行；不会执行其中的命令":
+        "Supports spaces and multiple lines; commands are never executed",
+      "执行 --version 校验": "Run --version verification",
+      执行导入: "Run import",
+      值: "Value",
+      只读作用域: "Read-only scope",
+      "只记录需要管理的运行时；未安装的版本不会被自动安装，安装仍需在版本列表里手动触发。":
+        "Only managed runtimes are recorded; uninstalled versions are not auto-installed and still require a manual action in the version list.",
+      "只修改目标作用域的 PATH 与运行时 home，不改管理器默认值。":
+        "Only the target scope's PATH and runtime home are changed; manager defaults are untouched.",
+      "至少保留一个 PATH 来源": "Keep at least one PATH source",
+      中文: "Chinese",
+      重复: "Duplicate",
+      重新探测: "Probe again",
+      注销: "Unregister",
+      "注销后不再管理该族，已写入的 PATH 需要单独切换。":
+        "After unregistering, this family is no longer managed; written PATH entries must be switched separately.",
+      状态: "Status",
+      "子目录 glob（可选）": "Subdirectory glob (optional)",
+      自定义: "Custom",
+      自选配置: "Custom selection",
+      自选运行环境: "Custom runtime selection",
+      总览: "Overview",
+      "总览已显示，变量明细正在后台加载；稍等即可筛选和编辑。":
+        "Overview is ready; variable details load in the background and will soon be filterable and editable.",
+      最近变更: "Recent changes",
+      最近诊断: "Recent diagnostics",
+      作用域: "Scope",
+      "append · 追加到下层之后": "append · after lower layers",
+      "bin；根目录直接放可执行文件时留空": "bin; leave empty when the executable sits in the root",
+      "D:\\\\SDK 或 ~/sdk": "D:\\\\SDK or ~/sdk",
+      "DSH 全局": "DSH global",
+      "FOO=bar\\nexport TOKEN=******\\n# 支持注释、引号与空行":
+        "FOO=bar\\nexport TOKEN=******\\n# comments, quotes, and blank lines are supported",
+      "Home 变量": "Home variable",
+      "id 不可改；保存会用新字段覆盖该自定义族，已安装版本与锁不受影响。":
+        "The id cannot change; saving overwrites this custom family with the new fields. Installed versions and locks are unaffected.",
+      "mask · 屏蔽上层值": "mask · mask upper values",
+      "mask · 屏蔽下层全部 PATH": "mask · mask all lower PATH",
+      "mask 屏蔽": "mask",
+      "mask 是显式墓碑：下层同名变量不会生效；更上层仍可重新定义。":
+        "mask is an explicit tombstone: lower values with the same name do not apply, while higher layers may redefine it.",
+      "mask：屏蔽下层定义": "mask: mask lower definitions",
+      "PATH 多段（每行一段，可选）": "PATH segments (one per line, optional)",
+      "PATH 模板（可选）": "PATH template (optional)",
+      "prepend · 前置于下层": "prepend · before lower layers",
+      "replace · 覆盖上层值": "replace · override upper values",
+      "replace · 整体替换": "replace · replace whole value",
+      "Vault 引用": "Vault reference",
+    });
+    Object.assign(TEXT_EN, TEXT_EXTRA);
+    var TEXT_PATTERNS = [
+      [/^(\d+) 个键$/u, "$1 keys"],
+      [/^(\d+) 个运行时族$/u, "$1 runtime families"],
+      [/^(\d+) 个错误$/u, "$1 errors"],
+      [/^(\d+) 个警告$/u, "$1 warnings"],
+      [/^(\d+) 个已安装版本$/u, "$1 installed versions"],
+      [/^(\d+) 个变量$/u, "$1 variables"],
+      [/^(\d+) 条$/u, "$1 entries"],
+      [/^共 (\d+) 段$/u, "$1 segments total"],
+      [/^安装 (.+)$/u, "Install $1"],
+      [/^版本锁定 · (.+)$/u, "Version lock · $1"],
+      [/^覆盖 (.+)$/u, "Override $1"],
+      [/^屏蔽 (.+)$/u, "Mask $1"],
+      [/^删除 (.+)$/u, "Delete $1"],
+      [/^导出 (.+)$/u, "Export $1"],
+      [/^来源 · (.+)$/u, "Sources · $1"],
+      [/^已切换到 (.+)$/u, "Switched to $1"],
+      [/^已激活 (.+)$/u, "Activated $1"],
+      [/^已绑定项目 (.+)$/u, "Bound project $1"],
+      [/^已存入 Vault：(.+)$/u, "Stored in Vault: $1"],
+      [/^已删除 (.+)$/u, "Deleted $1"],
+      [/^(\d+) 检查失败$/u, "$1 checks failed"],
+      [/^(\d+) 可安装$/u, "$1 available"],
+      [/^(\d+) 可更新$/u, "$1 updatable"],
+      [/^(\d+) 已最新$/u, "$1 up to date"],
+      [/^(\d+) 已安装 · (.+)$/u, "$1 installed · $2"],
+    ];
+    /** Translate one rendered text node, preserving surrounding whitespace. */
+    function translateText(value) {
+      const leading = /^\s*/u.exec(value)?.[0] ?? "";
+      const trailing = /\s*$/u.exec(value)?.[0] ?? "";
+      const core = value.slice(leading.length, value.length - trailing.length);
+      if (!core) return value;
+      const exact = TEXT_EN[core];
+      if (exact) return leading + exact + trailing;
+      for (const [pattern, replacement] of [...TEXT_PATTERNS, ...TEXT_MORE_PATTERNS])
+        if (pattern.test(core)) return leading + core.replace(pattern, replacement) + trailing;
+      return value;
     }
     // src/client/ui.ts
-    function createUi(React) {
-      const h = React.createElement;
+    function createUi(React, locale) {
+      const baseH = React.createElement;
       const { useCallback, useEffect, useMemo, useState } = React;
-      const i18n = createI18n({
-        storage:
-          typeof localStorage === "undefined"
-            ? void 0
-            : {
-                getItem: (key) => localStorage.getItem(key),
-                setItem: (key, value) => localStorage.setItem(key, value),
-              },
-      });
+      const i18n =
+        locale ??
+        createI18n({
+          storage:
+            typeof localStorage === "undefined"
+              ? void 0
+              : {
+                  getItem: (key) => localStorage.getItem(key),
+                  setItem: (key, value) => localStorage.setItem(key, value),
+                },
+        });
       const t = i18n.t;
+      const DATA_TAGS = /* @__PURE__ */ new Set(["td", "code", "pre", "option", "textarea"]);
+      const translateChild = (child, type) => {
+        if (typeof child === "string") {
+          if (i18n.getLocale() === "zh") return child;
+          if (typeof type === "string" && DATA_TAGS.has(type)) return child;
+          return translateText(child);
+        }
+        if (Array.isArray(child)) return child.map((item) => translateChild(item, type));
+        return child;
+      };
+      const h = (type, props, ...children) => {
+        let nextProps = props;
+        if (props && typeof props === "object") {
+          nextProps = { ...props };
+          for (const key of ["title", "placeholder", "aria-label", "alt"]) {
+            const value = nextProps[key];
+            if (typeof value === "string" && i18n.getLocale() !== "zh")
+              nextProps[key] = translateText(value);
+          }
+        }
+        return baseH(type, nextProps, ...children.map((child) => translateChild(child, type)));
+      };
       function ensureStyles() {
         if (document.getElementById("dsh-env-style")) return () => {};
         const style = document.createElement("style");
@@ -6011,6 +6834,7 @@
         getLocale: i18n.getLocale,
         setLocale: i18n.setLocale,
         toggleLocale: i18n.toggle,
+        subscribeLocale: locale?.subscribe,
         Modal,
         ConfirmModal,
         Toast,
@@ -6021,29 +6845,58 @@
       };
     }
     // src/client/main.ts
+    /** Translate through the host locale when available, keeping the local store as a fallback. */
+    function hostLocaleOf(ctx) {
+      const locale = ctx.locale;
+      if (!locale?.bind || !locale.getSnapshot) return {};
+      let dispose;
+      try {
+        dispose = locale.register?.("dsh.env", {
+          zh: MESSAGES.zh,
+          en: MESSAGES.en,
+        });
+      } catch {}
+      const t = locale.bind("dsh.env");
+      const getLocale = () => normalizeLocale(locale.getSnapshot?.().active);
+      const setLocale = (next) => {
+        locale.setLocale?.(next);
+        return next;
+      };
+      return {
+        ui: {
+          t,
+          getLocale,
+          setLocale,
+          toggle: () => setLocale(getLocale() === "zh" ? "en" : "zh"),
+          subscribe: locale.subscribe ? (fn) => locale.subscribe(fn) : void 0,
+        },
+        dispose,
+      };
+    }
     function createClient(React) {
-      const ui = createUi(React);
-      const { h, ensureStyles, icon, PANEL_ID } = ui;
-      const App = createApp(ui, {
-        Toast: ui.Toast,
-        ConfirmModal: ui.ConfirmModal,
-        ...createEditModal(ui),
-        ...createPlanModal(ui),
-        ...createProjectModal(ui),
-        ...createPathPanel(ui),
-        ...createVariablesModals(ui),
-        ...createVersionsModal(ui),
-        ...createRuntimeEditor(ui),
-        ...createRuntimeSources(ui),
-        ...createRuntimeActions(ui),
-        OverviewPage: createOverviewPage(ui),
-        VariablesPage: createVariablesPage(ui),
-        RuntimePage: createRuntimePage(ui),
-        SnapshotsPage: createSnapshotsPage(ui),
-        DiagnosticsPage: createDiagnosticsPage(ui),
-        AuditPage: createAuditPage(ui),
-      });
       function apply(ctx) {
+        const host = hostLocaleOf(ctx);
+        const ui = createUi(React, host.ui);
+        const { h, ensureStyles, icon, PANEL_ID } = ui;
+        const App = createApp(ui, {
+          Toast: ui.Toast,
+          ConfirmModal: ui.ConfirmModal,
+          ...createEditModal(ui),
+          ...createPlanModal(ui),
+          ...createProjectModal(ui),
+          ...createPathPanel(ui),
+          ...createVariablesModals(ui),
+          ...createVersionsModal(ui),
+          ...createRuntimeEditor(ui),
+          ...createRuntimeSources(ui),
+          ...createRuntimeActions(ui),
+          OverviewPage: createOverviewPage(ui),
+          VariablesPage: createVariablesPage(ui),
+          RuntimePage: createRuntimePage(ui),
+          SnapshotsPage: createSnapshotsPage(ui),
+          DiagnosticsPage: createDiagnosticsPage(ui),
+          AuditPage: createAuditPage(ui),
+        });
         const disposeStyle = ensureStyles();
         const disposers = [];
         const renderIcon = (props) => {
@@ -6090,16 +6943,18 @@
             main?.();
           } finally {
             for (const dispose of disposers) dispose();
+            host.dispose?.();
             disposeStyle();
           }
         };
       }
       return {
-        inject: ["slots", "layout"],
+        inject: ["slots", "layout", "locale"],
         apply,
       };
     }
     exports.createClient = createClient;
+    exports.hostLocaleOf = hostLocaleOf;
     return exports;
   })({});
 

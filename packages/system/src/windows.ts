@@ -23,7 +23,8 @@ function cleanEnv(): NodeJS.ProcessEnv {
 /** Injectable `reg.exe` runner used by tests and the real provider. */
 export type RegistryRunner = (args: readonly string[]) => Promise<string>;
 
-function classify(error: unknown): EnvError {
+/** Map `reg.exe` failures to stable plugin error codes. */
+export function classifyRegistryError(error: unknown): EnvError {
   const err = error as { code?: number; stderr?: string; message?: string };
   const text = `${err.stderr ?? ""} ${err.message ?? ""}`;
   if (/拒绝访问|Access is denied|access denied|0x5\b/i.test(text)) {
@@ -41,7 +42,7 @@ async function reg(args: readonly string[]): Promise<string> {
     });
     return stdout;
   } catch (error) {
-    throw classify(error);
+    throw classifyRegistryError(error);
   }
 }
 

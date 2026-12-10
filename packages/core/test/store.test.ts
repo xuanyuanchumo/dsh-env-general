@@ -4,8 +4,10 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createState } from "../src/scopes.js";
 import {
+  FileBlobStore,
   FileStateStore,
   KvStateStore,
+  MemoryBlobStore,
   MemoryStateStore,
   normalizeState,
   openKvStore,
@@ -109,5 +111,31 @@ describe("KV-backed store", () => {
         },
       } as never),
     ).toBeUndefined();
+  });
+});
+
+describe("blob stores", () => {
+  it("stores, lists and deletes memory blobs by prefix", async () => {
+    const store = new MemoryBlobStore();
+    await store.put("snapshots/a.json", "{}");
+    await store.put("journal/1.ndjson", "x");
+    expect(await store.get("snapshots/a.json")).toBe("{}");
+    expect(await store.list("snapshots")).toEqual(["snapshots/a.json"]);
+    await store.delete("snapshots/a.json");
+    expect(await store.get("snapshots/a.json")).toBeUndefined();
+  });
+
+  it("round-trips files, hides missing names and rejects traversal", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dsh-env-blob-"));
+    temporary.push(dir);
+    const store = new FileBlobStore(dir);
+    await store.put("snapshots/abc.json", "payload");
+    expect(await store.get("snapshots/abc.json")).toBe("payload");
+    expect(await store.list("snapshots")).toEqual(["snapshots/abc.json"]);
+    expect(await store.get("snapshots/missing.json")).toBeUndefined();
+    expect(await store.list("missing")).toEqual([]);
+    await store.delete("snapshots/abc.json");
+    expect(await store.get("snapshots/abc.json")).toBeUndefined();
+    await expect(store.put("../escape.json", "x")).rejects.toThrow("unsafe blob name");
   });
 });

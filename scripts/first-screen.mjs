@@ -121,7 +121,30 @@ async function tool(page, name, args) {
   );
 }
 
+async function dismissOnboarding(page) {
+  const onboarding = page.getByText(/开始使用|预览版说明/).first();
+  for (let attempt = 0; attempt < 12 && !(await onboarding.count()); attempt += 1) {
+    await page.waitForTimeout(200);
+  }
+  if (!(await onboarding.count())) return;
+  const proceed = page.getByRole("button", { name: /继续|开始使用|知道了/ }).first();
+  const proceedText = page.getByText("继续", { exact: true }).last();
+  if (await proceed.count()) {
+    await proceed.click();
+  } else if (await proceedText.count()) {
+    await proceedText.click();
+  } else {
+    const dialog = page.locator('[role="dialog"]').last();
+    const box = await dialog.boundingBox();
+    if (box) await page.mouse.click(box.x + box.width - 24, box.y + 24);
+    await page.waitForTimeout(300);
+    if (await onboarding.count()) await page.keyboard.press("Escape");
+  }
+  await page.waitForTimeout(500);
+}
+
 async function enterPanel(page) {
+  await dismissOnboarding(page);
   for (let index = 0; index < 5; index += 1) {
     const more = page.getByText("继续", { exact: true });
     if (await more.count()) {

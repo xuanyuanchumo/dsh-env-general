@@ -1,3 +1,4 @@
+import { EnvError } from "dsh-env-core";
 /** Registry roots per scope. */
 export declare const REGISTRY_PATHS: {
     readonly user: "HKCU\\Environment";
@@ -6,6 +7,8 @@ export declare const REGISTRY_PATHS: {
 export type WindowsScope = keyof typeof REGISTRY_PATHS;
 /** Injectable `reg.exe` runner used by tests and the real provider. */
 export type RegistryRunner = (args: readonly string[]) => Promise<string>;
+/** Map `reg.exe` failures to stable plugin error codes. */
+export declare function classifyRegistryError(error: unknown): EnvError;
 /** Registry value type used when writing one environment value. */
 export declare function registryValueType(value: string): "REG_EXPAND_SZ" | "REG_SZ";
 /** Parse the output of `reg query` for one environment key. */

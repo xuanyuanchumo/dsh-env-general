@@ -6,6 +6,7 @@ export type { EnvSystemDeps, SystemWrite } from "./service.js";
 export { posixProfilePath, readPosix, writePosix } from "./posix.js";
 export {
   REGISTRY_PATHS,
+  classifyRegistryError,
   parseRegQuery,
   readWindows,
   registryValueType,

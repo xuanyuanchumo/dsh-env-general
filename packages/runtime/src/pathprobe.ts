@@ -132,10 +132,20 @@ export async function runVersionCommand(
   const needsShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(binary);
   const command = needsShell ? (process.env.ComSpec ?? "cmd.exe") : binary;
   const argv = needsShell
-    ? ["/d", "/s", "/c", `"${binary}" ${args.map((arg) => `"${arg}"`).join(" ")}`]
+    ? [
+        "/d",
+        "/s",
+        "/c",
+        // cmd strips one outer quote pair; keep an extra pair so the quoted
+        // executable path and its arguments survive intact.
+        `""${binary}" ${args.map((arg) => `"${arg}"`).join(" ")}"`,
+      ]
     : [...args];
   const { stdout, stderr } = await execFileAsync(command, argv, {
     windowsHide: options.hidden !== false,
+    // cmd.exe must receive the already-quoted command line verbatim; without
+    // this Node escapes the inner quotes and cmd reports “not recognized”.
+    windowsVerbatimArguments: needsShell,
     timeout: timeoutMs,
     maxBuffer: 4 * 1024 * 1024,
     env: sanitizeEnv(process.env),

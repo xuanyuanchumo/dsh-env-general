@@ -70,9 +70,16 @@ export declare function buildEffectiveEntries(core: CoreFace | undefined, scope:
     owned: boolean;
     ref?: boolean;
 }>>;
+/** One cached overview keyed by scope + mode. */
+interface OverviewCacheEntry {
+    signature: string;
+    data: Record<string, unknown>;
+}
 /** Build the first-paint payload consumed by the side panel. */
 export declare function buildOverview(tools: ToolRegistry, requestedScope: string, core?: CoreFace, options?: {
     mode?: "full" | "summary";
+    /** Optional per-route cache; reuses the body when scope revisions are unchanged. */
+    cache?: Map<string, OverviewCacheEntry>;
 }): Promise<Record<string, unknown>>;
 /** Build the PATH probe payload: saved selection plus the probed segments. */
 export declare function buildPaths(tools: ToolRegistry, options?: {

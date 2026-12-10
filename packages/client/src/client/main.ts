@@ -1,5 +1,5 @@
 import type * as ReactNS from "react";
-import type { AnyProps, AnyRecord } from "./types.js";
+import type { AnyProps, AnyRecord, Locale } from "./types.js";
 import { createApp } from "./app.js";
 import { createEditModal } from "./components/edit-modal.js";
 import { createPathPanel } from "./components/path-panel.js";
@@ -10,39 +10,77 @@ import { createRuntimeEditor } from "./components/runtime-editor.js";
 import { createRuntimeSources } from "./components/runtime-sources.js";
 import { createVariablesModals } from "./components/variables-modals.js";
 import { createVersionsModal } from "./components/versions-modal.js";
+import { MESSAGES, normalizeLocale } from "./i18n.js";
 import { createAuditPage } from "./pages/audit.js";
 import { createDiagnosticsPage } from "./pages/diagnostics.js";
 import { createOverviewPage } from "./pages/overview.js";
 import { createRuntimePage } from "./pages/runtimes.js";
 import { createSnapshotsPage } from "./pages/snapshots.js";
 import { createVariablesPage } from "./pages/variables.js";
-import { createUi } from "./ui.js";
+import { createUi, type UiLocale } from "./ui.js";
+
+/** Structural view of the host client locale service. */
+interface HostLocaleFace {
+  register?(ns: string, dicts: Record<string, Record<string, string>>): () => void;
+  bind?(ns: string): (key: string, vars?: Record<string, string | number>) => string;
+  getSnapshot?(): { active: string };
+  setLocale?(id: string): void;
+  subscribe?(fn: () => void): () => void;
+}
+
+/** Translate through the host locale when available, keeping the local store as a fallback. */
+export function hostLocaleOf(ctx: AnyRecord): { ui?: UiLocale; dispose?: () => void } {
+  const locale = ctx.locale as HostLocaleFace | undefined;
+  if (!locale?.bind || !locale.getSnapshot) return {};
+  let dispose: (() => void) | undefined;
+  try {
+    dispose = locale.register?.("dsh.env", { zh: MESSAGES.zh, en: MESSAGES.en });
+  } catch {
+    // A repeated hot reload may already own the namespace; bind still works.
+  }
+  const t = locale.bind("dsh.env");
+  const getLocale = (): Locale => normalizeLocale(locale.getSnapshot?.().active);
+  const setLocale = (next: Locale): Locale => {
+    locale.setLocale?.(next);
+    return next;
+  };
+  return {
+    ui: {
+      t,
+      getLocale,
+      setLocale,
+      toggle: () => setLocale(getLocale() === "zh" ? "en" : "zh"),
+      subscribe: locale.subscribe ? (fn) => locale.subscribe!(fn) : undefined,
+    },
+    dispose,
+  };
+}
 
 export function createClient(React: typeof ReactNS) {
-  const ui = createUi(React);
-  const { h, ensureStyles, icon, PANEL_ID } = ui;
-  const parts = {
-    Toast: ui.Toast,
-    ConfirmModal: ui.ConfirmModal,
-    ...createEditModal(ui),
-    ...createPlanModal(ui),
-    ...createProjectModal(ui),
-    ...createPathPanel(ui),
-    ...createVariablesModals(ui),
-    ...createVersionsModal(ui),
-    ...createRuntimeEditor(ui),
-    ...createRuntimeSources(ui),
-    ...createRuntimeActions(ui),
-    OverviewPage: createOverviewPage(ui),
-    VariablesPage: createVariablesPage(ui),
-    RuntimePage: createRuntimePage(ui),
-    SnapshotsPage: createSnapshotsPage(ui),
-    DiagnosticsPage: createDiagnosticsPage(ui),
-    AuditPage: createAuditPage(ui),
-  };
-  const App = createApp(ui, parts);
-
   function apply(ctx: AnyRecord) {
+    const host = hostLocaleOf(ctx);
+    const ui = createUi(React, host.ui);
+    const { h, ensureStyles, icon, PANEL_ID } = ui;
+    const parts = {
+      Toast: ui.Toast,
+      ConfirmModal: ui.ConfirmModal,
+      ...createEditModal(ui),
+      ...createPlanModal(ui),
+      ...createProjectModal(ui),
+      ...createPathPanel(ui),
+      ...createVariablesModals(ui),
+      ...createVersionsModal(ui),
+      ...createRuntimeEditor(ui),
+      ...createRuntimeSources(ui),
+      ...createRuntimeActions(ui),
+      OverviewPage: createOverviewPage(ui),
+      VariablesPage: createVariablesPage(ui),
+      RuntimePage: createRuntimePage(ui),
+      SnapshotsPage: createSnapshotsPage(ui),
+      DiagnosticsPage: createDiagnosticsPage(ui),
+      AuditPage: createAuditPage(ui),
+    };
+    const App = createApp(ui, parts);
     const disposeStyle = ensureStyles();
     const disposers: Array<() => void> = [];
     const renderIcon = (props: AnyProps) => {
@@ -89,10 +127,11 @@ export function createClient(React: typeof ReactNS) {
         main?.();
       } finally {
         for (const dispose of disposers) dispose();
+        host.dispose?.();
         disposeStyle();
       }
     };
   }
 
-  return { inject: ["slots", "layout"], apply };
+  return { inject: ["slots", "layout", "locale"], apply };
 }

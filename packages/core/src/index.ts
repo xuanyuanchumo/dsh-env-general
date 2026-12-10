@@ -54,14 +54,16 @@ export {
   splitPath,
 } from "./path.js";
 export {
+  FileBlobStore,
   FileStateStore,
   KvStateStore,
+  MemoryBlobStore,
   MemoryStateStore,
   defaultDataDir,
   normalizeState,
   openKvStore,
 } from "./store.js";
-export type { StateStore } from "./store.js";
+export type { BlobStore, StateStore } from "./store.js";
 export type {
   ApplyResult,
   ChangePlan,
@@ -90,9 +92,62 @@ export type {
 /** Plugin name used in logs. */
 export const name = "dsh-env-core";
 
+/** Structural view of the host working-directory service. */
+export interface WorkingDirectoryFace {
+  get(session: object): string | undefined;
+}
+
+/** Minimal context surface used by the optional host bridge. */
+interface HostBridgeContext {
+  get?(name: string, strict?: boolean): unknown;
+  on?(name: string, listener: unknown): unknown;
+  logger?: { warn(message: string): void };
+}
+
+/**
+ * Follow the host session working directory through `agent/pre-step`. The
+ * bridge is optional: hosts without `workingDirectory` keep the explicit
+ * `env_project activate` workflow. Listener failures are warned and never
+ * block the model step.
+ */
+export function mountProjectAutoActivation(
+  ctx: Context,
+  service: EnvService,
+  options: { enabled?: boolean } = {},
+): boolean {
+  if (options.enabled === false) return false;
+  const host = ctx as unknown as HostBridgeContext;
+  const directory = host.get?.("workingDirectory", false) as WorkingDirectoryFace | undefined;
+  if (!directory || typeof directory.get !== "function" || typeof host.on !== "function")
+    return false;
+  const seen = new WeakMap<object, string>();
+  const handler = (payload: unknown, next: () => unknown): unknown => {
+    const session = (payload as { agent?: { session?: object } }).agent?.session;
+    if (!session || typeof session !== "object") return next();
+    let cwd: string | undefined;
+    try {
+      cwd = directory.get(session);
+    } catch (error) {
+      host.logger?.warn(`dsh-env: working directory read failed: ${String(error)}`);
+      return next();
+    }
+    if (!cwd || seen.get(session) === cwd) return next();
+    seen.set(session, cwd);
+    return Promise.resolve()
+      .then(() => service.syncProjectDirectory(cwd))
+      .catch((error: unknown) => {
+        host.logger?.warn(`dsh-env: project auto activation failed for ${cwd}: ${String(error)}`);
+      })
+      .then(() => next());
+  };
+  host.on("agent/pre-step", handler);
+  return true;
+}
+
 /** Mount the engine service. */
 export function apply(ctx: Context, config: Config): Promise<void> {
   const service = new EnvService(ctx, config);
+  mountProjectAutoActivation(ctx, service, { enabled: config.autoProjectActivation !== false });
   ctx.effect(() => () => {
     void service.dispose();
   });

@@ -18,6 +18,13 @@ export async function sha256File(file: string): Promise<string> {
   return hash.digest("hex");
 }
 
+/** Hash one file with SHA-512, used by npm registry integrity metadata. */
+export async function sha512File(file: string): Promise<string> {
+  const hash = createHash("sha512");
+  await pipeline(createReadStream(file), hash);
+  return hash.digest("hex");
+}
+
 /** Stable `.part` path for one URL and target, so different sources never mix bytes. */
 export function partialPath(url: string, target: string): string {
   const key = createHash("sha1").update(url).digest("hex").slice(0, 12);
@@ -68,6 +75,7 @@ export async function download(
     timeoutMs: number;
     signal?: AbortSignal;
     expectedSha256?: string;
+    expectedSha512?: string;
     resume?: boolean;
     /** Delete a `.part` older than this before resuming; 0 disables the age check. */
     partialMaxAgeMs?: number;
@@ -82,7 +90,7 @@ export async function download(
   const part = resume ? partialPath(url, target) : target;
   await mkdir(dirname(target), { recursive: true });
   let start = 0;
-  if (resume && !options.expectedSha256) {
+  if (resume && !options.expectedSha256 && !options.expectedSha512) {
     await rm(part, { force: true });
   } else if (resume) {
     try {
@@ -171,6 +179,16 @@ export async function download(
       throw new EnvError(
         ErrorCode.checksumMismatch,
         `checksum mismatch for ${basename(url)}: expected ${options.expectedSha256}, got ${actual}`,
+      );
+    }
+  }
+  if (options.expectedSha512) {
+    const actual = await sha512File(part);
+    if (actual.toLowerCase() !== options.expectedSha512.toLowerCase()) {
+      await rm(part, { force: true });
+      throw new EnvError(
+        ErrorCode.checksumMismatch,
+        `checksum mismatch for ${basename(url)}: expected ${options.expectedSha512}, got ${actual}`,
       );
     }
   }

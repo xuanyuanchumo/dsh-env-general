@@ -493,6 +493,58 @@ describe("switching an external directory", () => {
     expect(() => service.spec("extra")).toThrow(/unknown runtime/u);
   });
 
+  it("rolls back when an auxiliary variable is not read back", async () => {
+    const dataDir = await temp("dsh-env-auxrollback-");
+    const root = join(dataDir, "runtimes", "go");
+    const versionRoot = join(root, "1.24.0");
+    await fakeBinary(join(versionRoot, "bin"), WINDOWS ? "go.exe" : "go");
+    const pathValue = WINDOWS ? "%DSH_GO_HOME%\\bin" : "$DSH_GO_HOME/bin";
+
+    const rolled: string[] = [];
+    let applied = false;
+    const ctx = new Context();
+    ctx.provide("envCore", {
+      resolve: async () => ({
+        values: applied
+          ? {
+              [keyId("PATH")]: { value: pathValue },
+              [keyId("DSH_GO_HOME")]: { value: versionRoot },
+            }
+          : { [keyId("PATH")]: { value: "" } },
+      }),
+      ledger: async () => ({ managed: {} }),
+      planBatch: async () => ({ id: "plan-aux" }),
+      apply: async () => {
+        applied = true;
+        return { scope: "project", revision: 1, applied: 1, skipped: 0, diff: [] };
+      },
+      snapshots: async () => [{ ref: "snap-aux" }],
+      rollback: async (ref: string) => {
+        rolled.push(ref);
+        return { scope: "project", revision: 1, applied: 1, skipped: 0, diff: [] };
+      },
+    } as never);
+    const service = new EnvRuntimeService(
+      ctx,
+      Config({
+        dataDir,
+        offline: true,
+        runtimes: [
+          spec("go", WINDOWS ? "go.exe" : "go", root, {
+            binSubdir: "bin",
+            envKey: "DSH_GO_HOME",
+            env: [{ key: "GOROOT", value: "{home}" }],
+          }),
+        ],
+      }),
+    );
+
+    await expect(service.use("go", "1.24.0", "project")).rejects.toMatchObject({
+      code: "E_VERIFY_FAILED",
+    });
+    expect(rolled).toEqual(["snap-aux"]);
+  });
+
   it("rolls back when the written PATH does not win", async () => {
     const dataDir = await temp("dsh-env-rollback-");
     const chosen = join(dataDir, "chosen", "v4.0.0");
@@ -533,5 +585,50 @@ describe("switching an external directory", () => {
       service.usePath("node", chosen, "project", { verify: false }),
     ).rejects.toMatchObject({ code: "E_VERIFY_FAILED" });
     expect(rolled).toEqual(["snap-1"]);
+  });
+
+  it("keeps package-manager segments ahead of Node across switches", async () => {
+    const dataDir = await temp("dsh-env-priority-");
+    const nodeRoot = join(dataDir, "runtimes", "node");
+    const npmRoot = join(dataDir, "runtimes", "npm");
+    const npmName = WINDOWS ? "npm.cmd" : "npm";
+    await fakeBinary(join(nodeRoot, "24.0.0"), nodeName);
+    await fakeBinary(join(nodeRoot, "24.1.0"), nodeName);
+    await fakeBinary(join(npmRoot, "11.0.0"), npmName);
+    const ctx = new Context();
+    new EnvService(
+      ctx,
+      {
+        storageBackend: "json",
+        dataDir,
+        defaultProjectFile: ".dshenv.toml",
+        planTtlMs: 600_000,
+        maxSnapshots: 5,
+        journalLimit: 100,
+      },
+      { store: new MemoryStateStore() },
+    );
+    const service = new EnvRuntimeService(
+      ctx,
+      Config({
+        dataDir,
+        runtimes: [
+          spec("node", nodeName, nodeRoot),
+          spec("npm", npmName, npmRoot, { pathPriority: 100 }),
+        ],
+      }),
+    );
+
+    await service.use("node", "24.0.0", "project", { verify: false });
+    await service.use("npm", "11.0.0", "project", { verify: false });
+    const first = await ctx.envCore.resolve("project");
+    const head = first.values[keyId("PATH")]?.value?.split(SEP)[0] ?? "";
+    expect(head).toBe(WINDOWS ? "%DSH_NPM_HOME%" : "$DSH_NPM_HOME");
+
+    await service.use("node", "24.1.0", "project", { verify: false });
+    const second = await ctx.envCore.resolve("project");
+    const segments = second.values[keyId("PATH")]?.value?.split(SEP) ?? [];
+    expect(segments[0]).toBe(WINDOWS ? "%DSH_NPM_HOME%" : "$DSH_NPM_HOME");
+    expect(segments[1]).toBe(WINDOWS ? "%DSH_NODE_HOME%" : "$DSH_NODE_HOME");
   });
 });

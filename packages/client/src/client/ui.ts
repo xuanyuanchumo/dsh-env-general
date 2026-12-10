@@ -1,11 +1,21 @@
 import type * as ReactNS from "react";
-import type { AnyProps, AnyRecord, Ui } from "./types.js";
+import type { AnyProps, AnyRecord, Locale, Ui } from "./types.js";
 import { errorText } from "./types.js";
 import { ACCENT, CSS, PANEL_ID } from "./constants.js";
 import { createI18n } from "./i18n.js";
+import { translateText } from "./text.js";
 
-export function createUi(React: typeof ReactNS): Ui {
-  const h = React.createElement;
+/** Locale surface shared with the host locale service. */
+export interface UiLocale {
+  t: (key: string, vars?: Record<string, string | number>) => string;
+  getLocale: () => Locale;
+  setLocale: (locale: Locale) => Locale;
+  toggle: () => Locale;
+  subscribe?: (fn: () => void) => () => void;
+}
+
+export function createUi(React: typeof ReactNS, locale?: UiLocale): Ui {
+  const baseH = React.createElement;
   const { useCallback, useEffect, useMemo, useState } = React;
   const storage =
     typeof localStorage === "undefined"
@@ -14,8 +24,36 @@ export function createUi(React: typeof ReactNS): Ui {
           getItem: (key: string) => localStorage.getItem(key),
           setItem: (key: string, value: string) => localStorage.setItem(key, value),
         };
-  const i18n = createI18n({ storage });
+  const i18n = locale ?? createI18n({ storage });
   const t = i18n.t;
+
+  const DATA_TAGS = new Set(["td", "code", "pre", "option", "textarea"]);
+  const translateChild = (child: unknown, type: unknown): unknown => {
+    if (typeof child === "string") {
+      if (i18n.getLocale() === "zh") return child;
+      if (typeof type === "string" && DATA_TAGS.has(type)) return child;
+      return translateText(child);
+    }
+    if (Array.isArray(child)) return child.map((item) => translateChild(item, type));
+    return child;
+  };
+  const h = ((type: unknown, props: unknown, ...children: unknown[]) => {
+    let nextProps = props;
+    if (props && typeof props === "object") {
+      nextProps = { ...(props as Record<string, unknown>) };
+      for (const key of ["title", "placeholder", "aria-label", "alt"]) {
+        const value = (nextProps as Record<string, unknown>)[key];
+        if (typeof value === "string" && i18n.getLocale() !== "zh") {
+          (nextProps as Record<string, unknown>)[key] = translateText(value);
+        }
+      }
+    }
+    return baseH(
+      type as ReactNS.ElementType,
+      nextProps as ReactNS.Attributes | null,
+      ...(children.map((child) => translateChild(child, type)) as ReactNS.ReactNode[]),
+    );
+  }) as typeof ReactNS.createElement;
 
   function ensureStyles() {
     if (document.getElementById("dsh-env-style")) return () => {};
@@ -347,6 +385,7 @@ export function createUi(React: typeof ReactNS): Ui {
     getLocale: i18n.getLocale,
     setLocale: i18n.setLocale,
     toggleLocale: i18n.toggle,
+    subscribeLocale: locale?.subscribe,
     Modal,
     ConfirmModal,
     Toast,

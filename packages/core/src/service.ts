@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { Service, type Context } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
 import { EnvError, ErrorCode } from "./errors.js";
@@ -13,7 +13,13 @@ import { matchProjectScope } from "./project.js";
 import { discoverProjectFile, type ProjectFileInfo } from "./project-file.js";
 import { watchProjectDirs, type ProjectWatchHandle } from "./project-watch.js";
 import { ensureScope, normalizeScopeId, scopeChain } from "./scopes.js";
-import { FileStateStore, defaultDataDir, openKvStore, type StateStore } from "./store.js";
+import {
+  FileStateStore,
+  defaultDataDir,
+  openKvStore,
+  type BlobStore,
+  type StateStore,
+} from "./store.js";
 import type {
   ApplyResult,
   ChangePlan,
@@ -42,16 +48,22 @@ export interface Config {
   defaultProjectFile: string;
   /** Plans expire after this many milliseconds. */
   planTtlMs: number;
-  /** Snapshots kept per scope. */
+  /** Snapshot files kept per scope. */
   maxSnapshots: number;
   /** Journal records kept in memory. */
   journalLimit: number;
+  /** Archived journal segments kept on disk (oldest are pruned first). */
+  journalMaxSegments: number;
+  /** Drop archived journal segments older than this many days; 0 disables the age check. */
+  journalRetentionDays: number;
   /** Allow plans in the machine-wide `sys` scope (still needs an elevated provider). */
   allowSystemWrite?: boolean;
   /** Named profile (for example `desktop`) inserted into session/project chains. */
   activeProfile?: string;
   /** Named session inserted into project chains. */
   activeSession?: string;
+  /** Follow the host session working directory and bind/clear the active project automatically. */
+  autoProjectActivation?: boolean;
 }
 
 /** Schemastery schema of {@link Config}. */
@@ -62,9 +74,12 @@ export const Config: Schema<Config> = Schema.object({
   planTtlMs: Schema.natural().default(600_000),
   maxSnapshots: Schema.natural().default(5),
   journalLimit: Schema.natural().default(1000),
+  journalMaxSegments: Schema.natural().default(50),
+  journalRetentionDays: Schema.natural().default(30),
   allowSystemWrite: Schema.boolean().default(false),
   activeProfile: Schema.string(),
   activeSession: Schema.string(),
+  autoProjectActivation: Schema.boolean().default(true),
 });
 
 /** Where the engine keeps state. */
@@ -94,19 +109,24 @@ export interface ProjectWatchView {
 export class EnvService extends Service {
   readonly config: Config;
   private store: StateStore;
+  private blobs: BlobStore | undefined;
+  private readonly dataDir: string;
   private state!: EnvState;
   private readonly now: () => Date;
   private initialized = false;
   private readonly initPromise: Promise<void>;
   private readonly projectWatches = new Map<string, ProjectWatchHandle>();
   private journalChecked = false;
+  private readonly journalDeletes: string[] = [];
 
   constructor(ctx: Context, config: Config, deps: EnvServiceDeps = {}) {
     super(ctx, "envCore");
     this.config = config;
     this.now = deps.now ?? (() => new Date());
     const dataDir = config.dataDir ?? defaultDataDir();
+    this.dataDir = dataDir;
     this.store = deps.store ?? new FileStateStore(dataDir);
+    this.blobs = this.store.blobs;
     this.initPromise = this.init(deps.store !== undefined, config.storageBackend);
   }
 
@@ -117,8 +137,11 @@ export class EnvService extends Service {
       };
       const storage = ctx.get?.("storage");
       if (storage) {
-        const kv = await openKvStore(storage, backendName);
-        if (kv) this.store = kv;
+        const kv = await openKvStore(storage, backendName, this.dataDir);
+        if (kv) {
+          this.store = kv;
+          this.blobs = kv.blobs;
+        }
       }
     }
     this.state = await this.store.load();
@@ -358,6 +381,64 @@ export class EnvService extends Service {
     return { cwd: root, watching: false, removed: true };
   }
 
+  /** Clear the active project without deleting its scope or entries. */
+  async deactivateProject(): Promise<boolean> {
+    await this.ready();
+    const active = this.state.activeProject;
+    if (!active) return false;
+    await this.unwatchProject(active.cwd);
+    delete this.state.activeProject;
+    await this.store.save(this.state);
+    return true;
+  }
+
+  /**
+   * Align the active project with one host working directory. A marker found
+   * from `cwd` activates the project; leaving every marker clears the active
+   * project while keeping the project scope for later reuse. This method never
+   * throws for a missing marker, so a host pre-step hook can call it directly.
+   */
+  async syncProjectDirectory(
+    cwd: string,
+    options: { fileName?: string; apply?: boolean; watch?: boolean } = {},
+  ): Promise<{
+    action: "activated" | "deactivated" | "unchanged" | "none";
+    cwd: string;
+    active?: ProjectActivation;
+    file?: ProjectFileInfo;
+    previous?: ProjectActivation;
+  }> {
+    await this.ready();
+    const normalized = resolve(cwd);
+    const found = await this.discoverProject(normalized, options.fileName);
+    const active = this.state.activeProject;
+    if (!found) {
+      if (!active) return { action: "none", cwd: normalized };
+      await this.deactivateProject();
+      return { action: "deactivated", cwd: normalized, previous: structuredClone(active) };
+    }
+    if (active && this.sameProjectRoot(dirname(active.file), found.root)) {
+      return {
+        action: "unchanged",
+        cwd: normalized,
+        active: structuredClone(active),
+        file: found,
+      };
+    }
+    const result = await this.activateProject(normalized, {
+      fileName: options.fileName,
+      apply: options.apply !== false,
+      watch: options.watch !== false,
+    });
+    return { action: "activated", cwd: normalized, active: result.active, file: result.file };
+  }
+
+  private sameProjectRoot(left: string, right: string): boolean {
+    return isWindowsPlatform()
+      ? resolve(left).toLowerCase() === resolve(right).toLowerCase()
+      : resolve(left) === resolve(right);
+  }
+
   private async refreshProject(
     cwd: string,
     options: { fileName?: string; apply?: boolean },
@@ -592,13 +673,19 @@ export class EnvService extends Service {
     return this.diffFor(id, applyOps(this.state.entries[id] ?? {}, ops));
   }
 
-  /** Snapshots, newest first. */
+  /** Snapshots, newest first. Payloads are hydrated from their blobs. */
   async snapshots(scope?: string): Promise<Snapshot[]> {
     await this.ready();
     const id = scope ? normalizeScopeId(scope) : undefined;
-    return Object.values(this.state.snapshots)
+    const rows = Object.values(this.state.snapshots)
       .filter((snapshot) => (id ? snapshot.scope === id : true))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return Promise.all(
+      rows.map(async (snapshot) => {
+        const hydrated = await this.readSnapshot(snapshot.ref, false);
+        return hydrated ?? { ...snapshot, entries: {} };
+      }),
+    );
   }
 
   /** Ledger of PATH segments managed in one scope. */
@@ -715,7 +802,7 @@ export class EnvService extends Service {
       const normalized = keyId(entry.key);
       const first = seen.get(normalized);
       if (first !== undefined && first !== entry.key) {
-        ops.push({ op: "unset", key: entry.key });
+        ops.push({ op: "unset", key: entry.key, exact: true });
         actions.push(`remove case-duplicate key ${entry.key} (keeping ${first})`);
       } else {
         seen.set(normalized, entry.key);
@@ -742,7 +829,11 @@ export class EnvService extends Service {
       const seenSegments = new Set<string>();
       const kept = splitPath(pathEntry.value).filter((segment) => {
         const normalized = normalizeSegment(segment, windows);
-        if (!normalized || seenSegments.has(normalized)) {
+        if (!normalized) {
+          actions.push(`remove empty PATH segment`);
+          return false;
+        }
+        if (seenSegments.has(normalized)) {
           actions.push(`remove duplicate PATH segment ${segment}`);
           return false;
         }
@@ -783,7 +874,7 @@ export class EnvService extends Service {
   /** Combine archived segments with the live journal window, sorted by seq. */
   private allJournal(): JournalRecord[] {
     const segments = Object.values(this.state.journalSegments ?? {}).flatMap(
-      (segment) => segment.records,
+      (segment) => segment.records ?? [],
     );
     return [...segments, ...this.state.journal].sort((left, right) => left.seq - right.seq);
   }
@@ -828,10 +919,81 @@ export class EnvService extends Service {
       const id = `${first.seq}-${last.seq}`;
       const existing = segments[id];
       if (existing) {
-        existing.records.push(...moved);
+        existing.records?.push(...moved);
+        existing.count = (existing.count ?? 0) + moved.length;
         existing.to = last.seq;
+        // The mirror must be rewritten when a segment grows.
+        delete existing.file;
       } else {
-        segments[id] = { id, from: first.seq, to: last.seq, records: moved };
+        segments[id] = {
+          id,
+          from: first.seq,
+          to: last.seq,
+          count: moved.length,
+          records: moved,
+        };
+      }
+    }
+    this.pruneJournalSegments();
+  }
+
+  /** Drop archived segments beyond the count/age window; queue their files. */
+  private pruneJournalSegments(): void {
+    const segments = Object.values(this.state.journalSegments ?? {}).sort(
+      (a, b) => a.from - b.from,
+    );
+    const max = Math.max(1, this.config.journalMaxSegments);
+    const cutoff =
+      this.config.journalRetentionDays > 0
+        ? this.now().getTime() - this.config.journalRetentionDays * 86_400_000
+        : undefined;
+    const drop = (segment: (typeof segments)[number]): void => {
+      if (segment.file) this.journalDeletes.push(segment.file);
+      delete this.state.journalSegments?.[segment.id];
+    };
+    while (segments.length > max) {
+      const oldest = segments.shift();
+      if (oldest) drop(oldest);
+    }
+    if (cutoff !== undefined) {
+      for (const segment of segments) {
+        const stamp = segment.records?.[0]?.ts;
+        if (!stamp) continue;
+        if (new Date(stamp).getTime() < cutoff) drop(segment);
+        else break;
+      }
+    }
+  }
+
+  /** Mirror archived segments to `<data>/journal/<id>.ndjson`; failures only warn. */
+  private async flushJournal(): Promise<void> {
+    this.pruneJournalSegments();
+    if (this.blobs) {
+      for (const segment of Object.values(this.state.journalSegments ?? {})) {
+        if (segment.file || !segment.records || segment.records.length === 0) continue;
+        try {
+          const name = `journal/${segment.id}.ndjson`;
+          await this.blobs.put(name, segment.records.map((row) => JSON.stringify(row)).join("\n"));
+          segment.file = name;
+          segment.count = segment.records.length;
+        } catch {
+          // Audit mirroring is advisory; the state document remains authoritative.
+        }
+      }
+    }
+    await this.deleteJournalFiles();
+  }
+
+  private async deleteJournalFiles(): Promise<void> {
+    if (!this.blobs) {
+      this.journalDeletes.length = 0;
+      return;
+    }
+    for (const name of this.journalDeletes.splice(0)) {
+      try {
+        await this.blobs.delete(name);
+      } catch {
+        // Best-effort retention.
       }
     }
   }
@@ -923,7 +1085,7 @@ export class EnvService extends Service {
     }
 
     const before = this.state.entries[plan.scope] ?? {};
-    const snapshot = this.takeSnapshot(plan.scope, before);
+    const snapshot = await this.prepareSnapshot(plan.scope, before);
     const next = applyOps(before, plan.ops);
     this.state.entries[plan.scope] = next;
     this.state.revisions[plan.scope] = current + 1;
@@ -945,6 +1107,7 @@ export class EnvService extends Service {
       keys,
       diff: plan.diff,
     });
+    await this.flushJournal();
     await this.store.save(this.state);
     this.emit("env/changed", {
       scope: plan.scope,
@@ -970,7 +1133,47 @@ export class EnvService extends Service {
     }
   }
 
-  private takeSnapshot(scope: ScopeId, entries: Record<string, EnvEntry>): string {
+  private snapshotBlob(snapshot: Snapshot): string {
+    return `snapshots/${snapshot.digest ?? snapshot.ref}.json`;
+  }
+
+  private async readSnapshot(ref: string, required: false): Promise<Snapshot | undefined>;
+  private async readSnapshot(ref: string, required: true): Promise<Snapshot>;
+  private async readSnapshot(ref: string, required = true): Promise<Snapshot | undefined> {
+    const snapshot = this.state.snapshots[ref];
+    if (!snapshot) {
+      if (!required) return undefined;
+      throw new EnvError(ErrorCode.snapshotMissing, `snapshot not found: ${ref}`);
+    }
+    if (snapshot.entries) return structuredClone(snapshot);
+    if (!this.blobs) {
+      if (!required) return undefined;
+      throw new EnvError(ErrorCode.snapshotMissing, `snapshot payload is unavailable: ${ref}`);
+    }
+    const text = await this.blobs.get(this.snapshotBlob(snapshot));
+    if (!text) {
+      if (!required) return undefined;
+      throw new EnvError(ErrorCode.snapshotMissing, `snapshot payload is missing: ${ref}`);
+    }
+    const payload = JSON.parse(text) as {
+      entries?: Record<string, EnvEntry>;
+      ledger?: PathLedger;
+    };
+    return structuredClone({
+      ...snapshot,
+      entries: payload.entries ?? {},
+      ledger: payload.ledger ?? snapshot.ledger,
+    });
+  }
+
+  /**
+   * Persist a content-addressed snapshot. Entries go to a blob when the store
+   * provides one, keeping the state document small; otherwise they stay inline.
+   */
+  private async prepareSnapshot(
+    scope: ScopeId,
+    entries: Record<string, EnvEntry>,
+  ): Promise<string> {
     const ledger = structuredClone(this.state.ledgers[scope] ?? { managed: {}, order: [] });
     const payload = JSON.stringify({
       scope,
@@ -997,18 +1200,28 @@ export class EnvService extends Service {
     });
     const digest = createHash("sha256").update(payload).digest("hex");
     const ref = `snap-${digest.slice(0, 16)}`;
-    if (this.state.snapshots[ref]) return ref;
+    const existing = this.state.snapshots[ref];
+    if (existing) {
+      if (existing.entries) return ref;
+      if (this.blobs && (await this.blobs.get(this.snapshotBlob(existing))) !== undefined)
+        return ref;
+    }
     const createdAt = this.stamp();
-    const snapshot: Snapshot = {
+    const base: Snapshot = {
       ref,
       digest,
       scope,
       revision: this.state.revisions[scope] ?? 0,
       createdAt,
-      entries: structuredClone(entries),
+      keyCount: Object.keys(entries).length,
       ledger,
     };
-    this.state.snapshots[ref] = snapshot;
+    if (this.blobs) {
+      await this.blobs.put(this.snapshotBlob(base), JSON.stringify({ entries, ledger }));
+      this.state.snapshots[ref] = base;
+    } else {
+      this.state.snapshots[ref] = { ...base, entries: structuredClone(entries) };
+    }
     const refs = Object.values(this.state.snapshots)
       .filter((item) => item.scope === scope)
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
@@ -1016,18 +1229,36 @@ export class EnvService extends Service {
       const oldest = refs.shift();
       if (oldest) delete this.state.snapshots[oldest.ref];
     }
+    await this.collectSnapshotBlobs();
     return ref;
+  }
+
+  /** Delete snapshot blobs that no scope metadata references any more. */
+  private async collectSnapshotBlobs(): Promise<void> {
+    if (!this.blobs) return;
+    try {
+      const referenced = new Set(
+        Object.values(this.state.snapshots).map(
+          (snapshot) => `snapshots/${snapshot.digest ?? snapshot.ref}.json`,
+        ),
+      );
+      for (const name of await this.blobs.list("snapshots")) {
+        if (!referenced.has(name)) await this.blobs.delete(name);
+      }
+    } catch {
+      // GC is best-effort; a stale blob must not fail a committed write.
+    }
   }
 
   /** Restore one snapshot. */
   async rollback(ref: string): Promise<ApplyResult> {
     await this.ready();
-    const snapshot = this.state.snapshots[ref];
-    if (!snapshot) throw new EnvError(ErrorCode.snapshotMissing, `snapshot not found: ${ref}`);
+    const snapshot = await this.readSnapshot(ref, true);
+    const entries = snapshot.entries ?? {};
     const scope = snapshot.scope;
     const current = this.state.entries[scope] ?? {};
-    const diff = this.diffFor(scope, snapshot.entries);
-    this.state.entries[scope] = structuredClone(snapshot.entries);
+    const diff = this.diffFor(scope, entries);
+    this.state.entries[scope] = structuredClone(entries);
     if (snapshot.ledger) this.state.ledgers[scope] = structuredClone(snapshot.ledger);
     this.state.revisions[scope] = (this.state.revisions[scope] ?? 0) + 1;
     this.state.seq += 1;
@@ -1044,6 +1275,7 @@ export class EnvService extends Service {
       keys: diff.filter((row) => row.action !== "unchanged").map((row) => row.key),
       diff,
     });
+    await this.flushJournal();
     await this.store.save(this.state);
     this.emit("env/changed", {
       scope,
@@ -1054,7 +1286,7 @@ export class EnvService extends Service {
     return {
       scope,
       revision: this.state.revisions[scope] ?? 0,
-      applied: Object.keys(snapshot.entries).length,
+      applied: Object.keys(entries).length,
       skipped: 0,
       diff,
     };
@@ -1074,10 +1306,11 @@ export class EnvService extends Service {
     const entries = this.state.entries[id] ?? {};
     const path = Object.values(entries).find((entry) => keyId(entry.key) === "PATH");
     if (!path) return undefined;
+    const windows = isWindowsPlatform();
     const seen = new Set<string>();
     const segments = splitPath(path.value).filter((segment) => {
-      const key = segment.trim().toLowerCase();
-      if (seen.has(key)) return false;
+      const key = normalizeSegment(segment, windows);
+      if (!key || seen.has(key)) return false;
       seen.add(key);
       return true;
     });

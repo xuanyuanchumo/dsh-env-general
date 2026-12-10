@@ -40,11 +40,17 @@ export function createVersionsModal(ui: Ui) {
     useEffect(() => {
       load(prerelease);
     }, [load, prerelease]);
+    const allVersions = data?.versions || [];
     const remove = async (version: string) => {
       setBusy(true);
       setError("");
       try {
-        await callTool("runtime_remove", { runtimeId, version });
+        const row = allVersions.find((item: AnyRecord) => item.version === version);
+        await callTool("runtime_remove", {
+          runtimeId,
+          version,
+          allowExternal: row?.external === true,
+        });
         setPendingRemove(null);
         setNotice(`已删除 ${version}`);
         await load(prerelease);
@@ -109,7 +115,6 @@ export function createVersionsModal(ui: Ui) {
         setError(errorText(reason));
       }
     };
-    const allVersions = data?.versions || [];
     const versionQuery = versionFilter.trim().toLowerCase();
     const versions = allVersions.filter(
       (row: AnyRecord) =>
@@ -207,6 +212,7 @@ export function createVersionsModal(ui: Ui) {
                     null,
                     h("th", null, "版本"),
                     h("th", null, "状态"),
+                    h("th", null, "安装路径"),
                     h("th", null, "来源"),
                     h("th", null, "操作"),
                   ),
@@ -246,6 +252,17 @@ export function createVersionsModal(ui: Ui) {
                       ),
                       h(
                         "td",
+                        {
+                          className: "dsh-env-muted",
+                          style: { maxWidth: "260px", wordBreak: "break-all" },
+                        },
+                        row.path || "—",
+                        row.external
+                          ? h("span", { style: { marginLeft: "5px" } }, badge("外部安装", "path"))
+                          : null,
+                      ),
+                      h(
+                        "td",
                         { className: "dsh-env-muted" },
                         row.url ? "远端索引" : row.installed ? "本地" : "—",
                       ),
@@ -261,7 +278,11 @@ export function createVersionsModal(ui: Ui) {
                                 {
                                   className: "dsh-env-btn ghost danger",
                                   disabled: busy || locked === row.version,
-                                  title: locked === row.version ? "已锁定，请先解锁" : "删除此版本",
+                                  title: row.external
+                                    ? "外部安装：确认后会删除该目录，请先确认没有其他工具在使用"
+                                    : locked === row.version
+                                      ? "已锁定，请先解锁"
+                                      : "删除此版本",
                                   onClick: () => setPendingRemove(row.version),
                                 },
                                 "删除",
@@ -295,7 +316,11 @@ export function createVersionsModal(ui: Ui) {
       pendingRemove
         ? h(ConfirmModal, {
             title: `删除 ${runtimeId} ${pendingRemove}`,
-            message: `将删除已安装版本 ${pendingRemove}。当前激活版本与锁定版本不会被删除；已写入其他作用域 PATH 的引用需要单独切换。`,
+            message: `将删除已安装版本 ${pendingRemove}。${
+              allVersions.find((item: AnyRecord) => item.version === pendingRemove)?.external
+                ? "这是附加安装根中的外部副本，删除后目录会永久消失；"
+                : ""
+            }当前激活版本与锁定版本不会被删除；已写入其他作用域 PATH 的引用需要单独切换。`,
             confirmLabel: "确认删除",
             danger: true,
             onClose: () => setPendingRemove(null),

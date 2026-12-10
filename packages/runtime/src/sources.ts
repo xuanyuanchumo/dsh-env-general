@@ -7,7 +7,10 @@ export interface IndexEntry {
   version: string;
   url: string;
   sha256?: string;
+  sha512?: string;
   size?: number;
+  /** npm `bin` map from the packument; scripts are relative to the package root. */
+  bin?: Record<string, string>;
   /** Node-style LTS codename, or a boolean when the index only exposes a flag. */
   lts?: string | boolean;
   /** Optional release channel, for example `latest` or `nightly`. */
@@ -120,6 +123,70 @@ function mavenEntries(payload: string): IndexEntry[] {
   return rows;
 }
 
+/** Decode npm's SRI `sha512-<base64>` integrity into a hexadecimal digest. */
+function integrityToSha512(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const match = /^sha512-([A-Za-z0-9+/=]+)$/u.exec(value.trim());
+  if (!match?.[1]) return undefined;
+  try {
+    return Buffer.from(match[1], "base64").toString("hex");
+  } catch {
+    return undefined;
+  }
+}
+
+/** Parse an npm registry packument for one package. */
+function npmEntries(payload: string): IndexEntry[] {
+  let data: unknown;
+  try {
+    data = JSON.parse(payload);
+  } catch {
+    throw new EnvError(ErrorCode.providerFailed, "npm index is not valid JSON");
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw new EnvError(ErrorCode.providerFailed, "npm index must be an object");
+  }
+  const versions = (data as { versions?: unknown }).versions;
+  if (!versions || typeof versions !== "object" || Array.isArray(versions)) {
+    throw new EnvError(ErrorCode.providerFailed, "npm index has no versions object");
+  }
+  const rows: IndexEntry[] = [];
+  const packageName =
+    typeof (data as { name?: unknown }).name === "string" ? (data as { name: string }).name : "";
+  for (const [rawVersion, raw] of Object.entries(versions as Record<string, unknown>)) {
+    const version = parseVersion(rawVersion);
+    if (!version || !raw || typeof raw !== "object") continue;
+    const record = raw as { dist?: unknown; bin?: unknown };
+    const dist = record.dist;
+    if (!dist || typeof dist !== "object") continue;
+    const distRecord = dist as { tarball?: unknown; integrity?: unknown; unpackedSize?: unknown };
+    if (typeof distRecord.tarball !== "string") continue;
+    rows.push({
+      version,
+      url: distRecord.tarball,
+      sha512: integrityToSha512(distRecord.integrity),
+      size: typeof distRecord.unpackedSize === "number" ? distRecord.unpackedSize : undefined,
+      bin: npmBin(record.bin, packageName),
+    });
+  }
+  return rows;
+}
+
+/** Normalize npm's string-or-object `bin` field into command -> script. */
+function npmBin(value: unknown, packageName: string): Record<string, string> | undefined {
+  if (typeof value === "string" && value.trim()) {
+    const name = packageName.split("/").pop() || packageName;
+    return name ? { [name]: value.trim() } : undefined;
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(
+      (entry): entry is [string, string] => typeof entry[1] === "string" && entry[1].trim() !== "",
+    )
+    .map(([name, script]) => [name, script.trim()] as const);
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
 function genericEntry(raw: Record<string, unknown>): IndexEntry | undefined {
   const version = typeof raw.version === "string" ? parseVersion(raw.version) : undefined;
   const url = typeof raw.url === "string" ? raw.url : undefined;
@@ -128,6 +195,7 @@ function genericEntry(raw: Record<string, unknown>): IndexEntry | undefined {
     version,
     url,
     sha256: typeof raw.sha256 === "string" ? raw.sha256 : undefined,
+    sha512: typeof raw.sha512 === "string" ? raw.sha512 : undefined,
     size: typeof raw.size === "number" ? raw.size : undefined,
     lts: typeof raw.lts === "string" && raw.lts ? raw.lts : raw.lts === true ? true : undefined,
     channel: typeof raw.channel === "string" ? raw.channel : undefined,
@@ -154,6 +222,7 @@ export function parseIndex(
   }
 
   if (format === "maven") return mavenEntries(payload);
+  if (format === "npm") return npmEntries(payload);
 
   let data: unknown;
   try {

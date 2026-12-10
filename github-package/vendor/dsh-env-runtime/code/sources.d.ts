@@ -4,7 +4,10 @@ export interface IndexEntry {
     version: string;
     url: string;
     sha256?: string;
+    sha512?: string;
     size?: number;
+    /** npm `bin` map from the packument; scripts are relative to the package root. */
+    bin?: Record<string, string>;
     /** Node-style LTS codename, or a boolean when the index only exposes a flag. */
     lts?: string | boolean;
     /** Optional release channel, for example `latest` or `nightly`. */

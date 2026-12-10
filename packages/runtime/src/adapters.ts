@@ -1,6 +1,6 @@
-import { readdir, stat } from "node:fs/promises";
+import { readdir, rm, stat } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { homedir } from "node:os";
-import { join } from "node:path";
 import type { AdapterId } from "./types.js";
 
 /** Command runner injected by the service so tests can substitute it. */
@@ -12,16 +12,22 @@ export type RunCommand = (
 
 const COMMANDS: Record<Exclude<AdapterId, "native">, string> = {
   nvm: "nvm",
+  fnm: "fnm",
+  volta: "volta",
   sdkman: "sdk",
   pyenv: "pyenv",
+  "pyenv-win": "pyenv",
   gvm: "gvm",
   rustup: "rustup",
 };
 
 const COMMAND_ENV: Record<Exclude<AdapterId, "native">, string> = {
   nvm: "DSH_ENV_NVM_BIN",
+  fnm: "DSH_ENV_FNM_BIN",
+  volta: "DSH_ENV_VOLTA_BIN",
   sdkman: "DSH_ENV_SDKMAN_BIN",
   pyenv: "DSH_ENV_PYENV_BIN",
+  "pyenv-win": "DSH_ENV_PYENV_WIN_BIN",
   gvm: "DSH_ENV_GVM_BIN",
   rustup: "DSH_ENV_RUSTUP_BIN",
 };
@@ -63,7 +69,7 @@ export async function adapterAvailable(kind: AdapterId, run: RunCommand): Promis
   }
 }
 
-/** Parse `nvm list` output into plain versions. */
+/** Parse `nvm list` or `fnm list` output into plain versions. */
 export function parseNvmList(text: string): string[] {
   const rows = new Set<string>();
   for (const line of lines(text)) {
@@ -71,6 +77,28 @@ export function parseNvmList(text: string): string[] {
     if (match?.[1]) rows.add(match[1]);
   }
   return [...rows];
+}
+
+/** FNM uses the same `vX` row shape as nvm, optionally with a default marker. */
+export function parseFnmList(text: string): string[] {
+  return parseNvmList(text);
+}
+
+/** Parse `volta list node` output into plain versions. */
+export function parseVoltaList(text: string): string[] {
+  const rows = new Set<string>();
+  for (const line of lines(text)) {
+    for (const match of line.matchAll(/v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/g)) {
+      if (match[1]) rows.add(match[1]);
+    }
+  }
+  return [...rows];
+}
+
+/** Strip a leading `v` from a Volta image directory name. */
+function parseVersionName(name: string): string | undefined {
+  const match = name.match(/^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/);
+  return match?.[1];
 }
 
 /** Parse `nvm root` output into an absolute directory. */
@@ -206,6 +234,48 @@ async function rustupHome(run: RunCommand): Promise<string> {
   return process.env.RUSTUP_HOME ?? join(homedir(), ".rustup");
 }
 
+/** FNM root. The installer uses APPDATA on Windows and XDG data on Unix. */
+function fnmRoot(): string {
+  return (
+    process.env.FNM_DIR?.trim() ||
+    (process.platform === "win32"
+      ? join(process.env.APPDATA?.trim() || join(homedir(), "AppData", "Roaming"), "fnm")
+      : join(homedir(), ".local", "share", "fnm"))
+  );
+}
+
+/** Volta root. Windows uses LOCALAPPDATA, Unix uses ~/.volta. */
+function voltaRoot(): string {
+  return (
+    process.env.VOLTA_HOME?.trim() ||
+    (process.platform === "win32"
+      ? join(process.env.LOCALAPPDATA?.trim() || join(homedir(), "AppData", "Local"), "Volta")
+      : join(homedir(), ".volta"))
+  );
+}
+
+/** pyenv-win keeps its versions below `<root>/pyenv-win/versions`. */
+function pyenvWinRootSync(): string {
+  const configured = process.env.PYENV_ROOT?.trim() || join(homedir(), ".pyenv");
+  return basename(configured).toLowerCase() === "pyenv-win"
+    ? configured
+    : join(configured, "pyenv-win");
+}
+
+/** Resolve pyenv-win's root, preferring its own command when available. */
+async function pyenvWinRoot(run: RunCommand): Promise<string> {
+  try {
+    const { stdout } = await run(commandFor("pyenv-win"), ["root"], { timeoutMs: 10_000 });
+    const parsed = parseNvmRoot(stdout);
+    if (parsed) {
+      return basename(parsed).toLowerCase() === "pyenv-win" ? parsed : join(parsed, "pyenv-win");
+    }
+  } catch {
+    // Fall through to environment defaults.
+  }
+  return pyenvWinRootSync();
+}
+
 /** SDKMAN candidate directory for Java. */
 function sdkmanRoot(): string {
   return (
@@ -222,8 +292,11 @@ function gvmRoot(): string {
 /** Root directory that contains versions managed by one adapter. */
 export async function adapterRoot(kind: AdapterId, run: RunCommand): Promise<string> {
   if (kind === "nvm") return nvmRoot(run);
+  if (kind === "fnm") return fnmRoot();
+  if (kind === "volta") return voltaRoot();
   if (kind === "sdkman") return sdkmanRoot();
   if (kind === "pyenv") return pyenvRoot(run);
+  if (kind === "pyenv-win") return pyenvWinRoot(run);
   if (kind === "gvm") return join(gvmRoot(), "gos");
   if (kind === "rustup") return rustupHome(run);
   return "";
@@ -235,8 +308,28 @@ export async function adapterInstalled(kind: AdapterId, run: RunCommand): Promis
     const { stdout } = await run(commandFor("nvm"), ["list"], { timeoutMs: 15_000 });
     return parseNvmList(stdout);
   }
-  if (kind === "pyenv") {
-    const { stdout } = await run(commandFor("pyenv"), ["versions", "--bare", "--skip-aliases"], {
+  if (kind === "fnm") {
+    const { stdout } = await run(commandFor("fnm"), ["list"], { timeoutMs: 15_000 });
+    return parseFnmList(stdout);
+  }
+  if (kind === "volta") {
+    try {
+      const { stdout } = await run(commandFor("volta"), ["list", "node", "--format", "plain"], {
+        timeoutMs: 15_000,
+      });
+      return parseVoltaList(stdout);
+    } catch {
+      try {
+        return (await readdir(join(voltaRoot(), "tools", "image", "node")))
+          .map((name) => parseVersionName(name))
+          .filter((name): name is string => Boolean(name));
+      } catch {
+        return [];
+      }
+    }
+  }
+  if (kind === "pyenv" || kind === "pyenv-win") {
+    const { stdout } = await run(commandFor(kind), ["versions", "--bare", "--skip-aliases"], {
       timeoutMs: 15_000,
     });
     return parsePyenvVersions(stdout);
@@ -274,8 +367,13 @@ export async function adapterRemote(
     const { stdout } = await run(commandFor("nvm"), ["ls-remote"], { timeoutMs });
     return parseNvmRemote(stdout);
   }
-  if (kind === "pyenv") {
-    const { stdout } = await run(commandFor("pyenv"), ["install", "-l"], { timeoutMs });
+  if (kind === "fnm") {
+    const { stdout } = await run(commandFor("fnm"), ["list-remote"], { timeoutMs });
+    return parseNvmRemote(stdout);
+  }
+  if (kind === "volta") return [];
+  if (kind === "pyenv" || kind === "pyenv-win") {
+    const { stdout } = await run(commandFor(kind), ["install", "-l"], { timeoutMs });
     return parsePyenvRemote(stdout);
   }
   if (kind === "sdkman") {
@@ -302,7 +400,15 @@ export async function adapterVersionPath(
     if (await exists(windows)) return windows;
     return join(root, "versions", "node", `v${version}`);
   }
+  if (kind === "fnm") return join(fnmRoot(), "node-versions", `v${version}`, "installation");
+  if (kind === "volta") {
+    const root = join(voltaRoot(), "tools", "image", "node");
+    const withoutV = join(root, version);
+    if (await exists(withoutV)) return withoutV;
+    return join(root, `v${version}`);
+  }
   if (kind === "pyenv") return join(await pyenvRoot(run), "versions", version);
+  if (kind === "pyenv-win") return join(await pyenvWinRoot(run), "versions", version);
   if (kind === "sdkman") return join(sdkmanRoot(), version);
   if (kind === "gvm") return join(gvmRoot(), "gos", `go${version}`);
   if (kind === "rustup") {
@@ -322,8 +428,14 @@ export async function adapterInstall(
 ): Promise<{ path: string; source: string }> {
   if (kind === "nvm") {
     await run(commandFor("nvm"), ["install", version], options);
+  } else if (kind === "fnm") {
+    await run(commandFor("fnm"), ["install", version], options);
+  } else if (kind === "volta") {
+    await run(commandFor("volta"), ["install", `node@${version}`], options);
   } else if (kind === "pyenv") {
     await run(commandFor("pyenv"), ["install", "-s", version], options);
+  } else if (kind === "pyenv-win") {
+    await run(commandFor("pyenv-win"), ["install", "-s", version], options);
   } else if (kind === "sdkman") {
     await run(commandFor("sdkman"), ["install", "java", version], options);
   } else if (kind === "gvm") {
@@ -349,8 +461,14 @@ export async function adapterRemove(
 ): Promise<void> {
   if (kind === "nvm") {
     await run(commandFor("nvm"), ["uninstall", version], { timeoutMs });
+  } else if (kind === "fnm") {
+    await run(commandFor("fnm"), ["uninstall", version], { timeoutMs });
+  } else if (kind === "volta") {
+    await rm(await adapterVersionPath("volta", version, run), { recursive: true, force: true });
   } else if (kind === "pyenv") {
     await run(commandFor("pyenv"), ["uninstall", "-f", version], { timeoutMs });
+  } else if (kind === "pyenv-win") {
+    await run(commandFor("pyenv-win"), ["uninstall", "-f", version], { timeoutMs });
   } else if (kind === "sdkman") {
     await run(commandFor("sdkman"), ["uninstall", "java", version], { timeoutMs });
   } else if (kind === "gvm") {
@@ -365,6 +483,11 @@ export async function adapterRemove(
 /** Extra variables a manager needs in addition to PATH and its home variable. */
 export function adapterEnvPatch(kind: AdapterId, version: string): Record<string, string> {
   if (kind === "pyenv") return { PYENV_VERSION: version };
+  if (kind === "pyenv-win") {
+    return { PYENV_VERSION: version, PYENV_ROOT: dirname(pyenvWinRootSync()) };
+  }
+  if (kind === "fnm") return { FNM_DIR: fnmRoot() };
+  if (kind === "volta") return { VOLTA_HOME: voltaRoot() };
   if (kind === "sdkman") return { SDKMAN_CANDIDATES_DIR: join(sdkmanRoot(), "..") };
   if (kind === "gvm") return { GVM_ROOT: gvmRoot() };
   if (kind === "rustup") {
@@ -377,9 +500,12 @@ export function adapterEnvPatch(kind: AdapterId, version: string): Record<string
 }
 
 /** Executable subdirectory relative to the version directory. */
-export function adapterBinSubdir(kind: AdapterId): string {
-  if (kind === "nvm") return "";
+export function adapterBinSubdir(kind: AdapterId, platform = process.platform): string {
+  if (kind === "nvm" || kind === "fnm" || kind === "volta") {
+    return platform === "win32" ? "" : "bin";
+  }
   if (kind === "pyenv") return "bin";
+  if (kind === "pyenv-win") return platform === "win32" ? "" : "bin";
   if (kind === "sdkman") return "bin";
   if (kind === "gvm") return "bin";
   if (kind === "rustup") return "bin";

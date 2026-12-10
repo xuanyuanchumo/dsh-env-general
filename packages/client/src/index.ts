@@ -376,12 +376,22 @@ export async function buildEffectiveEntries(
   }
 }
 
+/** One cached overview keyed by scope + mode. */
+interface OverviewCacheEntry {
+  signature: string;
+  data: Record<string, unknown>;
+}
+
 /** Build the first-paint payload consumed by the side panel. */
 export async function buildOverview(
   tools: ToolRegistry,
   requestedScope: string,
   core?: CoreFace,
-  options: { mode?: "full" | "summary" } = {},
+  options: {
+    mode?: "full" | "summary";
+    /** Optional per-route cache; reuses the body when scope revisions are unchanged. */
+    cache?: Map<string, OverviewCacheEntry>;
+  } = {},
 ): Promise<Record<string, unknown>> {
   const summary = options.mode === "summary";
   const selectedScope = scopeOf(requestedScope);
@@ -407,6 +417,10 @@ export async function buildOverview(
     }),
   );
   const selected = lists.find((row) => row.id === selectedScope) ?? lists[lists.length - 1]!;
+  const cacheKey = `${summary ? "summary" : "full"}:${selectedScope}`;
+  const signature = lists.map((row) => `${row.id}:${row.revision}:${row.count}`).join("|");
+  const cached = options.cache?.get(cacheKey);
+  if (cached && cached.signature === signature) return cached.data;
   let runtimeData: Record<string, unknown> = {};
   let snapshotData: Record<string, unknown> = {};
   let diagnosticData: Record<string, unknown> = {};
@@ -442,7 +456,7 @@ export async function buildOverview(
     warnings.push(`envCore.listScopes: ${errorBody(error).message}`);
   }
 
-  return {
+  const data: Record<string, unknown> = {
     version: VERSION,
     platform: process.platform,
     scopes: lists.map(({ entries: _entries, ...row }) => {
@@ -473,6 +487,14 @@ export async function buildOverview(
     journalTotal,
     warnings,
   };
+  if (options.cache) {
+    if (options.cache.size >= 12) {
+      const oldest = options.cache.keys().next().value;
+      if (oldest !== undefined && oldest !== cacheKey) options.cache.delete(oldest);
+    }
+    options.cache.set(cacheKey, { signature, data });
+  }
+  return data;
 }
 
 /** Build the PATH probe payload: saved selection plus the probed segments. */
@@ -510,6 +532,7 @@ export async function buildPaths(
 /** Create the exact routes this panel owns. Exported for contract tests. */
 export function createRoutes(ctx: Context, config: Config): Route[] {
   const tools = toolsOf(ctx);
+  const overviewCache = new Map<string, OverviewCacheEntry>();
   return [
     {
       kind: "exact",
@@ -532,7 +555,10 @@ export function createRoutes(ctx: Context, config: Config): Route[] {
             tools,
             url.searchParams.get("scope") ?? "project",
             coreOf(ctx),
-            { mode: url.searchParams.get("mode") === "summary" ? "summary" : "full" },
+            {
+              mode: url.searchParams.get("mode") === "summary" ? "summary" : "full",
+              cache: overviewCache,
+            },
           );
           conditionalJson(req, res, data);
         } catch (error) {

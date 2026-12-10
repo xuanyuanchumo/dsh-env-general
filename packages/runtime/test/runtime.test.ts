@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { compareVersions, parseVersion } from "../src/versions.js";
 import { parseIndex } from "../src/sources.js";
@@ -109,6 +110,33 @@ describe("parseIndex", () => {
         url: "https://example.test/OpenJDK21U-jdk_x64_windows_hotspot.zip",
         sha256: "abc",
         size: 100,
+      },
+    ]);
+  });
+
+  it("reads an npm packument and converts SRI integrity", () => {
+    const digest = createHash("sha512").update("npm-tarball").digest();
+    const payload = JSON.stringify({
+      name: "npm",
+      versions: {
+        "11.7.0": {
+          bin: { npm: "bin/npm-cli.js", npx: "bin/npx-cli.js" },
+          dist: {
+            tarball: "https://registry.example/npm-11.7.0.tgz",
+            integrity: `sha512-${digest.toString("base64")}`,
+            unpackedSize: 123,
+          },
+        },
+        "not-a-version": { dist: { tarball: "https://example.test/bad.tgz" } },
+      },
+    });
+    expect(parseIndex("npm", payload)).toEqual([
+      {
+        version: "11.7.0",
+        url: "https://registry.example/npm-11.7.0.tgz",
+        sha512: digest.toString("hex"),
+        size: 123,
+        bin: { npm: "bin/npm-cli.js", npx: "bin/npx-cli.js" },
       },
     ]);
   });

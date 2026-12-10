@@ -379,3 +379,13 @@ describe("path probing", () => {
     }
   });
 });
+
+describe("version command", () => {
+  it.skipIf(!WINDOWS)("runs quoted .cmd probes with arguments", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dsh-env-cmd-"));
+    temporary.push(dir);
+    const file = join(dir, "demo.cmd");
+    await writeFile(file, "@echo off\r\necho demo 9.9.9\r\n");
+    await expect(runVersionCommand(file, ["--version"], 10_000)).resolves.toContain("9.9.9");
+  });
+});

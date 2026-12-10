@@ -85,11 +85,19 @@ describe("adapter parsers", () => {
 
   it("reports manager-specific env and bin layout", () => {
     expect(adapterEnvPatch("pyenv", "3.12.7")).toEqual({ PYENV_VERSION: "3.12.7" });
+    expect(adapterEnvPatch("pyenv-win", "3.12.7")).toMatchObject({ PYENV_VERSION: "3.12.7" });
+    expect(adapterEnvPatch("fnm", "22.22.1")).toMatchObject({ FNM_DIR: expect.any(String) });
+    expect(adapterEnvPatch("volta", "22.22.1")).toMatchObject({ VOLTA_HOME: expect.any(String) });
     expect(adapterEnvPatch("rustup", "stable")).toMatchObject({ RUSTUP_TOOLCHAIN: "stable" });
     expect(typeof adapterEnvPatch("rustup", "stable").CARGO_HOME).toBe("string");
     expect(typeof adapterEnvPatch("sdkman", "21.0.5-tem").SDKMAN_CANDIDATES_DIR).toBe("string");
     expect(typeof adapterEnvPatch("gvm", "1.23.4").GVM_ROOT).toBe("string");
     expect(adapterBinSubdir("nvm")).toBe("");
+    expect(adapterBinSubdir("nvm", "linux")).toBe("bin");
+    expect(adapterBinSubdir("fnm")).toBe("");
+    expect(adapterBinSubdir("fnm", "linux")).toBe("bin");
+    expect(adapterBinSubdir("volta", "linux")).toBe("bin");
+    expect(adapterBinSubdir("pyenv-win")).toBe("");
     expect(adapterBinSubdir("pyenv")).toBe("bin");
     expect(adapterBinSubdir("sdkman")).toBe("bin");
     expect(adapterBinSubdir("gvm")).toBe("bin");

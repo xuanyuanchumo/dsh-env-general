@@ -109,6 +109,25 @@ describe("download and archive extraction", () => {
     expect(progress.at(-1)?.[0]).toBe(Buffer.byteLength(body));
   });
 
+  it("verifies an npm-style SHA-512 integrity digest", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dsh-env-download-"));
+    temporary.push(dir);
+    const body = "npm-tarball";
+    const server = createServer((_request, response) => {
+      response.end(body);
+    });
+    servers.push(server);
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("no port");
+    const target = join(dir, "package.tgz");
+    await download(`http://127.0.0.1:${address.port}/package.tgz`, target, {
+      timeoutMs: 5_000,
+      expectedSha512: createHash("sha512").update(body).digest("hex"),
+    });
+    expect(await readFile(target, "utf8")).toBe(body);
+  });
+
   it("resumes a partial download with a Range request", async () => {
     const dir = await mkdtemp(join(tmpdir(), "dsh-env-resume-"));
     temporary.push(dir);

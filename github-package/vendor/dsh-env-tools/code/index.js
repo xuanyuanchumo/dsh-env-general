@@ -470,7 +470,7 @@ function envTools(ctx, options) {
 					scope: snapshot.scope,
 					revision: snapshot.revision,
 					createdAt: snapshot.createdAt,
-					keys: Object.keys(snapshot.entries).length
+					keys: snapshot.keyCount ?? (snapshot.entries ? Object.keys(snapshot.entries).length : 0)
 				})) });
 				const result = await core.rollback(args.snapshotRef);
 				const mirror = syncEnabled(result.scope, options) ? await syncScope(ctx, core, result.scope, result.diff.filter((row) => row.action !== "unchanged" && row.action !== "remove").map((row) => row.key), options, result.diff.filter((row) => row.action === "remove").map((row) => row.key)) : void 0;
@@ -930,7 +930,7 @@ const runtimeIdParam = {
 	description: "Runtime id, for example node, python, go or rust.",
 	required: true
 };
-/** Build the sixteen runtime_* tools. */
+/** Build the twenty runtime_* and source_* tools. */
 function runtimeTools(ctx) {
 	return [
 		defineTool({
@@ -1074,6 +1074,10 @@ function runtimeTools(ctx) {
 					type: "string",
 					description: "Exact installed version.",
 					required: true
+				},
+				allowExternal: {
+					type: "boolean",
+					description: "Also delete a copy under installRoots. External versions stay read-only unless this flag is set explicitly."
 				}
 			},
 			output: {
@@ -1081,7 +1085,7 @@ function runtimeTools(ctx) {
 				render: renderJson
 			},
 			async execute(args) {
-				await runtimeOf(ctx).remove(args.runtimeId, args.version);
+				await runtimeOf(ctx).remove(args.runtimeId, args.version, { allowExternal: args.allowExternal === true });
 				return asJson({
 					runtimeId: args.runtimeId,
 					version: args.version,
@@ -1370,8 +1374,21 @@ function runtimeTools(ctx) {
 				},
 				root: {
 					type: "string",
-					description: "Directory holding <version> folders.",
+					description: "Primary directory holding <version> folders.",
 					required: true
+				},
+				installRoots: {
+					type: "array",
+					items: { type: "string" },
+					description: "Additional read-only directories that already hold <version> folders; versions there stay visible and can be activated but are not deleted by runtime_remove."
+				},
+				env: {
+					type: "array",
+					description: "Auxiliary variables written on activation: [{key,value}]. Values support {home} and {version}; adapter-owned keys win on conflict.",
+					items: {
+						type: "object",
+						additionalProperties: true
+					}
 				},
 				exe: {
 					type: "string",
@@ -1389,7 +1406,7 @@ function runtimeTools(ctx) {
 				},
 				adapter: {
 					type: "string",
-					description: "native, auto, nvm, pyenv or rustup."
+					description: "native, auto, nvm, fnm, volta, sdkman, pyenv, pyenv-win, gvm or rustup."
 				},
 				pathTemplate: {
 					type: "string",
@@ -1399,6 +1416,18 @@ function runtimeTools(ctx) {
 					type: "array",
 					items: { type: "string" },
 					description: "Multiple PATH segments (first is primary); {env:NAME} references another variable, e.g. {env}/{bin} plus {env:CARGO_HOME}/{bin} for Rust."
+				},
+				pathPriority: {
+					type: "number",
+					description: "Managed PATH ordering weight; higher stays ahead. Package managers use 100 so their shims survive a later Node switch."
+				},
+				launchers: {
+					type: "array",
+					description: "Command shims for package-manager archives: [{name,script}], script relative to the version root. npm/pnpm tarballs need these because they carry JS entry points.",
+					items: {
+						type: "object",
+						additionalProperties: true
+					}
 				},
 				probeHidden: {
 					type: "boolean",
@@ -1425,11 +1454,21 @@ function runtimeTools(ctx) {
 					adapter: args.adapter ?? "auto",
 					envKey: args.envKey,
 					root: args.root,
+					installRoots: (args.installRoots ?? []).map((item) => item.trim()).filter(Boolean),
 					binSubdir: args.binSubdir ?? "",
 					exe: args.exe,
 					versionArgs: args.versionArgs?.length ? args.versionArgs : ["--version"],
+					env: (args.env ?? []).map((item) => ({
+						key: String(item.key ?? "").trim(),
+						value: String(item.value ?? "").trim()
+					})).filter((item) => item.key),
 					pathTemplate: args.pathTemplate?.trim() || void 0,
 					pathSegments: (args.pathSegments ?? []).map((item) => item.trim()).filter(Boolean),
+					pathPriority: args.pathPriority ?? 0,
+					launchers: (args.launchers ?? []).map((item) => ({
+						name: String(item.name ?? "").trim(),
+						script: String(item.script ?? "").trim()
+					})).filter((item) => item.name && item.script),
 					probeHidden: args.probeHidden ?? true,
 					sources: (args.sources ?? []).map((source) => ({
 						id: String(source.id ?? ""),
@@ -1457,6 +1496,24 @@ function runtimeTools(ctx) {
 			},
 			async execute(args) {
 				return asJson(await runtimeOf(ctx).removeRuntime(args.runtimeId, { force: args.force }));
+			}
+		}),
+		defineTool({
+			name: "runtime_set_root",
+			description: "Change the install root of a built-in native runtime family without editing Config. Existing versions in the old root are not moved; omit root to restore the configured one.",
+			parameters: {
+				runtimeId: runtimeIdParam,
+				root: {
+					type: "string",
+					description: "New directory that will hold <version> folders; empty restores Config."
+				}
+			},
+			output: {
+				schema: OUT,
+				render: renderJson
+			},
+			async execute(args) {
+				return asJson({ runtime: await runtimeOf(ctx).setInstallRoot(args.runtimeId, args.root?.trim() || null) });
 			}
 		}),
 		defineTool({
@@ -1508,7 +1565,7 @@ function runtimeTools(ctx) {
 				},
 				format: {
 					type: "string",
-					description: "Index format: node, go, json or text.",
+					description: "Index format: node, go, maven, npm, json or text.",
 					required: true
 				},
 				kind: {

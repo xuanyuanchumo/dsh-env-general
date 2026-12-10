@@ -10,8 +10,10 @@ import {
   formatEnvExport,
   joinPath,
   keyId,
+  normalizeSegment,
   normalizeState,
   parseEnvFile,
+  previewPath,
   reconcilePath,
   resolveLayers,
   scopeChain,
@@ -291,7 +293,9 @@ describe("plans", () => {
     await core.apply(plan.id);
     const next = await core.planSet("project", "FOO", "two");
     await core.apply(next.id);
-    const one = (await core.snapshots("project")).find((item) => item.entries.FOO?.value === "one");
+    const one = (await core.snapshots("project")).find(
+      (item) => item.entries?.FOO?.value === "one",
+    );
     expect(one).toBeDefined();
     expect(one!.ref).toMatch(/^snap-[0-9a-f]{16}$/u);
     expect(one!.digest).toMatch(/^[0-9a-f]{64}$/u);
@@ -355,6 +359,21 @@ describe("diagnostics", () => {
     expect(ambiguity?.legacyCode).toBe("C_case");
     expect(ambiguity?.message).toContain("Path");
     expect(diagnostics.some((item) => item.code === "C_case")).toBe(false);
+  });
+
+  it("keeps the surviving spelling when repairing a case collision", async () => {
+    const core = service();
+    const lower = await core.planSet("user", "Path", "/a", { kind: "path" });
+    await core.apply(lower.id);
+    const upper = await core.planSet("user", "PATH", "/b", { kind: "path" });
+    await core.apply(upper.id);
+    const repair = await core.fixIssues("user");
+    expect(repair.plan).toBeDefined();
+    expect(repair.actions).toContainEqual(expect.stringContaining("case-duplicate"));
+    await core.apply(repair.plan!.id, "test");
+    const rows = await core.list("user");
+    expect(rows.entries).toHaveLength(1);
+    expect((await core.get("PATH", "user")).value).toBeTruthy();
   });
 
   it("reports duplicate PATH segments", async () => {
@@ -504,5 +523,25 @@ describe("machine scope", () => {
     const plan = await core.planSet("sys", "FOO", "bar");
     expect(plan.scope).toBe("sys");
     expect((await core.listScopes()).find((node) => node.id === "sys")?.readOnly).toBe(false);
+  });
+});
+
+describe("path edge cases", () => {
+  it("drops empty segments, strips trailing separators and previews long values", () => {
+    expect(splitPath(";;a;;b;", true)).toEqual(["a", "b"]);
+    expect(joinPath([], true)).toBe("");
+    expect(normalizeSegment("C:\\Tools\\", true)).toBe("c:\\tools");
+    expect(normalizeSegment("/opt/bin/", false)).toBe("/opt/bin");
+    expect(previewPath("a;b;c", true)).toBe("a;b;c");
+    expect(previewPath("1;2;3;4;5;6;7", true)).toBe("1;2;3;4;5;6;…");
+    expect(previewPath("1:2:3:4:5:6:7", false)).toBe("1:2:3:4:5:6:…");
+  });
+});
+
+describe("env file quote errors", () => {
+  it("rejects unterminated quotes and decodes all escapes", () => {
+    expect(() => parseEnvFile("A='open")).toThrow(/unterminated quote/u);
+    expect(() => parseEnvFile('B="open')).toThrow(/unterminated quote/u);
+    expect(parseEnvFile('C="a\\r\\t\\\\b"')).toEqual([{ key: "C", value: "a\r\t\\b" }]);
   });
 });

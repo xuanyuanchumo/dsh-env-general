@@ -17,16 +17,16 @@ const options = {
 };
 
 describe("tool surface", () => {
-  it("defines exactly 37 uniquely named tools", () => {
+  it("defines exactly 38 uniquely named tools", () => {
     const names = [...envTools(ctx, options), ...runtimeTools(ctx)].map((tool) => tool.name);
-    expect(names).toHaveLength(37);
-    expect(new Set(names).size).toBe(37);
+    expect(names).toHaveLength(38);
+    expect(new Set(names).size).toBe(38);
   });
 
   it("covers the documented env and runtime prefixes", () => {
     const names = [...envTools(ctx, options), ...runtimeTools(ctx)].map((tool) => tool.name);
     expect(names.filter((name) => name.startsWith("env_"))).toHaveLength(17);
-    expect(names.filter((name) => name.startsWith("runtime_"))).toHaveLength(16);
+    expect(names.filter((name) => name.startsWith("runtime_"))).toHaveLength(17);
     expect(names.filter((name) => name.startsWith("source_"))).toHaveLength(4);
   });
 });

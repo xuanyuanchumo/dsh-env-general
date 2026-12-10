@@ -65,6 +65,9 @@ export function applyOps(
   for (const op of ops) {
     if (op.op === "set") {
       next[op.entry.key] = op.entry;
+    } else if (op.exact) {
+      // Case-duplicate repair must keep the surviving spelling.
+      delete next[op.key];
     } else {
       for (const key of Object.keys(next)) {
         if (keyId(key) === keyId(op.key)) delete next[key];

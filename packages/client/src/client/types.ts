@@ -26,6 +26,7 @@ export type ModalKind =
   | "install"
   | "use"
   | "runtime-add"
+  | "runtime-root"
   | "version-sources"
   | "runtime-select"
   | "project"
@@ -219,6 +220,7 @@ export interface ClientParts {
   VersionsModal: ReactNS.ComponentType<AnyProps>;
   RuntimeSelectModal: ReactNS.ComponentType<AnyProps>;
   RuntimeAddModal: ReactNS.ComponentType<AnyProps>;
+  RuntimeRootModal: ReactNS.ComponentType<AnyProps>;
   RuntimeSourcesModal: ReactNS.ComponentType<AnyProps>;
   ProjectModal: ReactNS.ComponentType<AnyProps>;
   PathPanel: ReactNS.ComponentType<AnyProps>;
@@ -259,6 +261,7 @@ export interface Ui {
   getLocale: () => Locale;
   setLocale: (locale: Locale) => Locale;
   toggleLocale: () => Locale;
+  subscribeLocale?: (fn: () => void) => () => void;
   Modal: ReactNS.ComponentType<AnyProps>;
   ConfirmModal: ReactNS.ComponentType<AnyProps>;
   Toast: ReactNS.ComponentType<AnyProps>;

@@ -56,6 +56,7 @@ export type {
   PathScanSettings,
   PathScope,
   RuntimeDoc,
+  RuntimeEnvVar,
   RuntimeScan,
   RuntimeScanRow,
   RuntimeSpec,

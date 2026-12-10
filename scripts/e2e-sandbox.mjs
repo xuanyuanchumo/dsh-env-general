@@ -93,6 +93,25 @@ async function stopServer() {
   server = undefined;
 }
 
+async function dismissOnboarding(page) {
+  const onboarding = page.getByText(/开始使用|预览版说明/).first();
+  for (let attempt = 0; attempt < 12 && !(await onboarding.count()); attempt += 1) {
+    await page.waitForTimeout(200);
+  }
+  if (!(await onboarding.count())) return;
+  const proceed = page.getByRole("button", { name: /继续|开始使用|知道了/ }).first();
+  if (await proceed.count()) {
+    await proceed.click();
+  } else {
+    const dialog = page.locator('[role="dialog"]').last();
+    const box = await dialog.boundingBox();
+    if (box) await page.mouse.click(box.x + box.width - 24, box.y + 24);
+    await page.waitForTimeout(300);
+    if (await onboarding.count()) await page.keyboard.press("Escape");
+  }
+  await page.waitForTimeout(500);
+}
+
 async function main() {
   const chrome = chromePath();
   if (!chrome) throw new Error("Chrome not found; set CHROME_PATH to run the browser sandbox");
@@ -144,15 +163,15 @@ async function main() {
   });
   page.on("pageerror", (error) => errors.push(`pageerror: ${error.message}`));
   await page.goto(url, { waitUntil: "networkidle", timeout: 90_000 });
-  await page.waitForTimeout(800);
+  await dismissOnboarding(page);
   for (let index = 0; index < 5; index += 1) {
     const more = page.getByText("继续", { exact: true });
     if (await more.count()) {
       await more.first().click({ force: true });
-      await page.waitForTimeout(400);
+      await page.waitForTimeout(300);
     } else {
       await page.keyboard.press("Escape");
-      await page.waitForTimeout(300);
+      await page.waitForTimeout(250);
     }
   }
 
@@ -282,6 +301,20 @@ async function main() {
         body.includes("导出用户源"),
     );
     await page.getByText("关闭", { exact: true }).first().click({ force: true });
+  }
+
+  const language = page.getByText("EN", { exact: true }).first();
+  if (await language.count()) {
+    await language.click({ force: true });
+    await page.waitForTimeout(800);
+    const body = await page.locator("body").innerText();
+    check(
+      "english locale renders",
+      body.includes("Environment & runtimes") &&
+        body.includes("Variables") &&
+        body.includes("Runtimes") &&
+        !body.includes("环境与运行时"),
+    );
   }
 
   await page.screenshot({ path: join(root, "dist", "e2e-sandbox.png"), fullPage: false });

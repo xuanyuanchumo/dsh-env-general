@@ -22,10 +22,23 @@ export { diagnoseAll, diagnoseScope } from "./diagnose.js";
 export { formatEnvExport, parseEnvFile, toDotenv, toYaml } from "./envfile.js";
 export type { EnvFileFormat, EnvFileRecord } from "./envfile.js";
 export { isPathKey, isWindowsPlatform, joinPath, keyId, normalizeSegment, previewPath, reconcilePath, splitPath, } from "./path.js";
-export { FileStateStore, KvStateStore, MemoryStateStore, defaultDataDir, normalizeState, openKvStore, } from "./store.js";
-export type { StateStore } from "./store.js";
+export { FileBlobStore, FileStateStore, KvStateStore, MemoryBlobStore, MemoryStateStore, defaultDataDir, normalizeState, openKvStore, } from "./store.js";
+export type { BlobStore, StateStore } from "./store.js";
 export type { ApplyResult, ChangePlan, Diagnostic, DiagnosticCode, DiffItem, EntryView, EnvEntry, EnvKind, EnvOp, EnvState, JournalRecord, JournalSegment, PathLedger, ProjectActivation, ResolvedValue, ScopeId, ScopeKind, ScopeNode, SetOptions, Severity, Snapshot, Strategy, } from "./types.js";
 /** Plugin name used in logs. */
 export declare const name = "dsh-env-core";
+/** Structural view of the host working-directory service. */
+export interface WorkingDirectoryFace {
+    get(session: object): string | undefined;
+}
+/**
+ * Follow the host session working directory through `agent/pre-step`. The
+ * bridge is optional: hosts without `workingDirectory` keep the explicit
+ * `env_project activate` workflow. Listener failures are warned and never
+ * block the model step.
+ */
+export declare function mountProjectAutoActivation(ctx: Context, service: EnvService, options?: {
+    enabled?: boolean;
+}): boolean;
 /** Mount the engine service. */
 export declare function apply(ctx: Context, config: Config): Promise<void>;

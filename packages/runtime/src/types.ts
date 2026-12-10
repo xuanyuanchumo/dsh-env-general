@@ -4,13 +4,22 @@
 export type SourceKind = "official" | "custom" | "mirror";
 
 /** Version managers that can own an installed runtime. */
-export type AdapterId = "native" | "nvm" | "sdkman" | "pyenv" | "gvm" | "rustup";
+export type AdapterId =
+  | "native"
+  | "nvm"
+  | "fnm"
+  | "volta"
+  | "sdkman"
+  | "pyenv"
+  | "pyenv-win"
+  | "gvm"
+  | "rustup";
 
 /** Configured adapter, including the auto-detect selector. */
 export type AdapterKind = AdapterId | "auto";
 
 /** Index format understood by the resolver. */
-export type SourceFormat = "node" | "go" | "json" | "text" | "adoptium" | "maven";
+export type SourceFormat = "node" | "go" | "json" | "npm" | "text" | "adoptium" | "maven";
 
 /** One version index. */
 export interface SourceSpec {
@@ -46,6 +55,20 @@ export interface SourceView extends SourceSpec {
   score: number;
 }
 
+/** One auxiliary environment variable written by runtime activation. */
+export interface RuntimeEnvVar {
+  key: string;
+  value: string;
+}
+
+/** One command shim created after a package-manager archive is extracted. */
+export interface RuntimeLauncher {
+  /** Command name exposed on PATH, for example `npm` or `pnpx`. */
+  name: string;
+  /** Script path relative to the version root. */
+  script: string;
+}
+
 /** One managed runtime family. */
 export interface RuntimeSpec {
   id: string;
@@ -54,8 +77,14 @@ export interface RuntimeSpec {
   adapter?: AdapterKind;
   /** Variable that points at the version root, for example NODE_HOME. */
   envKey: string;
-  /** Directory that holds `<version>` subdirectories. */
+  /** Primary directory that receives `<version>` subdirectories. */
   root: string;
+  /**
+   * Additional directories that already hold version directories. The panel
+   * scans them read-only, so versions installed by an IDE or a vendor stay
+   * visible and can be activated without moving them into the primary root.
+   */
+  installRoots?: string[];
   /** Subdirectory that contains executables, empty when the root does. */
   binSubdir: string;
   /** Executable used for version detection. */
@@ -63,6 +92,12 @@ export interface RuntimeSpec {
   /** Arguments that print a version. */
   versionArgs: string[];
   sources: SourceSpec[];
+  /**
+   * Extra variables written on activation in addition to the home variable, for
+   * example GOROOT for Go or M2_HOME for Maven. Values support `{home}` and
+   * `{version}`; adapter-owned variables override entries with the same key.
+   */
+  env?: RuntimeEnvVar[];
   /**
    * PATH segment template written by `runtime_use`. Defaults to the variable
    * reference `<envKey>` plus the executable subdirectory, for example
@@ -79,6 +114,18 @@ export interface RuntimeSpec {
    * ignored and non-existent secondary directories are skipped with a warning.
    */
   pathSegments?: string[];
+  /**
+   * Ordering weight for managed PATH segments. Higher values stay ahead of
+   * lower values, so package-manager shims can sit before the Node segment
+   * even when Node is activated later. Defaults to 0.
+   */
+  pathPriority?: number;
+  /**
+   * Command shims created after extracting a package-manager archive. npm and
+   * pnpm tarballs carry JavaScript entry points rather than ready-to-run
+   * binaries; the installer writes the platform launchers.
+   */
+  launchers?: RuntimeLauncher[];
   /** Hide the console window while running the version command; default true. */
   probeHidden?: boolean;
 }
@@ -88,6 +135,8 @@ export interface RuntimeView extends RuntimeSpec {
   adapter: AdapterId;
   /** Effective install root, which may belong to nvm, pyenv or rustup. */
   root: string;
+  /** Persisted built-in override, when one is set. */
+  rootOverride?: string;
   installed: string[];
   active?: string;
   /** Version that a scope may not switch away from without force. */
@@ -106,6 +155,8 @@ export interface VersionInfo {
   display: string;
   url?: string;
   sha256?: string;
+  /** npm registry SRI digest in hexadecimal form. */
+  sha512?: string;
   size?: number;
   /** Index that provided this remote row. */
   sourceId?: string;
@@ -116,6 +167,8 @@ export interface VersionInfo {
   installed: boolean;
   /** Directory of the installed copy. */
   path?: string;
+  /** True when the copy lives outside the primary install root. */
+  external?: boolean;
   /** True when this version is active in at least one known scope. */
   active: boolean;
 }
@@ -242,6 +295,11 @@ export interface RuntimeDoc {
   selected?: string[];
   /** User-added runtime families that need no code change. */
   custom?: RuntimeSpec[];
+  /**
+   * Per-runtime install-root overrides for built-in native families. The
+   * configured `root` stays untouched, so clearing the entry restores it.
+   */
+  rootOverrides?: Record<string, string>;
   /** Manual PATH probe selection: scopes plus extra directories. */
   pathScan?: {
     sources?: string[];

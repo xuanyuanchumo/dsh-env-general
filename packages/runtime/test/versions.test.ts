@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseIndex, selectVersion } from "../src/index.js";
+import { compareVersions, parseIndex, selectVersion, sortVersions } from "../src/index.js";
 
 const rows = [
   { version: "20.11.0" },
@@ -7,6 +7,32 @@ const rows = [
   { version: "18.19.0", lts: "Hydrogen" },
   { version: "22.0.0-nightly.1", channel: "nightly" },
 ];
+
+describe("version ordering", () => {
+  it("compares prerelease identifiers numerically, not lexically", () => {
+    expect(compareVersions("1.0.0-alpha.2", "1.0.0-alpha.10")).toBe(-1);
+    expect(compareVersions("1.0.0-alpha.10", "1.0.0-alpha.2")).toBe(1);
+    expect(compareVersions("1.0.0-alpha", "1.0.0-alpha.1")).toBe(-1);
+    expect(compareVersions("1.0.0-1", "1.0.0-alpha")).toBe(-1);
+    expect(compareVersions("1.0.0", "1.0.0-rc.1")).toBe(1);
+    expect(compareVersions("v1.0.0+build.1", "1.0.0+build.2")).toBe(0);
+  });
+
+  it("sorts prerelease rows below the matching release", () => {
+    const sorted = sortVersions([
+      { version: "1.0.0-alpha.10" },
+      { version: "1.0.0" },
+      { version: "1.0.0-alpha.2" },
+    ]);
+    expect(sorted.map((row) => row.version)).toEqual(["1.0.0", "1.0.0-alpha.10", "1.0.0-alpha.2"]);
+  });
+
+  it("keeps prerelease rows out of prefix matches unless requested", () => {
+    const candidates = [{ version: "2.0.0-rc.1" }, { version: "2.0.0" }];
+    expect(selectVersion(candidates, "2.0.x")?.row.version).toBe("2.0.0");
+    expect(selectVersion(candidates, "2.0.x", { prerelease: true })?.row.version).toBe("2.0.0");
+  });
+});
 
 describe("version request selection", () => {
   it("resolves exact versions and major/minor prefixes", () => {

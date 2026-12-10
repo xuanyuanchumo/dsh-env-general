@@ -18,6 +18,7 @@ export function createApp(ui: Ui, parts: ClientParts) {
     React,
     h,
     useState,
+    useEffect,
     callTool,
     scopeLabelOf,
     downloadText,
@@ -38,6 +39,7 @@ export function createApp(ui: Ui, parts: ClientParts) {
     VersionsModal,
     RuntimeSelectModal,
     RuntimeAddModal,
+    RuntimeRootModal,
     RuntimeSourcesModal,
     ProjectModal,
     PathPanel,
@@ -56,6 +58,10 @@ export function createApp(ui: Ui, parts: ClientParts) {
     const [scope, setScope] = useState("project");
     const [tab, setTab] = useState("overview");
     const [locale, setLocaleState] = useState(getLocale());
+    useEffect(() => {
+      if (!ui.subscribeLocale) return;
+      return ui.subscribeLocale(() => setLocaleState(getLocale()));
+    }, []);
     const [modal, setModal] = useState<ModalState | null>(null);
     const [runtimeFilter, setRuntimeFilter] = useState("");
     const [auditScoped, setAuditScoped] = useState(false);
@@ -657,6 +663,17 @@ export function createApp(ui: Ui, parts: ClientParts) {
       modal?.kind === "runtime-add"
         ? h(RuntimeAddModal, {
             initial: modal.initial,
+            onClose: () => setModal(null),
+            onDone: (message: string) => {
+              setModal(null);
+              notify(message);
+              reload();
+            },
+          })
+        : null,
+      modal?.kind === "runtime-root"
+        ? h(RuntimeRootModal, {
+            initial: modal.row,
             onClose: () => setModal(null),
             onDone: (message: string) => {
               setModal(null);

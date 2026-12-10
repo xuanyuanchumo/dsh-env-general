@@ -184,3 +184,41 @@ describe("project activation", () => {
     }
   });
 });
+
+describe("project file edge cases", () => {
+  const file = join(temp(), ".dshenv.toml");
+  it("rejects malformed syntax, limits and unsupported keys", () => {
+    expect(() => parseProjectFile("[bad\nname='x'", file)).toThrow(/invalid table header/u);
+    expect(() => parseProjectFile("[project]\nname='x'\nunknown='y'\n", file)).toThrow(
+      /unsupported \[project\] key/u,
+    );
+    expect(() => parseProjectFile("[project]\nglobs='x'\n", file)).toThrow(/array must start/u);
+    expect(() => parseProjectFile("[project]\nglobs=['a','b']\nglobs=['c']\n", file)).toThrow(
+      /duplicate key: globs/u,
+    );
+    expect(() => parseProjectFile("name='x'", file)).toThrow(/must be inside \[project\]/u);
+    expect(() => parseProjectFile("[env]\nFOO=\n", file)).toThrow(/missing value/u);
+    expect(() => parseProjectFile("[env]\nFOO='a'\nFOO='b'\n", file)).toThrow(
+      /duplicate environment variable/u,
+    );
+    expect(() => parseProjectFile('[env]\nFOO="\\q"\n', file)).toThrow(/invalid escape sequence/u);
+    expect(() => parseProjectFile("[env]\nFOO='open\n", file)).toThrow(/unterminated/u);
+    expect(() => parseProjectFile("[project]\nname='///'\n", file)).toThrow(
+      /project name is empty/u,
+    );
+    expect(() => parseProjectFile("[project]\nname='x'\nglobs=[]\n", file)).not.toThrow();
+  });
+
+  it("enforces file, glob and env limits", () => {
+    const tooBig = "#" + "x".repeat(64 * 1024);
+    expect(() => parseProjectFile(tooBig, file)).toThrow(/file exceeds/u);
+    const manyGlobs = Array.from({ length: 65 }, (_, i) => `"g${i}"`).join(",");
+    expect(() => parseProjectFile(`[project]\nglobs=[${manyGlobs}]\n`, file)).toThrow(
+      /globs exceeds/u,
+    );
+    const manyEnv = Array.from({ length: 257 }, (_, i) => `K${i}="v"`).join("\n");
+    expect(() => parseProjectFile(`[env]\n${manyEnv}\n`, file)).toThrow(/\[env\] exceeds/u);
+    const crlf = parseProjectFile("[project]\r\nname='win'\r\n", file);
+    expect(crlf.name).toBe("win");
+  });
+});

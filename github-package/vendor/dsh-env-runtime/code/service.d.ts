@@ -32,6 +32,7 @@ export declare const Config: Schema<Config>;
 /** Runtime version manager exposed as `ctx.envRuntime`. */
 export declare class EnvRuntimeService extends Service {
     readonly config: Config;
+    private readonly specs;
     private doc;
     private readonly docPath;
     private readonly loaded;
@@ -39,6 +40,7 @@ export declare class EnvRuntimeService extends Service {
     private readonly adapterCache;
     private readonly rootCache;
     private readonly installedCache;
+    private readonly locationCache;
     private readonly versionPathCache;
     private readonly indexCache;
     private readonly sourceHealth;
@@ -47,7 +49,8 @@ export declare class EnvRuntimeService extends Service {
     private loadDoc;
     private saveDoc;
     private runCommand;
-    private preferredAdapter;
+    /** Candidate adapters for an `auto` runtime, in detection order. */
+    private preferredAdapters;
     /** Concrete adapter for one runtime, resolving `auto` by probing the host. */
     adapter(spec: RuntimeSpec): Promise<AdapterId>;
     /** Root that holds installed versions for the resolved adapter. */
@@ -65,6 +68,8 @@ export declare class EnvRuntimeService extends Service {
     select(ids: string[]): Promise<RuntimeView[]>;
     /** Resolve one runtime spec. */
     spec(id: string): RuntimeSpec;
+    /** Persist an install-root override for a built-in native family. */
+    setInstallRoot(id: string, root: string | null): Promise<RuntimeView>;
     /** Add or replace a user-defined runtime family without editing plugin code. */
     addRuntime(spec: RuntimeSpec): Promise<RuntimeView>;
     /**
@@ -95,6 +100,12 @@ export declare class EnvRuntimeService extends Service {
     /** Configured plus user-added sources of one runtime. */
     /** Effective sources, with built-in rows marked read-only for callers. */
     sources(runtimeId: string): Promise<SourceView[]>;
+    /**
+     * Read-only locations of native versions in the primary root and configured
+     * extra install roots. A directory only counts when its executable exists, so
+     * an empty or partial download never shows up as installed.
+     */
+    private nativeLocations;
     /** Installed versions found through the resolved adapter. */
     installedVersions(spec: RuntimeSpec, force?: boolean): Promise<string[]>;
     /** Drop cached installed versions and paths for one family. */
@@ -129,6 +140,15 @@ export declare class EnvRuntimeService extends Service {
     }): Promise<UpdateReport>;
     private updateOf;
     private lock;
+    /**
+     * Write package-manager launchers after extraction. npm and pnpm tarballs
+     * contain Node entry points, not native executables, so the version root
+     * needs a small `npm.cmd` / `npm` shim before PATH and binary probes work.
+     */
+    /** Prefer the package's own `bin` map when it points at JavaScript entry points. */
+    private launchersFor;
+    /** Create command shims that call the package's JavaScript entry points. */
+    private materializeLaunchers;
     /** Install one version through its adapter. */
     install(id: string, version: string, sourceId?: string, signal?: AbortSignal, onProgress?: (line: string) => void): Promise<InstallResult>;
     /** Start an install in the background and return a pollable job id. */
@@ -140,7 +160,9 @@ export declare class EnvRuntimeService extends Service {
     /** Cancel one background job. */
     jobCancel(id: string, reason?: string): boolean;
     /** Remove one installed version. */
-    remove(id: string, version: string): Promise<void>;
+    remove(id: string, version: string, options?: {
+        allowExternal?: boolean;
+    }): Promise<void>;
     /** Point a scope at one installed version. */
     use(id: string, version: string, scope: string, options?: {
         force?: boolean;
@@ -168,6 +190,8 @@ export declare class EnvRuntimeService extends Service {
         reported?: string;
         warnings: string[];
     }>;
+    /** Render auxiliary variables declared by the runtime spec. */
+    private runtimeEnv;
     /**
      * Transactional activation shared by `use` and `usePath`: reconcile PATH,
      * write the home variable, push user/sys scopes to the OS, then read back the
@@ -197,6 +221,12 @@ export declare class EnvRuntimeService extends Service {
     private activationEnv;
     /** Drop managed/duplicate entries, then prepend every new segment in order. */
     private composePath;
+    /**
+     * Keep package-manager shims ahead of the Node segment and keep ordinary
+     * runtimes behind higher-priority managed segments. Unmanaged PATH entries
+     * always stay after the managed block.
+     */
+    private orderPath;
     /**
      * PATH segments to write for one activation. The primary segment keeps the
      * variable reference (`%JAVA_HOME%\bin`) and must expand to the executable

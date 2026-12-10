@@ -11,8 +11,12 @@ export type RunCommand = (command: string, args: string[], options: {
 export declare function isSafeVersion(version: string): boolean;
 /** Whether one version manager answers its version command. */
 export declare function adapterAvailable(kind: AdapterId, run: RunCommand): Promise<boolean>;
-/** Parse `nvm list` output into plain versions. */
+/** Parse `nvm list` or `fnm list` output into plain versions. */
 export declare function parseNvmList(text: string): string[];
+/** FNM uses the same `vX` row shape as nvm, optionally with a default marker. */
+export declare function parseFnmList(text: string): string[];
+/** Parse `volta list node` output into plain versions. */
+export declare function parseVoltaList(text: string): string[];
 /** Parse `nvm root` output into an absolute directory. */
 export declare function parseNvmRoot(text: string): string | undefined;
 /** Parse `nvm ls-remote` output into plain versions. */
@@ -54,4 +58,4 @@ export declare function adapterRemove(kind: AdapterId, version: string, run: Run
 /** Extra variables a manager needs in addition to PATH and its home variable. */
 export declare function adapterEnvPatch(kind: AdapterId, version: string): Record<string, string>;
 /** Executable subdirectory relative to the version directory. */
-export declare function adapterBinSubdir(kind: AdapterId): string;
+export declare function adapterBinSubdir(kind: AdapterId, platform?: NodeJS.Platform): string;

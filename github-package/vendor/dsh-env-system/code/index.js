@@ -119,7 +119,8 @@ function cleanEnv() {
 	for (const key of Object.keys(env)) if (/(key|secret|token|password)/i.test(key)) delete env[key];
 	return env;
 }
-function classify(error) {
+/** Map `reg.exe` failures to stable plugin error codes. */
+function classifyRegistryError(error) {
 	const err = error;
 	const text = `${err.stderr ?? ""} ${err.message ?? ""}`;
 	if (/拒绝访问|Access is denied|access denied|0x5\b/i.test(text)) return new EnvError(ErrorCode.elevationRequired, "writing this scope requires elevation");
@@ -134,7 +135,7 @@ async function reg(args) {
 		});
 		return stdout;
 	} catch (error) {
-		throw classify(error);
+		throw classifyRegistryError(error);
 	}
 }
 /** Registry value type used when writing one environment value. */
@@ -307,4 +308,4 @@ const name = "dsh-env-system";
 function apply(ctx, config) {
 	new EnvSystemService(ctx, config);
 }
-export { Config, EnvSystemService, REGISTRY_PATHS, apply, isSecretName, name, parseRegQuery, posixProfilePath, readPosix, readWindows, registryValueType, sanitizeEnv, syncSystemScope, syncUserScope, writePosix, writeWindows };
+export { Config, EnvSystemService, REGISTRY_PATHS, apply, classifyRegistryError, isSecretName, name, parseRegQuery, posixProfilePath, readPosix, readWindows, registryValueType, sanitizeEnv, syncSystemScope, syncUserScope, writePosix, writeWindows };

@@ -3,7 +3,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { EnvError, ErrorCode } from "dsh-env-core";
-import { parseRegQuery, readWindows, registryValueType, writeWindows } from "../src/windows.js";
+import {
+  classifyRegistryError,
+  parseRegQuery,
+  readWindows,
+  registryValueType,
+  writeWindows,
+} from "../src/windows.js";
 import { readPosix, writePosix } from "../src/posix.js";
 
 const temporary: string[] = [];
@@ -165,5 +171,37 @@ describe("POSIX profile block", () => {
 
   it("returns an empty map when the profile does not exist", async () => {
     expect(await readPosix(join(tmpdir(), `missing-${Date.now()}`))).toEqual({});
+  });
+});
+
+describe("Windows registry classification", () => {
+  it.skipIf(process.platform !== "win32")(
+    "reads the real user registry through reg.exe",
+    async () => {
+      await expect(readWindows("user")).resolves.toEqual(expect.any(Object));
+    },
+  );
+
+  it("maps access-denied output to an elevation error", () => {
+    expect(classifyRegistryError({ stderr: "错误: 拒绝访问。" })).toMatchObject({
+      code: ErrorCode.elevationRequired,
+    });
+    expect(classifyRegistryError({ message: "Access is denied (0x5)" })).toMatchObject({
+      code: ErrorCode.elevationRequired,
+    });
+  });
+
+  it("wraps other failures as provider errors", () => {
+    expect(classifyRegistryError({ stderr: "系统找不到指定的文件" })).toMatchObject({
+      code: ErrorCode.providerFailed,
+    });
+  });
+
+  it("fails when a removed value is still visible after the write", async () => {
+    const run = async (args: readonly string[]): Promise<string> =>
+      args[0] === "query" ? "HKCU\\Environment\r\n    FOO    REG_SZ    1\r\n" : "";
+    await expect(writeWindows("user", { set: {}, unset: ["FOO"] }, run)).rejects.toMatchObject({
+      code: ErrorCode.verifyFailed,
+    });
   });
 });

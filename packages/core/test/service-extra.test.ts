@@ -1,7 +1,22 @@
-import { describe, expect, it, vi } from "vitest";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Context } from "@deepseek-ai/cordis";
-import { EnvService, MemoryStateStore, createState } from "../src/index.js";
+import {
+  EnvService,
+  FileStateStore,
+  MemoryStateStore,
+  createState,
+  mountProjectAutoActivation,
+} from "../src/index.js";
 import type { Config } from "../src/index.js";
+
+const temporary: string[] = [];
+
+afterEach(async () => {
+  await Promise.all(temporary.splice(0).map((path) => rm(path, { recursive: true, force: true })));
+});
 
 const config: Config = {
   storageBackend: "json",
@@ -140,5 +155,179 @@ describe("service accessors", () => {
     });
     await core.dispose();
     expect(close).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("file-backed snapshots and journal", () => {
+  it("stores snapshot payloads in content-addressed files and keeps state metadata small", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-snap-"));
+    temporary.push(dataDir);
+    const core = new EnvService(
+      new Context(),
+      { ...config, dataDir, maxSnapshots: 2 },
+      { store: new FileStateStore(dataDir) },
+    );
+    for (const value of ["one", "two", "three", "four"]) {
+      await core.apply((await core.planSet("project", "FOO", value)).id);
+    }
+    const state = JSON.parse(await readFile(join(dataDir, "state.json"), "utf8")) as {
+      snapshots: Record<string, { entries?: unknown; keyCount?: number; digest?: string }>;
+    };
+    const rows = Object.values(state.snapshots);
+    expect(rows.length).toBe(2);
+    expect(rows.every((row) => row.entries === undefined && row.keyCount === 1)).toBe(true);
+    expect((await readdir(join(dataDir, "snapshots"))).length).toBe(2);
+
+    const snapshots = await core.snapshots("project");
+    expect(snapshots[0]?.entries?.FOO?.value).toBe("three");
+    const restored = await core.rollback(snapshots[0]!.ref);
+    expect(restored.revision).toBe(5);
+    expect((await core.get("FOO", "project")).value).toBe("three");
+    await core.dispose();
+  });
+
+  it("mirrors journal segments to ndjson and prunes beyond the segment window", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-journal-"));
+    temporary.push(dataDir);
+    const core = new EnvService(
+      new Context(),
+      {
+        ...config,
+        dataDir,
+        journalLimit: 1,
+        journalMaxSegments: 2,
+        journalRetentionDays: 0,
+      },
+      { store: new FileStateStore(dataDir) },
+    );
+    for (const key of ["A", "B", "C", "D"]) {
+      await core.apply((await core.planSet("project", key, key)).id);
+    }
+    const state = JSON.parse(await readFile(join(dataDir, "state.json"), "utf8")) as {
+      journalSegments: Record<string, { file?: string; records?: unknown[] }>;
+    };
+    expect(Object.values(state.journalSegments).length).toBe(2);
+    const files = await readdir(join(dataDir, "journal"));
+    expect(files.length).toBe(2);
+    expect(Object.values(state.journalSegments).every((row) => row.file)).toBe(true);
+    const journal = await core.journal({ limit: 100 });
+    expect(journal.total).toBe(3);
+    expect(journal.records.map((row) => row.seq).sort()).toEqual([2, 3, 4]);
+    await core.dispose();
+  });
+});
+
+describe("snapshot payload fallbacks", () => {
+  it("keeps entries inline when the store has no blob backend", async () => {
+    const core = new EnvService(new Context(), config, {
+      store: {
+        load: async () => createState(),
+        save: async () => undefined,
+      },
+    });
+    await core.apply((await core.planSet("project", "FOO", "one")).id);
+    await core.apply((await core.planSet("project", "FOO", "two")).id);
+    const snapshots = await core.snapshots("project");
+    const one = snapshots.find((row) => row.keyCount === 1);
+    expect(one?.entries).toBeDefined();
+    expect(one?.keyCount).toBe(1);
+    await core.dispose();
+  });
+
+  it("reports a missing blob when rolling back", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-missing-"));
+    temporary.push(dataDir);
+    const store = new FileStateStore(dataDir);
+    const core = new EnvService(new Context(), { ...config, dataDir }, { store });
+    await core.apply((await core.planSet("project", "FOO", "one")).id);
+    const snapshot = (await core.snapshots("project"))[0]!;
+    await rm(join(dataDir, "snapshots"), { recursive: true, force: true });
+    const list = await core.snapshots("project");
+    expect(list[0]?.entries).toEqual({});
+    await expect(core.rollback(snapshot.ref)).rejects.toMatchObject({ code: "E_SNAPSHOT_MISSING" });
+    await core.dispose();
+  });
+
+  it("ignores snapshot GC failures", async () => {
+    const blobs = {
+      put: vi.fn(async () => undefined),
+      get: vi.fn(async () => undefined),
+      delete: vi.fn(async () => undefined),
+      list: vi.fn(async () => {
+        throw new Error("listing failed");
+      }),
+    };
+    const core = new EnvService(new Context(), config, {
+      store: { load: async () => createState(), save: async () => undefined, blobs },
+    });
+    await core.apply((await core.planSet("project", "FOO", "one")).id);
+    expect((await core.snapshots("project")).length).toBe(1);
+    await core.dispose();
+  });
+});
+
+describe("project directory sync", () => {
+  it("returns none without a marker and activates one when present", async () => {
+    const service = new EnvService(new Context(), config, { store: new MemoryStateStore() });
+    const empty = await mkdtemp(join(tmpdir(), "dsh-env-empty-"));
+    const project = await mkdtemp(join(tmpdir(), "dsh-env-project-"));
+    temporary.push(empty, project);
+    expect((await service.syncProjectDirectory(empty)).action).toBe("none");
+    await writeFile(
+      join(project, ".dshenv.toml"),
+      '[project]\nname = "demo"\n\n[env]\nDEMO = "one"\n',
+      "utf8",
+    );
+    const activated = await service.syncProjectDirectory(project);
+    expect(activated.action).toBe("activated");
+    expect(activated.active?.scope).toBe("project:demo");
+    expect((await service.resolve("project:demo")).values.DEMO?.value).toBe("one");
+    expect((await service.syncProjectDirectory(project)).action).toBe("unchanged");
+    expect((await service.syncProjectDirectory(empty)).action).toBe("deactivated");
+    expect((await service.currentProject()).active).toBeUndefined();
+    expect((await service.resolve("project:demo")).values.DEMO?.value).toBe("one");
+    await service.dispose();
+  });
+
+  it("mounts an agent/pre-step bridge that de-duplicates and survives failures", async () => {
+    const sync = vi.fn(async () => ({ action: "none" as const, cwd: "" }));
+    const warn = vi.fn();
+    let listener: ((payload: unknown, next: () => unknown) => unknown) | undefined;
+    const directory = {
+      get: vi.fn(() => {
+        return "/work";
+      }),
+    };
+    const ctx = {
+      get: (name: string) => (name === "workingDirectory" ? directory : undefined),
+      on: (name: string, fn: (payload: unknown, next: () => unknown) => unknown) => {
+        if (name === "agent/pre-step") listener = fn;
+      },
+      logger: { warn },
+    } as unknown as Context;
+    expect(
+      mountProjectAutoActivation(ctx, { syncProjectDirectory: sync } as unknown as EnvService),
+    ).toBe(true);
+    const session = {};
+    const next = vi.fn(() => ({ kind: "enter" }));
+    await listener!({ agent: { session } }, next);
+    expect(sync).toHaveBeenCalledWith("/work");
+    await listener!({ agent: { session } }, next);
+    expect(sync).toHaveBeenCalledTimes(1);
+    expect(next).toHaveBeenCalledTimes(2);
+    directory.get.mockImplementationOnce(() => {
+      throw new Error("read failed");
+    });
+    await listener!({ agent: { session: {} } }, next);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("working directory read failed"));
+    sync.mockRejectedValueOnce(new Error("sync failed"));
+    await listener!({ agent: { session: {} } }, next);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("auto activation failed"));
+    expect(next).toHaveBeenCalled();
+    expect(
+      mountProjectAutoActivation(ctx, { syncProjectDirectory: sync } as unknown as EnvService, {
+        enabled: false,
+      }),
+    ).toBe(false);
   });
 });

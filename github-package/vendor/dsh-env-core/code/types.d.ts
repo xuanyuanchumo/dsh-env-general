@@ -67,7 +67,10 @@ export type EnvOp = {
     entry: EnvEntry;
 } | {
     op: "unset";
+    /** Normalized key; without {@link exact} every case variant is removed. */
     key: string;
+    /** Remove only this spelling, keeping other case variants (case-dup repair). */
+    exact?: boolean;
 };
 /** One row of a diff. */
 export interface DiffItem {
@@ -94,7 +97,10 @@ export interface Snapshot {
     scope: ScopeId;
     revision: number;
     createdAt: string;
-    entries: Record<string, EnvEntry>;
+    /** Number of entries in the snapshot, even when the payload lives in a blob. */
+    keyCount?: number;
+    /** Entries are embedded only when the store has no blob backend. */
+    entries?: Record<string, EnvEntry>;
     ledger?: PathLedger;
 }
 /** Archived journal records, kept after the live journal window fills. */
@@ -102,7 +108,11 @@ export interface JournalSegment {
     id: string;
     from: number;
     to: number;
-    records: JournalRecord[];
+    /** Number of records in the segment, even when the payload lives in a file. */
+    count?: number;
+    /** Relative blob name (`journal/<id>.ndjson`) once mirrored to disk. */
+    file?: string;
+    records?: JournalRecord[];
 }
 /** One audit journal record. */
 export interface JournalRecord {

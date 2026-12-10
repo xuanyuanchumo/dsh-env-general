@@ -306,6 +306,10 @@ async function buildOverview(tools, requestedScope, core, options = {}) {
 		};
 	}));
 	const selected = lists.find((row) => row.id === selectedScope) ?? lists[lists.length - 1];
+	const cacheKey = `${summary ? "summary" : "full"}:${selectedScope}`;
+	const signature = lists.map((row) => `${row.id}:${row.revision}:${row.count}`).join("|");
+	const cached = options.cache?.get(cacheKey);
+	if (cached && cached.signature === signature) return cached.data;
 	let runtimeData = {};
 	let snapshotData = {};
 	let diagnosticData = {};
@@ -338,7 +342,7 @@ async function buildOverview(tools, requestedScope, core, options = {}) {
 	} catch (error) {
 		warnings.push(`envCore.listScopes: ${errorBody(error).message}`);
 	}
-	return {
+	const data = {
 		version: VERSION,
 		platform: process.platform,
 		scopes: lists.map(({ entries: _entries, ...row }) => {
@@ -366,6 +370,17 @@ async function buildOverview(tools, requestedScope, core, options = {}) {
 		journalTotal,
 		warnings
 	};
+	if (options.cache) {
+		if (options.cache.size >= 12) {
+			const oldest = options.cache.keys().next().value;
+			if (oldest !== void 0 && oldest !== cacheKey) options.cache.delete(oldest);
+		}
+		options.cache.set(cacheKey, {
+			signature,
+			data
+		});
+	}
+	return data;
 }
 /** Build the PATH probe payload: saved selection plus the probed segments. */
 async function buildPaths(tools, options = {}) {
@@ -393,6 +408,7 @@ async function buildPaths(tools, options = {}) {
 /** Create the exact routes this panel owns. Exported for contract tests. */
 function createRoutes(ctx, config) {
 	const tools = toolsOf(ctx);
+	const overviewCache = /* @__PURE__ */ new Map();
 	return [
 		{
 			kind: "exact",
@@ -418,7 +434,10 @@ function createRoutes(ctx, config) {
 				if (!guard(req, res, "GET", config)) return;
 				try {
 					const url = new URL(req.url ?? "/", "http://localhost");
-					conditionalJson(req, res, await buildOverview(tools, url.searchParams.get("scope") ?? "project", coreOf(ctx), { mode: url.searchParams.get("mode") === "summary" ? "summary" : "full" }));
+					conditionalJson(req, res, await buildOverview(tools, url.searchParams.get("scope") ?? "project", coreOf(ctx), {
+						mode: url.searchParams.get("mode") === "summary" ? "summary" : "full",
+						cache: overviewCache
+					}));
 				} catch (error) {
 					json(res, 500, {
 						ok: false,

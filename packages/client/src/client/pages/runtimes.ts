@@ -107,10 +107,24 @@ export function createRuntimePage(ui: Ui) {
                         badge(row.adapter || "native", "path"),
                         row.selected === false ? badge("未选", "path") : null,
                         row.custom ? badge("自定义", "path") : null,
+                        row.rootOverride ? badge("根已覆盖", "path") : null,
                         row.locked ? badge(`锁定 ${row.locked}`, "lock") : null,
                         updateBadge(row),
                       ),
                       h("div", { className: "dsh-env-runtime-meta" }, row.root || "未探测到根目录"),
+                      h(
+                        "div",
+                        { className: "dsh-env-runtime-meta" },
+                        h("span", null, "环境变量"),
+                        ` ${row.envKey || "—"}`,
+                        (row.env || []).length
+                          ? ` · ${(row.env || []).map((item: any) => item.key).join(" / ")}`
+                          : "",
+                        (row.launchers || []).length
+                          ? ` · 命令入口 ${(row.launchers || []).map((item: any) => item.name).join(" / ")}`
+                          : "",
+                        Number(row.pathPriority) > 0 ? ` · PATH 优先 ${row.pathPriority}` : "",
+                      ),
                     ),
                     h(
                       "div",
@@ -133,6 +147,17 @@ export function createRuntimePage(ui: Ui) {
                         },
                         "源",
                       ),
+                      !row.custom && row.adapter === "native"
+                        ? h(
+                            "button",
+                            {
+                              className: "dsh-env-btn ghost",
+                              onClick: () => setModal({ kind: "runtime-root", row }),
+                              title: row.rootOverride ? "当前使用覆盖根" : "修改内置族的安装根",
+                            },
+                            "安装根",
+                          )
+                        : null,
                       h(
                         "button",
                         {

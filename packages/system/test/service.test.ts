@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { Context } from "@deepseek-ai/cordis";
-import { EnvSystemService, type EnvSystemDeps } from "../src/index.js";
+import { EnvSystemService, apply, type EnvSystemDeps } from "../src/index.js";
 
 const config = { allowSystemWrite: false, pathLedger: true, sanitizeEnv: true };
 
@@ -79,5 +79,25 @@ describe("EnvSystemService", () => {
     ).childEnv();
     expect(raw).toHaveProperty("DSH_ENV_TEST_SECRET");
     delete process.env.DSH_ENV_TEST_SECRET;
+  });
+
+  it("rejects sys writes on POSIX even when elevation is allowed", async () => {
+    const service = new EnvSystemService(
+      new Context(),
+      { ...config, allowSystemWrite: true },
+      fakeDeps("darwin"),
+    );
+    await expect(service.write("sys", { set: {}, unset: [] })).rejects.toMatchObject({
+      code: "E_SCOPE_NOT_WRITABLE",
+    });
+  });
+
+  it("defaults adapters to the current platform and mounts on a context", () => {
+    const ctx = new Context();
+    apply(ctx, config);
+    const service = new EnvSystemService(new Context(), config);
+    expect(service.capabilities().platform).toBe(process.platform);
+    expect(service.childEnv()).toHaveProperty("PATH");
+    expect(ctx.envSystem).toBeInstanceOf(EnvSystemService);
   });
 });

@@ -5,6 +5,34 @@ export interface StateStore {
     load(): Promise<EnvState>;
     save(state: EnvState): Promise<void>;
     close?(): Promise<void>;
+    /** Optional content-addressed blob backend for snapshots and journal mirrors. */
+    blobs?: BlobStore;
+}
+/** Flat file storage for large, immutable artefacts (snapshots, journal segments). */
+export interface BlobStore {
+    put(name: string, data: string): Promise<void>;
+    get(name: string): Promise<string | undefined>;
+    delete(name: string): Promise<void>;
+    /** One-level listing under a prefix such as `snapshots` or `journal`. */
+    list(prefix: string): Promise<string[]>;
+}
+/** In-memory blobs for tests and previews. */
+export declare class MemoryBlobStore implements BlobStore {
+    private readonly entries;
+    put(name: string, data: string): Promise<void>;
+    get(name: string): Promise<string | undefined>;
+    delete(name: string): Promise<void>;
+    list(prefix: string): Promise<string[]>;
+}
+/** Atomic files under `<data>/snapshots` and `<data>/journal`. */
+export declare class FileBlobStore implements BlobStore {
+    private readonly root;
+    constructor(root: string);
+    private pathFor;
+    put(name: string, data: string): Promise<void>;
+    get(name: string): Promise<string | undefined>;
+    delete(name: string): Promise<void>;
+    list(prefix: string): Promise<string[]>;
 }
 /** Normalize a parsed state so older documents keep loading. */
 export declare function normalizeState(raw: unknown): EnvState;
@@ -13,6 +41,7 @@ export declare function defaultDataDir(): string;
 /** In-memory store used by tests and previews. */
 export declare class MemoryStateStore implements StateStore {
     private state;
+    readonly blobs: MemoryBlobStore;
     constructor(initial?: EnvState);
     load(): Promise<EnvState>;
     save(state: EnvState): Promise<void>;
@@ -20,6 +49,7 @@ export declare class MemoryStateStore implements StateStore {
 /** Single-document JSON store with atomic replace. */
 export declare class FileStateStore implements StateStore {
     private readonly file;
+    readonly blobs: FileBlobStore;
     constructor(dataDir?: string);
     get path(): string;
     load(): Promise<EnvState>;
@@ -28,7 +58,8 @@ export declare class FileStateStore implements StateStore {
 /** KV-backed store used when the host registers a storage backend. */
 export declare class KvStateStore implements StateStore {
     private readonly unit;
-    constructor(unit: KvUnit);
+    readonly blobs: BlobStore;
+    constructor(unit: KvUnit, dataDir?: string);
     load(): Promise<EnvState>;
     save(state: EnvState): Promise<void>;
     close(): Promise<void>;
@@ -48,4 +79,4 @@ export declare function openKvStore(storage: {
             };
         };
     };
-}, backendName?: string): Promise<KvStateStore | undefined>;
+}, backendName?: string, dataDir?: string): Promise<KvStateStore | undefined>;

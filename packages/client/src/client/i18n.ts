@@ -4,7 +4,7 @@ export type Locale = "zh" | "en";
 
 type Vars = Record<string, string | number>;
 
-const MESSAGES: Record<Locale, Record<string, string>> = {
+export const MESSAGES: Record<Locale, Record<string, string>> = {
   zh: {
     "app.title": "环境与运行时",
     "app.subtitle":
