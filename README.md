@@ -2,6 +2,7 @@
 
 [![GitHub](https://img.shields.io/badge/GitHub-xuanyuanchumo-181717?logo=github)](https://github.com/xuanyuanchumo)
 [![Repository](https://img.shields.io/badge/repository-dsh--env--general-4f7cff?logo=git)](https://github.com/xuanyuanchumo/dsh-env-general)
+[![npm](https://img.shields.io/npm/v/dsh-env-general?logo=npm)](https://www.npmjs.com/package/dsh-env-general)
 
 DeepSeek Harness（DSH）的统一环境与运行时管理器。用一个插件管理六层作用域的环境变量，以及 Node、npm、pnpm、Python、Java、Maven、Go、Rust 等运行时的版本安装与切换。
 
@@ -101,7 +102,20 @@ pnpm --filter dsh-env-general pack --pack-destination dist
 
 ## 安装
 
-桌面端与网页端共用 profile 机制，直接从 GitHub 仓库安装，不需要 npm registry、不需要 pnpm workspace，也不需要本地 `file:` 链接：
+桌面端与网页端共用 profile 机制。组合包已发布到 npm（当前 `0.9.4`），推荐直接安装：
+
+```bash
+# 桌面端
+dsh plugin --profile desktop add dsh-env-general
+
+# 网页端（已有 web profile）
+dsh plugin --profile web add dsh-env-general
+dsh web
+```
+
+`dsh` 会从 npm registry 解析 `dsh-env-client`、`dsh-env-core`、`dsh-env-system`、`dsh-env-runtime`、`dsh-env-tools` 五个实现包；不需要本地 workspace 或 `file:` 链接。
+
+如果不想使用 npm registry，也可以直接从 GitHub 仓库安装自包含直装包：
 
 ```bash
 # 桌面端
@@ -151,6 +165,7 @@ dsh plugin --profile desktop add file:D:/Projects/TraeProjects/dsh-env-general/g
 ## 仓库与反馈
 
 - GitHub：<https://github.com/xuanyuanchumo/dsh-env-general>
+- npm：<https://www.npmjs.com/package/dsh-env-general>
 - 作者：<https://github.com/xuanyuanchumo>
 - 问题与建议：<https://github.com/xuanyuanchumo/dsh-env-general/issues>
 
