@@ -14,6 +14,11 @@ export interface UiLocale {
   subscribe?: (fn: () => void) => () => void;
 }
 
+/** Resolve an API path against the app origin, never the current route. */
+export function apiUrl(path: string, base: string): string {
+  return new URL(path.startsWith("/") ? path : `/${path}`, base).toString();
+}
+
 export function createUi(React: typeof ReactNS, locale?: UiLocale): Ui {
   const baseH = React.createElement;
   const { useCallback, useEffect, useMemo, useState } = React;
@@ -67,7 +72,7 @@ export function createUi(React: typeof ReactNS, locale?: UiLocale): Ui {
   const responseCache = new Map<string, { etag: string; data: unknown }>();
 
   async function request<T = any>(path: string, init?: RequestInit): Promise<T> {
-    const url = new URL(path, document.baseURI).toString();
+    const url = apiUrl(path, document.baseURI);
     const method = (init?.method ?? "GET").toUpperCase();
     const cached = method === "GET" ? responseCache.get(url) : undefined;
     const headers = new Headers(init?.headers);

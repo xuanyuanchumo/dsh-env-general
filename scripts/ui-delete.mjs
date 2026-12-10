@@ -17,7 +17,7 @@ const cont = page.getByText("继续", { exact: true });
 if (await cont.count()) await cont.first().click();
 else await page.keyboard.press("Escape");
 await page.waitForTimeout(600);
-await page.getByText("环境", { exact: true }).first().click();
+await page.getByText(/^环境(与运行时)?$/u).first().click();
 await page.waitForTimeout(1000);
 await page.getByText("变量", { exact: true }).first().click();
 await page.waitForTimeout(400);

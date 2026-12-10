@@ -77,6 +77,28 @@ describe("host locale bridge", () => {
     expect(dispose).toHaveBeenCalled();
   });
 
+  it("routes locale registration through ctx.effect when available", () => {
+    const dispose = vi.fn();
+    const effect = vi.fn((factory: () => () => void) => factory());
+    const ctx = {
+      locale: {
+        register: vi.fn(() => dispose),
+        bind: () => (key: string) => key,
+        getSnapshot: () => ({ active: "en" }),
+      },
+    };
+    const host = hostLocaleOf(ctx, effect);
+    expect(effect).toHaveBeenCalledWith(
+      expect.any(Function),
+      "dsh-env-client: locale dictionaries",
+    );
+    expect(host.dispose).toBeUndefined();
+    const cleanup = effect.mock.results[0]?.value;
+    expect(typeof cleanup).toBe("function");
+    (cleanup as () => void)();
+    expect(dispose).toHaveBeenCalled();
+  });
+
   it("falls back when the host has no locale service", () => {
     expect(hostLocaleOf({})).toEqual({});
     expect(hostLocaleOf({ locale: {} })).toEqual({});

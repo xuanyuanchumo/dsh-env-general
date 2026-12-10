@@ -7060,6 +7060,10 @@
       return value;
     }
     // src/client/ui.ts
+    /** Resolve an API path against the app origin, never the current route. */
+    function apiUrl(path, base) {
+      return new URL(path.startsWith("/") ? path : `/${path}`, base).toString();
+    }
     function createUi(React, locale) {
       const baseH = React.createElement;
       const { useCallback, useEffect, useMemo, useState } = React;
@@ -7107,7 +7111,7 @@
       }
       const responseCache = /* @__PURE__ */ new Map();
       async function request(path, init) {
-        const url = new URL(path, document.baseURI).toString();
+        const url = apiUrl(path, document.baseURI);
         const method = (init?.method ?? "GET").toUpperCase();
         const cached = method === "GET" ? responseCache.get(url) : void 0;
         const headers = new Headers(init?.headers);
@@ -7485,16 +7489,24 @@
     }
     // src/client/main.ts
     /** Translate through the host locale when available, keeping the local store as a fallback. */
-    function hostLocaleOf(ctx) {
+    function hostLocaleOf(ctx, effect) {
       const locale = ctx.locale;
       if (!locale?.bind || !locale.getSnapshot) return {};
       let dispose;
-      try {
-        dispose = locale.register?.("dsh.env", {
-          zh: MESSAGES.zh,
-          en: MESSAGES.en,
-        });
-      } catch {}
+      const register = () => {
+        try {
+          dispose = locale.register?.("dsh.env", {
+            zh: MESSAGES.zh,
+            en: MESSAGES.en,
+          });
+        } catch {}
+      };
+      if (effect)
+        effect(() => {
+          register();
+          return () => dispose?.();
+        }, "dsh-env-client: locale dictionaries");
+      else register();
       const t = locale.bind("dsh.env");
       const getLocale = () => normalizeLocale(locale.getSnapshot?.().active);
       const setLocale = (next) => {
@@ -7509,12 +7521,13 @@
           toggle: () => setLocale(getLocale() === "zh" ? "en" : "zh"),
           subscribe: locale.subscribe ? (fn) => locale.subscribe(fn) : void 0,
         },
-        dispose,
+        dispose: effect ? void 0 : dispose,
       };
     }
     function createClient(React) {
       function apply(ctx) {
-        const host = hostLocaleOf(ctx);
+        const effect = typeof ctx.effect === "function" ? ctx.effect : void 0;
+        const host = hostLocaleOf(ctx, effect);
         const ui = createUi(React, host.ui);
         const { h, ensureStyles, icon, PANEL_ID } = ui;
         const App = createApp(ui, {
@@ -7538,7 +7551,13 @@
           DiagnosticsPage: createDiagnosticsPage(ui),
           AuditPage: createAuditPage(ui),
         });
-        const disposeStyle = ensureStyles();
+        let disposeStyle;
+        if (effect)
+          effect(() => {
+            disposeStyle = ensureStyles();
+            return () => disposeStyle?.();
+          }, "dsh-env-client: styles");
+        else disposeStyle = ensureStyles();
         const disposers = [];
         const renderIcon = (props) => {
           const size = props && props.size ? props.size : 18;
@@ -7561,7 +7580,7 @@
             {
               name: "sidebar.panellist",
               id: PANEL_ID,
-              label: () => "环境",
+              label: () => ui.t("app.title"),
               order: 64,
             },
             renderIcon,
@@ -7585,7 +7604,7 @@
           } finally {
             for (const dispose of disposers) dispose();
             host.dispose?.();
-            disposeStyle();
+            if (!effect) disposeStyle?.();
           }
         };
       }

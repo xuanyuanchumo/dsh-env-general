@@ -1,5 +1,6 @@
 import type { Context } from "@deepseek-ai/cordis";
 import { defineTool, type ToolDefinition } from "@deepseek-ai/dsh-tools";
+import { EnvError, ErrorCode } from "dsh-env-core";
 import type { RuntimeSpec, SourceFormat, SourceKind } from "dsh-env-runtime";
 import { OUT, asJson, runtimeOf, renderJson } from "./helpers.js";
 
@@ -9,7 +10,7 @@ const runtimeIdParam = {
   required: true as const,
 };
 
-/** Build the twenty runtime_* and source_* tools. */
+/** Build the runtime_* and source_* tools. */
 export function runtimeTools(ctx: Context): ToolDefinition[] {
   return [
     defineTool({
@@ -474,7 +475,7 @@ export function runtimeTools(ctx: Context): ToolDefinition[] {
       async execute(args) {
         const runtime = runtimeOf(ctx);
         if (args.action === "list") return asJson({ jobs: runtime.jobList() });
-        if (!args.jobId) throw new Error("jobId is required");
+        if (!args.jobId) throw new EnvError(ErrorCode.valueInvalid, "jobId is required");
         if (args.action === "cancel") {
           const cancelled = runtime.jobCancel(args.jobId, args.reason);
           return asJson({ jobId: args.jobId, cancelled, job: runtime.jobGet(args.jobId) ?? null });
@@ -482,7 +483,7 @@ export function runtimeTools(ctx: Context): ToolDefinition[] {
         if (args.action === "get") {
           return asJson({ job: runtime.jobGet(args.jobId) ?? null });
         }
-        throw new Error(`unknown job action: ${args.action}`);
+        throw new EnvError(ErrorCode.valueInvalid, `unknown job action: ${args.action}`);
       },
     }),
 
@@ -656,11 +657,12 @@ export function runtimeTools(ctx: Context): ToolDefinition[] {
         const root = args.root?.trim() || "";
         const action = args.action === "add" || args.action === "remove" ? args.action : "set";
         if (action === "add") {
-          if (!root) throw new Error("root is required for action=add");
+          if (!root) throw new EnvError(ErrorCode.valueInvalid, "root is required for action=add");
           return asJson({ runtime: await runtime.addInstallRoot(args.runtimeId, root) });
         }
         if (action === "remove") {
-          if (!root) throw new Error("root is required for action=remove");
+          if (!root)
+            throw new EnvError(ErrorCode.valueInvalid, "root is required for action=remove");
           return asJson({ runtime: await runtime.removeInstallRoot(args.runtimeId, root) });
         }
         return asJson({ runtime: await runtime.setInstallRoot(args.runtimeId, root || null) });

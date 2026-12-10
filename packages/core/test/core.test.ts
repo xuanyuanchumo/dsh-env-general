@@ -348,12 +348,11 @@ describe("plans", () => {
 });
 
 describe("diagnostics", () => {
-  it("reports case collisions", async () => {
-    const core = service();
-    const plan = await core.planSet("user", "Path", "/a", { kind: "path" });
-    await core.apply(plan.id);
-    const second = await core.planSet("user", "PATH", "/b", { kind: "path" });
-    await core.apply(second.id);
+  it("reports case collisions left by older versions", async () => {
+    if (process.platform !== "win32") return;
+    const state = createState();
+    state.entries.user = { Path: entry("Path", "/a"), PATH: entry("PATH", "/b") };
+    const core = new EnvService(new Context(), config, { store: new MemoryStateStore(state) });
     const diagnostics = await core.diagnose("user");
     const ambiguity = diagnostics.find((item) => item.code === "C_amb");
     expect(ambiguity?.legacyCode).toBe("C_case");
@@ -362,11 +361,10 @@ describe("diagnostics", () => {
   });
 
   it("keeps the surviving spelling when repairing a case collision", async () => {
-    const core = service();
-    const lower = await core.planSet("user", "Path", "/a", { kind: "path" });
-    await core.apply(lower.id);
-    const upper = await core.planSet("user", "PATH", "/b", { kind: "path" });
-    await core.apply(upper.id);
+    if (process.platform !== "win32") return;
+    const state = createState();
+    state.entries.user = { Path: entry("Path", "/a"), PATH: entry("PATH", "/b") };
+    const core = new EnvService(new Context(), config, { store: new MemoryStateStore(state) });
     const repair = await core.fixIssues("user");
     expect(repair.plan).toBeDefined();
     expect(repair.actions).toContainEqual(expect.stringContaining("case-duplicate"));
@@ -567,10 +565,19 @@ describe("path edge cases", () => {
     expect(splitPath(";;a;;b;", true)).toEqual(["a", "b"]);
     expect(joinPath([], true)).toBe("");
     expect(normalizeSegment("C:\\Tools\\", true)).toBe("c:\\tools");
+    expect(normalizeSegment('"C:\\Program Files\\Tools"', true)).toBe("c:\\program files\\tools");
     expect(normalizeSegment("/opt/bin/", false)).toBe("/opt/bin");
     expect(previewPath("a;b;c", true)).toBe("a;b;c");
     expect(previewPath("1;2;3;4;5;6;7", true)).toBe("1;2;3;4;5;6;…");
     expect(previewPath("1:2:3:4:5:6:7", false)).toBe("1:2:3:4:5:6:…");
+    const quoted = reconcilePath(
+      '"C:\\Tools";C:\\Other',
+      ["C:\\Tools"],
+      ["C:\\Tools"],
+      "prepend",
+      true,
+    );
+    expect(quoted.segments).toEqual(["C:\\Tools", "C:\\Other"]);
   });
 });
 

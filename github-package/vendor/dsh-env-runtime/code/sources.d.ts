@@ -14,7 +14,7 @@ export interface IndexEntry {
     channel?: string;
 }
 /** Parse one index payload into normalized entries. */
-export declare function parseIndex(format: SourceFormat, payload: string, platform?: NodeJS.Platform, arch?: string): IndexEntry[];
+export declare function parseIndex(format: SourceFormat, payload: string, platform?: NodeJS.Platform, arch?: string, sourceUrl?: string): IndexEntry[];
 /** Result of one conditional index fetch. */
 export interface IndexFetch {
     rows: IndexEntry[];

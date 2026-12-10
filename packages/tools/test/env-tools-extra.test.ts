@@ -216,6 +216,25 @@ describe("env tool workflows", () => {
     importSpy.mockRestore();
   });
 
+  it("discards the staged plan when the vault write fails", async () => {
+    const { run, core, setFailSet } = await setup();
+    setFailSet(true);
+    const discard = vi.spyOn(core, "discardPlan");
+    await expect(
+      run("env_vault_set", { scope: "project", key: "TOKEN", value: "secret" }),
+    ).rejects.toMatchObject({ code: "E_PROVIDER_FAILED" });
+    expect(discard).toHaveBeenCalledTimes(1);
+    expect((await run("env_list", { scope: "project" })).entries).toEqual([]);
+
+    discard.mockRejectedValueOnce(new Error("state store unavailable"));
+    await expect(
+      run("env_vault_set", { scope: "project", key: "TOKEN", value: "secret" }),
+    ).rejects.toMatchObject({
+      code: "E_STATE_INCONSISTENT",
+      message: expect.stringContaining("could not be discarded"),
+    });
+  });
+
   it("keeps a staged secret when the committed state still references it", async () => {
     const { run, core, secrets } = await setup();
     const apply = core.apply.bind(core);

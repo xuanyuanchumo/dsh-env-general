@@ -86,7 +86,9 @@ export class FileBlobStore implements BlobStore {
   async list(prefix: string): Promise<string[]> {
     try {
       const names = await readdir(join(this.root, prefix));
-      return names.filter((name) => !name.endsWith(".tmp")).map((name) => `${prefix}/${name}`);
+      return names
+        .filter((name) => !name.endsWith(".tmp") && !name.includes(".tmp-"))
+        .map((name) => `${prefix}/${name}`);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
       throw error;

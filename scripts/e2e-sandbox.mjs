@@ -257,7 +257,7 @@ async function main() {
   const restore = await api("runtime_select", { runtimeIds: ids });
   check("runtime selection restored", restore.body.data?.selected?.length === ids.length);
 
-  await page.getByText("环境", { exact: true }).first().click({ force: true });
+  await page.getByText(/^环境(与运行时)?$/u).first().click({ force: true });
   await page.waitForTimeout(5_000);
   const panel = await page.locator("body").innerText();
   check("panel title", panel.includes("环境与运行时"));

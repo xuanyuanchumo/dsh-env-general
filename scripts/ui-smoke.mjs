@@ -18,7 +18,7 @@ const cont = page.getByText("继续", { exact: true });
 if (await cont.count()) await cont.first().click();
 else await page.keyboard.press("Escape");
 await page.waitForTimeout(700);
-await page.getByText("环境", { exact: true }).first().click();
+await page.getByText(/^环境(与运行时)?$/u).first().click();
 await page.waitForTimeout(2500);
 const body = await page.locator("body").innerText();
 console.log("HAS_PANEL", body.includes("环境与运行时"), "HAS_SCOPES", body.includes("DSH 全局"));

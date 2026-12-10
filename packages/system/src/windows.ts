@@ -130,13 +130,17 @@ export async function writeWindows(
     }
   }
   const after = await readWindows(scope, run);
+  // Registry value names are case-insensitive; `reg add /v PATH` updates an
+  // existing `Path` value and the read-back keeps its original spelling.
+  const afterNames = new Map(Object.keys(after).map((name) => [name.toLowerCase(), name]));
   for (const [key, value] of Object.entries(changes.set)) {
-    if ((after[key] ?? "") !== value) {
+    const actual = afterNames.get(key.toLowerCase()) ?? key;
+    if ((after[actual] ?? "") !== value) {
       throw new EnvError(ErrorCode.verifyFailed, `registry read-back mismatch for ${key}`);
     }
   }
   for (const key of changes.unset) {
-    if (key in after) {
+    if (afterNames.has(key.toLowerCase())) {
       throw new EnvError(ErrorCode.verifyFailed, `registry still contains ${key} after removal`);
     }
   }

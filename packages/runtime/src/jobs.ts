@@ -106,7 +106,19 @@ export class RuntimeJobs {
   async wait(id: string, timeoutMs = 5_000): Promise<RuntimeJobView | undefined> {
     const record = this.records.get(id);
     if (!record) return undefined;
-    await Promise.race([record.promise, new Promise((resolve) => setTimeout(resolve, timeoutMs))]);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        record.promise,
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+          // A waiter must not keep the host process alive after the tool call.
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
     return this.get(id);
   }
 

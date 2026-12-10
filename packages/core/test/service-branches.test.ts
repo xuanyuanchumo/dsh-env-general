@@ -160,8 +160,12 @@ describe("fresh and legacy scopes", () => {
     const core = new EnvService(new Context(), config, { store: new MemoryStateStore() });
     await core.ready();
     const code = { code: "E_SCOPE_NOT_WRITABLE" };
+    await expect(core.planSet("sys", "A", "1")).rejects.toMatchObject(code);
     await expect(core.planUnset("sys", ["A"])).rejects.toMatchObject(code);
     await expect(core.planBatch("sys", { A: "1" })).rejects.toMatchObject(code);
+    await expect(
+      core.planPath("sys", "C:\\bin", { node: "C:\\node" }, ["node"]),
+    ).rejects.toMatchObject(code);
     await expect(
       core.planOps("sys", [{ op: "set", entry: createEntry("A", "1") }]),
     ).rejects.toMatchObject(code);
@@ -169,7 +173,90 @@ describe("fresh and legacy scopes", () => {
   });
 });
 
+describe("scope data structure invariants", () => {
+  it("keeps only one spelling when a Windows key is re-set with different case", async () => {
+    if (process.platform !== "win32") return;
+    const core = new EnvService(new Context(), config, { store: new MemoryStateStore() });
+    await core.apply((await core.planSet("user", "Path", "C:\\old")).id);
+    await core.apply((await core.planSet("user", "PATH", "C:\\new")).id);
+    const listed = await core.list("user");
+    expect(listed.entries.map((entry) => entry.key)).toEqual(["PATH"]);
+    expect((await core.rawEntries("user")).PATH?.value).toBe("C:\\new");
+    expect((await core.diagnose("user")).filter((item) => item.code === "C_amb")).toEqual([]);
+  });
+
+  it("filters by prefix case-insensitively on Windows and clamps negative limits", async () => {
+    const core = new EnvService(new Context(), config, { store: new MemoryStateStore() });
+    await core.apply((await core.planBatch("user", { APP_ONE: "1", APP_TWO: "2", OTHER: "3" })).id);
+    const upper = await core.list("user", { prefix: "APP_", limit: 1 });
+    expect(upper.total).toBe(2);
+    expect(upper.entries).toHaveLength(1);
+    expect(upper.truncated).toBe(true);
+    if (process.platform === "win32") {
+      const lower = await core.list("user", { prefix: "app_", limit: 5 });
+      expect(lower.total).toBe(2);
+    }
+    const negative = await core.list("user", { limit: -1 });
+    expect(negative.entries).toEqual([]);
+    expect(negative.truncated).toBe(true);
+  });
+
+  it("includes the active profile in project diagnostics", async () => {
+    const core = new EnvService(
+      new Context(),
+      { ...config, activeProfile: "work" },
+      { store: new MemoryStateStore() },
+    );
+    await core.apply((await core.planSet("profile:work", "FOO", "weak")).id);
+    await core.apply((await core.planSet("project:demo", "FOO", "strong")).id);
+    const diagnostics = await core.diagnose("project:demo");
+    expect(diagnostics).toContainEqual(
+      expect.objectContaining({ code: "C_shadow", scope: "project:demo", key: "FOO" }),
+    );
+  });
+
+  it("drops expired plans from a state document loaded at startup", async () => {
+    const state = createState();
+    state.plans.stale = {
+      id: "stale",
+      scope: "user",
+      baseRevision: 0,
+      createdAt: "2000-01-01T00:00:00.000Z",
+      expiresAt: "2000-01-01T00:10:00.000Z",
+      ops: [],
+      diff: [],
+      actor: "test",
+    };
+    const store = new MemoryStateStore(state);
+    const core = new EnvService(new Context(), config, { store });
+    await core.ready();
+    await expect(core.getPlan("stale")).rejects.toMatchObject({ code: "E_PLAN_EXPIRED" });
+    expect((await store.load()).plans.stale).toBeUndefined();
+  });
+
+  it("reports update (not add) when a project file key differs only by case on Windows", async () => {
+    if (process.platform !== "win32") return;
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-project-case-"));
+    temporary.push(dataDir);
+    const file = join(dataDir, ".dshenv.toml");
+    await writeFile(file, '[project]\nname = "demo"\n[env]\nFOO = "bar"\n');
+    const core = new EnvService(new Context(), config, { store: new MemoryStateStore() });
+    await core.apply((await core.planSet("project:demo", "foo", "old")).id);
+    const preview = await core.previewProjectActivation(dataDir);
+    expect(preview.set).toContainEqual(expect.objectContaining({ key: "FOO", action: "update" }));
+  });
+});
+
 describe("plans and journal guards", () => {
+  it("drops a staged plan without changing entries", async () => {
+    const core = new EnvService(new Context(), config, { store: new MemoryStateStore() });
+    const plan = await core.planSet("user", "STAGED", "value");
+    await expect(core.discardPlan(plan.id)).resolves.toBe(true);
+    await expect(core.getPlan(plan.id)).rejects.toBeDefined();
+    await expect(core.get("STAGED", "user")).rejects.toBeDefined();
+    await expect(core.discardPlan(plan.id)).resolves.toBe(false);
+  });
+
   it("rejects missing and expired plans and removes the expired record", async () => {
     const core = new EnvService(
       new Context(),

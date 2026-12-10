@@ -29,6 +29,18 @@ async function sha512File(file) {
 function partialPath(url, target) {
 	return `${target}.${createHash("sha1").update(url).digest("hex").slice(0, 12)}.part`;
 }
+/** Derive a safe cache filename from a URL, ignoring query and fragment. */
+function archiveNameFor(url, fallback) {
+	let name = "";
+	try {
+		name = new URL(url).pathname.split("/").pop() ?? "";
+	} catch {
+		name = url.split(/[?#]/u)[0]?.split("/").pop() ?? "";
+	}
+	const safe = name.trim();
+	if (!safe || safe === "." || safe === ".." || safe.includes("/") || safe.includes("\\")) return fallback;
+	return safe;
+}
 /** Remove stale or oversized `.part` files in one cache directory; returns deleted count. */
 async function sweepPartials(dir, options = {}) {
 	let names;
@@ -831,14 +843,29 @@ function adoptiumEntry(raw) {
 		size: typeof record.size === "number" ? record.size : void 0
 	};
 }
-function mavenEntries(payload) {
+/** Derive the repository base from a Maven metadata URL so mirrors stay mirrors. */
+function mavenBase(sourceUrl) {
+	const official = "https://repo.maven.apache.org/maven2";
+	if (!sourceUrl) return official;
+	try {
+		const url = new URL(sourceUrl);
+		const index = url.pathname.indexOf("/org/apache/maven/apache-maven/");
+		if (index < 0) return official;
+		return `${url.origin}${url.pathname.slice(0, index)}`;
+	} catch {
+		return official;
+	}
+}
+/** Maven Central metadata; archive URLs stay on the configured mirror. */
+function mavenEntries(payload, sourceUrl) {
+	const base = mavenBase(sourceUrl);
 	const rows = [];
 	for (const match of payload.matchAll(/<version>\s*([^<\s]+)\s*<\/version>/g)) {
 		const raw = match[1];
 		if (!raw || !/^\d+\.\d+\.\d+$/.test(raw)) continue;
 		rows.push({
 			version: raw,
-			url: `https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/${raw}/apache-maven-${raw}-bin.zip`
+			url: `${base}/org/apache/maven/apache-maven/${raw}/apache-maven-${raw}-bin.zip`
 		});
 	}
 	return rows;
@@ -935,7 +962,7 @@ function genericEntry(raw) {
 	};
 }
 /** Parse one index payload into normalized entries. */
-function parseIndex(format, payload, platform = process.platform, arch = process.arch) {
+function parseIndex(format, payload, platform = process.platform, arch = process.arch, sourceUrl) {
 	if (format === "text") {
 		const rows = [];
 		for (const line of payload.split(/\r?\n/)) {
@@ -951,7 +978,7 @@ function parseIndex(format, payload, platform = process.platform, arch = process
 		}
 		return rows;
 	}
-	if (format === "maven") return mavenEntries(payload);
+	if (format === "maven") return mavenEntries(payload, sourceUrl);
 	if (format === "npm") return npmEntries(payload);
 	if (format === "gradle") return gradleEntries(payload);
 	let data;
@@ -991,7 +1018,7 @@ async function fetchIndexMeta(source, timeoutMs, signal, etag) {
 	};
 	if (!response.ok) throw new EnvError(ErrorCode.network, `${source.url} returned HTTP ${response.status}`);
 	return {
-		rows: parseIndex(source.format, await response.text()),
+		rows: parseIndex(source.format, await response.text(), process.platform, process.arch, source.url),
 		etag: response.headers.get("etag") ?? void 0,
 		notModified: false
 	};
@@ -1068,7 +1095,15 @@ var RuntimeJobs = class {
 	async wait(id, timeoutMs = 5e3) {
 		const record = this.records.get(id);
 		if (!record) return void 0;
-		await Promise.race([record.promise, new Promise((resolve) => setTimeout(resolve, timeoutMs))]);
+		let timer;
+		try {
+			await Promise.race([record.promise, new Promise((resolve) => {
+				timer = setTimeout(resolve, timeoutMs);
+				timer.unref?.();
+			})]);
+		} finally {
+			if (timer !== void 0) clearTimeout(timer);
+		}
 		return this.get(id);
 	}
 	/** Request cancellation; returns false for an unknown or settled job. */
@@ -1642,6 +1677,8 @@ const SourceSchema = Schema.object({
 		"mirror"
 	]).default("custom"),
 	url: Schema.string().required(),
+	/** Higher values are tried first during install; defaults to 0. */
+	priority: Schema.number().default(0),
 	format: Schema.union([
 		"node",
 		"go",
@@ -2505,6 +2542,11 @@ var EnvRuntimeService = class extends Service {
 	async install(id, version, sourceId, signal, onProgress) {
 		await this.loaded;
 		const spec = this.spec(id);
+		const primaryRoot = resolve(await this.root(spec));
+		const withinPrimary = (target) => {
+			const normalized = resolve(target);
+			return normalized === primaryRoot || normalized.startsWith(`${primaryRoot}${sep}`);
+		};
 		const kind = await this.adapter(spec);
 		let requested = kind === "native" ? parseVersion(version) : version.trim();
 		if (kind === "native" && !requested) {
@@ -2526,6 +2568,7 @@ var EnvRuntimeService = class extends Service {
 					bytes: 0,
 					source: "installed"
 				};
+				if (!withinPrimary(existing)) throw new EnvError(ErrorCode.stateInconsistent, `${existing} is incomplete but outside the primary install root; refusing to delete it (add/repair that copy yourself, or remove the root)`);
 				await rm(existing, {
 					recursive: true,
 					force: true
@@ -2584,7 +2627,7 @@ var EnvRuntimeService = class extends Service {
 					continue;
 				}
 				if (!entry.sha256 && !entry.sha512 && this.config.checksumPolicy === "warn") onProgress?.(`警告：${source.id} 未提供 SHA-256/SHA-512，跳过校验`);
-				const archiveName = entry.url.split("/").pop() ?? `runtime-${requested}`;
+				const archiveName = archiveNameFor(entry.url, `runtime-${requested}`);
 				const archive = join(spec.root, ".cache", archiveName);
 				try {
 					const bytes = await download(entry.url, archive, {
@@ -2630,7 +2673,7 @@ var EnvRuntimeService = class extends Service {
 					lastError = error;
 					failures.push(`${source.id}: ${error.message}`);
 					await rm(archive, { force: true });
-					await rm(existing, {
+					if (withinPrimary(existing)) await rm(existing, {
 						recursive: true,
 						force: true
 					});
@@ -3387,22 +3430,25 @@ var EnvRuntimeService = class extends Service {
 				active: false
 			});
 		}
-		for (const root of extraRoots) for (const name of await this.safeReaddir(root)) {
-			const dir = join(root, name);
-			const version = folderVersion(dir);
-			if (!version) continue;
-			if ((await probeDirectory(dir, [spec], {
-				verify: false,
-				windows: WINDOWS
-			})).hits.length === 0) continue;
-			rows.push({
-				version,
-				display: version.includes(".") ? `v${version}` : version,
-				path: dir,
-				origins: ["manual"],
-				verified: false,
-				active: false
-			});
+		for (const root of extraRoots) {
+			if (parseVersion(folderVersion(root) ?? "")) continue;
+			for (const name of await this.safeReaddir(root)) {
+				const dir = join(root, name);
+				const version = folderVersion(dir);
+				if (!version) continue;
+				if ((await probeDirectory(dir, [spec], {
+					verify: false,
+					windows: WINDOWS
+				})).hits.length === 0) continue;
+				rows.push({
+					version,
+					display: version.includes(".") ? `v${version}` : version,
+					path: dir,
+					origins: ["manual"],
+					verified: false,
+					active: false
+				});
+			}
 		}
 		if (includePath) for (const segment of probe.segments) {
 			if (segment.duplicate || segment.companion) continue;
@@ -3576,7 +3622,8 @@ var EnvRuntimeService = class extends Service {
 				] : spec.versionArgs;
 				const { stdout, stderr } = await execFileAsync(command, args, {
 					windowsHide: spec.probeHidden !== false,
-					timeout: this.config.probeTimeoutMs
+					timeout: this.config.probeTimeoutMs,
+					env: sanitizeEnv(process.env)
 				});
 				const raw = `${stdout} ${stderr}`.trim();
 				const detected = parseVersion(raw);

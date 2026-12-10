@@ -154,6 +154,30 @@ async function compensateVaultWrite(
   }
 }
 
+async function storeVaultForPlan(
+  ctx: Context,
+  core: ReturnType<typeof coreOf>,
+  planId: string,
+  ref: string,
+  value: string,
+): Promise<void> {
+  try {
+    await storeVaultRef(ctx, ref, value);
+  } catch (error) {
+    try {
+      await core.discardPlan(planId);
+    } catch (cleanupError) {
+      throw new EnvError(
+        ErrorCode.stateInconsistent,
+        `${messageOf(error)}; staged plan ${planId} could not be discarded: ${messageOf(cleanupError)}`,
+        { cause: error },
+      );
+    }
+    const code = error instanceof EnvError ? error.code : ErrorCode.providerFailed;
+    throw new EnvError(code, messageOf(error), { cause: error });
+  }
+}
+
 async function applyVaultPlan(
   ctx: Context,
   core: ReturnType<typeof coreOf>,
@@ -875,7 +899,7 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
           kind: "ref",
         });
         const previous = await previousVaultValue(ctx, ref);
-        await storeVaultRef(ctx, ref, args.value);
+        await storeVaultForPlan(ctx, core, plan.id, ref, args.value);
         return asJson({
           ref,
           ...(await applyVaultPlan(
@@ -916,7 +940,7 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
           kind: "ref",
         });
         const previous = await previousVaultValue(ctx, ref);
-        await storeVaultRef(ctx, ref, entry.value);
+        await storeVaultForPlan(ctx, core, plan.id, ref, entry.value);
         return asJson({
           ref,
           changed: true,

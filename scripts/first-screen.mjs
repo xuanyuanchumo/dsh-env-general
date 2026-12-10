@@ -156,7 +156,7 @@ async function enterPanel(page) {
       break;
     }
   }
-  await page.getByText("环境", { exact: true }).first().waitFor({
+  await page.getByText(/^环境(与运行时)?$/u).first().waitFor({
     state: "visible",
     timeout: 20_000,
   });
@@ -206,7 +206,7 @@ async function measure(page) {
     return Boolean(button);
   });
   const fallbackClickAt = await page.evaluate(() => performance.now());
-  await page.getByText("环境", { exact: true }).first().click({ force: true });
+  await page.getByText(/^环境(与运行时)?$/u).first().click({ force: true });
 
   await page.waitForFunction(
     () => document.querySelectorAll(".dsh-env-metric-value").length >= 4,

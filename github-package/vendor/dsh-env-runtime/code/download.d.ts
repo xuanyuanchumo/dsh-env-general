@@ -4,6 +4,8 @@ export declare function sha256File(file: string): Promise<string>;
 export declare function sha512File(file: string): Promise<string>;
 /** Stable `.part` path for one URL and target, so different sources never mix bytes. */
 export declare function partialPath(url: string, target: string): string;
+/** Derive a safe cache filename from a URL, ignoring query and fragment. */
+export declare function archiveNameFor(url: string, fallback: string): string;
 /** Remove stale or oversized `.part` files in one cache directory; returns deleted count. */
 export declare function sweepPartials(dir: string, options?: {
     maxAgeMs?: number;

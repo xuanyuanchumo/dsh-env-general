@@ -9,7 +9,7 @@ export declare function isPathKey(key: string, windows?: boolean): boolean;
 export declare function splitPath(value: string, windows?: boolean): string[];
 /** Join segments into one PATH value. */
 export declare function joinPath(segments: readonly string[], windows?: boolean): string;
-/** Normalize one segment for equality checks: trailing separators and case. */
+/** Normalize one segment for equality checks: quotes, trailing separators, case. */
 export declare function normalizeSegment(segment: string, windows?: boolean): string;
 /** Reconcile a PATH value with the segments this plugin owns. */
 export declare function reconcilePath(current: string, nextManaged: readonly string[], previousManaged: readonly string[], position?: "prepend" | "append", windows?: boolean): {

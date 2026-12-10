@@ -110,14 +110,31 @@ function adoptiumEntry(raw: Record<string, unknown>): IndexEntry | undefined {
   };
 }
 
-function mavenEntries(payload: string): IndexEntry[] {
+/** Derive the repository base from a Maven metadata URL so mirrors stay mirrors. */
+function mavenBase(sourceUrl?: string): string {
+  const official = "https://repo.maven.apache.org/maven2";
+  if (!sourceUrl) return official;
+  try {
+    const url = new URL(sourceUrl);
+    const marker = "/org/apache/maven/apache-maven/";
+    const index = url.pathname.indexOf(marker);
+    if (index < 0) return official;
+    return `${url.origin}${url.pathname.slice(0, index)}`;
+  } catch {
+    return official;
+  }
+}
+
+/** Maven Central metadata; archive URLs stay on the configured mirror. */
+function mavenEntries(payload: string, sourceUrl?: string): IndexEntry[] {
+  const base = mavenBase(sourceUrl);
   const rows: IndexEntry[] = [];
   for (const match of payload.matchAll(/<version>\s*([^<\s]+)\s*<\/version>/g)) {
     const raw = match[1];
     if (!raw || !/^\d+\.\d+\.\d+$/.test(raw)) continue;
     rows.push({
       version: raw,
-      url: `https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/${raw}/apache-maven-${raw}-bin.zip`,
+      url: `${base}/org/apache/maven/apache-maven/${raw}/apache-maven-${raw}-bin.zip`,
     });
   }
   return rows;
@@ -254,6 +271,7 @@ export function parseIndex(
   payload: string,
   platform: NodeJS.Platform = process.platform,
   arch: string = process.arch,
+  sourceUrl?: string,
 ): IndexEntry[] {
   if (format === "text") {
     const rows: IndexEntry[] = [];
@@ -267,7 +285,7 @@ export function parseIndex(
     return rows;
   }
 
-  if (format === "maven") return mavenEntries(payload);
+  if (format === "maven") return mavenEntries(payload, sourceUrl);
   if (format === "npm") return npmEntries(payload);
   if (format === "gradle") return gradleEntries(payload);
 
@@ -337,7 +355,13 @@ export async function fetchIndexMeta(
     throw new EnvError(ErrorCode.network, `${source.url} returned HTTP ${response.status}`);
   }
   return {
-    rows: parseIndex(source.format, await response.text()),
+    rows: parseIndex(
+      source.format,
+      await response.text(),
+      process.platform,
+      process.arch,
+      source.url,
+    ),
     etag: response.headers.get("etag") ?? undefined,
     notModified: false,
   };

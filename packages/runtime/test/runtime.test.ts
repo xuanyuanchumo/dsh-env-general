@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
+import { Config } from "../src/index.js";
 import { compareVersions, parseVersion } from "../src/versions.js";
 import { parseIndex } from "../src/sources.js";
+import { archiveNameFor } from "../src/download.js";
 
 describe("versions", () => {
   it("parses a leading v and build metadata", () => {
@@ -18,7 +20,74 @@ describe("versions", () => {
   });
 });
 
+describe("download cache names", () => {
+  it("ignores query and fragment when deriving a cache filename", () => {
+    expect(archiveNameFor("https://example.test/node.zip?token=1#frag", "fallback")).toBe(
+      "node.zip",
+    );
+    expect(archiveNameFor("https://example.test/", "fallback")).toBe("fallback");
+    expect(archiveNameFor("https://example.test/..", "fallback")).toBe("fallback");
+  });
+});
+
+describe("source schema", () => {
+  it("keeps a configured source priority", () => {
+    const parsed = Config({
+      dataDir: "/tmp/dsh-env-priority",
+      runtimes: [
+        {
+          id: "node",
+          displayName: "Node.js",
+          adapter: "native",
+          envKey: "DSH_NODE_HOME",
+          root: "/opt/node",
+          binSubdir: "",
+          exe: "node",
+          versionArgs: ["--version"],
+          sources: [
+            {
+              id: "mirror",
+              kind: "custom",
+              url: "https://example.test/index.json",
+              format: "json",
+              priority: 7,
+            },
+          ],
+        },
+      ],
+    });
+    expect(parsed.runtimes[0]?.sources[0]?.priority).toBe(7);
+  });
+});
+
 describe("parseIndex", () => {
+  it("keeps Maven archive URLs on the configured mirror", () => {
+    const rows = parseIndex(
+      "maven",
+      "<metadata><versioning><versions><version>3.9.11</version></versions></versioning></metadata>",
+      "linux",
+      "x64",
+      "https://maven.aliyun.com/repository/public/org/apache/maven/apache-maven/maven-metadata.xml",
+    );
+    expect(rows).toEqual([
+      {
+        version: "3.9.11",
+        url: "https://maven.aliyun.com/repository/public/org/apache/maven/apache-maven/3.9.11/apache-maven-3.9.11-bin.zip",
+      },
+    ]);
+  });
+
+  it("falls back to Maven Central when the source is not a Maven index", () => {
+    const rows = parseIndex(
+      "maven",
+      "<version>3.9.11</version>",
+      "linux",
+      "x64",
+      "https://example.test/index.xml",
+    );
+    expect(rows[0]?.url).toContain("repo.maven.apache.org");
+  });
+
   it("reads a generic JSON index", () => {
     const rows = parseIndex(
       "json",

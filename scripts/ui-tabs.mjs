@@ -20,7 +20,7 @@ await page.keyboard.press("Escape");
 await page.waitForTimeout(500);
 await page.keyboard.press("Escape");
 await page.waitForTimeout(700);
-await page.getByText("环境", { exact: true }).first().click();
+await page.getByText(/^环境(与运行时)?$/u).first().click();
 await page.waitForTimeout(2000);
 
 const cases = [

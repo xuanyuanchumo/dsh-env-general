@@ -82,6 +82,7 @@ const TOOL_NAMES = new Set([
   "runtime_job",
   "runtime_add",
   "runtime_unregister",
+  "runtime_set_root",
   "source_list",
   "source_add",
   "source_remove",
@@ -712,6 +713,9 @@ export function createRoutes(ctx: Context, config: Config): Route[] {
             }
           }
           await core.setMachineWriteEnabled(body.enabled);
+          // Machine-mode changes are visible in overview and are not part of the
+          // scope revision signature, so drop the body cache.
+          overviewCache.clear();
           json(res, 200, { ok: true, data: await buildMachineStatus(ctx) });
         } catch (error) {
           json(res, 400, { ok: false, error: errorBody(error) });
@@ -789,6 +793,9 @@ export function createRoutes(ctx: Context, config: Config): Route[] {
             args,
             AbortSignal.timeout(config.timeoutMs),
           );
+          // A tool may change runtime.json, projects or machine mode without
+          // touching an env scope revision; never serve the previous overview.
+          overviewCache.clear();
           json(res, 200, { ok: true, data });
         } catch (error) {
           json(res, 400, { ok: false, error: errorBody(error) });

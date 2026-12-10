@@ -72,6 +72,11 @@ export function watchProjectDirs(cwd: string, options: ProjectWatchOptions): Pro
       const watcher = watch(dir, { persistent: false }, (_event, fileName) => {
         if (markerMatches(fileName, marker)) schedule();
       });
+      // fs.watch can emit asynchronous errors (EMFILE, deleted parent, network
+      // share hiccup). Without a listener Node treats them as uncaught.
+      watcher.on("error", () => {
+        /* the next refresh/activation rebuilds the watcher set */
+      });
       watcher.unref?.();
       watchers.push(watcher);
       directories.push(dir);

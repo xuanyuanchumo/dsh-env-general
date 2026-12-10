@@ -1,12 +1,16 @@
 import { existsSync } from "node:fs";
 import { keyId, normalizeSegment, splitPath } from "./path.js";
-import { scopeChain } from "./scopes.js";
+import { scopeChain, type ActiveScopes } from "./scopes.js";
 import type { Diagnostic, EnvState, ScopeId } from "./types.js";
 
 /** Inspect one scope for the four supported conflict classes. */
-export function diagnoseScope(state: EnvState, scope: ScopeId): Diagnostic[] {
+export function diagnoseScope(
+  state: EnvState,
+  scope: ScopeId,
+  active: ActiveScopes = {},
+): Diagnostic[] {
   const diagnostics: Diagnostic[] = [];
-  const chain = scopeChain(state, scope);
+  const chain = scopeChain(state, scope, active);
   const seen = new Map<string, { key: string; scope: ScopeId; value: string }[]>();
 
   for (const node of chain) {
@@ -93,10 +97,16 @@ export function diagnoseScope(state: EnvState, scope: ScopeId): Diagnostic[] {
 }
 
 /** Inspect every known scope. */
-export function diagnoseAll(state: EnvState): Diagnostic[] {
+export function diagnoseAll(state: EnvState, active: ActiveScopes = {}): Diagnostic[] {
   const out: Diagnostic[] = [];
+  const seen = new Set<string>();
   for (const scope of Object.keys(state.scopes)) {
-    out.push(...diagnoseScope(state, scope));
+    for (const diagnostic of diagnoseScope(state, scope, active)) {
+      const id = `${diagnostic.code}|${diagnostic.scope}|${diagnostic.key ?? ""}|${diagnostic.message}`;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      out.push(diagnostic);
+    }
   }
   return out;
 }

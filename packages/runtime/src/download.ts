@@ -31,6 +31,21 @@ export function partialPath(url: string, target: string): string {
   return `${target}.${key}.part`;
 }
 
+/** Derive a safe cache filename from a URL, ignoring query and fragment. */
+export function archiveNameFor(url: string, fallback: string): string {
+  let name = "";
+  try {
+    name = new URL(url).pathname.split("/").pop() ?? "";
+  } catch {
+    name = url.split(/[?#]/u)[0]?.split("/").pop() ?? "";
+  }
+  const safe = name.trim();
+  if (!safe || safe === "." || safe === ".." || safe.includes("/") || safe.includes("\\")) {
+    return fallback;
+  }
+  return safe;
+}
+
 /** Remove stale or oversized `.part` files in one cache directory; returns deleted count. */
 export async function sweepPartials(
   dir: string,

@@ -17,11 +17,69 @@ function posixProfilePath() {
 function shellQuote(value) {
 	return `'${value.replace(/'/g, `'\\''`)}'`;
 }
-function unquote(value) {
+const VAR_TOKEN = /\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}/g;
+/**
+* Quote a PATH value while keeping `$DSH_*_HOME` style references expandable.
+* Single-quoting the whole value would turn the reference into a literal
+* directory name; leaving it bare would break paths that contain spaces.
+*/
+function shellWord(value) {
+	if (!value.includes("$")) return shellQuote(value);
+	let out = "";
+	let last = 0;
+	for (const match of value.matchAll(VAR_TOKEN)) {
+		const index = match.index ?? 0;
+		if (index > last) out += shellQuote(value.slice(last, index));
+		out += match[0];
+		last = index + match[0].length;
+	}
+	if (last < value.length) out += shellQuote(value.slice(last));
+	return out.length > 0 ? out : "''";
+}
+/** Decode one shell word without expanding variables (round-trip with state). */
+function decodeShellWord(value) {
 	const trimmed = value.trim();
-	if (trimmed.startsWith("'") && trimmed.endsWith("'")) return trimmed.slice(1, -1).replace(/'\\''/g, "'");
-	if (trimmed.startsWith("\"") && trimmed.endsWith("\"")) return trimmed.slice(1, -1).replace(/\\(["\\$`])/g, "$1");
-	return trimmed;
+	let out = "";
+	let index = 0;
+	while (index < trimmed.length) {
+		const char = trimmed[index];
+		if (char === "'") {
+			const end = trimmed.indexOf("'", index + 1);
+			if (end < 0) {
+				out += trimmed.slice(index + 1);
+				break;
+			}
+			out += trimmed.slice(index + 1, end);
+			index = end + 1;
+			continue;
+		}
+		if (char === "\"") {
+			index += 1;
+			while (index < trimmed.length) {
+				const inner = trimmed[index];
+				if (inner === "\"") {
+					index += 1;
+					break;
+				}
+				if (inner === "\\" && index + 1 < trimmed.length && "\"\\$`".includes(trimmed[index + 1])) {
+					out += trimmed[index + 1];
+					index += 2;
+					continue;
+				}
+				out += inner;
+				index += 1;
+			}
+			continue;
+		}
+		if (char === "\\" && index + 1 < trimmed.length) {
+			out += trimmed[index + 1];
+			index += 2;
+			continue;
+		}
+		out += char;
+		index += 1;
+	}
+	return out;
 }
 function splitBlock(text) {
 	const lines = text.split("\n");
@@ -36,7 +94,7 @@ function splitBlock(text) {
 	const values = {};
 	for (const line of lines.slice(begin + 1, end)) {
 		const match = line.match(/^\s*export\s+([A-Za-z_][A-Za-z0-9_]*)=(.*)$/);
-		if (match?.[1] && match[2] !== void 0) values[match[1]] = unquote(match[2]);
+		if (match?.[1] && match[2] !== void 0) values[match[1]] = decodeShellWord(match[2]);
 	}
 	return {
 		before: lines.slice(0, begin),
@@ -72,7 +130,7 @@ async function writePosix(changes, file = posixProfilePath()) {
 	if (lines.length > 0 && lines[lines.length - 1]?.trim() !== "") lines.push("");
 	if (Object.keys(values).length > 0) {
 		lines.push(BEGIN);
-		for (const [key, value] of Object.entries(values)) lines.push(`export ${key}=${shellQuote(value)}`);
+		for (const [key, value] of Object.entries(values)) lines.push(`export ${key}=${key === "PATH" ? shellWord(value) : shellQuote(value)}`);
 		lines.push(END);
 	}
 	if (block.after.length > 0) {
@@ -208,8 +266,9 @@ async function writeWindows(scope, changes, run = reg) {
 		throw error;
 	}
 	const after = await readWindows(scope, run);
-	for (const [key, value] of Object.entries(changes.set)) if ((after[key] ?? "") !== value) throw new EnvError(ErrorCode.verifyFailed, `registry read-back mismatch for ${key}`);
-	for (const key of changes.unset) if (key in after) throw new EnvError(ErrorCode.verifyFailed, `registry still contains ${key} after removal`);
+	const afterNames = new Map(Object.keys(after).map((name) => [name.toLowerCase(), name]));
+	for (const [key, value] of Object.entries(changes.set)) if ((after[afterNames.get(key.toLowerCase()) ?? key] ?? "") !== value) throw new EnvError(ErrorCode.verifyFailed, `registry read-back mismatch for ${key}`);
+	for (const key of changes.unset) if (afterNames.has(key.toLowerCase())) throw new EnvError(ErrorCode.verifyFailed, `registry still contains ${key} after removal`);
 }
 // src/service.ts
 /** Schemastery schema of {@link Config}. */

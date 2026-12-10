@@ -33,15 +33,18 @@ function fakeRegistry(initial: Record<string, string>, ignoreWrites = false) {
     if (args[0] === "add") {
       const key = args[3]!;
       const value = args[7]!;
-      if (!ignoreWrites) state[key] = value;
+      const actual =
+        Object.keys(state).find((name) => name.toLowerCase() === key.toLowerCase()) ?? key;
+      if (!ignoreWrites) state[actual] = value;
       return "";
     }
     if (args[0] === "delete") {
       const key = args[3]!;
-      if (!(key in state)) {
+      const actual = Object.keys(state).find((name) => name.toLowerCase() === key.toLowerCase());
+      if (actual === undefined) {
         throw new EnvError(ErrorCode.providerFailed, "错误: 找不到指定的注册表项或值。");
       }
-      delete state[key];
+      delete state[actual];
       return "";
     }
     throw new Error(`unexpected reg args: ${args.join(" ")}`);
@@ -98,6 +101,12 @@ describe("Windows registry parsing", () => {
     );
   });
 
+  it("verifies read-back against the registry's actual key spelling", async () => {
+    const registry = fakeRegistry({ Path: "C:\\old" });
+    await writeWindows("user", { set: { PATH: "D:\\new" }, unset: [] }, registry.run);
+    expect(registry.state).toEqual({ Path: "D:\\new" });
+  });
+
   it("tolerates deleting an already missing value", async () => {
     const registry = fakeRegistry({ FOO: "1" });
     await expect(
@@ -140,6 +149,44 @@ describe("POSIX profile block", () => {
     expect(text).toContain("export FOO='a b'");
     expect(text).toContain("export QUOTE='it'\\''s'");
     expect(await readPosix(file)).toEqual({ FOO: "a b", QUOTE: "it's" });
+  });
+
+  it("keeps variable references expandable in PATH values", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dsh-env-posix-var-"));
+    temporary.push(dir);
+    const file = join(dir, ".profile");
+    await writePosix(
+      { set: { DSH_NODE_HOME: "/opt/node", PATH: "$DSH_NODE_HOME/bin:/usr/bin" }, unset: [] },
+      file,
+    );
+    const text = await readFile(file, "utf8");
+    expect(text).toContain("export PATH=$DSH_NODE_HOME'/bin:/usr/bin'");
+    expect(text).not.toContain("export PATH='$DSH_NODE_HOME");
+    expect((await readPosix(file)).PATH).toBe("$DSH_NODE_HOME/bin:/usr/bin");
+  });
+
+  it("decodes single, double and backslash quoting without expanding variables", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dsh-env-posix-decode-"));
+    temporary.push(dir);
+    const file = join(dir, ".profile");
+    await writeFile(
+      file,
+      [
+        "# >>> dsh-env-general >>>",
+        "export SINGLE='a b'",
+        'export DOUBLE="a\\"b\\$c"',
+        "export BACKSLASH=a\\ b",
+        "export UNTERM='abc",
+        "# <<< dsh-env-general <<<",
+        "",
+      ].join("\n"),
+    );
+    expect(await readPosix(file)).toEqual({
+      SINGLE: "a b",
+      DOUBLE: 'a"b$c',
+      BACKSLASH: "a b",
+      UNTERM: "abc",
+    });
   });
 
   it("updates and removes keys without disturbing text outside the block", async () => {

@@ -77,6 +77,8 @@ export declare class EnvService extends Service {
     private machineWrite;
     constructor(ctx: Context, config: Config, deps?: EnvServiceDeps);
     private init;
+    /** Drop plans whose TTL elapsed before this process started. */
+    private prunePlans;
     /** Active named scopes configured for this mount. */
     private activeScopes;
     /** Resolve the public `project` alias against the active project marker. */
@@ -214,6 +216,8 @@ export declare class EnvService extends Service {
     private layersFor;
     private diffFor;
     private savePlan;
+    /** Drop a staged plan without touching entries; returns whether it existed. */
+    discardPlan(planId: string): Promise<boolean>;
     /** Stage one entry write; returns a plan that must be applied. */
     planSet(scope: string, key: string, value: string, options?: SetOptions): Promise<ChangePlan>;
     /** Stage one or more removals. */

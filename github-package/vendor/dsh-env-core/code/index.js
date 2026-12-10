@@ -66,9 +66,10 @@ function splitPath(value, windows = isWindowsPlatform()) {
 function joinPath(segments, windows = isWindowsPlatform()) {
 	return segments.join(windows ? ";" : ":");
 }
-/** Normalize one segment for equality checks: trailing separators and case. */
+/** Normalize one segment for equality checks: quotes, trailing separators, case. */
 function normalizeSegment(segment, windows = isWindowsPlatform()) {
 	let value = segment.trim();
+	if (windows && value.length > 1 && value.startsWith("\"") && value.endsWith("\"")) value = value.slice(1, -1).trim();
 	while (value.length > 1 && (value.endsWith("\\") || value.endsWith("/"))) value = value.slice(0, -1);
 	return windows ? value.toLowerCase() : value;
 }
@@ -269,9 +270,9 @@ function scopeChain(state, id, active = {}) {
 }
 // src/diagnose.ts
 /** Inspect one scope for the four supported conflict classes. */
-function diagnoseScope(state, scope) {
+function diagnoseScope(state, scope, active = {}) {
 	const diagnostics = [];
-	const chain = scopeChain(state, scope);
+	const chain = scopeChain(state, scope, active);
 	const seen = /* @__PURE__ */ new Map();
 	for (const node of chain) {
 		const entries = state.entries[node.id] ?? {};
@@ -345,9 +346,15 @@ function diagnoseScope(state, scope) {
 	return diagnostics;
 }
 /** Inspect every known scope. */
-function diagnoseAll(state) {
+function diagnoseAll(state, active = {}) {
 	const out = [];
-	for (const scope of Object.keys(state.scopes)) out.push(...diagnoseScope(state, scope));
+	const seen = /* @__PURE__ */ new Set();
+	for (const scope of Object.keys(state.scopes)) for (const diagnostic of diagnoseScope(state, scope, active)) {
+		const id = `${diagnostic.code}|${diagnostic.scope}|${diagnostic.key ?? ""}|${diagnostic.message}`;
+		if (seen.has(id)) continue;
+		seen.add(id);
+		out.push(diagnostic);
+	}
 	return out;
 }
 // src/plan.ts
@@ -382,8 +389,10 @@ function createEntry(key, value, options = {}) {
 /** Apply plan operations to one scope's entries, returning a new map. */
 function applyOps(entries, ops) {
 	const next = { ...entries };
-	for (const op of ops) if (op.op === "set") next[op.entry.key] = op.entry;
-	else if (op.exact) delete next[op.key];
+	for (const op of ops) if (op.op === "set") {
+		for (const key of Object.keys(next)) if (key !== op.entry.key && keyId(key) === keyId(op.entry.key)) delete next[key];
+		next[op.entry.key] = op.entry;
+	} else if (op.exact) delete next[op.key];
 	else for (const key of Object.keys(next)) if (keyId(key) === keyId(op.key)) delete next[key];
 	return next;
 }
@@ -886,6 +895,7 @@ function watchProjectDirs(cwd, options) {
 			const watcher = watch(dir, { persistent: false }, (_event, fileName) => {
 				if (markerMatches(fileName, marker)) schedule();
 			});
+			watcher.on("error", () => {});
 			watcher.unref?.();
 			watchers.push(watcher);
 			directories.push(dir);
@@ -963,7 +973,7 @@ var FileBlobStore = class {
 	}
 	async list(prefix) {
 		try {
-			return (await readdir(join(this.root, prefix))).filter((name) => !name.endsWith(".tmp")).map((name) => `${prefix}/${name}`);
+			return (await readdir(join(this.root, prefix))).filter((name) => !name.endsWith(".tmp") && !name.includes(".tmp-")).map((name) => `${prefix}/${name}`);
 		} catch (error) {
 			if (error.code === "ENOENT") return [];
 			throw error;
@@ -1152,8 +1162,23 @@ var EnvService = class extends Service {
 			}
 		}
 		this.state = await this.store.load();
-		if (this.purgeSessions()) await this.store.save(this.state);
+		let changed = this.purgeSessions();
+		if (this.prunePlans()) changed = true;
+		if (changed) await this.store.save(this.state);
 		this.initialized = true;
+	}
+	/** Drop plans whose TTL elapsed before this process started. */
+	prunePlans() {
+		const now = this.now().getTime();
+		let removed = false;
+		for (const [planId, plan] of Object.entries(this.state.plans)) {
+			const expires = Date.parse(plan.expiresAt);
+			if (Number.isFinite(expires) && expires < now) {
+				delete this.state.plans[planId];
+				removed = true;
+			}
+		}
+		return removed;
 	}
 	/** Active named scopes configured for this mount. */
 	activeScopes() {
@@ -1287,6 +1312,7 @@ var EnvService = class extends Service {
 		const scopeId = normalizeScopeId(`project:${found.name}`);
 		const existing = this.state.scopes[scopeId];
 		const entries = this.state.entries[scopeId] ?? {};
+		const entryIds = new Set(Object.keys(entries).map((key) => keyId(key)));
 		const managed = existing?.managed ? [...existing.managed] : Object.values(entries).filter((entry) => entry.updatedBy === "project-file").map((entry) => entry.key);
 		const managedIds = new Set(managed.map((key) => keyId(key)));
 		const nextIds = new Set(Object.keys(found.env).map((key) => keyId(key)));
@@ -1294,7 +1320,7 @@ var EnvService = class extends Service {
 		const set = Object.keys(found.env).map((key) => ({
 			key,
 			value: found.env[key],
-			action: keyId(key) in entries ? "update" : "add"
+			action: entryIds.has(keyId(key)) ? "update" : "add"
 		}));
 		const manual = Object.values(entries).filter((entry) => !managedIds.has(keyId(entry.key)) && !nextIds.has(keyId(entry.key))).length;
 		let conflict;
@@ -1554,8 +1580,10 @@ var EnvService = class extends Service {
 		await this.ready();
 		const id = this.scopeId(scope);
 		ensureScope(this.state, id);
-		const all = Object.values(this.state.entries[id] ?? {}).filter((entry) => options.prefix ? entry.key.toLowerCase().startsWith(options.prefix.toLowerCase()) : true).sort((a, b) => a.key.localeCompare(b.key));
-		const limit = options.limit ?? 200;
+		const normalizedPrefix = options.prefix ? keyId(options.prefix) : void 0;
+		const all = Object.values(this.state.entries[id] ?? {}).filter((entry) => normalizedPrefix ? keyId(entry.key).startsWith(normalizedPrefix) : true).sort((a, b) => a.key.localeCompare(b.key));
+		const requested = options.limit ?? 200;
+		const limit = Number.isFinite(requested) ? Math.max(0, Math.trunc(requested)) : 200;
 		const sliced = all.slice(0, limit);
 		const entries = sliced.map((entry) => this.toView(entry, options.reveal === true));
 		return {
@@ -1620,7 +1648,16 @@ var EnvService = class extends Service {
 		}])));
 	}
 	savePlan(plan) {
+		this.prunePlans();
 		this.state.plans[plan.id] = plan;
+	}
+	/** Drop a staged plan without touching entries; returns whether it existed. */
+	async discardPlan(planId) {
+		await this.ready();
+		if (!(planId in this.state.plans)) return false;
+		delete this.state.plans[planId];
+		await this.store.save(this.state);
+		return true;
 	}
 	/** Stage one entry write; returns a plan that must be applied. */
 	async planSet(scope, key, value, options = {}) {
@@ -1777,22 +1814,21 @@ var EnvService = class extends Service {
 			} else seen.set(normalized, entry.key);
 		}
 		const pathEntry = Object.values(entries).find((entry) => keyId(entry.key) === "PATH");
-		let nextLedger;
+		const ledger = structuredClone(this.state.ledgers[id] ?? {
+			managed: {},
+			order: []
+		});
+		let ledgerChanged = false;
+		const missing = [];
+		for (const [runtimeId, segment] of Object.entries(ledger.managed)) if (!existsSync(segment)) {
+			missing.push(segment);
+			delete ledger.managed[runtimeId];
+			ledger.order = ledger.order.filter((item) => item !== runtimeId);
+			ledgerChanged = true;
+			actions.push(`drop dangling PATH ledger entry for ${runtimeId}: ${segment}`);
+		}
+		const nextLedger = ledgerChanged ? ledger : void 0;
 		if (pathEntry) {
-			const ledger = structuredClone(this.state.ledgers[id] ?? {
-				managed: {},
-				order: []
-			});
-			let ledgerChanged = false;
-			const missing = [];
-			for (const [runtimeId, segment] of Object.entries(ledger.managed)) if (!existsSync(segment)) {
-				missing.push(segment);
-				delete ledger.managed[runtimeId];
-				ledger.order = ledger.order.filter((item) => item !== runtimeId);
-				ledgerChanged = true;
-				actions.push(`drop dangling PATH ledger entry for ${runtimeId}: ${segment}`);
-			}
-			if (ledgerChanged) nextLedger = ledger;
 			const windows = isWindowsPlatform();
 			const seenSegments = /* @__PURE__ */ new Set();
 			const next = joinPath(splitPath(pathEntry.value).filter((segment) => {
@@ -1817,7 +1853,7 @@ var EnvService = class extends Service {
 			}));
 			if (next !== pathEntry.value) ops.push({
 				op: "set",
-				entry: createEntry("PATH", next, {
+				entry: createEntry(pathEntry.key, next, {
 					kind: "path",
 					strategy: "replace",
 					actor: "tool:env_fix"
@@ -1945,7 +1981,7 @@ var EnvService = class extends Service {
 	async planPath(scope, value, managed, order, actor = "tool:runtime_use") {
 		await this.ready();
 		const id = this.scopeId(scope);
-		ensureScope(this.state, id);
+		if (ensureScope(this.state, id).readOnly) throw new EnvError(ErrorCode.scopeNotWritable, `scope ${id} is read-only`);
 		const entry = createEntry("PATH", value, {
 			kind: "path",
 			strategy: "replace",
@@ -2177,8 +2213,8 @@ var EnvService = class extends Service {
 	/** Run diagnostics for one scope or every scope. */
 	async diagnose(scope) {
 		await this.ready();
-		if (scope) return diagnoseScope(this.state, this.scopeId(scope));
-		return diagnoseAll(this.state);
+		if (scope) return diagnoseScope(this.state, this.scopeId(scope), this.activeScopes());
+		return diagnoseAll(this.state, this.activeScopes());
 	}
 	/** Remove duplicate PATH segments in one scope. */
 	async fixPath(scope) {

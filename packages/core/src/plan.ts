@@ -64,6 +64,11 @@ export function applyOps(
   const next: Record<string, EnvEntry> = { ...entries };
   for (const op of ops) {
     if (op.op === "set") {
+      // Windows variable names are case-insensitive. Keep one spelling so a
+      // set of `path` never leaves both `Path` and `PATH` in the same scope.
+      for (const key of Object.keys(next)) {
+        if (key !== op.entry.key && keyId(key) === keyId(op.entry.key)) delete next[key];
+      }
       next[op.entry.key] = op.entry;
     } else if (op.exact) {
       // Case-duplicate repair must keep the surviving spelling.

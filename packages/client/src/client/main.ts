@@ -30,15 +30,30 @@ interface HostLocaleFace {
   subscribe?(fn: () => void): () => void;
 }
 
+type EffectFace = (factory: () => () => void, label: string) => unknown;
+
 /** Translate through the host locale when available, keeping the local store as a fallback. */
-export function hostLocaleOf(ctx: AnyRecord): { ui?: UiLocale; dispose?: () => void } {
+export function hostLocaleOf(
+  ctx: AnyRecord,
+  effect?: EffectFace,
+): { ui?: UiLocale; dispose?: () => void } {
   const locale = ctx.locale as HostLocaleFace | undefined;
   if (!locale?.bind || !locale.getSnapshot) return {};
   let dispose: (() => void) | undefined;
-  try {
-    dispose = locale.register?.("dsh.env", { zh: MESSAGES.zh, en: MESSAGES.en });
-  } catch {
-    // A repeated hot reload may already own the namespace; bind still works.
+  const register = () => {
+    try {
+      dispose = locale.register?.("dsh.env", { zh: MESSAGES.zh, en: MESSAGES.en });
+    } catch {
+      // A repeated hot reload may already own the namespace; bind still works.
+    }
+  };
+  if (effect) {
+    effect(() => {
+      register();
+      return () => dispose?.();
+    }, "dsh-env-client: locale dictionaries");
+  } else {
+    register();
   }
   const t = locale.bind("dsh.env");
   const getLocale = (): Locale => normalizeLocale(locale.getSnapshot?.().active);
@@ -54,13 +69,14 @@ export function hostLocaleOf(ctx: AnyRecord): { ui?: UiLocale; dispose?: () => v
       toggle: () => setLocale(getLocale() === "zh" ? "en" : "zh"),
       subscribe: locale.subscribe ? (fn) => locale.subscribe!(fn) : undefined,
     },
-    dispose,
+    dispose: effect ? undefined : dispose,
   };
 }
 
 export function createClient(React: typeof ReactNS) {
   function apply(ctx: AnyRecord) {
-    const host = hostLocaleOf(ctx);
+    const effect = typeof ctx.effect === "function" ? (ctx.effect as EffectFace) : undefined;
+    const host = hostLocaleOf(ctx, effect);
     const ui = createUi(React, host.ui);
     const { h, ensureStyles, icon, PANEL_ID } = ui;
     const parts = {
@@ -85,7 +101,15 @@ export function createClient(React: typeof ReactNS) {
       AuditPage: createAuditPage(ui),
     };
     const App = createApp(ui, parts);
-    const disposeStyle = ensureStyles();
+    let disposeStyle: (() => void) | undefined;
+    if (effect) {
+      effect(() => {
+        disposeStyle = ensureStyles();
+        return () => disposeStyle?.();
+      }, "dsh-env-client: styles");
+    } else {
+      disposeStyle = ensureStyles();
+    }
     const disposers: Array<() => void> = [];
     const renderIcon = (props: AnyProps) => {
       const size = props && props.size ? props.size : 18;
@@ -108,7 +132,7 @@ export function createClient(React: typeof ReactNS) {
         {
           name: "sidebar.panellist",
           id: PANEL_ID,
-          label: () => "环境",
+          label: () => ui.t("app.title"),
           order: 64,
         },
         renderIcon,
@@ -132,7 +156,7 @@ export function createClient(React: typeof ReactNS) {
       } finally {
         for (const dispose of disposers) dispose();
         host.dispose?.();
-        disposeStyle();
+        if (!effect) disposeStyle?.();
       }
     };
   }

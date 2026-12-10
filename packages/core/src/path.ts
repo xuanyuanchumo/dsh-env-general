@@ -29,9 +29,14 @@ export function joinPath(segments: readonly string[], windows = isWindowsPlatfor
   return segments.join(windows ? ";" : ":");
 }
 
-/** Normalize one segment for equality checks: trailing separators and case. */
+/** Normalize one segment for equality checks: quotes, trailing separators, case. */
 export function normalizeSegment(segment: string, windows = isWindowsPlatform()): string {
   let value = segment.trim();
+  // Windows PATH entries are sometimes persisted as `"C:\Program Files\x"`.
+  // Compare them unquoted so reconciliation does not add a second copy.
+  if (windows && value.length > 1 && value.startsWith('"') && value.endsWith('"')) {
+    value = value.slice(1, -1).trim();
+  }
   while (value.length > 1 && (value.endsWith("\\") || value.endsWith("/"))) {
     value = value.slice(0, -1);
   }

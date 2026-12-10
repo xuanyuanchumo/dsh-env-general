@@ -151,8 +151,26 @@ export class EnvService extends Service {
       }
     }
     this.state = await this.store.load();
-    if (this.purgeSessions()) await this.store.save(this.state);
+    let changed = this.purgeSessions();
+    // A plan that was staged but never applied must not accumulate across
+    // restarts. Ten-minute TTLs make this a bounded, cheap sweep.
+    if (this.prunePlans()) changed = true;
+    if (changed) await this.store.save(this.state);
     this.initialized = true;
+  }
+
+  /** Drop plans whose TTL elapsed before this process started. */
+  private prunePlans(): boolean {
+    const now = this.now().getTime();
+    let removed = false;
+    for (const [planId, plan] of Object.entries(this.state.plans)) {
+      const expires = Date.parse(plan.expiresAt);
+      if (Number.isFinite(expires) && expires < now) {
+        delete this.state.plans[planId];
+        removed = true;
+      }
+    }
+    return removed;
   }
 
   /** Active named scopes configured for this mount. */
@@ -320,6 +338,7 @@ export class EnvService extends Service {
     const scopeId = normalizeScopeId(`project:${found.name}`);
     const existing = this.state.scopes[scopeId];
     const entries = this.state.entries[scopeId] ?? {};
+    const entryIds = new Set(Object.keys(entries).map((key) => keyId(key)));
     const managed = existing?.managed
       ? [...existing.managed]
       : Object.values(entries)
@@ -331,7 +350,7 @@ export class EnvService extends Service {
     const set = Object.keys(found.env).map((key) => ({
       key,
       value: found.env[key]!,
-      action: (keyId(key) in entries ? "update" : "add") as "add" | "update",
+      action: (entryIds.has(keyId(key)) ? "update" : "add") as "add" | "update",
     }));
     const manual = Object.values(entries).filter(
       (entry) => !managedIds.has(keyId(entry.key)) && !nextIds.has(keyId(entry.key)),
@@ -656,12 +675,14 @@ export class EnvService extends Service {
     await this.ready();
     const id = this.scopeId(scope);
     ensureScope(this.state, id);
+    const normalizedPrefix = options.prefix ? keyId(options.prefix) : undefined;
     const all = Object.values(this.state.entries[id] ?? {})
-      .filter((entry) =>
-        options.prefix ? entry.key.toLowerCase().startsWith(options.prefix.toLowerCase()) : true,
-      )
+      .filter((entry) => (normalizedPrefix ? keyId(entry.key).startsWith(normalizedPrefix) : true))
       .sort((a, b) => a.key.localeCompare(b.key));
-    const limit = options.limit ?? 200;
+    const requested = options.limit ?? 200;
+    // A negative or non-finite limit must never turn into `slice(0, -1)`
+    // (which silently drops the last row) or an unbounded read.
+    const limit = Number.isFinite(requested) ? Math.max(0, Math.trunc(requested)) : 200;
     const sliced = all.slice(0, limit);
     const entries = sliced.map((entry) => this.toView(entry, options.reveal === true));
     return {
@@ -742,7 +763,17 @@ export class EnvService extends Service {
   }
 
   private savePlan(plan: ChangePlan): void {
+    this.prunePlans();
     this.state.plans[plan.id] = plan;
+  }
+
+  /** Drop a staged plan without touching entries; returns whether it existed. */
+  async discardPlan(planId: string): Promise<boolean> {
+    await this.ready();
+    if (!(planId in this.state.plans)) return false;
+    delete this.state.plans[planId];
+    await this.store.save(this.state);
+    return true;
   }
 
   /** Stage one entry write; returns a plan that must be applied. */
@@ -947,21 +978,20 @@ export class EnvService extends Service {
     }
 
     const pathEntry = Object.values(entries).find((entry) => keyId(entry.key) === "PATH");
-    let nextLedger: PathLedger | undefined;
-    if (pathEntry) {
-      const ledger = structuredClone(this.state.ledgers[id] ?? { managed: {}, order: [] });
-      let ledgerChanged = false;
-      const missing: string[] = [];
-      for (const [runtimeId, segment] of Object.entries(ledger.managed)) {
-        if (!existsSync(segment)) {
-          missing.push(segment);
-          delete ledger.managed[runtimeId];
-          ledger.order = ledger.order.filter((item) => item !== runtimeId);
-          ledgerChanged = true;
-          actions.push(`drop dangling PATH ledger entry for ${runtimeId}: ${segment}`);
-        }
+    const ledger = structuredClone(this.state.ledgers[id] ?? { managed: {}, order: [] });
+    let ledgerChanged = false;
+    const missing: string[] = [];
+    for (const [runtimeId, segment] of Object.entries(ledger.managed)) {
+      if (!existsSync(segment)) {
+        missing.push(segment);
+        delete ledger.managed[runtimeId];
+        ledger.order = ledger.order.filter((item) => item !== runtimeId);
+        ledgerChanged = true;
+        actions.push(`drop dangling PATH ledger entry for ${runtimeId}: ${segment}`);
       }
-      if (ledgerChanged) nextLedger = ledger;
+    }
+    const nextLedger = ledgerChanged ? ledger : undefined;
+    if (pathEntry) {
       const windows = isWindowsPlatform();
       const seenSegments = new Set<string>();
       const kept = splitPath(pathEntry.value).filter((segment) => {
@@ -994,7 +1024,7 @@ export class EnvService extends Service {
       if (next !== pathEntry.value) {
         ops.push({
           op: "set",
-          entry: createEntry("PATH", next, {
+          entry: createEntry(pathEntry.key, next, {
             kind: "path",
             strategy: "replace",
             actor: "tool:env_fix",
@@ -1172,7 +1202,10 @@ export class EnvService extends Service {
   ): Promise<ChangePlan> {
     await this.ready();
     const id = this.scopeId(scope);
-    ensureScope(this.state, id);
+    const node = ensureScope(this.state, id);
+    if (node.readOnly) {
+      throw new EnvError(ErrorCode.scopeNotWritable, `scope ${id} is read-only`);
+    }
     const entry = createEntry("PATH", value, { kind: "path", strategy: "replace", actor });
     const previous = this.state.ledgers[id] ?? { managed: {}, order: [] };
     const ledger: PathLedger = {
@@ -1433,8 +1466,8 @@ export class EnvService extends Service {
   /** Run diagnostics for one scope or every scope. */
   async diagnose(scope?: string): Promise<Diagnostic[]> {
     await this.ready();
-    if (scope) return diagnoseScope(this.state, this.scopeId(scope));
-    return diagnoseAll(this.state);
+    if (scope) return diagnoseScope(this.state, this.scopeId(scope), this.activeScopes());
+    return diagnoseAll(this.state, this.activeScopes());
   }
 
   /** Remove duplicate PATH segments in one scope. */

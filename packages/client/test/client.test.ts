@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Context } from "@deepseek-ai/cordis";
 import { buildOverview, createRoutes, invokeTool, type ToolFace } from "../src/index.js";
+import { apiUrl } from "../src/client/ui.js";
 
 const calls: Array<{ name: string; args: unknown }> = [];
 
@@ -77,6 +78,14 @@ const tools = {
               },
       };
     }
+    if (name === "runtime_set_root") {
+      return {
+        execute: async (args) => {
+          calls.push({ name, args });
+          return { runtime: { id: "node", installRoots: ["D:/tools"] } };
+        },
+      };
+    }
     if (name === "env_set") {
       return {
         execute: async (args) => {
@@ -103,6 +112,15 @@ describe("client host bridge", () => {
     ]);
   });
 
+  it("resolves API paths against the origin, not the current route", () => {
+    expect(apiUrl("api/dsh-env/overview", "http://127.0.0.1:3080/session/abc")).toBe(
+      "http://127.0.0.1:3080/api/dsh-env/overview",
+    );
+    expect(apiUrl("/api/dsh-env/health", "http://127.0.0.1:3080/")).toBe(
+      "http://127.0.0.1:3080/api/dsh-env/health",
+    );
+  });
+
   it("rejects tools outside the allowlist", async () => {
     await expect(invokeTool(tools, "exec_shell", {})).rejects.toThrow("not exposed");
     await expect(invokeTool(tools, "env_missing", {})).rejects.toThrow("not exposed");
@@ -112,6 +130,19 @@ describe("client host bridge", () => {
     const result = await invokeTool(tools, "env_set", { scope: "project", key: "FOO" });
     expect(result).toMatchObject({ planId: "plan-1" });
     expect(calls.at(-1)).toMatchObject({ name: "env_set", args: { scope: "project" } });
+  });
+
+  it("forwards runtime_set_root so the install-root dialog works", async () => {
+    const result = await invokeTool(tools, "runtime_set_root", {
+      runtimeId: "node",
+      action: "add",
+      root: "D:/tools",
+    });
+    expect(result).toMatchObject({ runtime: { id: "node" } });
+    expect(calls.at(-1)).toMatchObject({
+      name: "runtime_set_root",
+      args: { runtimeId: "node", action: "add" },
+    });
   });
 
   it("builds a six-scope overview from registered tools", async () => {

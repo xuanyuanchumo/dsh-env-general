@@ -86,6 +86,7 @@ const TOOL_NAMES = /* @__PURE__ */ new Set([
 	"runtime_job",
 	"runtime_add",
 	"runtime_unregister",
+	"runtime_set_root",
 	"source_list",
 	"source_add",
 	"source_remove",
@@ -555,6 +556,7 @@ function createRoutes(ctx, config) {
 						}
 					}
 					await core.setMachineWriteEnabled(body.enabled);
+					overviewCache.clear();
 					json(res, 200, {
 						ok: true,
 						data: await buildMachineStatus(ctx)
@@ -622,9 +624,11 @@ function createRoutes(ctx, config) {
 					if (typeof body.name !== "string") throw new Error("name is required");
 					const args = body.args === void 0 ? {} : body.args;
 					if (args === null || typeof args !== "object" || Array.isArray(args)) throw new Error("args must be an object");
+					const data = await invokeTool(tools, body.name, args, AbortSignal.timeout(config.timeoutMs));
+					overviewCache.clear();
 					json(res, 200, {
 						ok: true,
-						data: await invokeTool(tools, body.name, args, AbortSignal.timeout(config.timeoutMs))
+						data
 					});
 				} catch (error) {
 					json(res, 400, {

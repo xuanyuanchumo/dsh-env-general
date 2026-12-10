@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { mkdir, readFile, readdir, rm, stat, writeFile, rename, chmod } from "node:fs/promises";
-import { basename, dirname, join, resolve as resolvePath } from "node:path";
+import { basename, dirname, join, resolve as resolvePath, sep } from "node:path";
 import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { Service, type Context } from "@deepseek-ai/cordis";
@@ -23,7 +23,7 @@ import {
   type ScopeSyncResult,
   type SystemTarget,
 } from "dsh-env-system";
-import { download, extractArchive, sweepPartials } from "./download.js";
+import { archiveNameFor, download, extractArchive, sweepPartials } from "./download.js";
 import {
   adapterAvailable,
   adapterBinSubdir,
@@ -319,6 +319,8 @@ const SourceSchema: Schema<SourceSpec> = Schema.object({
   id: Schema.string().required(),
   kind: Schema.union(["official", "custom", "mirror"]).default("custom"),
   url: Schema.string().required(),
+  /** Higher values are tried first during install; defaults to 0. */
+  priority: Schema.number().default(0),
   format: Schema.union([
     "node",
     "go",
@@ -1378,6 +1380,11 @@ export class EnvRuntimeService extends Service {
   ): Promise<InstallResult> {
     await this.loaded;
     const spec = this.spec(id);
+    const primaryRoot = resolvePath(await this.root(spec));
+    const withinPrimary = (target: string): boolean => {
+      const normalized = resolvePath(target);
+      return normalized === primaryRoot || normalized.startsWith(`${primaryRoot}${sep}`);
+    };
     const kind = await this.adapter(spec);
     let requested = kind === "native" ? parseVersion(version) : version.trim();
     if (kind === "native" && !requested) {
@@ -1416,6 +1423,15 @@ export class EnvRuntimeService extends Service {
             bytes: 0,
             source: "installed",
           };
+        }
+        if (!withinPrimary(existing)) {
+          // Additional install roots are read-only by contract. A half-vendored
+          // toolchain there is reported, never deleted and re-downloaded.
+          throw new EnvError(
+            ErrorCode.stateInconsistent,
+            `${existing} is incomplete but outside the primary install root; ` +
+              `refusing to delete it (add/repair that copy yourself, or remove the root)`,
+          );
         }
         await rm(existing, { recursive: true, force: true });
       }
@@ -1491,7 +1507,7 @@ export class EnvRuntimeService extends Service {
         if (!entry.sha256 && !entry.sha512 && this.config.checksumPolicy === "warn") {
           onProgress?.(`警告：${source.id} 未提供 SHA-256/SHA-512，跳过校验`);
         }
-        const archiveName = entry.url.split("/").pop() ?? `runtime-${requested}`;
+        const archiveName = archiveNameFor(entry.url, `runtime-${requested}`);
         const archive = join(spec.root, ".cache", archiveName);
         try {
           const bytes = await download(entry.url, archive, {
@@ -1548,7 +1564,7 @@ export class EnvRuntimeService extends Service {
           lastError = error;
           failures.push(`${source.id}: ${(error as Error).message}`);
           await rm(archive, { force: true });
-          await rm(existing, { recursive: true, force: true });
+          if (withinPrimary(existing)) await rm(existing, { recursive: true, force: true });
           onProgress?.(`源 ${source.id} 失败，尝试下一个源`);
         }
       }
@@ -2596,6 +2612,9 @@ export class EnvRuntimeService extends Service {
       });
     }
     for (const root of extraRoots) {
+      // A manual root may itself be one install (…/v24.11.0). Its children are
+      // bin/lib, not versions; scanning them would add a bogus `…/bin` row.
+      if (parseVersion(folderVersion(root) ?? "")) continue;
       for (const name of await this.safeReaddir(root)) {
         const dir = join(root, name);
         const version = folderVersion(dir);
@@ -2827,6 +2846,7 @@ export class EnvRuntimeService extends Service {
         const { stdout, stderr } = await execFileAsync(command, args, {
           windowsHide: spec.probeHidden !== false,
           timeout: this.config.probeTimeoutMs,
+          env: sanitizeEnv(process.env),
         });
         const raw = `${stdout} ${stderr}`.trim();
         const detected = parseVersion(raw);

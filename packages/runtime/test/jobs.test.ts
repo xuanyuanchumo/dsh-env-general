@@ -52,6 +52,14 @@ describe("runtime background jobs", () => {
     });
   });
 
+  it("returns a running projection when the wait times out", async () => {
+    const jobs = new RuntimeJobs();
+    const id = jobs.start("install", "slow", async () => new Promise(() => undefined));
+    const view = await jobs.wait(id, 10);
+    expect(view?.status).toBe("running");
+    expect(jobs.cancel(id)).toBe(true);
+  });
+
   it("ignores late progress and forgets settled jobs beyond the retention bound", async () => {
     const jobs = new RuntimeJobs(1);
     let late: ((line: string) => void) | undefined;

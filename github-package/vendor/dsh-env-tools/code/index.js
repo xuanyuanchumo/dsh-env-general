@@ -177,6 +177,19 @@ async function compensateVaultWrite(ctx, core, scope, key, ref, previous, applyE
 		throw new EnvError(ErrorCode.providerFailed, `apply failed (${messageOf(applyError)}); the staged vault value could not be removed: ${messageOf(error)}`, { cause: error });
 	}
 }
+async function storeVaultForPlan(ctx, core, planId, ref, value) {
+	try {
+		await storeVaultRef(ctx, ref, value);
+	} catch (error) {
+		try {
+			await core.discardPlan(planId);
+		} catch (cleanupError) {
+			throw new EnvError(ErrorCode.stateInconsistent, `${messageOf(error)}; staged plan ${planId} could not be discarded: ${messageOf(cleanupError)}`, { cause: error });
+		}
+		const code = error instanceof EnvError ? error.code : ErrorCode.providerFailed;
+		throw new EnvError(code, messageOf(error), { cause: error });
+	}
+}
 async function applyVaultPlan(ctx, core, planId, scope, key, ref, actor, options, previous) {
 	try {
 		return await applyPlan(ctx, core, planId, actor, options);
@@ -889,7 +902,7 @@ function envTools(ctx, options) {
 					kind: "ref"
 				});
 				const previous = await previousVaultValue(ctx, ref);
-				await storeVaultRef(ctx, ref, args.value);
+				await storeVaultForPlan(ctx, core, plan.id, ref, args.value);
 				return asJson({
 					ref,
 					...await applyVaultPlan(ctx, core, plan.id, args.scope, args.key, ref, "tool:env_vault_set", options, previous)
@@ -927,7 +940,7 @@ function envTools(ctx, options) {
 					kind: "ref"
 				});
 				const previous = await previousVaultValue(ctx, ref);
-				await storeVaultRef(ctx, ref, entry.value);
+				await storeVaultForPlan(ctx, core, plan.id, ref, entry.value);
 				return asJson({
 					ref,
 					changed: true,
@@ -1015,7 +1028,7 @@ const runtimeIdParam = {
 	description: "Runtime id, for example node, python, go or rust.",
 	required: true
 };
-/** Build the twenty runtime_* and source_* tools. */
+/** Build the runtime_* and source_* tools. */
 function runtimeTools(ctx) {
 	return [
 		defineTool({
@@ -1475,7 +1488,7 @@ function runtimeTools(ctx) {
 			async execute(args) {
 				const runtime = runtimeOf(ctx);
 				if (args.action === "list") return asJson({ jobs: runtime.jobList() });
-				if (!args.jobId) throw new Error("jobId is required");
+				if (!args.jobId) throw new EnvError(ErrorCode.valueInvalid, "jobId is required");
 				if (args.action === "cancel") {
 					const cancelled = runtime.jobCancel(args.jobId, args.reason);
 					return asJson({
@@ -1485,7 +1498,7 @@ function runtimeTools(ctx) {
 					});
 				}
 				if (args.action === "get") return asJson({ job: runtime.jobGet(args.jobId) ?? null });
-				throw new Error(`unknown job action: ${args.action}`);
+				throw new EnvError(ErrorCode.valueInvalid, `unknown job action: ${args.action}`);
 			}
 		}),
 		defineTool({
@@ -1657,11 +1670,11 @@ function runtimeTools(ctx) {
 				const root = args.root?.trim() || "";
 				const action = args.action === "add" || args.action === "remove" ? args.action : "set";
 				if (action === "add") {
-					if (!root) throw new Error("root is required for action=add");
+					if (!root) throw new EnvError(ErrorCode.valueInvalid, "root is required for action=add");
 					return asJson({ runtime: await runtime.addInstallRoot(args.runtimeId, root) });
 				}
 				if (action === "remove") {
-					if (!root) throw new Error("root is required for action=remove");
+					if (!root) throw new EnvError(ErrorCode.valueInvalid, "root is required for action=remove");
 					return asJson({ runtime: await runtime.removeInstallRoot(args.runtimeId, root) });
 				}
 				return asJson({ runtime: await runtime.setInstallRoot(args.runtimeId, root || null) });
