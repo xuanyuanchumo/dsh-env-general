@@ -768,11 +768,13 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
         "Bind, list or resolve project scopes by directory. A working directory matches " +
         "the deepest project root; globs (`**`, `*`, `?`) are relative to that root. " +
         "`discover` reads the nearest .dshenv.toml; `activate` binds it, copies `[env]` entries " +
-        "and starts watching the marker; `watch`/`unwatch` manage that watcher explicitly.",
+        "and starts watching the marker; `deactivate` clears the active binding without deleting " +
+        "the project scope; `watch`/`unwatch` manage that watcher explicitly.",
       parameters: {
         action: {
           type: "string",
-          description: "bind, list, match, discover, activate, watch, unwatch or current.",
+          description:
+            "bind, list, match, discover, activate, deactivate, watch, unwatch or current.",
           required: true,
         },
         name: { type: "string", description: "Project scope name (without the project: prefix)." },
@@ -821,6 +823,10 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
               apply: args.apply !== false,
             }),
           );
+        }
+        if (args.action === "deactivate") {
+          const removed = await core.deactivateProject();
+          return asJson({ removed, current: await core.currentProject() });
         }
         if (args.action === "unwatch") {
           const cwd = args.cwd || process.cwd();

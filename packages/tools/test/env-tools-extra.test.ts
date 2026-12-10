@@ -423,6 +423,10 @@ describe("env tool workflows", () => {
       scope: "project:file-demo",
       file: join(dataDir, ".dshenv.toml"),
     });
+
+    const deactivated = await run("env_project", { action: "deactivate" });
+    expect(deactivated).toMatchObject({ removed: true, current: {} });
+    expect((await core.resolve("project:file-demo")).values.FILE_ONLY?.value).toBe("yes");
   });
 
   it("moves plaintext into the vault, lists it and removes both records", async () => {

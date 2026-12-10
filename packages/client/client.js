@@ -4679,7 +4679,7 @@
     }
     // src/client/pages/overview.ts
     function createOverviewPage(ui) {
-      const { React, h, icon, badge, formatTime } = ui;
+      const { React, h, icon, badge, formatTime, useState } = ui;
       return function OverviewPage(props) {
         const {
           data,
@@ -4696,8 +4696,36 @@
           setTab,
           openVersions,
           openProject,
+          callTool,
+          notify,
           load,
         } = props;
+        const [projectBusy, setProjectBusy] = useState("");
+        const runProject = async (row, deactivate) => {
+          if (!deactivate && !row.origin) {
+            notify("项目根目录为空，无法激活", "error");
+            return;
+          }
+          setProjectBusy(row.id);
+          try {
+            await callTool(
+              "env_project",
+              deactivate
+                ? { action: "deactivate" }
+                : {
+                    action: "activate",
+                    cwd: row.origin,
+                    apply: true,
+                  },
+            );
+            notify(deactivate ? "已取消项目激活" : `已激活 ${row.id.replace(/^project:/u, "")}`);
+            await load();
+          } catch (reason) {
+            notify(errorText(reason), "error");
+          } finally {
+            setProjectBusy("");
+          }
+        };
         const pending = data?.partial === true && detailLoading;
         const pendingValue = h("span", { className: "dsh-env-muted" }, "…");
         const pendingHint = (text) => h("div", { className: "dsh-env-metric-hint" }, text);
@@ -4901,8 +4929,9 @@
             ? h(
                 "div",
                 { className: "dsh-env-table" },
-                (data?.projects || []).map((row) =>
-                  h(
+                (data?.projects || []).map((row) => {
+                  const active = data?.activeProject?.scope === row.id;
+                  return h(
                     "div",
                     {
                       className: "dsh-env-section-title",
@@ -4918,8 +4947,36 @@
                           ` · ${(row.globs || []).join(", ")}`,
                         )
                       : null,
-                  ),
-                ),
+                    active ? badge("当前", "success") : null,
+                    h(
+                      "div",
+                      {
+                        className: "dsh-env-chips",
+                        style: { marginLeft: "auto" },
+                      },
+                      h(
+                        "button",
+                        {
+                          className: "dsh-env-link",
+                          disabled: Boolean(projectBusy),
+                          onClick: () => runProject(row, false),
+                        },
+                        active ? "重新应用" : "激活",
+                      ),
+                      active
+                        ? h(
+                            "button",
+                            {
+                              className: "dsh-env-link",
+                              disabled: Boolean(projectBusy),
+                              onClick: () => runProject(row, true),
+                            },
+                            "取消激活",
+                          )
+                        : null,
+                    ),
+                  );
+                }),
               )
             : h(
                 "div",

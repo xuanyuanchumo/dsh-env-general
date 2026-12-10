@@ -133,6 +133,8 @@ export type OverviewPageProps = Pick<
   | "setTab"
   | "openVersions"
   | "openProject"
+  | "callTool"
+  | "notify"
   | "load"
 >;
 
