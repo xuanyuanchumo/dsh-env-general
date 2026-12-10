@@ -6674,7 +6674,7 @@
 .dsh-env-feedback-links a{display:inline-flex;align-items:center;gap:3px;color:var(--dsh-env-accent-ink);text-decoration:none}
 .dsh-env-feedback-links a:hover{text-decoration:underline}
 .dsh-env-feedback-actions{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 14px}
-.dsh-env-feedback-diagnostics{white-space:pre-wrap;word-break:break-word;margin:0;max-height:240px;overflow:auto}
+.dsh-env-codeblock.dsh-env-feedback-diagnostics{white-space:pre-wrap;word-break:break-word;margin:0;max-height:240px;overflow:auto}
 .dsh-env-machine{display:flex;align-items:flex-start;gap:8px}
 .dsh-env-machine-icon{display:flex;align-items:center;padding-top:1px;color:var(--dsh-env-accent-ink)}
 .dsh-env-machine-copy{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
