@@ -511,6 +511,13 @@ export class EnvService extends Service {
     try {
       const found = await this.discoverProject(cwd, options.fileName);
       if (!found) {
+        const active = this.state.activeProject;
+        if (active && this.sameProjectRoot(active.cwd, resolve(cwd))) {
+          // The marker that established the active project disappeared. Close
+          // the watcher and clear the binding so the next pre-step cannot keep
+          // resolving the project alias against a deleted file.
+          await this.deactivateProject();
+        }
         this.emit("env/projectMissing", { cwd: resolve(cwd) });
         return;
       }

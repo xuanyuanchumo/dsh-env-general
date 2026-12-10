@@ -1445,6 +1445,8 @@ var EnvService = class extends Service {
 	async refreshProject(cwd, options) {
 		try {
 			if (!await this.discoverProject(cwd, options.fileName)) {
+				const active = this.state.activeProject;
+				if (active && this.sameProjectRoot(active.cwd, resolve(cwd))) await this.deactivateProject();
 				this.emit("env/projectMissing", { cwd: resolve(cwd) });
 				return;
 			}

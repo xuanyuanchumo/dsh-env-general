@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -222,6 +222,10 @@ describe("project activation", () => {
         }
       });
       expect((await core.currentProject()).active?.scope).toBe("project:late-demo");
+
+      unlinkSync(join(root, ".dshenv.toml"));
+      await waitFor(async () => (await core.currentProject()).active === undefined);
+      expect((await core.currentProject()).active).toBeUndefined();
     } finally {
       await core.dispose();
     }
