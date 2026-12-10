@@ -39,4 +39,38 @@ describe("runtime background jobs", () => {
     expect(jobs.get(killed)?.status).toBe("killed");
     expect(jobs.cancel(killed)).toBe(false);
   });
+
+  it("falls back to a provider error for non-Error throws", async () => {
+    const jobs = new RuntimeJobs();
+    const id = jobs.start("install", "odd", async () => {
+      throw { code: 7, message: 9 };
+    });
+    await jobs.wait(id);
+    expect(jobs.get(id)?.error).toEqual({
+      code: "E_PROVIDER_FAILED",
+      message: "[object Object]",
+    });
+  });
+
+  it("ignores late progress and forgets settled jobs beyond the retention bound", async () => {
+    const jobs = new RuntimeJobs(1);
+    let late: ((line: string) => void) | undefined;
+    const first = jobs.start("install", "first", async (context) => {
+      late = context.progress;
+      return "ok";
+    });
+    await jobs.wait(first);
+    late?.("too late");
+    expect(jobs.get(first)?.progress).toBeUndefined();
+
+    const second = jobs.start("install", "second", async () => "ok");
+    await jobs.wait(second);
+    const third = jobs.start("install", "third", async () => "ok");
+    await jobs.wait(third);
+    expect(jobs.list()).toHaveLength(2);
+    expect(jobs.list().map((row) => row.label)).toContain("third");
+    expect(jobs.get("missing")).toBeUndefined();
+    await expect(jobs.wait("missing")).resolves.toBeUndefined();
+    expect(jobs.cancel("missing")).toBe(false);
+  });
 });

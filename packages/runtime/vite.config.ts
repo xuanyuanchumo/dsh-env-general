@@ -19,7 +19,7 @@ export default {
       provider: "v8",
       reporter: ["text", "json-summary"],
       include: ["src/**/*.ts"],
-      thresholds: { statements: 86, branches: 74, functions: 92, lines: 89 },
+      thresholds: { statements: 92, branches: 85, functions: 94, lines: 92 },
     },
   },
 };

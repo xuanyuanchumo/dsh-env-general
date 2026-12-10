@@ -1,0 +1,687 @@
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { Context } from "@deepseek-ai/cordis";
+import { Config, EnvRuntimeService } from "../src/index.js";
+import type { RuntimeSpec, SourceHealth, SourceSpec } from "../src/types.js";
+
+const temporary: string[] = [];
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await Promise.all(temporary.splice(0).map((path) => rm(path, { recursive: true, force: true })));
+});
+
+async function dataDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  temporary.push(dir);
+  return dir;
+}
+
+function runtime(overrides: Partial<RuntimeSpec> = {}): RuntimeSpec {
+  return {
+    id: "go",
+    displayName: "Go",
+    adapter: "native",
+    envKey: "DSH_GO_HOME",
+    root: "",
+    binSubdir: "bin",
+    exe: "go",
+    versionArgs: ["version"],
+    sources: [],
+    ...overrides,
+  } as RuntimeSpec;
+}
+
+function serviceWith(dir: string, runtimes: RuntimeSpec[], options: Partial<Config> = {}) {
+  const ctx = new Context();
+  ctx.provide("envCore", {
+    ledger: async () => ({ managed: {} }),
+    resolve: async () => ({ values: {} }),
+  } as never);
+  return new EnvRuntimeService(ctx, Config({ dataDir: dir, offline: true, runtimes, ...options }));
+}
+
+describe("runtime document loading and defaults", () => {
+  it("falls back to built-in families and the default data directory", async () => {
+    const dir = await dataDir("dsh-env-defaults-");
+    const service = serviceWith(dir, []);
+    expect(service.spec("node").id).toBe("node");
+    expect(service.spec("java").id).toBe("java");
+
+    const previous = process.env.DSH_HOME;
+    process.env.DSH_HOME = dir;
+    try {
+      const fallback = new EnvRuntimeService(new Context(), Config({ offline: true }));
+      expect(fallback.spec("node").id).toBe("node");
+    } finally {
+      if (previous === undefined) delete process.env.DSH_HOME;
+      else process.env.DSH_HOME = previous;
+    }
+  });
+
+  it("repairs a document without locks and rejects a corrupt one", async () => {
+    const dir = await dataDir("dsh-env-doc-");
+    await writeFile(
+      join(dir, "runtime.json"),
+      JSON.stringify({ version: 1, sources: {}, selected: [] }),
+    );
+    const service = serviceWith(dir, [runtime({ root: join(dir, "go") })]);
+    await service.list();
+    const doc = (service as unknown as { doc: { locks: Record<string, string> } }).doc;
+    expect(doc.locks).toEqual({});
+
+    await writeFile(join(dir, "runtime.json"), "{broken");
+    const corrupt = serviceWith(dir, [runtime({ root: join(dir, "go") })]);
+    await expect(corrupt.list()).rejects.toThrow(SyntaxError);
+  });
+});
+
+describe("adapter resolution", () => {
+  it("selects an available manager, then falls back to native", async () => {
+    const dir = await dataDir("dsh-env-adapter-");
+    const spec = runtime({
+      id: "node",
+      displayName: "Node",
+      envKey: "DSH_NODE_HOME",
+      root: join(dir, "node"),
+      exe: "node",
+      adapter: "auto",
+    });
+    const service = serviceWith(dir, [spec]);
+    const internals = service as unknown as {
+      runCommand: (command: string, args: string[]) => Promise<{ stdout: string; stderr: string }>;
+    };
+    vi.spyOn(internals, "runCommand").mockResolvedValue({ stdout: "", stderr: "" });
+    await expect(service.adapter(spec)).resolves.toBe("nvm");
+
+    const unavailable = serviceWith(dir, [spec]);
+    const failed = unavailable as unknown as {
+      runCommand: (command: string, args: string[]) => Promise<{ stdout: string; stderr: string }>;
+    };
+    vi.spyOn(failed, "runCommand").mockRejectedValue(new Error("missing"));
+    await expect(unavailable.adapter(spec)).resolves.toBe("native");
+  });
+
+  it("returns native immediately for families without a known manager", async () => {
+    const dir = await dataDir("dsh-env-adapter-native-");
+    const spec = runtime({ id: "deno", root: join(dir, "deno"), adapter: "auto" });
+    const service = serviceWith(dir, [spec]);
+    await expect(service.adapter(spec)).resolves.toBe("native");
+  });
+});
+
+describe("install-root management guards", () => {
+  it("rejects custom, adapter-owned, duplicate and excessive roots", async () => {
+    const dir = await dataDir("dsh-env-roots-guard-");
+    const root = join(dir, "go");
+    const extra = join(dir, "vendor");
+    await mkdir(root, { recursive: true });
+    const service = serviceWith(dir, [
+      runtime({ id: "go", root }),
+      runtime({
+        id: "node",
+        displayName: "Node",
+        envKey: "DSH_NODE_HOME",
+        root: join(dir, "node"),
+        exe: "node",
+        adapter: "nvm",
+      }),
+    ]);
+
+    await expect(service.addInstallRoot("deno", extra)).rejects.toMatchObject({
+      code: "E_VALUE_INVALID",
+    });
+    await expect(service.addInstallRoot("node", extra)).rejects.toMatchObject({
+      code: "E_VALUE_INVALID",
+    });
+    await expect(service.addInstallRoot("go", root)).rejects.toMatchObject({
+      code: "E_VALUE_INVALID",
+    });
+
+    const internals = service as unknown as { doc: { extraRoots?: Record<string, string[]> } };
+    internals.doc.extraRoots = {
+      go: Array.from({ length: 8 }, (_, index) => join(dir, `extra-${index}`)),
+    };
+    await expect(service.addInstallRoot("go", extra)).rejects.toMatchObject({
+      code: "E_VALUE_INVALID",
+      message: expect.stringContaining("at most 8"),
+    });
+
+    internals.doc.extraRoots = { go: [extra] };
+    const removed = await service.removeInstallRoot("go", extra);
+    expect(removed.extraRoots).toEqual([]);
+    expect(internals.doc.extraRoots?.go).toBeUndefined();
+  });
+});
+
+describe("custom runtime validation and cleanup", () => {
+  it("rejects invalid env keys, duplicate aux keys and missing version args", async () => {
+    const dir = await dataDir("dsh-env-custom-guard-");
+    const service = serviceWith(dir, [runtime({ root: join(dir, "go") })]);
+    const valid = {
+      id: "deno",
+      displayName: "Deno",
+      adapter: "native" as const,
+      envKey: "DSH_DENO_HOME",
+      root: join(dir, "deno"),
+      binSubdir: "",
+      exe: "deno",
+      versionArgs: ["--version"],
+      sources: [],
+    };
+
+    await expect(service.addRuntime({ ...valid, envKey: "9BAD" })).rejects.toMatchObject({
+      code: "E_VALUE_INVALID",
+    });
+    await expect(
+      service.addRuntime({ ...valid, env: [{ key: "BAD KEY", value: "x" }] }),
+    ).rejects.toMatchObject({ code: "E_VALUE_INVALID" });
+    await expect(
+      service.addRuntime({
+        ...valid,
+        env: [
+          { key: "DENO_HOME", value: "x" },
+          { key: "DENO_HOME", value: "y" },
+        ],
+      }),
+    ).rejects.toMatchObject({
+      code: "E_VALUE_INVALID",
+      message: expect.stringContaining("duplicate"),
+    });
+    await expect(
+      service.addRuntime({ ...valid, versionArgs: undefined as never }),
+    ).rejects.toMatchObject({ code: "E_VALUE_INVALID" });
+  });
+
+  it("clears stale overrides when re-adding and when forgetting a family", async () => {
+    const dir = await dataDir("dsh-env-custom-clean-");
+    const service = serviceWith(dir, [runtime({ root: join(dir, "go") })]);
+    const spec = runtime({
+      id: "deno",
+      displayName: "Deno",
+      root: join(dir, "deno"),
+      binSubdir: "",
+      exe: "deno",
+      envKey: "DSH_DENO_HOME",
+      versionArgs: ["--version"],
+    });
+    await service.addRuntime(spec);
+    const internals = service as unknown as {
+      doc: {
+        locks?: Record<string, string>;
+        rootOverrides?: Record<string, string>;
+        extraRoots?: Record<string, string[]>;
+      };
+    };
+    internals.doc.locks = { deno: "1.0.0" };
+    internals.doc.rootOverrides = { deno: join(dir, "old") };
+    internals.doc.extraRoots = { deno: [join(dir, "extra")] };
+
+    await service.addRuntime(spec);
+    expect(internals.doc.rootOverrides?.deno).toBeUndefined();
+    expect(internals.doc.extraRoots?.deno).toBeUndefined();
+
+    internals.doc.rootOverrides = { deno: join(dir, "old") };
+    internals.doc.extraRoots = { deno: [join(dir, "extra")] };
+    await service.removeRuntime("deno", { force: true });
+    expect(internals.doc.locks?.deno).toBeUndefined();
+    expect(internals.doc.rootOverrides?.deno).toBeUndefined();
+    expect(internals.doc.extraRoots?.deno).toBeUndefined();
+  });
+});
+
+describe("source scoring and native scans", () => {
+  it("scores availability, priority and mirror preference", async () => {
+    const dir = await dataDir("dsh-env-score-");
+    const service = serviceWith(dir, [runtime({ root: join(dir, "go") })]);
+    const internals = service as unknown as {
+      sourceScore(source: SourceSpec, health?: SourceHealth): number;
+    };
+    const source = (overrides: Partial<SourceSpec>): SourceSpec => ({
+      id: "s",
+      kind: "custom",
+      url: "https://example.test",
+      format: "json",
+      ...overrides,
+    });
+
+    expect(internals.sourceScore(source({}))).toBe(70);
+    expect(internals.sourceScore(source({ priority: 150 }), { ok: true, at: 0 })).toBe(1100);
+    expect(internals.sourceScore(source({}), { ok: false, stale: true, at: 0 })).toBe(55);
+    expect(internals.sourceScore(source({}), { ok: false, stale: false, at: 0 })).toBe(20);
+    expect(internals.sourceScore(source({ kind: "official" }))).toBe(80);
+    expect(internals.sourceScore(source({ kind: "mirror" }))).toBe(70);
+    (service.config as unknown as { defaultMirror: string }).defaultMirror = "custom";
+    expect(internals.sourceScore(source({ kind: "custom" }))).toBe(80);
+  });
+
+  it("ranks directory names, probes, name heuristics and extra roots", async () => {
+    const dir = await dataDir("dsh-env-native-scan-");
+    const primary = join(dir, "jdk");
+    const extra = join(dir, "vendor");
+    for (const path of [
+      join(primary, "1.2.3", "bin"),
+      join(primary, "empty", "bin"),
+      join(primary, "jdk-17", "bin"),
+      join(primary, "trunk", "bin"),
+      join(extra, "17.0.0", "bin"),
+    ]) {
+      await mkdir(path, { recursive: true });
+    }
+    await writeFile(join(primary, "notes.txt"), "");
+    for (const path of [
+      join(primary, "1.2.3", "bin", "java"),
+      join(primary, "jdk-17", "bin", "java"),
+      join(primary, "trunk", "bin", "java"),
+      join(extra, "17.0.0", "bin", "java"),
+    ]) {
+      await writeFile(path, "");
+    }
+    const spec = runtime({
+      id: "java",
+      displayName: "Java",
+      root: primary,
+      installRoots: [extra],
+      envKey: "JAVA_HOME",
+      exe: "java",
+      versionArgs: ["-version"],
+      probeUnknown: false,
+    });
+    const service = serviceWith(dir, [spec]);
+    expect(await service.installedVersions(spec)).toEqual(["17.0.0", "1.2.3"]);
+    expect(await service.versionPath(spec, "17.0.0")).toBe(join(extra, "17.0.0"));
+    expect(await service.versionPath(spec, "9.9.9")).toBe(join(primary, "9.9.9"));
+    // Second call exercises the cache branch.
+    expect(await service.installedVersions(spec)).toEqual(["17.0.0", "1.2.3"]);
+  });
+
+  it("probes unknown directories and skips names without any version", async () => {
+    const dir = await dataDir("dsh-env-native-probe-");
+    const root = join(dir, "probe");
+    for (const name of ["custom", "trunk", "1.0.0"]) {
+      await mkdir(join(root, name, "bin"), { recursive: true });
+      await writeFile(join(root, name, "bin", "probe"), "");
+    }
+    const spec = runtime({
+      id: "probe",
+      displayName: "Probe",
+      root,
+      envKey: "DSH_PROBE_HOME",
+      exe: "probe",
+      probeUnknown: true,
+    });
+    const service = serviceWith(dir, [spec]);
+    const internals = service as unknown as {
+      tryVersion: (binary: string) => Promise<string | undefined>;
+    };
+    vi.spyOn(internals, "tryVersion").mockImplementation(async (binary) =>
+      binary.includes("custom") ? "9.9.9" : undefined,
+    );
+    expect(await service.installedVersions(spec)).toEqual(["9.9.9", "1.0.0"]);
+  });
+});
+
+describe("command, roots and source maintenance", () => {
+  it("wraps aborted and failed commands as runtime errors", async () => {
+    const dir = await dataDir("dsh-env-command-");
+    const service = serviceWith(dir, [runtime({ root: join(dir, "go") })]);
+    const internals = service as unknown as {
+      runCommand(
+        command: string,
+        args: string[],
+        options: { timeoutMs: number; signal?: AbortSignal },
+      ): Promise<{ stdout: string; stderr: string }>;
+    };
+
+    const controller = new AbortController();
+    controller.abort();
+    await expect(
+      internals.runCommand(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], {
+        timeoutMs: 5_000,
+        signal: controller.signal,
+      }),
+    ).rejects.toMatchObject({ code: "E_ABORTED" });
+
+    await expect(
+      internals.runCommand(process.execPath, ["-e", "console.error('bad'); process.exit(2)"], {
+        timeoutMs: 5_000,
+      }),
+    ).rejects.toMatchObject({ code: "E_PROVIDER_FAILED" });
+    await expect(
+      internals.runCommand("definitely-not-a-real-command", [], { timeoutMs: 5_000 }),
+    ).rejects.toMatchObject({ code: "E_PROVIDER_FAILED" });
+  });
+
+  it("clears an absent root override and keeps remaining extra roots", async () => {
+    const dir = await dataDir("dsh-env-roots-more-");
+    const root = join(dir, "go");
+    const first = join(dir, "one");
+    const second = join(dir, "two");
+    const service = serviceWith(dir, [runtime({ root })]);
+    const restored = await service.setInstallRoot("go", null);
+    expect(restored.root).toBe(root);
+
+    const internals = service as unknown as { doc: { extraRoots?: Record<string, string[]> } };
+    internals.doc.extraRoots = { go: [first, second] };
+    const removed = await service.removeInstallRoot("go", first);
+    expect(removed.extraRoots).toEqual([second]);
+    expect(internals.doc.extraRoots?.go).toEqual([second]);
+  });
+
+  it("marks primary installs as local and keeps duplicate ranks stable", async () => {
+    const dir = await dataDir("dsh-env-external-");
+    const root = join(dir, "go");
+    const extra = join(dir, "vendor");
+    for (const base of [root, extra]) {
+      await mkdir(join(base, "1.2.3", "bin"), { recursive: true });
+      await writeFile(join(base, "1.2.3", "bin", "go"), "");
+    }
+    const spec = runtime({ root, installRoots: [extra] });
+    const service = serviceWith(dir, [spec]);
+    const versions = await service.versions("go");
+    expect(versions.versions.find((row) => row.version === "1.2.3")?.external).toBe(false);
+    expect(await service.installedVersions(spec)).toEqual(["1.2.3"]);
+  });
+
+  it("keeps one user source when another is removed", async () => {
+    const dir = await dataDir("dsh-env-sources-");
+    const root = join(dir, "go");
+    const service = serviceWith(dir, [runtime({ root })]);
+    const internals = service as unknown as {
+      doc: { sources: Record<string, SourceSpec[]> };
+    };
+    const a: SourceSpec = { id: "a", kind: "custom", url: "https://a.test", format: "json" };
+    const b: SourceSpec = { id: "b", kind: "custom", url: "https://b.test", format: "json" };
+    internals.doc.sources.go = [a, b];
+    await expect(service.removeSource("go", "a")).resolves.toMatchObject({ removed: true });
+    expect(internals.doc.sources.go).toEqual([b]);
+  });
+});
+
+describe("current values, locks and update reports", () => {
+  it("reads the env value and rejects invalid or missing locks", async () => {
+    const dir = await dataDir("dsh-env-current-");
+    const root = join(dir, "go");
+    await mkdir(join(root, "1.2.3", "bin"), { recursive: true });
+    await writeFile(join(root, "1.2.3", "bin", "go"), "");
+    const values: Record<string, { value: string }> = {};
+    const ctx = new Context();
+    ctx.provide("envCore", {
+      ledger: async () => ({ managed: {} }),
+      resolve: async () => ({ values }),
+    } as never);
+    const service = new EnvRuntimeService(
+      ctx,
+      Config({ dataDir: dir, offline: true, runtimes: [runtime({ root })] }),
+    );
+
+    values["DSH_GO_HOME"] = { value: "C:\\tools\\go\\1.2.3" };
+    await expect(service.current("go", "project")).resolves.toBe("1.2.3");
+    values["DSH_GO_HOME"] = { value: "custom-go" };
+    await expect(service.current("go", "project")).resolves.toBe("custom-go");
+    delete values["DSH_GO_HOME"];
+    await expect(service.current("go", "project")).resolves.toBeUndefined();
+
+    await expect(service.lockVersion("go", "../evil")).rejects.toMatchObject({
+      code: "E_VERSION_NOT_FOUND",
+    });
+    await expect(service.lockVersion("go", "9.9.9")).rejects.toMatchObject({
+      code: "E_VERSION_NOT_FOUND",
+    });
+    await expect(service.lockVersion("go", null)).resolves.toEqual({ runtimeId: "go" });
+  });
+
+  it("reports empty, available and up-to-date update checks", async () => {
+    const dir = await dataDir("dsh-env-check-");
+    const spec = runtime({
+      id: "node",
+      displayName: "Node",
+      root: join(dir, "node"),
+      sources: [{ id: "s", kind: "custom", url: "https://index.test", format: "json" }],
+    });
+    const service = serviceWith(dir, [spec], { offline: false });
+    const internals = service as unknown as {
+      indexFor(runtimeId: string, source: SourceSpec): Promise<Array<Record<string, unknown>>>;
+    };
+    const index = vi.spyOn(internals, "indexFor");
+
+    index.mockResolvedValueOnce([]);
+    const empty = await service.checkUpdates({ runtimeIds: ["node"] });
+    expect(empty.runtimes[0]).toMatchObject({
+      status: "unavailable",
+      warning: "no version rows",
+    });
+
+    index.mockResolvedValueOnce([{ version: "1.0.0", url: "https://x" }]);
+    const available = await service.checkUpdates();
+    expect(available.runtimes[0]).toMatchObject({ status: "available", latest: "1.0.0" });
+
+    await mkdir(join(dir, "node", "2.0.0", "bin"), { recursive: true });
+    await writeFile(join(dir, "node", "2.0.0", "bin", "go"), "");
+    (internals as unknown as { invalidateRuntime(id: string): void }).invalidateRuntime("node");
+    index.mockResolvedValueOnce([{ version: "1.0.0", url: "https://x" }]);
+    const current = await service.checkUpdates({ runtimeIds: ["node"] });
+    expect(current.runtimes[0]).toMatchObject({ status: "current", current: "2.0.0" });
+  });
+
+  it("handles no-row and already-current major updates", async () => {
+    const dir = await dataDir("dsh-env-update-more-");
+    const spec = runtime({ id: "node", displayName: "Node", root: join(dir, "node") });
+    const service = serviceWith(dir, [spec], { offline: false });
+    const current = vi.spyOn(service, "current").mockResolvedValue("22.1.0");
+    vi.spyOn(service, "versions").mockResolvedValue({ versions: [] });
+    await expect(service.update("node", { scope: "project" })).resolves.toMatchObject({
+      status: "unavailable",
+      warning: "no version rows",
+    });
+
+    current.mockResolvedValue("22.1.0");
+    vi.spyOn(service, "versions").mockResolvedValue({
+      versions: [{ version: "22.1.0", display: "v22.1.0", installed: true, active: true }],
+    });
+    await expect(
+      service.update("node", { scope: "project", allowMajor: true }),
+    ).resolves.toMatchObject({ status: "current", current: "22.1.0" });
+  });
+});
+
+describe("adapter-backed versions and update edges", () => {
+  it("merges manager output and reports a remote failure as a warning", async () => {
+    const dir = await dataDir("dsh-env-adapter-versions-");
+    const spec = runtime({
+      id: "node",
+      displayName: "Node",
+      root: join(dir, "node"),
+      envKey: "DSH_NODE_HOME",
+      exe: "node",
+      adapter: "fnm",
+    });
+    const service = serviceWith(dir, [spec], { offline: false });
+    const internals = service as unknown as {
+      runCommand: (command: string, args: string[]) => Promise<{ stdout: string; stderr: string }>;
+    };
+    const run = vi.spyOn(internals, "runCommand").mockImplementation(async (_command, args) => {
+      if (args[0] === "list") return { stdout: "* 1.2.3", stderr: "" };
+      if (args[0] === "list-remote") return { stdout: "v1.2.4\nv1.2.3", stderr: "" };
+      throw new Error(`unexpected ${args.join(" ")}`);
+    });
+    const merged = await service.versions("node");
+    expect(merged.versions.map((row) => [row.version, row.installed])).toEqual([
+      ["1.2.4", false],
+      ["1.2.3", true],
+    ]);
+
+    run.mockImplementation(async (_command, args) => {
+      if (args[0] === "list") return { stdout: "1.2.3", stderr: "" };
+      throw new Error("remote down");
+    });
+    const warned = await service.versions("node");
+    expect(warned.warning).toContain("remote down");
+  });
+
+  it("reports offline, unparseable and already-installed update paths", async () => {
+    const dir = await dataDir("dsh-env-update-edges-");
+    const spec = runtime({ id: "node", displayName: "Node", root: join(dir, "node") });
+    const offline = serviceWith(dir, [spec], { offline: true });
+    vi.spyOn(offline, "current").mockResolvedValue("22.1.0");
+    vi.spyOn(offline, "versions").mockResolvedValue({
+      versions: [{ version: "22.1.0", display: "v22.1.0", installed: true, active: true }],
+    });
+    await expect(offline.update("node", { scope: "project" })).resolves.toMatchObject({
+      status: "unavailable",
+      warning: expect.stringContaining("offline"),
+    });
+
+    const service = serviceWith(dir, [spec], { offline: false });
+    vi.spyOn(service, "current").mockResolvedValue("nightly");
+    vi.spyOn(service, "versions").mockResolvedValue({
+      versions: [
+        { version: "24.1.0", display: "v24.1.0", installed: false, active: false },
+        { version: "nightly", display: "nightly", installed: true, active: true },
+      ],
+    });
+    await expect(service.update("node", { scope: "project" })).resolves.toMatchObject({
+      status: "unavailable",
+      warning: expect.stringContaining("cannot parse"),
+    });
+
+    vi.spyOn(service, "current").mockResolvedValue("22.1.0");
+    vi.spyOn(service, "versions").mockResolvedValue({
+      versions: [
+        { version: "22.2.0", display: "v22.2.0", installed: true, active: false },
+        { version: "22.1.0", display: "v22.1.0", installed: true, active: true },
+      ],
+    });
+    const install = vi.spyOn(service, "install");
+    const use = vi.spyOn(service, "use").mockResolvedValue({} as never);
+    await expect(service.update("node", { scope: "project", apply: true })).resolves.toMatchObject({
+      status: "updated",
+      target: "22.2.0",
+      installed: true,
+    });
+    expect(install).not.toHaveBeenCalled();
+    expect(use).toHaveBeenCalled();
+  });
+});
+
+describe("install, launcher and removal guards", () => {
+  it("rejects unsafe installs and offline work after cleaning a broken launcher install", async () => {
+    const dir = await dataDir("dsh-env-install-guards-");
+    const nativeRoot = join(dir, "go");
+    const broken = join(nativeRoot, "1.2.3", "bin");
+    await mkdir(broken, { recursive: true });
+    const nativeSpec = runtime({
+      root: nativeRoot,
+      launchers: [{ name: "go", script: "bin/go.js" }],
+    });
+    const native = serviceWith(dir, [nativeSpec]);
+    await expect(native.install("go", "1.2.3")).rejects.toMatchObject({ code: "E_NETWORK" });
+    await expect(stat(join(nativeRoot, "1.2.3"))).rejects.toMatchObject({ code: "ENOENT" });
+
+    const managed = serviceWith(dir, [
+      runtime({
+        id: "node",
+        displayName: "Node",
+        root: join(dir, "node"),
+        adapter: "fnm",
+        exe: "node",
+      }),
+    ]);
+    await expect(managed.install("node", "../evil")).rejects.toMatchObject({
+      code: "E_VERSION_NOT_FOUND",
+    });
+  });
+
+  it("validates and writes package launchers", async () => {
+    const dir = await dataDir("dsh-env-launchers-");
+    const service = serviceWith(dir, [runtime({ root: join(dir, "go") })]);
+    const internals = service as unknown as {
+      launchersFor(
+        entry: { bin?: Record<string, string> },
+        spec: RuntimeSpec,
+      ): Array<{ name: string; script: string }>;
+      materializeLaunchers(
+        target: string,
+        launchers: Array<{ name: string; script: string }>,
+      ): Promise<void>;
+    };
+    expect(internals.launchersFor({ bin: {} }, runtime({ root: dir }))).toEqual([]);
+
+    const target = join(dir, "pkg");
+    await mkdir(target, { recursive: true });
+    await writeFile(join(target, "cli.js"), "");
+    await expect(
+      internals.materializeLaunchers(target, [{ name: "bad/name", script: "cli.js" }]),
+    ).rejects.toMatchObject({ code: "E_VALUE_INVALID" });
+    await expect(
+      internals.materializeLaunchers(target, [{ name: "ok", script: "" }]),
+    ).rejects.toMatchObject({ code: "E_VALUE_INVALID" });
+    await expect(
+      internals.materializeLaunchers(target, [{ name: "ok", script: "../escape.js" }]),
+    ).rejects.toMatchObject({ code: "E_VALUE_INVALID" });
+    await expect(
+      internals.materializeLaunchers(target, [{ name: "ok", script: "missing.js" }]),
+    ).rejects.toMatchObject({ code: "E_VERIFY_FAILED" });
+
+    const dynamic = internals.launchersFor({ bin: { demo: "cli.js" } }, runtime({ root: dir }));
+    expect(dynamic).toEqual([{ name: "demo", script: "cli.js" }]);
+    await internals.materializeLaunchers(target, dynamic);
+    const shim = await readFile(
+      join(target, process.platform === "win32" ? "demo.cmd" : "demo"),
+      "utf8",
+    );
+    expect(shim).toContain("cli.js");
+  });
+
+  it("refuses to remove a cached path outside every root", async () => {
+    const dir = await dataDir("dsh-env-remove-outside-");
+    const service = serviceWith(dir, [runtime({ root: join(dir, "go") })]);
+    const internals = service as unknown as {
+      installedCache: Map<string, { at: number; versions: string[] }>;
+      versionPathCache: Map<string, string>;
+    };
+    internals.installedCache.set("go", { at: Date.now(), versions: ["1.2.3"] });
+    internals.versionPathCache.set("go@1.2.3", join(dir, "outside", "1.2.3"));
+    await expect(service.remove("go", "1.2.3")).rejects.toMatchObject({
+      code: "E_VALUE_INVALID",
+      message: expect.stringContaining("outside"),
+    });
+  });
+
+  it("reports source health snapshots and a missing core service", async () => {
+    const dir = await dataDir("dsh-env-source-health-");
+    const spec = runtime({
+      root: join(dir, "go"),
+      sources: [
+        { id: "a", kind: "custom", url: "https://a.test", format: "json" },
+        { id: "b", kind: "custom", url: "https://b.test", format: "json" },
+      ],
+    });
+    const service = serviceWith(dir, [spec], { offline: false });
+    const internals = service as unknown as {
+      indexFor(...args: unknown[]): Promise<Array<Record<string, unknown>>>;
+      sourceHealth: Map<string, SourceHealth>;
+    };
+    vi.spyOn(internals, "indexFor").mockResolvedValue([]);
+    internals.sourceHealth.set("go|a|https://a.test", {
+      ok: false,
+      at: 0,
+      error: "offline",
+      stale: true,
+    });
+    await expect(service.testSources("go")).resolves.toEqual([
+      { id: "a", ok: false, count: 0, error: "offline", stale: true },
+      { id: "b", ok: true, count: 0 },
+    ]);
+
+    const bare = new EnvRuntimeService(
+      new Context(),
+      Config({ dataDir: dir, offline: true, runtimes: [runtime({ root: join(dir, "go") })] }),
+    );
+    await expect(bare.current("go", "project")).rejects.toMatchObject({
+      code: "E_STATE_INCONSISTENT",
+    });
+  });
+});
