@@ -1296,7 +1296,7 @@ var EnvService = class extends Service {
 			value: found.env[key],
 			action: keyId(key) in entries ? "update" : "add"
 		}));
-		const manual = Object.values(entries).filter((entry) => !managedIds.has(keyId(entry.key))).length;
+		const manual = Object.values(entries).filter((entry) => !managedIds.has(keyId(entry.key)) && !nextIds.has(keyId(entry.key))).length;
 		let conflict;
 		if (existing?.origin && !this.sameProjectRoot(existing.origin, found.root)) conflict = `project:${found.name} is already bound to ${existing.origin}; change [project].name in ${found.file}`;
 		return {

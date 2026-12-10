@@ -307,18 +307,19 @@ describe("project activation preview", () => {
 
     await core.activateProject(project, { apply: true, watch: false });
     await core.apply((await core.planSet("project:demo", "MANUAL", "x")).id);
+    await core.apply((await core.planSet("project:demo", "C", "manual")).id);
     await writeFile(marker, '[project]\nname = "demo"\n[env]\nA = "3"\nC = "4"\n', "utf8");
 
     const second = await core.previewProjectActivation(project);
     expect(second).toMatchObject({ bound: true, active: true, unset: ["B"], manual: 1 });
     expect(second.set).toEqual([
       { key: "A", value: "3", action: "update" },
-      { key: "C", value: "4", action: "add" },
+      { key: "C", value: "4", action: "update" },
     ]);
     const before = await core.resolve("project:demo");
     expect(before.values.A?.value).toBe("1");
     expect(before.values.B?.value).toBe("2");
-    expect(before.values.C).toBeUndefined();
+    expect(before.values.C?.value).toBe("manual");
     await core.dispose();
   });
 

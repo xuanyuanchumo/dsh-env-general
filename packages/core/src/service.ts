@@ -334,7 +334,7 @@ export class EnvService extends Service {
       action: (keyId(key) in entries ? "update" : "add") as "add" | "update",
     }));
     const manual = Object.values(entries).filter(
-      (entry) => !managedIds.has(keyId(entry.key)),
+      (entry) => !managedIds.has(keyId(entry.key)) && !nextIds.has(keyId(entry.key)),
     ).length;
     let conflict: string | undefined;
     if (existing?.origin && !this.sameProjectRoot(existing.origin, found.root)) {
