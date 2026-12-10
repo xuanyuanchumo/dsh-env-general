@@ -234,6 +234,9 @@ export function createUi(React: typeof ReactNS, locale?: UiLocale): Ui {
     const kind = String(id).split(":")[0] ?? "";
     const key = `scope.${kind}`;
     const label = t(key);
+    if (kind === "project" && String(id).startsWith("project:")) {
+      return `${label === key ? "Project" : label} · ${String(id).slice("project:".length)}`;
+    }
     return label === key ? id : label;
   }
 

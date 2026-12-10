@@ -300,6 +300,12 @@
             title,
             scope,
           });
+        const openScope = (value) => {
+          setScope(value);
+          setTab("variables");
+          setRevealed({});
+          setKindFilter("all");
+        };
         const openAdd = () =>
           setModal({
             kind: "edit",
@@ -713,6 +719,7 @@
           runUpdateCheck,
           openVersions,
           openProject,
+          openScope,
           openImport,
           openExport,
           openAdd,
@@ -4696,6 +4703,7 @@
           setTab,
           openVersions,
           openProject,
+          openScope,
           callTool,
           notify,
           load,
@@ -4958,7 +4966,19 @@
                         "button",
                         {
                           className: "dsh-env-link",
+                          onClick: () => openScope(row.id),
+                          title: "在变量页打开该项目作用域",
+                        },
+                        "查看变量",
+                      ),
+                      h(
+                        "button",
+                        {
+                          className: "dsh-env-link",
                           disabled: Boolean(projectBusy),
+                          title: active
+                            ? "重新读取项目根目录下的 .dshenv.toml 并应用 [env]"
+                            : "读取项目根目录下的 .dshenv.toml，应用 [env] 并设为当前项目",
                           onClick: () => runProject(row, false),
                         },
                         active ? "重新应用" : "激活",
@@ -7107,8 +7127,11 @@
         return h("span", { className: "dsh-env-badge " + (className || "") }, text);
       }
       function scopeLabelOf(id) {
-        const key = `scope.${String(id).split(":")[0] ?? ""}`;
+        const kind = String(id).split(":")[0] ?? "";
+        const key = `scope.${kind}`;
         const label = t(key);
+        if (kind === "project" && String(id).startsWith("project:"))
+          return `${label === key ? "Project" : label} · ${String(id).slice(8)}`;
         return label === key ? id : label;
       }
       function Modal({ title, onClose, children, footer, wide }) {

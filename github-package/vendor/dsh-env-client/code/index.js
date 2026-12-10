@@ -235,7 +235,19 @@ async function readBody(req, max) {
 }
 function scopeOf(value) {
 	if (!value) return "project";
-	return SCOPE_DEFS.some((scope) => scope.id === value) ? value : "project";
+	if (SCOPE_DEFS.some((scope) => scope.id === value)) return value;
+	if (isNamedProjectScope(value)) return value;
+	return "project";
+}
+/** Project scopes are addressable as `project:<name>`; reject path-shaped ids. */
+function isNamedProjectScope(value) {
+	if (!value.startsWith("project:") || value.length <= 8 || value.length > 200) return false;
+	const name = value.slice(8);
+	for (const char of name) {
+		const code = char.charCodeAt(0);
+		if (code < 32 || code === 127 || "\\/:*?\"<>|".includes(char)) return false;
+	}
+	return true;
 }
 /** Invoke one of the plugin's registered tools by its wire name. */
 async function invokeTool(tools, toolName, args, signal) {
@@ -291,8 +303,14 @@ async function buildEffectiveEntries(core, scope, lists, warnings) {
 /** Build the first-paint payload consumed by the side panel. */
 async function buildOverview(tools, requestedScope, core, options = {}) {
 	const summary = options.mode === "summary";
-	const selectedScope = scopeOf(requestedScope);
+	let selectedScope = scopeOf(requestedScope);
 	const warnings = [];
+	let projectData = {};
+	let currentProject = {};
+	const namedProject = isNamedProjectScope(selectedScope);
+	if (!summary || namedProject) [projectData, currentProject] = await Promise.all([safeInvoke(tools, "env_project", { action: "list" }, warnings), safeInvoke(tools, "env_project", { action: "current" }, warnings)]);
+	const knownProjects = Array.isArray(projectData.projects) ? projectData.projects : [];
+	if (namedProject && !knownProjects.some((row) => typeof row.id === "string" && row.id === selectedScope)) selectedScope = "project";
 	const lists = await Promise.all(SCOPE_DEFS.map(async (scope) => {
 		const data = await safeInvoke(tools, "env_list", {
 			scope: scope.id,
@@ -309,22 +327,35 @@ async function buildOverview(tools, requestedScope, core, options = {}) {
 			truncated: data.truncated === true
 		};
 	}));
+	if (isNamedProjectScope(selectedScope)) {
+		const data = await safeInvoke(tools, "env_list", {
+			scope: selectedScope,
+			limit: summary ? 0 : 2e3
+		}, warnings);
+		const entries = Array.isArray(data.entries) ? data.entries : [];
+		const row = knownProjects.find((item) => item.id === selectedScope);
+		lists.push({
+			id: selectedScope,
+			label: typeof row?.name === "string" ? String(row.name) : selectedScope,
+			readOnly: false,
+			revision: typeof data.revision === "number" ? data.revision : 0,
+			count: typeof data.total === "number" ? data.total : entries.length,
+			entries,
+			truncated: data.truncated === true
+		});
+	}
 	const selected = lists.find((row) => row.id === selectedScope) ?? lists[lists.length - 1];
 	const cacheKey = `${summary ? "summary" : "full"}:${selectedScope}`;
-	const signature = lists.map((row) => `${row.id}:${row.revision}:${row.count}`).join("|");
+	const signature = lists.map((row) => `${row.id}:${row.revision}:${row.count}`).join("|") + `|projects:${knownProjects.map((row) => String(row.id ?? "")).join(",")}`;
 	const cached = options.cache?.get(cacheKey);
 	if (cached && cached.signature === signature) return cached.data;
 	let runtimeData = {};
 	let snapshotData = {};
 	let diagnosticData = {};
-	let projectData = {};
-	let currentProject = {};
-	if (!summary) [runtimeData, snapshotData, diagnosticData, projectData, currentProject] = await Promise.all([
+	if (!summary) [runtimeData, snapshotData, diagnosticData] = await Promise.all([
 		safeInvoke(tools, "runtime_list", { scope: selectedScope }, warnings),
 		safeInvoke(tools, "env_rollback", { scope: selectedScope }, warnings),
-		safeInvoke(tools, "env_diagnose", { scope: selectedScope }, warnings),
-		safeInvoke(tools, "env_project", { action: "list" }, warnings),
-		safeInvoke(tools, "env_project", { action: "current" }, warnings)
+		safeInvoke(tools, "env_diagnose", { scope: selectedScope }, warnings)
 	]);
 	let journal = [];
 	let journalTotal = 0;
@@ -389,7 +420,11 @@ async function buildOverview(tools, requestedScope, core, options = {}) {
 /** Build the PATH probe payload: saved selection plus the probed segments. */
 async function buildPaths(tools, options = {}) {
 	const warnings = [];
-	const scope = scopeOf(options.scope ?? null);
+	let scope = scopeOf(options.scope ?? null);
+	if (isNamedProjectScope(scope)) {
+		const projectData = await safeInvoke(tools, "env_project", { action: "list" }, warnings);
+		if (!(Array.isArray(projectData.projects) ? projectData.projects : []).some((row) => row.id === scope)) scope = "project";
+	}
 	const settings = await safeInvoke(tools, "runtime_path_config", { action: "show" }, warnings);
 	const probe = await safeInvoke(tools, "runtime_path_probe", {
 		scope,

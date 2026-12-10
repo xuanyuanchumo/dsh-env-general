@@ -86,7 +86,27 @@ const tools: ToolRegistry = {
                 total: 1,
                 truncated: false,
               }
-            : { revision: 0, entries: [], total: 0 };
+            : scope === "project:demo"
+              ? {
+                  revision: 3,
+                  entries: [{ key: "DEMO_MODE", value: "on" }],
+                  total: 1,
+                  truncated: false,
+                }
+              : { revision: 0, entries: [], total: 0 };
+        },
+      };
+    }
+    if (name === "env_project") {
+      return {
+        execute: async (args) => {
+          const action = (args as { action?: string }).action;
+          if (action === "list") {
+            return {
+              projects: [{ id: "project:demo", name: "demo", origin: "D:/work/demo", globs: [] }],
+            };
+          }
+          return {};
         },
       };
     }
@@ -538,12 +558,38 @@ describe("panel HTTP routes", () => {
     expect(second.headers["content-security-policy"]).toContain("default-src 'none'");
   });
 
-  it("falls back to project for an unknown scope", async () => {
+  it("falls back to project for an unknown scope and serves named project scopes", async () => {
     const res = await call(
       overview,
       request({ url: "/api/dsh-env/overview?scope=../../etc", headers: { host: "127.0.0.1" } }),
     );
     expect((jsonBody(res).data as { selectedScope: string }).selectedScope).toBe("project");
+
+    const named = await call(
+      overview,
+      request({
+        url: "/api/dsh-env/overview?scope=project:demo",
+        headers: { host: "127.0.0.1" },
+      }),
+    );
+    const data = jsonBody(named).data as {
+      selectedScope: string;
+      entries: Array<{ key: string }>;
+      scopes: Array<{ id: string; count: number }>;
+    };
+    expect(named.statusCode).toBe(200);
+    expect(data.selectedScope).toBe("project:demo");
+    expect(data.entries).toEqual([{ key: "DEMO_MODE", value: "on" }]);
+    expect(data.scopes.find((scope) => scope.id === "project:demo")?.count).toBe(1);
+
+    const unsafe = await call(
+      overview,
+      request({
+        url: "/api/dsh-env/overview?scope=project:../etc",
+        headers: { host: "127.0.0.1" },
+      }),
+    );
+    expect((jsonBody(unsafe).data as { selectedScope: string }).selectedScope).toBe("project");
   });
 
   it("serves the PATH probe with the saved selection", async () => {
@@ -572,6 +618,16 @@ describe("panel HTTP routes", () => {
       sources: ["user", "sys"],
       verify: false,
     });
+
+    const named = await call(
+      paths,
+      request({
+        url: "/api/dsh-env/paths?scope=project:demo",
+        headers: { host: "127.0.0.1" },
+      }),
+    );
+    expect((jsonBody(named).data as { scope: string }).scope).toBe("project:demo");
+    expect(pathCalls.at(-1)).toMatchObject({ scope: "project:demo" });
   });
 });
 

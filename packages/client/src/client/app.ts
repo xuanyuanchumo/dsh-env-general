@@ -119,6 +119,12 @@ export function createApp(ui: Ui, parts: ClientParts) {
 
     const openPlan = (plan: PlanView, title: string) =>
       setModal({ kind: "plan", plan, title, scope });
+    const openScope = (value: string) => {
+      setScope(value);
+      setTab("variables");
+      setRevealed({});
+      setKindFilter("all");
+    };
     const openAdd = () => setModal({ kind: "edit", scope });
     const openEdit = (entry: EnvEntryView) => setModal({ kind: "edit", scope, initial: entry });
     const openImport = () => setModal({ kind: "import", scope });
@@ -485,6 +491,7 @@ export function createApp(ui: Ui, parts: ClientParts) {
       runUpdateCheck,
       openVersions,
       openProject,
+      openScope,
       openImport,
       openExport,
       openAdd,

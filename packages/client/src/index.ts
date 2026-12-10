@@ -296,7 +296,21 @@ async function readBody(req: IncomingMessage, max: number): Promise<string> {
 
 function scopeOf(value: string | null): string {
   if (!value) return "project";
-  return SCOPE_DEFS.some((scope) => scope.id === value) ? value : "project";
+  if (SCOPE_DEFS.some((scope) => scope.id === value)) return value;
+  if (isNamedProjectScope(value)) return value;
+  return "project";
+}
+
+/** Project scopes are addressable as `project:<name>`; reject path-shaped ids. */
+function isNamedProjectScope(value: string): boolean {
+  if (!value.startsWith("project:") || value.length <= "project:".length || value.length > 200)
+    return false;
+  const name = value.slice("project:".length);
+  for (const char of name) {
+    const code = char.charCodeAt(0);
+    if (code < 0x20 || code === 0x7f || '\\/:*?"<>|'.includes(char)) return false;
+  }
+  return true;
 }
 
 /** Invoke one of the plugin's registered tools by its wire name. */
@@ -408,9 +422,35 @@ export async function buildOverview(
   } = {},
 ): Promise<Record<string, unknown>> {
   const summary = options.mode === "summary";
-  const selectedScope = scopeOf(requestedScope);
+  let selectedScope = scopeOf(requestedScope);
   const warnings: string[] = [];
-  const lists = await Promise.all(
+  let projectData: Record<string, unknown> = {};
+  let currentProject: Record<string, unknown> = {};
+  const namedProject = isNamedProjectScope(selectedScope);
+  if (!summary || namedProject) {
+    [projectData, currentProject] = await Promise.all([
+      safeInvoke(tools, "env_project", { action: "list" }, warnings),
+      safeInvoke(tools, "env_project", { action: "current" }, warnings),
+    ]);
+  }
+  const knownProjects: Array<Record<string, unknown>> = Array.isArray(projectData.projects)
+    ? (projectData.projects as Array<Record<string, unknown>>)
+    : [];
+  if (
+    namedProject &&
+    !knownProjects.some((row) => typeof row.id === "string" && row.id === selectedScope)
+  ) {
+    selectedScope = "project";
+  }
+  const lists: Array<{
+    id: string;
+    label: string;
+    readOnly: boolean;
+    revision: number;
+    count: number;
+    entries: ScopeEntries["entries"];
+    truncated: boolean;
+  }> = await Promise.all(
     SCOPE_DEFS.map(async (scope) => {
       const data = await safeInvoke(
         tools,
@@ -418,7 +458,7 @@ export async function buildOverview(
         { scope: scope.id, limit: summary ? 0 : 2_000 },
         warnings,
       );
-      const entries = Array.isArray(data.entries) ? data.entries : [];
+      const entries = (Array.isArray(data.entries) ? data.entries : []) as ScopeEntries["entries"];
       return {
         id: scope.id,
         label: scope.label,
@@ -430,23 +470,40 @@ export async function buildOverview(
       };
     }),
   );
+  if (isNamedProjectScope(selectedScope)) {
+    const data = await safeInvoke(
+      tools,
+      "env_list",
+      { scope: selectedScope, limit: summary ? 0 : 2_000 },
+      warnings,
+    );
+    const entries = (Array.isArray(data.entries) ? data.entries : []) as ScopeEntries["entries"];
+    const row = knownProjects.find((item) => item.id === selectedScope);
+    lists.push({
+      id: selectedScope,
+      label: typeof row?.name === "string" ? String(row.name) : selectedScope,
+      readOnly: false,
+      revision: typeof data.revision === "number" ? data.revision : 0,
+      count: typeof data.total === "number" ? data.total : entries.length,
+      entries,
+      truncated: data.truncated === true,
+    });
+  }
   const selected = lists.find((row) => row.id === selectedScope) ?? lists[lists.length - 1]!;
   const cacheKey = `${summary ? "summary" : "full"}:${selectedScope}`;
-  const signature = lists.map((row) => `${row.id}:${row.revision}:${row.count}`).join("|");
+  const signature =
+    lists.map((row) => `${row.id}:${row.revision}:${row.count}`).join("|") +
+    `|projects:${knownProjects.map((row) => String(row.id ?? "")).join(",")}`;
   const cached = options.cache?.get(cacheKey);
   if (cached && cached.signature === signature) return cached.data;
   let runtimeData: Record<string, unknown> = {};
   let snapshotData: Record<string, unknown> = {};
   let diagnosticData: Record<string, unknown> = {};
-  let projectData: Record<string, unknown> = {};
-  let currentProject: Record<string, unknown> = {};
   if (!summary) {
-    [runtimeData, snapshotData, diagnosticData, projectData, currentProject] = await Promise.all([
+    [runtimeData, snapshotData, diagnosticData] = await Promise.all([
       safeInvoke(tools, "runtime_list", { scope: selectedScope }, warnings),
       safeInvoke(tools, "env_rollback", { scope: selectedScope }, warnings),
       safeInvoke(tools, "env_diagnose", { scope: selectedScope }, warnings),
-      safeInvoke(tools, "env_project", { action: "list" }, warnings),
-      safeInvoke(tools, "env_project", { action: "current" }, warnings),
     ]);
   }
   let journal: unknown[] = [];
@@ -517,7 +574,12 @@ export async function buildPaths(
   options: { scope?: string; sources?: string[]; verify?: boolean; runtimeId?: string } = {},
 ): Promise<Record<string, unknown>> {
   const warnings: string[] = [];
-  const scope = scopeOf(options.scope ?? null);
+  let scope = scopeOf(options.scope ?? null);
+  if (isNamedProjectScope(scope)) {
+    const projectData = await safeInvoke(tools, "env_project", { action: "list" }, warnings);
+    const projects = Array.isArray(projectData.projects) ? projectData.projects : [];
+    if (!projects.some((row) => (row as { id?: unknown }).id === scope)) scope = "project";
+  }
   const settings = await safeInvoke(tools, "runtime_path_config", { action: "show" }, warnings);
   const probe = await safeInvoke(
     tools,

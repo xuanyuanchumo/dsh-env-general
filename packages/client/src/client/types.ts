@@ -82,6 +82,7 @@ export interface PanelModel {
   updateCounts: { update: number; available: number; current: number; unavailable: number };
   setModal: (value: ModalState | null) => void;
   setTab: (value: string) => void;
+  openScope: (value: string) => void;
   setFilter: (value: string) => void;
   setKindFilter: (value: string) => void;
   setRuntimeFilter: (value: string) => void;
@@ -133,6 +134,7 @@ export type OverviewPageProps = Pick<
   | "setTab"
   | "openVersions"
   | "openProject"
+  | "openScope"
   | "callTool"
   | "notify"
   | "load"

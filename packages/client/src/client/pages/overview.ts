@@ -20,6 +20,7 @@ export function createOverviewPage(ui: Ui) {
       setTab,
       openVersions,
       openProject,
+      openScope,
       callTool,
       notify,
       load,
@@ -236,7 +237,19 @@ export function createOverviewPage(ui: Ui) {
                     "button",
                     {
                       className: "dsh-env-link",
+                      onClick: () => openScope(row.id),
+                      title: "在变量页打开该项目作用域",
+                    },
+                    "查看变量",
+                  ),
+                  h(
+                    "button",
+                    {
+                      className: "dsh-env-link",
                       disabled: Boolean(projectBusy),
+                      title: active
+                        ? "重新读取项目根目录下的 .dshenv.toml 并应用 [env]"
+                        : "读取项目根目录下的 .dshenv.toml，应用 [env] 并设为当前项目",
                       onClick: () => runProject(row, false),
                     },
                     active ? "重新应用" : "激活",

@@ -5,7 +5,7 @@
 
 DeepSeek Harness（DSH）的统一环境与运行时管理器。用一个插件管理六层作用域的环境变量，以及 Node、npm、pnpm、Python、Java、Maven、Go、Rust 等运行时的版本安装与切换。
 
-> 当前状态：**v0.9 续传、首屏与性质测试版**。在 v0.8 的索引 ETag、离线回退、Host/Origin 围栏之上，下载加入 URL 专属 `.part` 与 `Range` 续传（206 接续、200/416 重启，完整后校验 SHA-256，`.part` 默认 24h/1 GiB 上限并随安装清扫缓存目录），overview/paths 支持 ETag/304，首屏只取六作用域 summary 并先渲染、再后台换完整数据，变量表按可视区窗口化物化；项目 `.dshenv.toml` 支持 marker 监听与变更后重应用，API 响应补齐 CSP，源选择按健康/优先级评分，快照改为内容寻址并加入日志分段与断号检测，面板提供中英切换和主题 token；引入 `fast-check` 落地 10 条性质（各 1000 次）。真实 Chrome 8000 条基准 summary 冷 132.4 ms / 热态中位 66.3 ms（本轮 5 次采样）。client、system、tools 已达统一 90/85 覆盖率，core 语句/行 90.58/92.21、分支 79.12；runtime 分支 75.00。运行时内置 9 族（Node、npm、pnpm、Python、Java、Maven、Gradle、Go、Rust）：`runtime_update` 支持同主版本预演/一键安装并切换，旧版本保留可回退，跨主版本只提示不自动升级；npm/pnpm 走 registry packument、SHA-512 与包内 `bin` 生成启动器，并以 `pathPriority=100` 保证切换 Node 后仍排在 PATH 前面；支持主安装根 + 附加安装根，内置 native 族可图形化增删扫描根，外部版本默认只读、显式 `allowExternal` 才删除；版本表展示每个版本的安装路径，切换会同时写入 home、辅助变量（如 Go `GOROOT`、Maven `M2_HOME`、Gradle `GRADLE_HOME`）与 PATH；fnm、volta、pyenv-win 已接入自动适配。机器级环境写入默认关闭，只能由人在面板显式开启（固定确认串 + 管理员令牌检查，重启 DSH 后复位），Agent 工具没有开启入口；`sys` 配置兜底已废弃并忽略。宿主会话目录自动激活已接入 `agent/pre-step`，终端 shell `cd` 仍不跟随。六个包通过 `pnpm gate`（334 个测试 + 五包覆盖率阈值）。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §15–§33](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
+> 当前状态：**v0.9 续传、首屏与性质测试版**。在 v0.8 的索引 ETag、离线回退、Host/Origin 围栏之上，下载加入 URL 专属 `.part` 与 `Range` 续传（206 接续、200/416 重启，完整后校验 SHA-256，`.part` 默认 24h/1 GiB 上限并随安装清扫缓存目录），overview/paths 支持 ETag/304，首屏只取六作用域 summary 并先渲染、再后台换完整数据，变量表按可视区窗口化物化；项目 `.dshenv.toml` 支持 marker 监听与变更后重应用，API 响应补齐 CSP，源选择按健康/优先级评分，快照改为内容寻址并加入日志分段与断号检测，面板提供中英切换和主题 token；引入 `fast-check` 落地 10 条性质（各 1000 次）。真实 Chrome 8000 条基准 summary 冷 132.4 ms / 热态中位 66.3 ms（本轮 5 次采样）。client、system、tools 已达统一 90/85 覆盖率，core 语句/行 90.58/92.21、分支 79.12；runtime 分支 75.05。运行时内置 9 族（Node、npm、pnpm、Python、Java、Maven、Gradle、Go、Rust）：`runtime_update` 支持同主版本预演/一键安装并切换，旧版本保留可回退，跨主版本只提示不自动升级；npm/pnpm 走 registry packument、SHA-512 与包内 `bin` 生成启动器，并以 `pathPriority=100` 保证切换 Node 后仍排在 PATH 前面；支持主安装根 + 附加安装根，内置 native 族可图形化增删扫描根，外部版本默认只读、显式 `allowExternal` 才删除；版本表展示每个版本的安装路径，切换会同时写入 home、辅助变量（如 Go `GOROOT`、Maven `M2_HOME`、Gradle `GRADLE_HOME`）与 PATH；fnm、volta、pyenv-win 已接入自动适配。机器级环境写入默认关闭，只能由人在面板显式开启（固定确认串 + 管理员令牌检查，重启 DSH 后复位），Agent 工具没有开启入口；`sys` 配置兜底已废弃并忽略。宿主会话目录自动激活已接入 `agent/pre-step`，终端 shell `cd` 仍不跟随。六个包通过 `pnpm gate`（334 个测试 + 五包覆盖率阈值）。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §15–§35](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
 
 ## 解决什么问题
 
@@ -127,7 +127,7 @@ dsh plugin --profile desktop add file:D:/Projects/TraeProjects/dsh-env-general/g
 
 安装组合包后启动 Web profile，在左侧边栏点击「环境」：
 
-- 总览：六层作用域计数、运行时与已安装版本、后台安装任务、项目绑定（项目列表可直接激活、重新应用或取消激活）、诊断、快照摘要与最近变更。
+- 总览：六层作用域计数、运行时与已安装版本、后台安装任务、项目绑定（项目列表可直接查看变量、激活、重新应用或取消激活；`project:<name>` 可单独寻址）、诊断、快照摘要与最近变更。
 - 变量：切换「本作用域 / 生效值」，按类型筛选（含 Vault 引用），查看跨层覆盖来源、复制/显示值、新增/编辑/删除、mask 屏蔽、明文密钥一键转入 Vault；支持 `.env` 导入与 `.env`/JSON/YAML 导出（明文需二次确认）。写操作先生成 diff 计划，再确认应用。
 - 运行时：查看 adapter、根目录与已安装版本，后台安装并实时显示进度/取消，预发布开关、切换、锁定、探测；新增/编辑/注销自定义族（含 `pathSegments`、`probeHidden`），运行时族与版本可搜索过滤，支持批量检查更新，按族维护版本源（新增、覆盖、编辑、探测、删除、JSON 导入/导出）；锁定版本不可静默切换或删除，user/sys 作用域会同步 OS。
 - PATH：一键复制当前探测 PATH，勾选探测来源（进程 / 用户 / 系统），手动加入额外目录，逐段显示存在性、重复段、运行时命中版本与被遮蔽段；多版本冲突单独提示；点「设为当前」即把该目录切换为生效版本，写入后自动读回校验，失败回滚。
