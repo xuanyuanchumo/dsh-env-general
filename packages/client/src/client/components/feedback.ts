@@ -1,8 +1,15 @@
 import type { AnyProps, Ui } from "../types.js";
-import { feedbackDiagnostics, feedbackIssueUrl } from "../feedback.js";
+import {
+  ISSUES_URL,
+  MARKETPLACE_URL,
+  RELEASES_URL,
+  REPO_URL,
+  feedbackDiagnostics,
+  feedbackIssueUrl,
+} from "../feedback.js";
 
 export function createFeedbackModal(ui: Ui) {
-  const { React, h, Modal, icon, t, getLocale } = ui;
+  const { React, h, Modal, icon, badge, t, getLocale } = ui;
 
   function FeedbackModal({ version, platform, scope, onClose, notify }: AnyProps) {
     const context = {
@@ -13,6 +20,12 @@ export function createFeedbackModal(ui: Ui) {
       userAgent: typeof navigator === "undefined" ? undefined : navigator.userAgent,
     };
     const diagnostics = feedbackDiagnostics(context);
+    const projectLinks = [
+      [REPO_URL, t("feedback.repo")],
+      [ISSUES_URL, t("feedback.issues")],
+      [RELEASES_URL, t("feedback.releases")],
+      [MARKETPLACE_URL, t("feedback.marketplace")],
+    ];
 
     return h(
       Modal,
@@ -41,6 +54,30 @@ export function createFeedbackModal(ui: Ui) {
           ),
         ),
       },
+      h(
+        "div",
+        { className: "dsh-env-repo-card" },
+        h(
+          "div",
+          { className: "dsh-env-repo-head" },
+          h("strong", null, "dsh-env-general"),
+          badge(`v${version || "—"}`, "path"),
+          h("span", { className: "dsh-env-muted" }, "MIT"),
+        ),
+        h("div", { className: "dsh-env-muted" }, t("feedback.projectDesc")),
+        h(
+          "div",
+          { className: "dsh-env-feedback-links" },
+          projectLinks.map(([href, label]) =>
+            h(
+              "a",
+              { key: label, href, target: "_blank", rel: "noopener noreferrer" },
+              icon("external", 12),
+              label,
+            ),
+          ),
+        ),
+      ),
       h("div", { className: "dsh-env-feedback-intro" }, t("feedback.intro")),
       h(
         "div",

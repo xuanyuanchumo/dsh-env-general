@@ -6,6 +6,43 @@
     function errorText(reason) {
       return reason instanceof Error ? reason.message : String(reason);
     }
+    var REPO_URL = "https://github.com/xuanyuanchumo/dsh-env-general";
+    var ISSUES_URL = `${REPO_URL}/issues`;
+    var RELEASES_URL = `${REPO_URL}/releases`;
+    var MARKETPLACE_URL = "https://github.com/awesome-dsh-plugin/awesome-dsh-plugin";
+    /** Environment-only diagnostics. Never pass variable values or credentials here. */
+    function feedbackDiagnostics(context) {
+      const now = context.now ?? /* @__PURE__ */ new Date();
+      const time = Number.isNaN(now.getTime()) ? "unknown" : now.toISOString();
+      const lines = [
+        "### Environment",
+        `- Version: ${context.version || "unknown"}`,
+        `- Platform: ${context.platform || "unknown"}`,
+        `- Scope: ${context.scope || "unknown"}`,
+        `- Locale: ${context.locale}`,
+        `- Time: ${time}`,
+      ];
+      if (context.userAgent) lines.push(`- User agent: ${context.userAgent}`);
+      return lines.join("\n");
+    }
+    function bodyFor(kind, context) {
+      const prompts =
+        context.locale === "zh"
+          ? kind === "bug"
+            ? ["### 问题描述", "", "### 复现步骤", "", "### 期望结果"]
+            : ["### 想解决的问题", "", "### 期望的体验"]
+          : kind === "bug"
+            ? ["### What happened", "", "### Steps to reproduce", "", "### Expected result"]
+            : ["### Problem to solve", "", "### Proposed experience"];
+      return [feedbackDiagnostics(context), "", ...prompts].join("\n");
+    }
+    /** Build a prefilled GitHub issue link; diagnostics are included for triage. */
+    function feedbackIssueUrl(kind, context) {
+      return `${ISSUES_URL}/new?${new URLSearchParams({
+        title: kind === "bug" ? "[Bug] " : "[Feature] ",
+        body: bodyFor(kind, context),
+      }).toString()}`;
+    }
     // src/client/hooks.ts
     function useToast(ui) {
       const { React, useState, useCallback } = ui;
@@ -818,6 +855,19 @@
                   })
                 : null,
               h(
+                "a",
+                {
+                  className: "dsh-env-btn ghost",
+                  href: REPO_URL,
+                  target: "_blank",
+                  rel: "noopener noreferrer",
+                  title: t("app.githubTitle"),
+                  "aria-label": t("app.githubTitle"),
+                },
+                icon("external", 14),
+                h("span", { className: "dsh-env-github-label" }, t("app.github")),
+              ),
+              h(
                 "button",
                 {
                   className: "dsh-env-btn ghost",
@@ -1274,44 +1324,9 @@
       }
       return { EditModal };
     }
-    // src/client/feedback.ts
-    var FEEDBACK_REPO = "https://github.com/xuanyuanchumo/dsh-env-general";
-    /** Environment-only diagnostics. Never pass variable values or credentials here. */
-    function feedbackDiagnostics(context) {
-      const now = context.now ?? /* @__PURE__ */ new Date();
-      const time = Number.isNaN(now.getTime()) ? "unknown" : now.toISOString();
-      const lines = [
-        "### Environment",
-        `- Version: ${context.version || "unknown"}`,
-        `- Platform: ${context.platform || "unknown"}`,
-        `- Scope: ${context.scope || "unknown"}`,
-        `- Locale: ${context.locale}`,
-        `- Time: ${time}`,
-      ];
-      if (context.userAgent) lines.push(`- User agent: ${context.userAgent}`);
-      return lines.join("\n");
-    }
-    function bodyFor(kind, context) {
-      const prompts =
-        context.locale === "zh"
-          ? kind === "bug"
-            ? ["### 问题描述", "", "### 复现步骤", "", "### 期望结果"]
-            : ["### 想解决的问题", "", "### 期望的体验"]
-          : kind === "bug"
-            ? ["### What happened", "", "### Steps to reproduce", "", "### Expected result"]
-            : ["### Problem to solve", "", "### Proposed experience"];
-      return [feedbackDiagnostics(context), "", ...prompts].join("\n");
-    }
-    /** Build a prefilled GitHub issue link; diagnostics are included for triage. */
-    function feedbackIssueUrl(kind, context) {
-      return `${FEEDBACK_REPO}/issues/new?${new URLSearchParams({
-        title: kind === "bug" ? "[Bug] " : "[Feature] ",
-        body: bodyFor(kind, context),
-      }).toString()}`;
-    }
     // src/client/components/feedback.ts
     function createFeedbackModal(ui) {
-      const { React, h, Modal, icon, t, getLocale } = ui;
+      const { React, h, Modal, icon, badge, t, getLocale } = ui;
       function FeedbackModal({ version, platform, scope, onClose, notify }) {
         const context = {
           version,
@@ -1321,6 +1336,12 @@
           userAgent: typeof navigator === "undefined" ? void 0 : navigator.userAgent,
         };
         const diagnostics = feedbackDiagnostics(context);
+        const projectLinks = [
+          [REPO_URL, t("feedback.repo")],
+          [ISSUES_URL, t("feedback.issues")],
+          [RELEASES_URL, t("feedback.releases")],
+          [MARKETPLACE_URL, t("feedback.marketplace")],
+        ];
         return h(
           Modal,
           {
@@ -1355,6 +1376,35 @@
               ),
             ),
           },
+          h(
+            "div",
+            { className: "dsh-env-repo-card" },
+            h(
+              "div",
+              { className: "dsh-env-repo-head" },
+              h("strong", null, "dsh-env-general"),
+              badge(`v${version || "—"}`, "path"),
+              h("span", { className: "dsh-env-muted" }, "MIT"),
+            ),
+            h("div", { className: "dsh-env-muted" }, t("feedback.projectDesc")),
+            h(
+              "div",
+              { className: "dsh-env-feedback-links" },
+              projectLinks.map(([href, label]) =>
+                h(
+                  "a",
+                  {
+                    key: label,
+                    href,
+                    target: "_blank",
+                    rel: "noopener noreferrer",
+                  },
+                  icon("external", 12),
+                  label,
+                ),
+              ),
+            ),
+          ),
           h("div", { className: "dsh-env-feedback-intro" }, t("feedback.intro")),
           h(
             "div",
@@ -4726,10 +4776,18 @@
         "app.languageTitle": "Switch to English",
         "app.feedback": "反馈",
         "app.feedbackTitle": "报告问题或提出建议",
+        "app.github": "GitHub",
+        "app.githubTitle": "在 GitHub 打开项目",
         "app.errorCopied": "已复制错误信息",
         "common.copy": "复制",
         "common.retry": "重试",
         "feedback.title": "反馈与支持",
+        "feedback.projectDesc":
+          "DeepSeek Harness 的统一环境与运行时管理器：六层作用域、9 族运行时、39 个工具。",
+        "feedback.repo": "项目仓库",
+        "feedback.issues": "问题列表",
+        "feedback.releases": "版本发布",
+        "feedback.marketplace": "插件市场",
         "feedback.intro": "遇到问题或有功能建议？可以直接在 GitHub 提交；附上诊断信息能更快定位。",
         "feedback.bug": "报告问题",
         "feedback.feature": "功能建议",
@@ -4764,10 +4822,18 @@
         "app.languageTitle": "切换到中文",
         "app.feedback": "Feedback",
         "app.feedbackTitle": "Report a problem or suggest a feature",
+        "app.github": "GitHub",
+        "app.githubTitle": "Open the project on GitHub",
         "app.errorCopied": "Error copied",
         "common.copy": "Copy",
         "common.retry": "Retry",
         "feedback.title": "Feedback & support",
+        "feedback.projectDesc":
+          "Unified environment and runtime manager for DeepSeek Harness with six scopes, nine runtime families, and 39 tools.",
+        "feedback.repo": "Repository",
+        "feedback.issues": "Issues",
+        "feedback.releases": "Releases",
+        "feedback.marketplace": "Marketplace",
         "feedback.intro":
           "Found a problem or have an idea? Open a GitHub issue with diagnostics attached so it can be triaged faster.",
         "feedback.bug": "Report a problem",
@@ -6601,6 +6667,12 @@
 .dsh-env-banner-row{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
 .dsh-env-banner-actions{display:flex;align-items:center;gap:10px;flex:0 0 auto}
 .dsh-env-feedback-intro{line-height:1.65;margin-bottom:10px}
+.dsh-env-repo-card{border:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line));border-radius:10px;padding:10px 12px;margin-bottom:14px;background:var(--dsw-alias-bg-base,#fff)}
+.dsh-env-repo-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:5px}
+.dsh-env-repo-head strong{font-size:13px}
+.dsh-env-feedback-links{display:flex;gap:12px;flex-wrap:wrap;font-size:12px;margin-top:7px}
+.dsh-env-feedback-links a{display:inline-flex;align-items:center;gap:3px;color:var(--dsh-env-accent-ink);text-decoration:none}
+.dsh-env-feedback-links a:hover{text-decoration:underline}
 .dsh-env-feedback-actions{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 14px}
 .dsh-env-feedback-diagnostics{white-space:pre-wrap;word-break:break-word;margin:0;max-height:240px;overflow:auto}
 .dsh-env-machine{display:flex;align-items:flex-start;gap:8px}
@@ -6680,7 +6752,7 @@
 .dsh-env-btn:focus-visible,.dsh-env-link:focus-visible,.dsh-env-tab:focus-visible,.dsh-env-scope:focus-visible{outline:2px solid var(--dsh-env-accent);outline-offset:2px}
 @media (prefers-reduced-motion:reduce){.dsh-env-spin{animation:none}.dsh-env-btn{transition:none}}
 @media (max-width:900px){.dsh-env-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.dsh-env-runtime-grid{grid-template-columns:1fr}}
-@media (max-width:560px){.dsh-env-grid{grid-template-columns:1fr 1fr}.dsh-env-value{max-width:160px}.dsh-env-head{padding:14px 14px 10px}.dsh-env-scroll{padding:0 14px 20px}.dsh-env-tabs{padding-left:14px}.dsh-env-feedback-label{display:none}}
+@media (max-width:560px){.dsh-env-grid{grid-template-columns:1fr 1fr}.dsh-env-value{max-width:160px}.dsh-env-head{padding:14px 14px 10px}.dsh-env-scroll{padding:0 14px 20px}.dsh-env-tabs{padding-left:14px}.dsh-env-feedback-label,.dsh-env-github-label{display:none}}
 `;
     // src/client/text-more.ts
     /** Additional sentence-level patterns for dynamic UI text. */
@@ -7434,6 +7506,14 @@
               r: 9,
             }),
             h("path", { d: "M12 7v5l3 2" }),
+          );
+        if (name === "external")
+          return h(
+            "svg",
+            common,
+            h("path", { d: "M14 4h6v6" }),
+            h("path", { d: "M20 4 10 14" }),
+            h("path", { d: "M20 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h5" }),
           );
         if (name === "message")
           return h(

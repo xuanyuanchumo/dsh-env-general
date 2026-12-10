@@ -1,6 +1,10 @@
 import type { Locale } from "./types.js";
 
 export const FEEDBACK_REPO = "https://github.com/xuanyuanchumo/dsh-env-general";
+export const REPO_URL = FEEDBACK_REPO;
+export const ISSUES_URL = `${REPO_URL}/issues`;
+export const RELEASES_URL = `${REPO_URL}/releases`;
+export const MARKETPLACE_URL = "https://github.com/awesome-dsh-plugin/awesome-dsh-plugin";
 
 export type FeedbackKind = "bug" | "feature";
 
@@ -45,5 +49,5 @@ function bodyFor(kind: FeedbackKind, context: FeedbackContext): string {
 export function feedbackIssueUrl(kind: FeedbackKind, context: FeedbackContext): string {
   const title = kind === "bug" ? "[Bug] " : "[Feature] ";
   const params = new URLSearchParams({ title, body: bodyFor(kind, context) });
-  return `${FEEDBACK_REPO}/issues/new?${params.toString()}`;
+  return `${ISSUES_URL}/new?${params.toString()}`;
 }

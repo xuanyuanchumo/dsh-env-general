@@ -159,6 +159,14 @@ export function createUi(React: typeof ReactNS, locale?: UiLocale): Ui {
         h("circle", { cx: 12, cy: 12, r: 9 }),
         h("path", { d: "M12 7v5l3 2" }),
       );
+    if (name === "external")
+      return h(
+        "svg",
+        common,
+        h("path", { d: "M14 4h6v6" }),
+        h("path", { d: "M20 4 10 14" }),
+        h("path", { d: "M20 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h5" }),
+      );
     if (name === "message")
       return h(
         "svg",

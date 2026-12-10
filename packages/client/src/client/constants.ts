@@ -42,6 +42,12 @@ export const CSS = `
 .dsh-env-banner-row{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
 .dsh-env-banner-actions{display:flex;align-items:center;gap:10px;flex:0 0 auto}
 .dsh-env-feedback-intro{line-height:1.65;margin-bottom:10px}
+.dsh-env-repo-card{border:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line));border-radius:10px;padding:10px 12px;margin-bottom:14px;background:var(--dsw-alias-bg-base,#fff)}
+.dsh-env-repo-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:5px}
+.dsh-env-repo-head strong{font-size:13px}
+.dsh-env-feedback-links{display:flex;gap:12px;flex-wrap:wrap;font-size:12px;margin-top:7px}
+.dsh-env-feedback-links a{display:inline-flex;align-items:center;gap:3px;color:var(--dsh-env-accent-ink);text-decoration:none}
+.dsh-env-feedback-links a:hover{text-decoration:underline}
 .dsh-env-feedback-actions{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 14px}
 .dsh-env-feedback-diagnostics{white-space:pre-wrap;word-break:break-word;margin:0;max-height:240px;overflow:auto}
 .dsh-env-machine{display:flex;align-items:flex-start;gap:8px}
@@ -121,5 +127,5 @@ export const CSS = `
 .dsh-env-btn:focus-visible,.dsh-env-link:focus-visible,.dsh-env-tab:focus-visible,.dsh-env-scope:focus-visible{outline:2px solid var(--dsh-env-accent);outline-offset:2px}
 @media (prefers-reduced-motion:reduce){.dsh-env-spin{animation:none}.dsh-env-btn{transition:none}}
 @media (max-width:900px){.dsh-env-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.dsh-env-runtime-grid{grid-template-columns:1fr}}
-@media (max-width:560px){.dsh-env-grid{grid-template-columns:1fr 1fr}.dsh-env-value{max-width:160px}.dsh-env-head{padding:14px 14px 10px}.dsh-env-scroll{padding:0 14px 20px}.dsh-env-tabs{padding-left:14px}.dsh-env-feedback-label{display:none}}
+@media (max-width:560px){.dsh-env-grid{grid-template-columns:1fr 1fr}.dsh-env-value{max-width:160px}.dsh-env-head{padding:14px 14px 10px}.dsh-env-scroll{padding:0 14px 20px}.dsh-env-tabs{padding-left:14px}.dsh-env-feedback-label,.dsh-env-github-label{display:none}}
 `;

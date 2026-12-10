@@ -11,6 +11,7 @@ import type {
 } from "./contracts.js";
 import type { AnyRecord, ClientParts, ModalState, PanelModel, Ui } from "./types.js";
 import { errorText } from "./types.js";
+import { REPO_URL } from "./feedback.js";
 import { useAudit, useOverview, useToast, useUpdateReport, useVariableFilters } from "./hooks.js";
 
 export function createApp(ui: Ui, parts: ClientParts) {
@@ -587,6 +588,19 @@ export function createApp(ui: Ui, parts: ClientParts) {
           loading || detailLoading
             ? h("span", { className: "dsh-env-spin", style: { color: ACCENT } })
             : null,
+          h(
+            "a",
+            {
+              className: "dsh-env-btn ghost",
+              href: REPO_URL,
+              target: "_blank",
+              rel: "noopener noreferrer",
+              title: t("app.githubTitle"),
+              "aria-label": t("app.githubTitle"),
+            },
+            icon("external", 14),
+            h("span", { className: "dsh-env-github-label" }, t("app.github")),
+          ),
           h(
             "button",
             {

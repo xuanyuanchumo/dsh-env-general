@@ -141,7 +141,7 @@ dsh plugin --profile desktop add file:D:/Projects/TraeProjects/dsh-env-general/g
 - 快照与体检：回滚历史 revision，一键修复大小写重复与悬空 PATH。
 - 审计：按作用域查看操作人、时间、revision、键与掩码 diff，并可下载 JSON 或 CSV。
 
-面板请求只走同源 `/api/dsh-env/*`，宿主拒绝非回环来源，并且 `/tool` 只转发本插件 39 个已注册工具。右上角「反馈」可复制诊断信息并打开预填的 GitHub Issue；诊断不包含变量值或密钥。
+面板请求只走同源 `/api/dsh-env/*`，宿主拒绝非回环来源，并且 `/tool` 只转发本插件 39 个已注册工具。右上角 GitHub 入口直接打开项目仓库；「反馈」弹窗展示项目版本/许可与项目仓库、Issues、Releases、插件市场链接，并可复制诊断信息或打开预填 Issue；诊断不包含变量值或密钥。
 
 ## 非目标
 
