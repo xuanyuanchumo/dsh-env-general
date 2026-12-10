@@ -1,6 +1,6 @@
 {
   "name": "dsh-env-core",
-  "version": "0.9.3",
+  "version": "0.9.4",
   "description": "Pure engine for dsh-env-general: scopes, merge, plans, diagnostics.",
   "homepage": "https://github.com/xuanyuanchumo/dsh-env-general#readme",
   "bugs": {

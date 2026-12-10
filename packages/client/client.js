@@ -228,6 +228,7 @@
         RuntimeSourcesModal,
         ProjectModal,
         ProjectActivateModal,
+        FeedbackModal,
         PathPanel,
         InstallModal,
         UseModal,
@@ -293,6 +294,14 @@
           notify(message);
           reload();
           if (tab === "audit") loadAudit(auditScoped);
+        };
+        const copyText = async (text, message) => {
+          try {
+            await navigator.clipboard.writeText(text);
+            notify(message);
+          } catch {
+            notify(t("feedback.copyFailed"), "error");
+          }
         };
         const openPlan = (plan, title) =>
           setModal({
@@ -812,6 +821,17 @@
                 "button",
                 {
                   className: "dsh-env-btn ghost",
+                  onClick: () => setModal({ kind: "feedback" }),
+                  title: t("app.feedbackTitle"),
+                  "aria-label": t("app.feedbackTitle"),
+                },
+                icon("message", 14),
+                h("span", { className: "dsh-env-feedback-label" }, t("app.feedback")),
+              ),
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn ghost",
                   onClick: () => {
                     const next = toggleLocale();
                     setLocaleState(next);
@@ -857,7 +877,34 @@
           h(
             "div",
             { className: "dsh-env-scroll" },
-            error ? h("div", { className: "dsh-env-banner" }, error) : null,
+            error
+              ? h(
+                  "div",
+                  { className: "dsh-env-banner dsh-env-banner-row" },
+                  h("span", null, error),
+                  h(
+                    "div",
+                    { className: "dsh-env-banner-actions" },
+                    h(
+                      "button",
+                      {
+                        className: "dsh-env-link",
+                        onClick: () => copyText(error, t("app.errorCopied")),
+                      },
+                      t("common.copy"),
+                    ),
+                    h(
+                      "button",
+                      {
+                        className: "dsh-env-link",
+                        onClick: reload,
+                        disabled: busy,
+                      },
+                      t("common.retry"),
+                    ),
+                  ),
+                )
+              : null,
             h(MachineModeBar, {
               notify,
               onChanged: reload,
@@ -1011,6 +1058,15 @@
                   notify(message);
                   reload();
                 },
+              })
+            : null,
+          modal?.kind === "feedback"
+            ? h(FeedbackModal, {
+                version: data?.version,
+                platform: data?.platform,
+                scope,
+                onClose: () => setModal(null),
+                notify,
               })
             : null,
           modal?.kind === "sources"
@@ -1217,6 +1273,125 @@
         );
       }
       return { EditModal };
+    }
+    // src/client/feedback.ts
+    var FEEDBACK_REPO = "https://github.com/xuanyuanchumo/dsh-env-general";
+    /** Environment-only diagnostics. Never pass variable values or credentials here. */
+    function feedbackDiagnostics(context) {
+      const now = context.now ?? /* @__PURE__ */ new Date();
+      const time = Number.isNaN(now.getTime()) ? "unknown" : now.toISOString();
+      const lines = [
+        "### Environment",
+        `- Version: ${context.version || "unknown"}`,
+        `- Platform: ${context.platform || "unknown"}`,
+        `- Scope: ${context.scope || "unknown"}`,
+        `- Locale: ${context.locale}`,
+        `- Time: ${time}`,
+      ];
+      if (context.userAgent) lines.push(`- User agent: ${context.userAgent}`);
+      return lines.join("\n");
+    }
+    function bodyFor(kind, context) {
+      const prompts =
+        context.locale === "zh"
+          ? kind === "bug"
+            ? ["### 问题描述", "", "### 复现步骤", "", "### 期望结果"]
+            : ["### 想解决的问题", "", "### 期望的体验"]
+          : kind === "bug"
+            ? ["### What happened", "", "### Steps to reproduce", "", "### Expected result"]
+            : ["### Problem to solve", "", "### Proposed experience"];
+      return [feedbackDiagnostics(context), "", ...prompts].join("\n");
+    }
+    /** Build a prefilled GitHub issue link; diagnostics are included for triage. */
+    function feedbackIssueUrl(kind, context) {
+      return `${FEEDBACK_REPO}/issues/new?${new URLSearchParams({
+        title: kind === "bug" ? "[Bug] " : "[Feature] ",
+        body: bodyFor(kind, context),
+      }).toString()}`;
+    }
+    // src/client/components/feedback.ts
+    function createFeedbackModal(ui) {
+      const { React, h, Modal, icon, t, getLocale } = ui;
+      function FeedbackModal({ version, platform, scope, onClose, notify }) {
+        const context = {
+          version,
+          platform,
+          scope,
+          locale: getLocale(),
+          userAgent: typeof navigator === "undefined" ? void 0 : navigator.userAgent,
+        };
+        const diagnostics = feedbackDiagnostics(context);
+        return h(
+          Modal,
+          {
+            title: t("feedback.title"),
+            onClose,
+            footer: h(
+              React.Fragment,
+              null,
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn",
+                  onClick: onClose,
+                },
+                t("feedback.close"),
+              ),
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn primary",
+                  onClick: async () => {
+                    try {
+                      await navigator.clipboard.writeText(diagnostics);
+                      notify(t("feedback.copied"));
+                    } catch {
+                      notify(t("feedback.copyFailed"), "error");
+                    }
+                  },
+                },
+                icon("copy", 13),
+                t("feedback.copy"),
+              ),
+            ),
+          },
+          h("div", { className: "dsh-env-feedback-intro" }, t("feedback.intro")),
+          h(
+            "div",
+            { className: "dsh-env-feedback-actions" },
+            h(
+              "a",
+              {
+                className: "dsh-env-btn primary",
+                href: feedbackIssueUrl("bug", context),
+                target: "_blank",
+                rel: "noopener noreferrer",
+              },
+              icon("alert", 14),
+              t("feedback.bug"),
+            ),
+            h(
+              "a",
+              {
+                className: "dsh-env-btn",
+                href: feedbackIssueUrl("feature", context),
+                target: "_blank",
+                rel: "noopener noreferrer",
+              },
+              icon("plus", 14),
+              t("feedback.feature"),
+            ),
+          ),
+          h(
+            "div",
+            { className: "dsh-env-field" },
+            h("label", null, t("feedback.diagnosticsLabel")),
+            h("pre", { className: "dsh-env-codeblock" }, diagnostics),
+          ),
+          h("div", { className: "dsh-env-muted" }, t("feedback.privacy")),
+        );
+      }
+      return { FeedbackModal };
     }
     // src/client/components/machine-mode.ts
     /** Human-only opt-in for machine-wide environment writes. */
@@ -4549,6 +4724,21 @@
         "app.tab.audit": "审计",
         "app.language": "EN",
         "app.languageTitle": "Switch to English",
+        "app.feedback": "反馈",
+        "app.feedbackTitle": "报告问题或提出建议",
+        "app.errorCopied": "已复制错误信息",
+        "common.copy": "复制",
+        "common.retry": "重试",
+        "feedback.title": "反馈与支持",
+        "feedback.intro": "遇到问题或有功能建议？可以直接在 GitHub 提交；附上诊断信息能更快定位。",
+        "feedback.bug": "报告问题",
+        "feedback.feature": "功能建议",
+        "feedback.diagnosticsLabel": "诊断信息（不含变量值或密钥）",
+        "feedback.privacy": "反馈会公开在 GitHub Issues。请勿粘贴密钥、令牌或变量值。",
+        "feedback.copy": "复制诊断信息",
+        "feedback.copied": "已复制诊断信息",
+        "feedback.copyFailed": "当前浏览器不允许写入剪贴板",
+        "feedback.close": "关闭",
         "common.close": "关闭",
         "scope.sys": "系统",
         "scope.user": "当前用户",
@@ -4572,6 +4762,23 @@
         "app.tab.audit": "Audit",
         "app.language": "中文",
         "app.languageTitle": "切换到中文",
+        "app.feedback": "Feedback",
+        "app.feedbackTitle": "Report a problem or suggest a feature",
+        "app.errorCopied": "Error copied",
+        "common.copy": "Copy",
+        "common.retry": "Retry",
+        "feedback.title": "Feedback & support",
+        "feedback.intro":
+          "Found a problem or have an idea? Open a GitHub issue with diagnostics attached so it can be triaged faster.",
+        "feedback.bug": "Report a problem",
+        "feedback.feature": "Suggest a feature",
+        "feedback.diagnosticsLabel": "Diagnostics (no variable values or secrets)",
+        "feedback.privacy":
+          "Feedback is public on GitHub Issues. Do not paste secrets, tokens, or variable values.",
+        "feedback.copy": "Copy diagnostics",
+        "feedback.copied": "Diagnostics copied",
+        "feedback.copyFailed": "The browser blocked clipboard access",
+        "feedback.close": "Close",
         "common.close": "Close",
         "scope.sys": "System",
         "scope.user": "Current user",
@@ -5355,8 +5562,20 @@
               style: { maxWidth: "180px" },
               value: runtimeFilter,
               placeholder: "搜索 id / 名称 / 适配器",
+              "aria-label": "搜索运行时",
               onChange: (event) => setRuntimeFilter(event.target.value),
             }),
+            runtimeQuery
+              ? h(
+                  "button",
+                  {
+                    className: "dsh-env-link",
+                    onClick: () => setRuntimeFilter(""),
+                    title: "清除运行时搜索",
+                  },
+                  "清除",
+                )
+              : null,
             h(
               "button",
               {
@@ -6351,6 +6570,7 @@
 .dsh-env-sub{font-size:12px;color:var(--dsw-alias-label-tertiary,var(--dsh-env-faint));margin-top:5px;line-height:1.55}
 .dsh-env-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}
 .dsh-env-btn{border:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line));background:var(--dsw-alias-bg-base,#fff);color:var(--dsw-alias-label-primary,#1f2329);border-radius:8px;padding:6px 11px;font-size:12px;line-height:18px;cursor:pointer;display:inline-flex;align-items:center;gap:5px;white-space:nowrap;transition:background .15s,border-color .15s,opacity .15s}
+.dsh-env-btn{text-decoration:none}
 .dsh-env-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(31,35,41,.05));border-color:var(--dsw-alias-border-l2,var(--dsh-env-line-strong))}
 .dsh-env-btn:disabled{opacity:.45;cursor:not-allowed}
 .dsh-env-btn.primary{background:var(--dsh-env-accent-strong);border-color:var(--dsh-env-accent-strong);color:#fff}
@@ -6359,8 +6579,8 @@
 .dsh-env-btn.danger:hover{background:rgba(211,58,58,.07)}
 .dsh-env-btn.ghost{border-color:transparent;background:transparent;padding:4px 6px;color:var(--dsw-alias-label-secondary,var(--dsh-env-muted))}
 .dsh-env-btn.ghost:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(31,35,41,.06))}
-.dsh-env-tabs{display:flex;gap:2px;padding:10px 20px 0;border-bottom:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line));flex:0 0 auto}
-.dsh-env-tab{border:0;background:transparent;padding:7px 10px 9px;font-size:13px;color:var(--dsw-alias-label-secondary,var(--dsh-env-muted));cursor:pointer;border-bottom:2px solid transparent;margin-bottom:-1px}
+.dsh-env-tabs{display:flex;gap:2px;padding:10px 20px 0;border-bottom:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line));flex:0 0 auto;overflow-x:auto;scrollbar-width:thin}
+.dsh-env-tab{flex:0 0 auto;border:0;background:transparent;padding:7px 10px 9px;font-size:13px;color:var(--dsw-alias-label-secondary,var(--dsh-env-muted));cursor:pointer;border-bottom:2px solid transparent;margin-bottom:-1px}
 .dsh-env-tab.active{color:var(--dsh-env-accent-strong);border-bottom-color:var(--dsh-env-accent-strong);font-weight:600}
 .dsh-env-scopebar{display:flex;gap:6px;flex-wrap:wrap;padding:12px 0 14px;align-items:center}
 .dsh-env-scope{border:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line));background:transparent;color:var(--dsw-alias-label-secondary,var(--dsh-env-muted));border-radius:999px;padding:4px 10px;font-size:12px;cursor:pointer;display:inline-flex;align-items:center;gap:6px}
@@ -6373,11 +6593,15 @@
 .dsh-env-metric-label{font-size:12px;color:var(--dsw-alias-label-tertiary,var(--dsh-env-faint));display:flex;align-items:center;gap:6px}
 .dsh-env-metric-value{font-size:24px;font-weight:680;line-height:1.25;margin-top:7px;letter-spacing:-.02em}
 .dsh-env-metric-hint{font-size:11px;color:var(--dsw-alias-label-tertiary,var(--dsh-env-faint));margin-top:2px}
-.dsh-env-section{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:16px 0 8px}
+.dsh-env-section{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:16px 0 8px}
 .dsh-env-section-title{font-size:13px;font-weight:650;display:flex;align-items:center;gap:7px}
 .dsh-env-muted{color:var(--dsw-alias-label-tertiary,var(--dsh-env-faint));font-size:12px}
 .dsh-env-banner{border:1px solid rgba(214,158,46,.35);background:rgba(214,158,46,.07);color:var(--dsh-env-warning-ink);border-radius:9px;padding:8px 10px;font-size:12px;margin:0 0 10px;line-height:1.5}
 .dsh-env-banner.info{border-color:rgba(47,107,255,.25);background:rgba(47,107,255,.055);color:var(--dsh-env-accent-ink)}
+.dsh-env-banner-row{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
+.dsh-env-banner-actions{display:flex;align-items:center;gap:10px;flex:0 0 auto}
+.dsh-env-feedback-intro{line-height:1.65;margin-bottom:10px}
+.dsh-env-feedback-actions{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 14px}
 .dsh-env-machine{display:flex;align-items:flex-start;gap:8px}
 .dsh-env-machine-icon{display:flex;align-items:center;padding-top:1px;color:var(--dsh-env-accent-ink)}
 .dsh-env-machine-copy{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
@@ -6452,8 +6676,10 @@
 .dsh-env-kbd{font-family:var(--ds-font-family-code,monospace);font-size:10.5px;background:rgba(31,35,41,.06);padding:1px 4px;border-radius:4px}
 .dsh-env-code{font-family:var(--ds-font-family-code,"SFMono-Regular",Consolas,monospace);font-size:12px;color:var(--dsw-alias-label-secondary,var(--dsh-env-muted))}
 .dsh-env-icon{display:block}
+.dsh-env-btn:focus-visible,.dsh-env-link:focus-visible,.dsh-env-tab:focus-visible,.dsh-env-scope:focus-visible{outline:2px solid var(--dsh-env-accent);outline-offset:2px}
+@media (prefers-reduced-motion:reduce){.dsh-env-spin{animation:none}.dsh-env-btn{transition:none}}
 @media (max-width:900px){.dsh-env-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.dsh-env-runtime-grid{grid-template-columns:1fr}}
-@media (max-width:560px){.dsh-env-grid{grid-template-columns:1fr 1fr}.dsh-env-value{max-width:160px}.dsh-env-head{padding:14px 14px 10px}.dsh-env-scroll{padding:0 14px 20px}.dsh-env-tabs{padding-left:14px}}
+@media (max-width:560px){.dsh-env-grid{grid-template-columns:1fr 1fr}.dsh-env-value{max-width:160px}.dsh-env-head{padding:14px 14px 10px}.dsh-env-scroll{padding:0 14px 20px}.dsh-env-tabs{padding-left:14px}.dsh-env-feedback-label{display:none}}
 `;
     // src/client/text-more.ts
     /** Additional sentence-level patterns for dynamic UI text. */
@@ -7208,6 +7434,13 @@
             }),
             h("path", { d: "M12 7v5l3 2" }),
           );
+        if (name === "message")
+          return h(
+            "svg",
+            common,
+            h("path", { d: "M21 15a2 2 0 0 1-2 2H8l-5 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z" }),
+            h("path", { d: "M8 9h8M8 13h5" }),
+          );
         if (name === "alert")
           return h(
             "svg",
@@ -7545,6 +7778,7 @@
           ...createRuntimeSources(ui),
           ...createRuntimeActions(ui),
           ...createMachineModeBar(ui),
+          ...createFeedbackModal(ui),
           OverviewPage: createOverviewPage(ui),
           VariablesPage: createVariablesPage(ui),
           RuntimePage: createRuntimePage(ui),

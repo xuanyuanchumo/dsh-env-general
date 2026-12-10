@@ -43,6 +43,7 @@ export function createApp(ui: Ui, parts: ClientParts) {
     RuntimeSourcesModal,
     ProjectModal,
     ProjectActivateModal,
+    FeedbackModal,
     PathPanel,
     InstallModal,
     UseModal,
@@ -116,6 +117,15 @@ export function createApp(ui: Ui, parts: ClientParts) {
       notify(message);
       reload();
       if (tab === "audit") loadAudit(auditScoped);
+    };
+
+    const copyText = async (text: string, message: string) => {
+      try {
+        await navigator.clipboard.writeText(text);
+        notify(message);
+      } catch {
+        notify(t("feedback.copyFailed"), "error");
+      }
     };
 
     const openPlan = (plan: PlanView, title: string) =>
@@ -581,6 +591,17 @@ export function createApp(ui: Ui, parts: ClientParts) {
             "button",
             {
               className: "dsh-env-btn ghost",
+              onClick: () => setModal({ kind: "feedback" }),
+              title: t("app.feedbackTitle"),
+              "aria-label": t("app.feedbackTitle"),
+            },
+            icon("message", 14),
+            h("span", { className: "dsh-env-feedback-label" }, t("app.feedback")),
+          ),
+          h(
+            "button",
+            {
+              className: "dsh-env-btn ghost",
               onClick: () => {
                 const next = toggleLocale();
                 setLocaleState(next);
@@ -618,7 +639,30 @@ export function createApp(ui: Ui, parts: ClientParts) {
       h(
         "div",
         { className: "dsh-env-scroll" },
-        error ? h("div", { className: "dsh-env-banner" }, error) : null,
+        error
+          ? h(
+              "div",
+              { className: "dsh-env-banner dsh-env-banner-row" },
+              h("span", null, error),
+              h(
+                "div",
+                { className: "dsh-env-banner-actions" },
+                h(
+                  "button",
+                  {
+                    className: "dsh-env-link",
+                    onClick: () => copyText(error, t("app.errorCopied")),
+                  },
+                  t("common.copy"),
+                ),
+                h(
+                  "button",
+                  { className: "dsh-env-link", onClick: reload, disabled: busy },
+                  t("common.retry"),
+                ),
+              ),
+            )
+          : null,
         h(MachineModeBar, { notify, onChanged: reload }),
         scopeChips,
         !data && !error ? h("div", { className: "dsh-env-empty" }, t("app.loading")) : renderPage(),
@@ -758,6 +802,15 @@ export function createApp(ui: Ui, parts: ClientParts) {
               notify(message);
               reload();
             },
+          })
+        : null,
+      modal?.kind === "feedback"
+        ? h(FeedbackModal, {
+            version: data?.version,
+            platform: data?.platform,
+            scope,
+            onClose: () => setModal(null),
+            notify,
           })
         : null,
       modal?.kind === "sources"

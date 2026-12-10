@@ -45,8 +45,20 @@ export function createRuntimePage(ui: Ui) {
           style: { maxWidth: "180px" },
           value: runtimeFilter,
           placeholder: "搜索 id / 名称 / 适配器",
+          "aria-label": "搜索运行时",
           onChange: (event) => setRuntimeFilter(event.target.value),
         }),
+        runtimeQuery
+          ? h(
+              "button",
+              {
+                className: "dsh-env-link",
+                onClick: () => setRuntimeFilter(""),
+                title: "清除运行时搜索",
+              },
+              "清除",
+            )
+          : null,
         h(
           "button",
           {

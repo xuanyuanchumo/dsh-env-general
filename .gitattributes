@@ -1,0 +1,17 @@
+# Repository-wide line endings: LF in the index and in the working tree.
+# Windows batch files are the one exception: they need CRLF at checkout.
+* text=auto eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary assets must never be normalized.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.gif binary
+*.ico binary
+*.zip binary
+*.tgz binary
+*.woff binary
+*.woff2 binary
