@@ -559,6 +559,12 @@ export function runtimeTools(ctx: Context): ToolDefinition[] {
           type: "boolean",
           description: "Hide the console window while running the version command; default true.",
         },
+        probeUnknown: {
+          type: "boolean",
+          description:
+            "Probe the executable for an exact version when a version directory has no full " +
+            "semver name; default false.",
+        },
         sources: {
           type: "array",
           description: "Version indexes: {id,url,format,kind}.",
@@ -594,6 +600,7 @@ export function runtimeTools(ctx: Context): ToolDefinition[] {
             }))
             .filter((item) => item.name && item.script),
           probeHidden: args.probeHidden ?? true,
+          probeUnknown: args.probeUnknown === true,
           sources: (args.sources ?? []).map((source) => ({
             id: String((source as Record<string, unknown>).id ?? ""),
             kind: String((source as Record<string, unknown>).kind ?? "custom") as SourceKind,
@@ -627,20 +634,36 @@ export function runtimeTools(ctx: Context): ToolDefinition[] {
     defineTool({
       name: "runtime_set_root",
       description:
-        "Change the install root of a built-in native runtime family without editing Config. " +
-        "Existing versions in the old root are not moved; omit root to restore the configured one.",
+        "Change the primary install root, or add/remove an additional read-only scan root, for a " +
+        "built-in native runtime family. Existing versions are not moved; switching roots never " +
+        "deletes files.",
       parameters: {
         runtimeId: runtimeIdParam,
+        action: {
+          type: "string",
+          description: "set (default), add a read-only scan root, or remove a user-added root.",
+        },
         root: {
           type: "string",
-          description: "New directory that will hold <version> folders; empty restores Config.",
+          description:
+            "Directory for set/add/remove; empty set restores the Config root. Additional roots " +
+            "are scanned but never receive installs or deletion.",
         },
       },
       output: { schema: OUT, render: renderJson },
       async execute(args) {
         const runtime = runtimeOf(ctx);
-        const row = await runtime.setInstallRoot(args.runtimeId, args.root?.trim() || null);
-        return asJson({ runtime: row });
+        const root = args.root?.trim() || "";
+        const action = args.action === "add" || args.action === "remove" ? args.action : "set";
+        if (action === "add") {
+          if (!root) throw new Error("root is required for action=add");
+          return asJson({ runtime: await runtime.addInstallRoot(args.runtimeId, root) });
+        }
+        if (action === "remove") {
+          if (!root) throw new Error("root is required for action=remove");
+          return asJson({ runtime: await runtime.removeInstallRoot(args.runtimeId, root) });
+        }
+        return asJson({ runtime: await runtime.setInstallRoot(args.runtimeId, root || null) });
       },
     }),
 
@@ -686,7 +709,7 @@ export function runtimeTools(ctx: Context): ToolDefinition[] {
         url: { type: "string", description: "HTTP(S) URL of the index.", required: true },
         format: {
           type: "string",
-          description: "Index format: node, go, maven, npm, json or text.",
+          description: "Index format: node, go, maven, gradle, npm, json or text.",
           required: true,
         },
         kind: { type: "string", description: "official, custom or mirror. Defaults to custom." },

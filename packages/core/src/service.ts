@@ -12,7 +12,7 @@ import { isWindowsPlatform, joinPath, keyId, normalizeSegment, splitPath } from 
 import { matchProjectScope } from "./project.js";
 import { discoverProjectFile, type ProjectFileInfo } from "./project-file.js";
 import { watchProjectDirs, type ProjectWatchHandle } from "./project-watch.js";
-import { ensureScope, normalizeScopeId, scopeChain } from "./scopes.js";
+import { ensureScope, normalizeScopeId, resolveScopeId, scopeChain } from "./scopes.js";
 import {
   FileStateStore,
   defaultDataDir,
@@ -154,6 +154,11 @@ export class EnvService extends Service {
     return { profile: this.config.activeProfile, session: this.config.activeSession };
   }
 
+  /** Resolve the public `project` alias against the active project marker. */
+  private scopeId(scope: string): ScopeId {
+    return resolveScopeId(this.state, scope);
+  }
+
   /**
    * Session scopes are process-local by contract. Drop any that survived a
    * previous process before the engine becomes visible.
@@ -198,7 +203,7 @@ export class EnvService extends Service {
   /** Current revision of one scope. */
   async revision(scope: string): Promise<number> {
     await this.ready();
-    const id = normalizeScopeId(scope);
+    const id = this.scopeId(scope);
     ensureScope(this.state, id);
     return this.state.revisions[id] ?? 0;
   }
@@ -511,7 +516,7 @@ export class EnvService extends Service {
   /** Resolve every visible value of a scope. */
   async resolve(scope: string, windows?: boolean): Promise<ResolveView> {
     await this.ready();
-    const id = normalizeScopeId(scope);
+    const id = this.scopeId(scope);
     const chain = scopeChain(this.state, id, this.activeScopes());
     const layers = chain.map((node) => ({
       scope: node.id,
@@ -542,7 +547,7 @@ export class EnvService extends Service {
     truncated: boolean;
   }> {
     await this.ready();
-    const id = normalizeScopeId(scope);
+    const id = this.scopeId(scope);
     ensureScope(this.state, id);
     const all = Object.values(this.state.entries[id] ?? {})
       .filter((entry) =>
@@ -581,7 +586,7 @@ export class EnvService extends Service {
     options: { reveal?: boolean } = {},
   ): Promise<{ key: string; kind: string; value?: string; masked: boolean; sources: ScopeId[] }> {
     await this.ready();
-    const id = normalizeScopeId(scope);
+    const id = this.scopeId(scope);
     const resolved = await this.resolve(id);
     const found = resolved.values[keyId(key)];
     if (!found) {
@@ -641,7 +646,7 @@ export class EnvService extends Service {
     options: SetOptions = {},
   ): Promise<ChangePlan> {
     await this.ready();
-    const id = normalizeScopeId(scope);
+    const id = this.scopeId(scope);
     const node = ensureScope(this.state, id);
     if (node.readOnly) {
       throw new EnvError(ErrorCode.scopeNotWritable, `scope ${id} is read-only`);
@@ -669,7 +674,7 @@ export class EnvService extends Service {
     actor = "tool:env_unset",
   ): Promise<ChangePlan> {
     await this.ready();
-    const id = normalizeScopeId(scope);
+    const id = this.scopeId(scope);
     const node = ensureScope(this.state, id);
     if (node.readOnly) {
       throw new EnvError(ErrorCode.scopeNotWritable, `scope ${id} is read-only`);
@@ -690,7 +695,7 @@ export class EnvService extends Service {
     options: SetOptions = {},
   ): Promise<DiffItem[]> {
     await this.ready();
-    const id = normalizeScopeId(scope);
+    const id = this.scopeId(scope);
     ensureScope(this.state, id);
     const ops: EnvOp[] = Object.entries(patch).map(([key, value]) =>
       value === null
@@ -703,7 +708,7 @@ export class EnvService extends Service {
   /** Snapshots, newest first. Payloads are hydrated from their blobs. */
   async snapshots(scope?: string): Promise<Snapshot[]> {
     await this.ready();
-    const id = scope ? normalizeScopeId(scope) : undefined;
+    const id = scope ? this.scopeId(scope) : undefined;
     const rows = Object.values(this.state.snapshots)
       .filter((snapshot) => (id ? snapshot.scope === id : true))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
@@ -718,9 +723,7 @@ export class EnvService extends Service {
   /** Ledger of PATH segments managed in one scope. */
   async ledger(scope: string): Promise<PathLedger> {
     await this.ready();
-    return structuredClone(
-      this.state.ledgers[normalizeScopeId(scope)] ?? { managed: {}, order: [] },
-    );
+    return structuredClone(this.state.ledgers[this.scopeId(scope)] ?? { managed: {}, order: [] });
   }
 
   /** Stage several entry writes in one revision-safe plan. */
@@ -730,7 +733,7 @@ export class EnvService extends Service {
     options: SetOptions & { managed?: Record<string, string>; order?: readonly string[] } = {},
   ): Promise<ChangePlan> {
     await this.ready();
-    const id = normalizeScopeId(scope);
+    const id = this.scopeId(scope);
     const node = ensureScope(this.state, id);
     if (node.readOnly) {
       throw new EnvError(ErrorCode.scopeNotWritable, `scope ${id} is read-only`);
@@ -777,7 +780,7 @@ export class EnvService extends Service {
     ledger?: PathLedger,
   ): Promise<ChangePlan> {
     await this.ready();
-    const id = normalizeScopeId(scope);
+    const id = this.scopeId(scope);
     const node = ensureScope(this.state, id);
     if (node.readOnly) {
       throw new EnvError(ErrorCode.scopeNotWritable, `scope ${id} is read-only`);
@@ -815,7 +818,7 @@ export class EnvService extends Service {
    */
   async fixIssues(scope: string): Promise<{ plan?: ChangePlan; actions: string[] }> {
     await this.ready();
-    const id = normalizeScopeId(scope);
+    const id = this.scopeId(scope);
     const node = ensureScope(this.state, id);
     if (node.readOnly) {
       throw new EnvError(ErrorCode.scopeNotWritable, `scope ${id} is read-only`);
@@ -1032,7 +1035,7 @@ export class EnvService extends Service {
     summary: { byOp: Record<string, number>; byScope: Record<string, number>; lastAt?: string };
   }> {
     await this.ready();
-    const scope = options.scope ? normalizeScopeId(options.scope) : undefined;
+    const scope = options.scope ? this.scopeId(options.scope) : undefined;
     const limit = Math.min(Math.max(options.limit ?? 50, 1), 500);
     const all = this.allJournal().filter(
       (record) =>
@@ -1061,7 +1064,7 @@ export class EnvService extends Service {
     actor = "tool:runtime_use",
   ): Promise<ChangePlan> {
     await this.ready();
-    const id = normalizeScopeId(scope);
+    const id = this.scopeId(scope);
     ensureScope(this.state, id);
     const entry = createEntry("PATH", value, { kind: "path", strategy: "replace", actor });
     const previous = this.state.ledgers[id] ?? { managed: {}, order: [] };
@@ -1323,14 +1326,14 @@ export class EnvService extends Service {
   /** Run diagnostics for one scope or every scope. */
   async diagnose(scope?: string): Promise<Diagnostic[]> {
     await this.ready();
-    if (scope) return diagnoseScope(this.state, normalizeScopeId(scope));
+    if (scope) return diagnoseScope(this.state, this.scopeId(scope));
     return diagnoseAll(this.state);
   }
 
   /** Remove duplicate PATH segments in one scope. */
   async fixPath(scope: string): Promise<ChangePlan | undefined> {
     await this.ready();
-    const id = normalizeScopeId(scope);
+    const id = this.scopeId(scope);
     const entries = this.state.entries[id] ?? {};
     const path = Object.values(entries).find((entry) => keyId(entry.key) === "PATH");
     if (!path) return undefined;
@@ -1363,7 +1366,7 @@ export class EnvService extends Service {
     redacted: boolean;
   }> {
     await this.ready();
-    const id = normalizeScopeId(scope);
+    const id = this.scopeId(scope);
     const resolved = await this.resolve(id);
     const values: Record<string, string> = {};
     const refs: Record<string, string> = {};
@@ -1389,13 +1392,13 @@ export class EnvService extends Service {
   /** Raw entry map of one scope, used by providers before writing. */
   async rawEntries(scope: string): Promise<Record<string, EnvEntry>> {
     await this.ready();
-    return structuredClone(this.state.entries[normalizeScopeId(scope)] ?? {});
+    return structuredClone(this.state.entries[this.scopeId(scope)] ?? {});
   }
 
   /** Replace one scope's entries after an external provider succeeded. */
   async commitExternal(scope: string, values: Record<string, string>): Promise<number> {
     await this.ready();
-    const id = normalizeScopeId(scope);
+    const id = this.scopeId(scope);
     const entries: Record<string, EnvEntry> = {};
     for (const [key, value] of Object.entries(values)) {
       entries[key] = createEntry(key, value, { actor: "provider" });

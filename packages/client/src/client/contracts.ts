@@ -46,6 +46,7 @@ export interface RuntimeView {
   envKey?: string;
   root?: string;
   rootOverride?: string;
+  extraRoots?: string[];
   installRoots?: string[];
   pathPriority?: number;
   launchers?: Array<{ name: string; script: string }>;

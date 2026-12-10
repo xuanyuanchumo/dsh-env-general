@@ -42,6 +42,67 @@ describe("runtime apply and validation", () => {
     expect(ctx.get("envRuntime")).toBeInstanceOf(EnvRuntimeService);
   });
 
+  it("reads vendor-style Java version directories through the family parser", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-jdk-name-"));
+    temporary.push(dataDir);
+    const root = join(dataDir, "jdk");
+    const exe = process.platform === "win32" ? "java.exe" : "java";
+    await mkdir(join(root, "jdk-17", "bin"), { recursive: true });
+    await writeFile(join(root, "jdk-17", "bin", exe), "");
+    const ctx = new Context();
+    ctx.provide("envCore", {} as never);
+    const config = Config({
+      dataDir,
+      offline: true,
+      runtimes: [
+        {
+          id: "java",
+          displayName: "Java",
+          adapter: "native",
+          envKey: "JAVA_HOME",
+          root,
+          binSubdir: "bin",
+          exe,
+          versionArgs: ["-version"],
+          sources: [],
+          probeUnknown: false,
+        },
+      ],
+    });
+    const service = new EnvRuntimeService(ctx, config);
+    const row = (await service.list()).find((item) => item.id === "java");
+    expect(row?.installed).toEqual(["17.0.0"]);
+  });
+
+  it("adds and removes read-only install roots for a built-in native family", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-extra-root-"));
+    temporary.push(dataDir);
+    const root = join(dataDir, "runtimes", "go");
+    const extra = join(dataDir, "vendor-go");
+    const exe = "go";
+    await mkdir(join(root, "1.24.0", "bin"), { recursive: true });
+    await mkdir(join(extra, "1.23.0", "bin"), { recursive: true });
+    await writeFile(join(root, "1.24.0", "bin", exe), "");
+    await writeFile(join(extra, "1.23.0", "bin", exe), "");
+    const ctx = new Context();
+    ctx.provide("envCore", { ledger: async () => ({ managed: {} }) } as never);
+    const service = new EnvRuntimeService(ctx, baseConfig(dataDir, root));
+
+    const added = await service.addInstallRoot("go", extra);
+    expect(added.extraRoots).toEqual([extra]);
+    expect(added.installed).toEqual(["1.24.0", "1.23.0"]);
+    await expect(service.addInstallRoot("go", extra)).rejects.toMatchObject({
+      code: "E_VALUE_INVALID",
+    });
+    await expect(service.removeInstallRoot("go", root)).rejects.toMatchObject({
+      code: "E_VALUE_INVALID",
+    });
+
+    const removed = await service.removeInstallRoot("go", extra);
+    expect(removed.extraRoots).toEqual([]);
+    expect(removed.installed).toEqual(["1.24.0"]);
+  });
+
   it("rejects invalid custom runtime specs", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-add-"));
     temporary.push(dataDir);

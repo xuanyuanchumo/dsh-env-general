@@ -123,6 +123,52 @@ function mavenEntries(payload: string): IndexEntry[] {
   return rows;
 }
 
+/** Gradle services index: stable final releases only, with distribution URLs. */
+function gradleEntries(payload: string): IndexEntry[] {
+  let data: unknown;
+  try {
+    data = JSON.parse(payload);
+  } catch {
+    throw new EnvError(ErrorCode.providerFailed, "Gradle index is not valid JSON");
+  }
+  if (!Array.isArray(data)) {
+    throw new EnvError(ErrorCode.providerFailed, "Gradle index must be an array");
+  }
+  const rows: IndexEntry[] = [];
+  for (const item of data) {
+    if (!item || typeof item !== "object") continue;
+    const record = item as Record<string, unknown>;
+    // The service publishes release metadata, not a `final` flag: RC,
+    // milestone, snapshot and broken builds are marked by these fields.
+    if (
+      record.final === false ||
+      record.snapshot === true ||
+      record.nightly === true ||
+      record.releaseNightly === true ||
+      record.activeRc === true ||
+      record.broken === true ||
+      (typeof record.rcFor === "string" && record.rcFor.trim() !== "") ||
+      (typeof record.milestoneFor === "string" && record.milestoneFor.trim() !== "") ||
+      typeof record.downloadUrl !== "string" ||
+      typeof record.version !== "string"
+    ) {
+      continue;
+    }
+    const raw = record.version.trim();
+    // Gradle uses two-part release names such as 8.6; the rest of the service
+    // treats versions as three-part semver, so normalize the storage key while
+    // keeping the published archive URL untouched.
+    const version = parseVersion(raw) ?? (/^\d+\.\d+$/u.test(raw) ? `${raw}.0` : undefined);
+    if (!version) continue;
+    rows.push({
+      version,
+      url: record.downloadUrl,
+      sha256: typeof record.checksum === "string" ? record.checksum : undefined,
+    });
+  }
+  return rows;
+}
+
 /** Decode npm's SRI `sha512-<base64>` integrity into a hexadecimal digest. */
 function integrityToSha512(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
@@ -223,6 +269,7 @@ export function parseIndex(
 
   if (format === "maven") return mavenEntries(payload);
   if (format === "npm") return npmEntries(payload);
+  if (format === "gradle") return gradleEntries(payload);
 
   let data: unknown;
   try {

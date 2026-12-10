@@ -288,7 +288,7 @@ function parseVoltaList(text) {
 	return [...rows];
 }
 /** Strip a leading `v` from a Volta image directory name. */
-function parseVersionName(name) {
+function parseVersionName$1(name) {
 	return name.match(/^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/)?.[1];
 }
 /** Parse `nvm root` output into an absolute directory. */
@@ -451,7 +451,7 @@ async function adapterInstalled(kind, run) {
 		return parseVoltaList(stdout);
 	} catch {
 		try {
-			return (await readdir(join(voltaRoot(), "tools", "image", "node"))).map((name) => parseVersionName(name)).filter((name) => Boolean(name));
+			return (await readdir(join(voltaRoot(), "tools", "image", "node"))).map((name) => parseVersionName$1(name)).filter((name) => Boolean(name));
 		} catch {
 			return [];
 		}
@@ -634,6 +634,36 @@ const SEMVER = /v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\+[0-9A-Za-z.-]+)?/;
 function parseVersion(text) {
 	return text.match(SEMVER)?.[1];
 }
+const NAME_PATTERNS = {
+	java: /(?:jdk|java)[-_\s]?v?(\d+(?:\.\d+){0,2})(?:$|[-_\s])/iu,
+	python: /^python[-_\s]?v?((?:\d+\.\d+(?:\.\d+)?)|\d{2,3})(?:$|[-_\s])/iu,
+	go: /^go[-_\s]?v?(\d+(?:\.\d+){0,2})(?:$|[-_\s])/iu,
+	gradle: /^gradle[-_\s]?v?(\d+(?:\.\d+){1,2})(?:$|[-_\s])/iu,
+	maven: /^(?:apache-)?maven[-_\s]?v?(\d+(?:\.\d+){1,2})(?:$|[-_\s])/iu
+};
+/**
+* Read a version from a vendor directory name that is not full semver.
+* Java `jdk-17`, Python `python310`/`python27` and Go `go1.22` are common
+* layouts; the family is explicit so arbitrary numeric folder names are never
+* guessed as versions. Full semver always wins and is handled by
+* {@link parseVersion}.
+*/
+function parseVersionName(name, runtimeId) {
+	const exact = parseVersion(name);
+	if (exact) return exact;
+	if (!runtimeId) return void 0;
+	const match = NAME_PATTERNS[runtimeId.toLowerCase()]?.exec(name.trim());
+	if (!match?.[1]) return void 0;
+	const raw = match[1];
+	const parts = raw.split(".");
+	if (parts.length === 3) return raw;
+	if (parts.length === 2) return `${raw}.0`;
+	if (runtimeId.toLowerCase() === "python") {
+		if (raw.length === 2) return `${raw[0]}.${raw[1]}.0`;
+		if (raw.length === 3) return `${raw[0]}.${raw.slice(1)}.0`;
+	}
+	return `${raw}.0.0`;
+}
 /** Compare two semantic versions; returns -1, 0 or 1. */
 function compareVersions(a, b) {
 	const split = (value) => {
@@ -813,6 +843,31 @@ function mavenEntries(payload) {
 	}
 	return rows;
 }
+/** Gradle services index: stable final releases only, with distribution URLs. */
+function gradleEntries(payload) {
+	let data;
+	try {
+		data = JSON.parse(payload);
+	} catch {
+		throw new EnvError(ErrorCode.providerFailed, "Gradle index is not valid JSON");
+	}
+	if (!Array.isArray(data)) throw new EnvError(ErrorCode.providerFailed, "Gradle index must be an array");
+	const rows = [];
+	for (const item of data) {
+		if (!item || typeof item !== "object") continue;
+		const record = item;
+		if (record.final === false || record.snapshot === true || record.nightly === true || record.releaseNightly === true || record.activeRc === true || record.broken === true || typeof record.rcFor === "string" && record.rcFor.trim() !== "" || typeof record.milestoneFor === "string" && record.milestoneFor.trim() !== "" || typeof record.downloadUrl !== "string" || typeof record.version !== "string") continue;
+		const raw = record.version.trim();
+		const version = parseVersion(raw) ?? (/^\d+\.\d+$/u.test(raw) ? `${raw}.0` : void 0);
+		if (!version) continue;
+		rows.push({
+			version,
+			url: record.downloadUrl,
+			sha256: typeof record.checksum === "string" ? record.checksum : void 0
+		});
+	}
+	return rows;
+}
 /** Decode npm's SRI `sha512-<base64>` integrity into a hexadecimal digest. */
 function integrityToSha512(value) {
 	if (typeof value !== "string") return void 0;
@@ -898,6 +953,7 @@ function parseIndex(format, payload, platform = process.platform, arch = process
 	}
 	if (format === "maven") return mavenEntries(payload);
 	if (format === "npm") return npmEntries(payload);
+	if (format === "gradle") return gradleEntries(payload);
 	let data;
 	try {
 		data = JSON.parse(payload);
@@ -1486,6 +1542,7 @@ function defaultRuntimes(dataDir) {
 			binSubdir: WINDOWS ? "" : "bin",
 			exe: WINDOWS ? "python.exe" : "python3",
 			versionArgs: ["--version"],
+			probeUnknown: true,
 			pathSegments: WINDOWS ? ["{env}", "{env}/Scripts"] : ["{env}/{bin}"],
 			sources: []
 		},
@@ -1498,6 +1555,7 @@ function defaultRuntimes(dataDir) {
 			binSubdir: "bin",
 			exe: `java${EXE}`,
 			versionArgs: ["-version"],
+			probeUnknown: true,
 			sources: [
 				8,
 				17,
@@ -1526,6 +1584,22 @@ function defaultRuntimes(dataDir) {
 			}]
 		},
 		{
+			id: "gradle",
+			displayName: "Gradle",
+			adapter: "native",
+			envKey: "GRADLE_HOME",
+			root: join(home, "runtimes", "gradle"),
+			binSubdir: "bin",
+			exe: WINDOWS ? "gradle.bat" : "gradle",
+			versionArgs: ["--version"],
+			sources: [{
+				id: "gradle-services",
+				kind: "official",
+				url: "https://services.gradle.org/versions/all",
+				format: "gradle"
+			}]
+		},
+		{
 			id: "go",
 			displayName: "Go",
 			adapter: "auto",
@@ -1534,6 +1608,7 @@ function defaultRuntimes(dataDir) {
 			binSubdir: "bin",
 			exe: `go${EXE}`,
 			versionArgs: ["version"],
+			probeUnknown: true,
 			env: [{
 				key: "GOROOT",
 				value: "{home}"
@@ -1574,7 +1649,8 @@ const SourceSchema = Schema.object({
 		"npm",
 		"text",
 		"adoptium",
-		"maven"
+		"maven",
+		"gradle"
 	]).default("json")
 });
 const RuntimeEnvSchema = Schema.object({
@@ -1612,7 +1688,8 @@ const RuntimeSchema = Schema.object({
 	pathSegments: Schema.array(Schema.string()).default([]),
 	pathPriority: Schema.natural().default(0),
 	launchers: Schema.array(LauncherSchema).default([]),
-	probeHidden: Schema.boolean().default(true)
+	probeHidden: Schema.boolean().default(true),
+	probeUnknown: Schema.boolean().default(false)
 });
 /** Schemastery schema of {@link Config}. */
 const Config = Schema.object({
@@ -1751,6 +1828,7 @@ var EnvRuntimeService = class extends Service {
 				adapter,
 				root: await this.root(spec),
 				rootOverride: this.doc.rootOverrides?.[spec.id],
+				extraRoots: this.doc.extraRoots?.[spec.id] ?? [],
 				installed,
 				active: await this.active(spec),
 				locked: this.doc.locks?.[spec.id],
@@ -1790,10 +1868,15 @@ var EnvRuntimeService = class extends Service {
 		const found = this.allSpecs().find((item) => item.id === id);
 		if (!found) throw new EnvError(ErrorCode.versionNotFound, `unknown runtime: ${id}`);
 		const override = this.doc.rootOverrides?.[id];
-		return override ? {
+		const extra = this.doc.extraRoots?.[id] ?? [];
+		const merged = {
 			...found,
+			installRoots: [.../* @__PURE__ */ new Set([...found.installRoots ?? [], ...extra])]
+		};
+		return override ? {
+			...merged,
 			root: override
-		} : found;
+		} : merged;
 	}
 	/** Persist an install-root override for a built-in native family. */
 	async setInstallRoot(id, root) {
@@ -1817,6 +1900,43 @@ var EnvRuntimeService = class extends Service {
 		this.invalidateRuntime(id);
 		return (await this.list()).find((row) => row.id === id);
 	}
+	/** Add a read-only scan root to one built-in native family. */
+	async addInstallRoot(id, root) {
+		await this.loaded;
+		if (!this.specs.find((item) => item.id === id)) throw new EnvError(ErrorCode.valueInvalid, `${id} is a custom runtime; edit its install roots with runtime_add`);
+		const spec = this.spec(id);
+		const kind = await this.adapter(spec);
+		if (kind !== "native") throw new EnvError(ErrorCode.valueInvalid, `${id} is managed by ${kind}; its install roots belong to that version manager`);
+		const target = resolve(root.trim());
+		if (!target) throw new EnvError(ErrorCode.valueInvalid, "install root cannot be empty");
+		if ([...spec.installRoots ?? [], spec.root].map((item) => resolve(item)).some((item) => item === target)) throw new EnvError(ErrorCode.valueInvalid, `${target} is already an install root`);
+		const current = this.doc.extraRoots?.[id] ?? [];
+		if (current.length >= 8) throw new EnvError(ErrorCode.valueInvalid, "at most 8 extra install roots are allowed");
+		this.doc.extraRoots = {
+			...this.doc.extraRoots,
+			[id]: [...current, target]
+		};
+		await this.saveDoc();
+		this.invalidateRuntime(id);
+		return (await this.list()).find((row) => row.id === id);
+	}
+	/** Remove one user-added scan root; configured roots are never removed. */
+	async removeInstallRoot(id, root) {
+		await this.loaded;
+		const target = resolve(root.trim());
+		if (!target) throw new EnvError(ErrorCode.valueInvalid, "install root cannot be empty");
+		const current = this.doc.extraRoots?.[id] ?? [];
+		const next = current.filter((item) => resolve(item) !== target);
+		if (next.length === current.length) throw new EnvError(ErrorCode.valueInvalid, `${target} is not a user-added install root`);
+		if (next.length > 0) this.doc.extraRoots = {
+			...this.doc.extraRoots,
+			[id]: next
+		};
+		else if (this.doc.extraRoots) delete this.doc.extraRoots[id];
+		await this.saveDoc();
+		this.invalidateRuntime(id);
+		return (await this.list()).find((row) => row.id === id);
+	}
 	/** Add or replace a user-defined runtime family without editing plugin code. */
 	async addRuntime(spec) {
 		await this.loaded;
@@ -1836,6 +1956,7 @@ var EnvRuntimeService = class extends Service {
 		if (!Array.isArray(spec.versionArgs) || spec.versionArgs.length === 0) throw new EnvError(ErrorCode.valueInvalid, "versionArgs must not be empty");
 		this.doc.custom = [...(this.doc.custom ?? []).filter((item) => item.id !== spec.id), spec];
 		if (this.doc.rootOverrides) delete this.doc.rootOverrides[spec.id];
+		if (this.doc.extraRoots) delete this.doc.extraRoots[spec.id];
 		await this.saveDoc();
 		this.invalidateRuntime(spec.id);
 		this.invalidateIndexes(spec.id);
@@ -1865,6 +1986,7 @@ var EnvRuntimeService = class extends Service {
 		this.doc.custom = (this.doc.custom ?? []).filter((item) => item.id !== id);
 		if (this.doc.locks) delete this.doc.locks[id];
 		if (this.doc.rootOverrides) delete this.doc.rootOverrides[id];
+		if (this.doc.extraRoots) delete this.doc.extraRoots[id];
 		delete this.doc.sources[id];
 		await this.saveDoc();
 		this.invalidateRuntime(id);
@@ -1975,7 +2097,7 @@ var EnvRuntimeService = class extends Service {
 	async nativeLocations(spec, force = false) {
 		const cached = this.locationCache.get(spec.id);
 		if (!force && cached && Date.now() - cached.at < this.config.runtimeCacheMs) return cached.locations;
-		const locations = /* @__PURE__ */ new Map();
+		const found = /* @__PURE__ */ new Map();
 		const roots = [...new Set([spec.root, ...spec.installRoots ?? []].map((item) => resolve(item)))];
 		for (const root of roots) {
 			let entries;
@@ -1986,14 +2108,34 @@ var EnvRuntimeService = class extends Service {
 			}
 			for (const entry of entries) {
 				if (!entry.isDirectory()) continue;
-				const version = parseVersion(entry.name);
-				if (!version) continue;
 				const dir = join(root, entry.name);
 				const binary = join(dir, spec.binSubdir, spec.exe);
 				if (!await this.exists(binary)) continue;
-				if (!locations.has(version)) locations.set(version, dir);
+				const named = parseVersion(entry.name);
+				let version = named;
+				let rank = named ? 0 : 3;
+				if (!version && spec.probeUnknown === true) {
+					const raw = await this.tryVersion(binary, spec.versionArgs, spec.probeHidden !== false);
+					const probed = raw ? parseVersion(raw) : void 0;
+					if (probed) {
+						version = probed;
+						rank = 1;
+					}
+				}
+				if (!version) {
+					const fromName = parseVersionName(entry.name, spec.id);
+					if (!fromName) continue;
+					version = fromName;
+					rank = 2;
+				}
+				const existing = found.get(version);
+				if (!existing || rank < existing.rank) found.set(version, {
+					dir,
+					rank
+				});
 			}
 		}
+		const locations = new Map([...found].map(([version, entry]) => [version, entry.dir]));
 		this.locationCache.set(spec.id, {
 			at: Date.now(),
 			locations
@@ -3600,4 +3742,4 @@ const inject = ["envCore"];
 function apply(ctx, config) {
 	new EnvRuntimeService(ctx, config);
 }
-export { Config, EnvRuntimeService, PATH_SCOPES, RuntimeJobs, apply, assertSafeEntryName, cleanPathSegment, compareVersions, download, exeDirOf, exeNames, exeSubdirOf, expandPathValue, extractArchive, fetchIndex, folderVersion, inject, matchExecutables, name, parseIndex, parseVersion, partialPath, probeDirectory, probePath, renderPathSegment, runVersionCommand, selectVersion, sha256File, sortVersions, sweepPartials };
+export { Config, EnvRuntimeService, PATH_SCOPES, RuntimeJobs, apply, assertSafeEntryName, cleanPathSegment, compareVersions, download, exeDirOf, exeNames, exeSubdirOf, expandPathValue, extractArchive, fetchIndex, folderVersion, inject, matchExecutables, name, parseIndex, parseVersion, parseVersionName, partialPath, probeDirectory, probePath, renderPathSegment, runVersionCommand, selectVersion, sha256File, sortVersions, sweepPartials };

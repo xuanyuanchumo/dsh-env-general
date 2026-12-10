@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { compareVersions, parseIndex, selectVersion, sortVersions } from "../src/index.js";
+import {
+  compareVersions,
+  parseIndex,
+  parseVersionName,
+  selectVersion,
+  sortVersions,
+} from "../src/index.js";
 
 const rows = [
   { version: "20.11.0" },
@@ -31,6 +37,23 @@ describe("version ordering", () => {
     const candidates = [{ version: "2.0.0-rc.1" }, { version: "2.0.0" }];
     expect(selectVersion(candidates, "2.0.x")?.row.version).toBe("2.0.0");
     expect(selectVersion(candidates, "2.0.x", { prerelease: true })?.row.version).toBe("2.0.0");
+  });
+});
+
+describe("vendor directory names", () => {
+  it("reads common non-semver names by family without guessing arbitrary digits", () => {
+    expect(parseVersionName("jdk-17", "java")).toBe("17.0.0");
+    expect(parseVersionName("jdk21.0.2", "java")).toBe("21.0.2");
+    expect(parseVersionName("python310", "python")).toBe("3.10.0");
+    expect(parseVersionName("python27", "python")).toBe("2.7.0");
+    expect(parseVersionName("python-3.12.9", "python")).toBe("3.12.9");
+    expect(parseVersionName("go1.22", "go")).toBe("1.22.0");
+    expect(parseVersionName("gradle-8.6", "gradle")).toBe("8.6.0");
+    expect(parseVersionName("apache-maven-3.9", "maven")).toBe("3.9.0");
+    expect(parseVersionName("py310", "python")).toBeUndefined();
+    expect(parseVersionName("random310", "python")).toBeUndefined();
+    expect(parseVersionName("310", "python")).toBeUndefined();
+    expect(parseVersionName("python3100", "python")).toBeUndefined();
   });
 });
 

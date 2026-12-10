@@ -108,6 +108,7 @@ export function createRuntimeEditor(ui: Ui) {
         .map((row: AnyRecord) => `${row.name}=${row.script}`)
         .join("\n"),
       probeHidden: initial?.probeHidden !== false,
+      probeUnknown: initial?.probeUnknown === true,
     }));
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState("");
@@ -173,6 +174,7 @@ export function createRuntimeEditor(ui: Ui) {
           pathPriority,
           launchers,
           probeHidden: form.probeHidden,
+          probeUnknown: form.probeUnknown,
           sources: initial
             ? (initial.sources || [])
                 .filter((row: AnyRecord) => row.builtin)
@@ -332,6 +334,17 @@ export function createRuntimeEditor(ui: Ui) {
         }),
         "探测版本时隐藏控制台窗口",
       ),
+      h(
+        "label",
+        { className: "dsh-env-check" },
+        h("input", {
+          type: "checkbox",
+          checked: form.probeUnknown,
+          onChange: (event: any) =>
+            setForm((current: any) => ({ ...current, probeUnknown: event.target.checked })),
+        }),
+        "目录名不是完整 semver 时探测可执行文件（较慢）",
+      ),
       error ? h("div", { className: "dsh-env-banner" }, error) : null,
     );
   }
@@ -339,8 +352,13 @@ export function createRuntimeEditor(ui: Ui) {
   function RuntimeRootModal(props: AnyProps) {
     const { initial, onClose, onDone } = props;
     const [root, setRoot] = useState(initial?.rootOverride || initial?.root || "");
+    const [additionalRoot, setAdditionalRoot] = useState("");
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState("");
+    const extraRoots: string[] = Array.isArray(initial?.extraRoots) ? initial.extraRoots : [];
+    const additional = (Array.isArray(initial?.installRoots) ? initial.installRoots : []).filter(
+      (item: string) => item !== initial?.root,
+    );
     const submit = async () => {
       setBusy(true);
       setError("");
@@ -360,6 +378,40 @@ export function createRuntimeEditor(ui: Ui) {
         setBusy(false);
       }
     };
+    const addRoot = async () => {
+      const value = additionalRoot.trim();
+      if (!value) return;
+      setBusy(true);
+      setError("");
+      try {
+        await callTool("runtime_set_root", {
+          runtimeId: initial.id,
+          action: "add",
+          root: value,
+        });
+        onDone(`已把 ${value} 加入 ${initial.id} 的只读扫描根`);
+      } catch (reason) {
+        setError(errorText(reason));
+      } finally {
+        setBusy(false);
+      }
+    };
+    const removeRoot = async (value: string) => {
+      setBusy(true);
+      setError("");
+      try {
+        await callTool("runtime_set_root", {
+          runtimeId: initial.id,
+          action: "remove",
+          root: value,
+        });
+        onDone(`已从 ${initial.id} 移除扫描根 ${value}`);
+      } catch (reason) {
+        setError(errorText(reason));
+      } finally {
+        setBusy(false);
+      }
+    };
     return h(
       Modal,
       {
@@ -373,7 +425,7 @@ export function createRuntimeEditor(ui: Ui) {
             "button",
             { className: "dsh-env-btn primary", onClick: submit, disabled: busy },
             busy ? h("span", { className: "dsh-env-spin" }) : null,
-            "保存",
+            "保存主根",
           ),
         ),
       },
@@ -393,6 +445,56 @@ export function createRuntimeEditor(ui: Ui) {
           placeholder: "D:\\SDK 或 ~/sdk；留空恢复默认",
           onChange: (event: any) => setRoot(event.target.value),
         }),
+      ),
+      h(
+        "div",
+        { className: "dsh-env-field" },
+        h("label", null, "附加只读扫描根"),
+        additional.length
+          ? h(
+              "div",
+              { className: "dsh-env-chips", style: { marginBottom: "6px" } },
+              additional.map((item: string) =>
+                h(
+                  "span",
+                  { className: "dsh-env-chip", key: item, title: item },
+                  item,
+                  extraRoots.includes(item)
+                    ? h(
+                        "button",
+                        {
+                          className: "dsh-env-btn ghost danger",
+                          style: { marginLeft: "5px", padding: "1px 5px" },
+                          disabled: busy,
+                          onClick: () => removeRoot(item),
+                          title: "移除这个扫描根",
+                        },
+                        "×",
+                      )
+                    : h("span", { className: "dsh-env-muted" }, " Config"),
+                ),
+              ),
+            )
+          : h("div", { className: "dsh-env-muted" }, "尚未配置附加根。"),
+        h(
+          "div",
+          { style: { display: "flex", gap: "6px" } },
+          h("input", {
+            className: "dsh-env-input",
+            value: additionalRoot,
+            placeholder: "例如 D:\\other-jdks；只扫描，不写入",
+            onChange: (event: any) => setAdditionalRoot(event.target.value),
+          }),
+          h(
+            "button",
+            {
+              className: "dsh-env-btn",
+              onClick: addRoot,
+              disabled: busy || !additionalRoot.trim(),
+            },
+            "添加",
+          ),
+        ),
       ),
       error ? h("div", { className: "dsh-env-banner" }, error) : null,
     );

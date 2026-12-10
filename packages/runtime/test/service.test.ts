@@ -67,6 +67,26 @@ describe("runtime service activation", () => {
     expect(captured.managed).toEqual({ go: versionRoot });
   });
 
+  it("lists Gradle as a built-in family and reads its version directories", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-rt-gradle-"));
+    temporary.push(dataDir);
+    const root = join(dataDir, "runtimes", "gradle");
+    const exe = process.platform === "win32" ? "gradle.bat" : "gradle";
+    await mkdir(join(root, "gradle-8.14.2", "bin"), { recursive: true });
+    await writeFile(join(root, "gradle-8.14.2", "bin", exe), "");
+
+    const ctx = new Context();
+    ctx.provide("envCore", { ledger: async () => ({ managed: {} }) } as never);
+    const service = new EnvRuntimeService(ctx, Config({ dataDir, offline: true, runtimes: [] }));
+    const row = (await service.list()).find((item) => item.id === "gradle");
+    expect(row).toMatchObject({
+      envKey: "GRADLE_HOME",
+      adapter: "native",
+      installed: ["8.14.2"],
+      root,
+    });
+  });
+
   it("persists a user-selected runtime set without installing anything", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-select-"));
     temporary.push(dataDir);

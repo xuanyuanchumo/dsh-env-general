@@ -110,6 +110,19 @@ export interface ActiveScopes {
   session?: string;
 }
 
+/**
+ * Resolve the UI-facing `project` alias to the project activated from the
+ * nearest `.dshenv.toml`. A named scope stays addressable as `project:<name>`;
+ * without an active project the bare scope remains the generic fallback.
+ */
+export function resolveScopeId(state: EnvState, id: string): ScopeId {
+  const normalized = normalizeScopeId(id);
+  if (normalized === "project" && state.activeProject?.scope) {
+    return normalizeScopeId(state.activeProject.scope);
+  }
+  return normalized;
+}
+
 /** Accept `desktop` or `profile:desktop` for an active scope name. */
 function qualify(kind: ScopeKind, value: string): string {
   const trimmed = value.trim();
@@ -118,7 +131,7 @@ function qualify(kind: ScopeKind, value: string): string {
 
 /** Ordered ancestry from the weakest existing root to the scope itself. */
 export function scopeChain(state: EnvState, id: string, active: ActiveScopes = {}): ScopeNode[] {
-  const target = ensureScope(state, id);
+  const target = ensureScope(state, resolveScopeId(state, id));
   const chain: ScopeNode[] = [target];
   let cursor = target.parent;
   const seen = new Set<string>([target.id]);

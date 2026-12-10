@@ -5,6 +5,39 @@ export function parseVersion(text: string): string | undefined {
   return text.match(SEMVER)?.[1];
 }
 
+const NAME_PATTERNS: Record<string, RegExp> = {
+  java: /(?:jdk|java)[-_\s]?v?(\d+(?:\.\d+){0,2})(?:$|[-_\s])/iu,
+  python: /^python[-_\s]?v?((?:\d+\.\d+(?:\.\d+)?)|\d{2,3})(?:$|[-_\s])/iu,
+  go: /^go[-_\s]?v?(\d+(?:\.\d+){0,2})(?:$|[-_\s])/iu,
+  gradle: /^gradle[-_\s]?v?(\d+(?:\.\d+){1,2})(?:$|[-_\s])/iu,
+  maven: /^(?:apache-)?maven[-_\s]?v?(\d+(?:\.\d+){1,2})(?:$|[-_\s])/iu,
+};
+
+/**
+ * Read a version from a vendor directory name that is not full semver.
+ * Java `jdk-17`, Python `python310`/`python27` and Go `go1.22` are common
+ * layouts; the family is explicit so arbitrary numeric folder names are never
+ * guessed as versions. Full semver always wins and is handled by
+ * {@link parseVersion}.
+ */
+export function parseVersionName(name: string, runtimeId?: string): string | undefined {
+  const exact = parseVersion(name);
+  if (exact) return exact;
+  if (!runtimeId) return undefined;
+  const pattern = NAME_PATTERNS[runtimeId.toLowerCase()];
+  const match = pattern?.exec(name.trim());
+  if (!match?.[1]) return undefined;
+  const raw = match[1];
+  const parts = raw.split(".");
+  if (parts.length === 3) return raw;
+  if (parts.length === 2) return `${raw}.0`;
+  if (runtimeId.toLowerCase() === "python") {
+    if (raw.length === 2) return `${raw[0]}.${raw[1]}.0`;
+    if (raw.length === 3) return `${raw[0]}.${raw.slice(1)}.0`;
+  }
+  return `${raw}.0.0`;
+}
+
 /** Compare two semantic versions; returns -1, 0 or 1. */
 export function compareVersions(a: string, b: string): number {
   const split = (value: string): { core: number[]; pre: string[] } => {

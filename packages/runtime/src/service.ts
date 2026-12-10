@@ -78,7 +78,13 @@ import type {
   UseResult,
   VersionInfo,
 } from "./types.js";
-import { compareVersions, parseVersion, selectVersion, sortVersions } from "./versions.js";
+import {
+  compareVersions,
+  parseVersion,
+  parseVersionName,
+  selectVersion,
+  sortVersions,
+} from "./versions.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -208,6 +214,10 @@ function defaultRuntimes(dataDir?: string): RuntimeSpec[] {
       binSubdir: WINDOWS ? "" : "bin",
       exe: WINDOWS ? "python.exe" : "python3",
       versionArgs: ["--version"],
+      // Windows embeddable installs commonly use `python310` / `python27`
+      // instead of full semver directory names; probe the binary for the exact
+      // patch when the name is not enough.
+      probeUnknown: true,
       // Windows keeps pip and console scripts in `Scripts`; POSIX installs the
       // interpreter in `bin`. Both segments are expressed through the home
       // variable so a switch never leaves an absolute install path on PATH.
@@ -223,6 +233,10 @@ function defaultRuntimes(dataDir?: string): RuntimeSpec[] {
       binSubdir: "bin",
       exe: `java${EXE}`,
       versionArgs: ["-version"],
+      // `jdk-17` is a common vendor folder name and has no patch number. Probe
+      // for a full version first; if the JDK still reports only `17`, the
+      // family parser canonicalizes it to 17.0.0.
+      probeUnknown: true,
       sources: [8, 17, 21, 25].map(adoptium),
     },
     {
@@ -247,6 +261,24 @@ function defaultRuntimes(dataDir?: string): RuntimeSpec[] {
       ],
     },
     {
+      id: "gradle",
+      displayName: "Gradle",
+      adapter: "native",
+      envKey: "GRADLE_HOME",
+      root: join(home, "runtimes", "gradle"),
+      binSubdir: "bin",
+      exe: WINDOWS ? "gradle.bat" : "gradle",
+      versionArgs: ["--version"],
+      sources: [
+        {
+          id: "gradle-services",
+          kind: "official",
+          url: "https://services.gradle.org/versions/all",
+          format: "gradle",
+        },
+      ],
+    },
+    {
       id: "go",
       displayName: "Go",
       adapter: "auto",
@@ -255,6 +287,7 @@ function defaultRuntimes(dataDir?: string): RuntimeSpec[] {
       binSubdir: "bin",
       exe: `go${EXE}`,
       versionArgs: ["version"],
+      probeUnknown: true,
       // GOROOT is what editors and build tools read; the `go` command itself
       // can infer it from the executable path, but external integrations often
       // do not. `envKey` stays plugin-namespaced to avoid a global collision.
@@ -286,7 +319,16 @@ const SourceSchema: Schema<SourceSpec> = Schema.object({
   id: Schema.string().required(),
   kind: Schema.union(["official", "custom", "mirror"]).default("custom"),
   url: Schema.string().required(),
-  format: Schema.union(["node", "go", "json", "npm", "text", "adoptium", "maven"]).default("json"),
+  format: Schema.union([
+    "node",
+    "go",
+    "json",
+    "npm",
+    "text",
+    "adoptium",
+    "maven",
+    "gradle",
+  ]).default("json"),
 });
 
 const RuntimeEnvSchema: Schema<RuntimeEnvVar> = Schema.object({
@@ -327,6 +369,7 @@ const RuntimeSchema: Schema<RuntimeSpec> = Schema.object({
   pathPriority: Schema.natural().default(0),
   launchers: Schema.array(LauncherSchema).default([]),
   probeHidden: Schema.boolean().default(true),
+  probeUnknown: Schema.boolean().default(false),
 });
 
 /** Schemastery schema of {@link Config}. */
@@ -478,6 +521,7 @@ export class EnvRuntimeService extends Service {
         adapter,
         root: await this.root(spec),
         rootOverride: this.doc.rootOverrides?.[spec.id],
+        extraRoots: this.doc.extraRoots?.[spec.id] ?? [],
         installed,
         active: await this.active(spec),
         locked: this.doc.locks?.[spec.id],
@@ -526,7 +570,12 @@ export class EnvRuntimeService extends Service {
     const found = this.allSpecs().find((item) => item.id === id);
     if (!found) throw new EnvError(ErrorCode.versionNotFound, `unknown runtime: ${id}`);
     const override = this.doc.rootOverrides?.[id];
-    return override ? { ...found, root: override } : found;
+    const extra = this.doc.extraRoots?.[id] ?? [];
+    const merged = {
+      ...found,
+      installRoots: [...new Set([...(found.installRoots ?? []), ...extra])],
+    };
+    return override ? { ...merged, root: override } : merged;
   }
 
   /** Persist an install-root override for a built-in native family. */
@@ -549,6 +598,57 @@ export class EnvRuntimeService extends Service {
     const target = resolvePath(root.trim());
     if (!target) throw new EnvError(ErrorCode.valueInvalid, "install root cannot be empty");
     this.doc.rootOverrides = { ...this.doc.rootOverrides, [id]: target };
+    await this.saveDoc();
+    this.invalidateRuntime(id);
+    return (await this.list()).find((row) => row.id === id)!;
+  }
+
+  /** Add a read-only scan root to one built-in native family. */
+  async addInstallRoot(id: string, root: string): Promise<RuntimeView> {
+    await this.loaded;
+    const base = this.specs.find((item) => item.id === id);
+    if (!base) {
+      throw new EnvError(
+        ErrorCode.valueInvalid,
+        `${id} is a custom runtime; edit its install roots with runtime_add`,
+      );
+    }
+    const spec = this.spec(id);
+    const kind = await this.adapter(spec);
+    if (kind !== "native") {
+      throw new EnvError(
+        ErrorCode.valueInvalid,
+        `${id} is managed by ${kind}; its install roots belong to that version manager`,
+      );
+    }
+    const target = resolvePath(root.trim());
+    if (!target) throw new EnvError(ErrorCode.valueInvalid, "install root cannot be empty");
+    const configured = [...(spec.installRoots ?? []), spec.root].map((item) => resolvePath(item));
+    if (configured.some((item) => item === target)) {
+      throw new EnvError(ErrorCode.valueInvalid, `${target} is already an install root`);
+    }
+    const current = this.doc.extraRoots?.[id] ?? [];
+    if (current.length >= 8) {
+      throw new EnvError(ErrorCode.valueInvalid, "at most 8 extra install roots are allowed");
+    }
+    this.doc.extraRoots = { ...this.doc.extraRoots, [id]: [...current, target] };
+    await this.saveDoc();
+    this.invalidateRuntime(id);
+    return (await this.list()).find((row) => row.id === id)!;
+  }
+
+  /** Remove one user-added scan root; configured roots are never removed. */
+  async removeInstallRoot(id: string, root: string): Promise<RuntimeView> {
+    await this.loaded;
+    const target = resolvePath(root.trim());
+    if (!target) throw new EnvError(ErrorCode.valueInvalid, "install root cannot be empty");
+    const current = this.doc.extraRoots?.[id] ?? [];
+    const next = current.filter((item) => resolvePath(item) !== target);
+    if (next.length === current.length) {
+      throw new EnvError(ErrorCode.valueInvalid, `${target} is not a user-added install root`);
+    }
+    if (next.length > 0) this.doc.extraRoots = { ...this.doc.extraRoots, [id]: next };
+    else if (this.doc.extraRoots) delete this.doc.extraRoots[id];
     await this.saveDoc();
     this.invalidateRuntime(id);
     return (await this.list()).find((row) => row.id === id)!;
@@ -592,6 +692,7 @@ export class EnvRuntimeService extends Service {
     }
     this.doc.custom = [...(this.doc.custom ?? []).filter((item) => item.id !== spec.id), spec];
     if (this.doc.rootOverrides) delete this.doc.rootOverrides[spec.id];
+    if (this.doc.extraRoots) delete this.doc.extraRoots[spec.id];
     await this.saveDoc();
     this.invalidateRuntime(spec.id);
     this.invalidateIndexes(spec.id);
@@ -632,6 +733,7 @@ export class EnvRuntimeService extends Service {
     this.doc.custom = (this.doc.custom ?? []).filter((item) => item.id !== id);
     if (this.doc.locks) delete this.doc.locks[id];
     if (this.doc.rootOverrides) delete this.doc.rootOverrides[id];
+    if (this.doc.extraRoots) delete this.doc.extraRoots[id];
     delete this.doc.sources[id];
     await this.saveDoc();
     this.invalidateRuntime(id);
@@ -751,7 +853,7 @@ export class EnvRuntimeService extends Service {
     if (!force && cached && Date.now() - cached.at < this.config.runtimeCacheMs) {
       return cached.locations;
     }
-    const locations = new Map<string, string>();
+    const found = new Map<string, { dir: string; rank: number }>();
     const roots = [
       ...new Set([spec.root, ...(spec.installRoots ?? [])].map((item) => resolvePath(item))),
     ];
@@ -764,14 +866,33 @@ export class EnvRuntimeService extends Service {
       }
       for (const entry of entries) {
         if (!entry.isDirectory()) continue;
-        const version = parseVersion(entry.name);
-        if (!version) continue;
         const dir = join(root, entry.name);
         const binary = join(dir, spec.binSubdir, spec.exe);
         if (!(await this.exists(binary))) continue;
-        if (!locations.has(version)) locations.set(version, dir);
+        const named = parseVersion(entry.name);
+        let version = named;
+        // Prefer the binary's exact patch only when the directory name cannot
+        // provide a full semver. Full-name versions remain authoritative.
+        let rank = named ? 0 : 3;
+        if (!version && spec.probeUnknown === true) {
+          const raw = await this.tryVersion(binary, spec.versionArgs, spec.probeHidden !== false);
+          const probed = raw ? parseVersion(raw) : undefined;
+          if (probed) {
+            version = probed;
+            rank = 1;
+          }
+        }
+        if (!version) {
+          const fromName = parseVersionName(entry.name, spec.id);
+          if (!fromName) continue;
+          version = fromName;
+          rank = 2;
+        }
+        const existing = found.get(version);
+        if (!existing || rank < existing.rank) found.set(version, { dir, rank });
       }
     }
+    const locations = new Map([...found].map(([version, entry]) => [version, entry.dir] as const));
     this.locationCache.set(spec.id, { at: Date.now(), locations });
     return locations;
   }

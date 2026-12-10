@@ -74,6 +74,8 @@ export declare class EnvService extends Service {
     private init;
     /** Active named scopes configured for this mount. */
     private activeScopes;
+    /** Resolve the public `project` alias against the active project marker. */
+    private scopeId;
     /**
      * Session scopes are process-local by contract. Drop any that survived a
      * previous process before the engine becomes visible.

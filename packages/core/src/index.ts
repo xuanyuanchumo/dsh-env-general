@@ -21,6 +21,7 @@ export {
   ensureScope,
   normalizeScopeId,
   parseScopeId,
+  resolveScopeId,
   scopeChain,
   scopeRank,
 } from "./scopes.js";

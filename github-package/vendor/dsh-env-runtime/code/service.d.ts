@@ -70,6 +70,10 @@ export declare class EnvRuntimeService extends Service {
     spec(id: string): RuntimeSpec;
     /** Persist an install-root override for a built-in native family. */
     setInstallRoot(id: string, root: string | null): Promise<RuntimeView>;
+    /** Add a read-only scan root to one built-in native family. */
+    addInstallRoot(id: string, root: string): Promise<RuntimeView>;
+    /** Remove one user-added scan root; configured roots are never removed. */
+    removeInstallRoot(id: string, root: string): Promise<RuntimeView>;
     /** Add or replace a user-defined runtime family without editing plugin code. */
     addRuntime(spec: RuntimeSpec): Promise<RuntimeView>;
     /**

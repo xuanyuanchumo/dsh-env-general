@@ -224,6 +224,16 @@ function ensureScope(state, id) {
 	};
 	return node;
 }
+/**
+* Resolve the UI-facing `project` alias to the project activated from the
+* nearest `.dshenv.toml`. A named scope stays addressable as `project:<name>`;
+* without an active project the bare scope remains the generic fallback.
+*/
+function resolveScopeId(state, id) {
+	const normalized = normalizeScopeId(id);
+	if (normalized === "project" && state.activeProject?.scope) return normalizeScopeId(state.activeProject.scope);
+	return normalized;
+}
 /** Accept `desktop` or `profile:desktop` for an active scope name. */
 function qualify(kind, value) {
 	const trimmed = value.trim();
@@ -231,7 +241,7 @@ function qualify(kind, value) {
 }
 /** Ordered ancestry from the weakest existing root to the scope itself. */
 function scopeChain(state, id, active = {}) {
-	const target = ensureScope(state, id);
+	const target = ensureScope(state, resolveScopeId(state, id));
 	const chain = [target];
 	let cursor = target.parent;
 	const seen = /* @__PURE__ */ new Set([target.id]);
@@ -1150,6 +1160,10 @@ var EnvService = class extends Service {
 			session: this.config.activeSession
 		};
 	}
+	/** Resolve the public `project` alias against the active project marker. */
+	scopeId(scope) {
+		return resolveScopeId(this.state, scope);
+	}
 	/**
 	* Session scopes are process-local by contract. Drop any that survived a
 	* previous process before the engine becomes visible.
@@ -1185,7 +1199,7 @@ var EnvService = class extends Service {
 	/** Current revision of one scope. */
 	async revision(scope) {
 		await this.ready();
-		const id = normalizeScopeId(scope);
+		const id = this.scopeId(scope);
 		ensureScope(this.state, id);
 		return this.state.revisions[id] ?? 0;
 	}
@@ -1437,7 +1451,7 @@ var EnvService = class extends Service {
 	/** Resolve every visible value of a scope. */
 	async resolve(scope, windows) {
 		await this.ready();
-		const id = normalizeScopeId(scope);
+		const id = this.scopeId(scope);
 		const merged = resolveLayers(scopeChain(this.state, id, this.activeScopes()).map((node) => ({
 			scope: node.id,
 			entries: this.state.entries[node.id] ?? {}
@@ -1458,7 +1472,7 @@ var EnvService = class extends Service {
 	/** List entries owned by one scope. */
 	async list(scope, options = {}) {
 		await this.ready();
-		const id = normalizeScopeId(scope);
+		const id = this.scopeId(scope);
 		ensureScope(this.state, id);
 		const all = Object.values(this.state.entries[id] ?? {}).filter((entry) => options.prefix ? entry.key.toLowerCase().startsWith(options.prefix.toLowerCase()) : true).sort((a, b) => a.key.localeCompare(b.key));
 		const limit = options.limit ?? 200;
@@ -1487,7 +1501,7 @@ var EnvService = class extends Service {
 	/** Read one resolved value with provenance. */
 	async get(key, scope, options = {}) {
 		await this.ready();
-		const id = normalizeScopeId(scope);
+		const id = this.scopeId(scope);
 		const found = (await this.resolve(id)).values[keyId(key)];
 		if (!found) throw new EnvError(ErrorCode.valueInvalid, `environment variable not found: ${key}`);
 		const masked = found.secret && options.reveal !== true;
@@ -1531,7 +1545,7 @@ var EnvService = class extends Service {
 	/** Stage one entry write; returns a plan that must be applied. */
 	async planSet(scope, key, value, options = {}) {
 		await this.ready();
-		const id = normalizeScopeId(scope);
+		const id = this.scopeId(scope);
 		if (ensureScope(this.state, id).readOnly) throw new EnvError(ErrorCode.scopeNotWritable, `scope ${id} is read-only`);
 		const entry = createEntry(key, value, options);
 		const nextEntries = applyOps(this.state.entries[id] ?? {}, [{
@@ -1550,7 +1564,7 @@ var EnvService = class extends Service {
 	/** Stage one or more removals. */
 	async planUnset(scope, keys, actor = "tool:env_unset") {
 		await this.ready();
-		const id = normalizeScopeId(scope);
+		const id = this.scopeId(scope);
 		if (ensureScope(this.state, id).readOnly) throw new EnvError(ErrorCode.scopeNotWritable, `scope ${id} is read-only`);
 		const ops = keys.map((key) => ({
 			op: "unset",
@@ -1566,7 +1580,7 @@ var EnvService = class extends Service {
 	/** Compute the diff a patch would produce without storing a plan. */
 	async preview(scope, patch, options = {}) {
 		await this.ready();
-		const id = normalizeScopeId(scope);
+		const id = this.scopeId(scope);
 		ensureScope(this.state, id);
 		const ops = Object.entries(patch).map(([key, value]) => value === null ? {
 			op: "unset",
@@ -1580,7 +1594,7 @@ var EnvService = class extends Service {
 	/** Snapshots, newest first. Payloads are hydrated from their blobs. */
 	async snapshots(scope) {
 		await this.ready();
-		const id = scope ? normalizeScopeId(scope) : void 0;
+		const id = scope ? this.scopeId(scope) : void 0;
 		const rows = Object.values(this.state.snapshots).filter((snapshot) => id ? snapshot.scope === id : true).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 		return Promise.all(rows.map(async (snapshot) => {
 			return await this.readSnapshot(snapshot.ref, false) ?? {
@@ -1592,7 +1606,7 @@ var EnvService = class extends Service {
 	/** Ledger of PATH segments managed in one scope. */
 	async ledger(scope) {
 		await this.ready();
-		return structuredClone(this.state.ledgers[normalizeScopeId(scope)] ?? {
+		return structuredClone(this.state.ledgers[this.scopeId(scope)] ?? {
 			managed: {},
 			order: []
 		});
@@ -1600,7 +1614,7 @@ var EnvService = class extends Service {
 	/** Stage several entry writes in one revision-safe plan. */
 	async planBatch(scope, values, options = {}) {
 		await this.ready();
-		const id = normalizeScopeId(scope);
+		const id = this.scopeId(scope);
 		if (ensureScope(this.state, id).readOnly) throw new EnvError(ErrorCode.scopeNotWritable, `scope ${id} is read-only`);
 		const ops = Object.entries(values).map(([key, value]) => ({
 			op: "set",
@@ -1634,7 +1648,7 @@ var EnvService = class extends Service {
 	/** Stage an arbitrary set of validated operations in one revision-safe plan. */
 	async planOps(scope, ops, actor = "tool:env_fix", ledger) {
 		await this.ready();
-		const id = normalizeScopeId(scope);
+		const id = this.scopeId(scope);
 		if (ensureScope(this.state, id).readOnly) throw new EnvError(ErrorCode.scopeNotWritable, `scope ${id} is read-only`);
 		const nextEntries = applyOps(this.state.entries[id] ?? {}, ops);
 		const diff = this.diffFor(id, nextEntries);
@@ -1664,7 +1678,7 @@ var EnvService = class extends Service {
 	*/
 	async fixIssues(scope) {
 		await this.ready();
-		const id = normalizeScopeId(scope);
+		const id = this.scopeId(scope);
 		if (ensureScope(this.state, id).readOnly) throw new EnvError(ErrorCode.scopeNotWritable, `scope ${id} is read-only`);
 		const actions = [];
 		const ops = [];
@@ -1828,7 +1842,7 @@ var EnvService = class extends Service {
 	/** Recent audit records, newest first. Archived segments remain visible. */
 	async journal(options = {}) {
 		await this.ready();
-		const scope = options.scope ? normalizeScopeId(options.scope) : void 0;
+		const scope = options.scope ? this.scopeId(options.scope) : void 0;
 		const limit = Math.min(Math.max(options.limit ?? 50, 1), 500);
 		const all = this.allJournal().filter((record) => (scope ? record.scope === scope || record.scope.startsWith(`${scope}:`) : true) && (options.op ? record.op === options.op : true));
 		const byOp = {};
@@ -1850,7 +1864,7 @@ var EnvService = class extends Service {
 	/** Stage a PATH rewrite that replaces managed segments. */
 	async planPath(scope, value, managed, order, actor = "tool:runtime_use") {
 		await this.ready();
-		const id = normalizeScopeId(scope);
+		const id = this.scopeId(scope);
 		ensureScope(this.state, id);
 		const entry = createEntry("PATH", value, {
 			kind: "path",
@@ -2083,13 +2097,13 @@ var EnvService = class extends Service {
 	/** Run diagnostics for one scope or every scope. */
 	async diagnose(scope) {
 		await this.ready();
-		if (scope) return diagnoseScope(this.state, normalizeScopeId(scope));
+		if (scope) return diagnoseScope(this.state, this.scopeId(scope));
 		return diagnoseAll(this.state);
 	}
 	/** Remove duplicate PATH segments in one scope. */
 	async fixPath(scope) {
 		await this.ready();
-		const id = normalizeScopeId(scope);
+		const id = this.scopeId(scope);
 		const entries = this.state.entries[id] ?? {};
 		const path = Object.values(entries).find((entry) => keyId(entry.key) === "PATH");
 		if (!path) return void 0;
@@ -2111,7 +2125,7 @@ var EnvService = class extends Service {
 	/** Export visible values, redacted by default. */
 	async export(scope, includeSecrets = false) {
 		await this.ready();
-		const id = normalizeScopeId(scope);
+		const id = this.scopeId(scope);
 		const resolved = await this.resolve(id);
 		const values = {};
 		const refs = {};
@@ -2134,12 +2148,12 @@ var EnvService = class extends Service {
 	/** Raw entry map of one scope, used by providers before writing. */
 	async rawEntries(scope) {
 		await this.ready();
-		return structuredClone(this.state.entries[normalizeScopeId(scope)] ?? {});
+		return structuredClone(this.state.entries[this.scopeId(scope)] ?? {});
 	}
 	/** Replace one scope's entries after an external provider succeeded. */
 	async commitExternal(scope, values) {
 		await this.ready();
-		const id = normalizeScopeId(scope);
+		const id = this.scopeId(scope);
 		const entries = {};
 		for (const [key, value] of Object.entries(values)) entries[key] = createEntry(key, value, { actor: "provider" });
 		this.state.entries[id] = entries;
@@ -2204,4 +2218,4 @@ function apply(ctx, config) {
 	});
 	return service.ready();
 }
-export { Config, EnvError, EnvService, ErrorCode, FileBlobStore, FileStateStore, KvStateStore, MemoryBlobStore, MemoryStateStore, SCOPE_ORDER, apply, applyOps, createEntry, createPlan, createState, defaultDataDir, diagnoseAll, diagnoseScope, diffValues, discoverProjectFile, ensureScope, formatEnvExport, globToRegExp, interpolateValues, isEnvError, isPathKey, isWindowsPlatform, joinPath, keyId, matchProjectScope, mergeLayers, mountProjectAutoActivation, name, normalizeScopeId, normalizeSegment, normalizeState, openKvStore, parseEnvFile, parseProjectFile, parseScopeId, previewPath, projectMatches, reconcilePath, resolveLayers, scopeChain, scopeRank, splitPath, toDotenv, toYaml, validateKey, validateValue, watchProjectDirs };
+export { Config, EnvError, EnvService, ErrorCode, FileBlobStore, FileStateStore, KvStateStore, MemoryBlobStore, MemoryStateStore, SCOPE_ORDER, apply, applyOps, createEntry, createPlan, createState, defaultDataDir, diagnoseAll, diagnoseScope, diffValues, discoverProjectFile, ensureScope, formatEnvExport, globToRegExp, interpolateValues, isEnvError, isPathKey, isWindowsPlatform, joinPath, keyId, matchProjectScope, mergeLayers, mountProjectAutoActivation, name, normalizeScopeId, normalizeSegment, normalizeState, openKvStore, parseEnvFile, parseProjectFile, parseScopeId, previewPath, projectMatches, reconcilePath, resolveLayers, resolveScopeId, scopeChain, scopeRank, splitPath, toDotenv, toYaml, validateKey, validateValue, watchProjectDirs };

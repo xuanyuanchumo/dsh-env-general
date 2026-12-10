@@ -152,4 +152,52 @@ describe("parseIndex", () => {
       },
     ]);
   });
+
+  it("keeps only final Gradle releases with their distribution URL", () => {
+    const payload = JSON.stringify([
+      {
+        version: "9.1.0",
+        snapshot: false,
+        nightly: false,
+        releaseNightly: false,
+        activeRc: false,
+        rcFor: "",
+        milestoneFor: "",
+        broken: false,
+        downloadUrl: "https://services.gradle.org/distributions/gradle-9.1.0-bin.zip",
+        checksumUrl: "https://services.gradle.org/distributions/gradle-9.1.0-bin.zip.sha256",
+        checksum: "abc123",
+      },
+      {
+        version: "9.2.0-rc-1",
+        activeRc: true,
+        rcFor: "9.2",
+        downloadUrl: "https://services.gradle.org/distributions/gradle-9.2.0-rc-1-bin.zip",
+      },
+      {
+        version: "9.0.0",
+        final: false,
+        downloadUrl: "https://services.gradle.org/distributions/gradle-9.0.0-bin.zip",
+      },
+      {
+        version: "8.6",
+        snapshot: false,
+        nightly: false,
+        releaseNightly: false,
+        broken: false,
+        downloadUrl: "https://services.gradle.org/distributions/gradle-8.6-bin.zip",
+      },
+    ]);
+    expect(parseIndex("gradle", payload)).toEqual([
+      {
+        version: "9.1.0",
+        url: "https://services.gradle.org/distributions/gradle-9.1.0-bin.zip",
+        sha256: "abc123",
+      },
+      {
+        version: "8.6.0",
+        url: "https://services.gradle.org/distributions/gradle-8.6-bin.zip",
+      },
+    ]);
+  });
 });

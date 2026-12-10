@@ -1,5 +1,13 @@
 /** Extract the first semantic version from text. */
 export declare function parseVersion(text: string): string | undefined;
+/**
+ * Read a version from a vendor directory name that is not full semver.
+ * Java `jdk-17`, Python `python310`/`python27` and Go `go1.22` are common
+ * layouts; the family is explicit so arbitrary numeric folder names are never
+ * guessed as versions. Full semver always wins and is handled by
+ * {@link parseVersion}.
+ */
+export declare function parseVersionName(name: string, runtimeId?: string): string | undefined;
 /** Compare two semantic versions; returns -1, 0 or 1. */
 export declare function compareVersions(a: string, b: string): number;
 /** Sort versions from newest to oldest. */

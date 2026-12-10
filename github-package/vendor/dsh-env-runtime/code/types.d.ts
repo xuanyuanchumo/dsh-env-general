@@ -7,7 +7,7 @@ export type AdapterId = "native" | "nvm" | "fnm" | "volta" | "sdkman" | "pyenv" 
 /** Configured adapter, including the auto-detect selector. */
 export type AdapterKind = AdapterId | "auto";
 /** Index format understood by the resolver. */
-export type SourceFormat = "node" | "go" | "json" | "npm" | "text" | "adoptium" | "maven";
+export type SourceFormat = "node" | "go" | "json" | "npm" | "text" | "adoptium" | "maven" | "gradle";
 /** One version index. */
 export interface SourceSpec {
     id: string;
@@ -110,6 +110,12 @@ export interface RuntimeSpec {
     launchers?: RuntimeLauncher[];
     /** Hide the console window while running the version command; default true. */
     probeHidden?: boolean;
+    /**
+     * Probe the executable when a directory name is not full semver, then fall
+     * back to the family-aware name parser. Defaults to false so large custom
+     * roots never spawn one process per unknown folder.
+     */
+    probeUnknown?: boolean;
 }
 /** One runtime family with live adapter and install state. */
 export interface RuntimeView extends RuntimeSpec {
@@ -118,6 +124,8 @@ export interface RuntimeView extends RuntimeSpec {
     root: string;
     /** Persisted built-in override, when one is set. */
     rootOverride?: string;
+    /** User-added additional roots, eligible for removal from the panel. */
+    extraRoots?: string[];
     installed: string[];
     active?: string;
     /** Version that a scope may not switch away from without force. */
@@ -297,6 +305,12 @@ export interface RuntimeDoc {
      * configured `root` stays untouched, so clearing the entry restores it.
      */
     rootOverrides?: Record<string, string>;
+    /**
+     * User-added read-only install roots for built-in native families. The
+     * configured `installRoots` stay untouched, so removing an entry here never
+     * hides a vendor-managed root.
+     */
+    extraRoots?: Record<string, string[]>;
     /** Manual PATH probe selection: scopes plus extra directories. */
     pathScan?: {
         sources?: string[];

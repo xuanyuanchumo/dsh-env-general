@@ -101,6 +101,12 @@ describe("project activation", () => {
     expect(result.project.origin).toBe(root);
     expect(result.applied?.applied).toBe(1);
     expect((await core.resolve("project:team-demo")).values.TEAM_MODE?.value).toBe("on");
+    const aliased = await core.resolve("project");
+    expect(aliased.scope).toBe("project:team-demo");
+    expect(aliased.values.TEAM_MODE?.value).toBe("on");
+    expect((await core.list("project")).scope).toBe("project:team-demo");
+    await core.apply((await core.planSet("project", "ALIAS_ONLY", "yes")).id);
+    expect((await core.resolve("project:team-demo")).values.ALIAS_ONLY?.value).toBe("yes");
     expect((await core.currentProject()).active).toMatchObject({
       scope: "project:team-demo",
       file: join(root, ".dshenv.toml"),
@@ -117,6 +123,18 @@ describe("project activation", () => {
     const raw = JSON.parse(JSON.stringify(createState())) as ReturnType<typeof createState>;
     raw.activeProject = result.active;
     expect(normalizeState(raw).activeProject).toEqual(result.active);
+  });
+
+  it("falls back from the project alias when no marker is active", async () => {
+    const core = new EnvService(new Context(), config, { store: new MemoryStateStore() });
+    expect((await core.resolve("project")).scope).toBe("project");
+    const root = temp();
+    writeFileSync(join(root, ".dshenv.toml"), "[project]\nname = 'alias-demo'\n");
+    await core.activateProject(root);
+    expect((await core.resolve("project")).scope).toBe("project:alias-demo");
+    await core.deactivateProject();
+    expect((await core.resolve("project")).scope).toBe("project");
+    await core.dispose();
   });
 
   it("can preview the plan without committing project entries", async () => {

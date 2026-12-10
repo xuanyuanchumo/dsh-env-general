@@ -882,7 +882,7 @@ function diff(a: Map, b: Map):
 
 | ID       | 需求                                              | 优先级 | 验收                 |
 | -------- | ------------------------------------------------- | ------ | -------------------- |
-| FR-RT-01 | 内置 java/maven/node/npm/pnpm/python/go/rust 预设 | P0     | 8 类可安装           |
+| FR-RT-01 | 内置 java/maven/gradle/node/npm/pnpm/python/go/rust 预设 | P0     | 9 类可安装           |
 | FR-RT-02 | 自定义运行时：配置源、路径、校验命令              | P0     | 新增无需改代码       |
 | FR-RT-03 | 检测并使用 nvm/sdkman/pyenv/gvm/rustup            | P0     | 已装版本被识别复用   |
 | FR-RT-04 | 拉取版本列表，区分 stable/LTS/RC                  | P0     | 默认只显示稳定版     |
@@ -1228,7 +1228,7 @@ available → installing → installed → (mismatch | corrupted)
 
 - [ ] 六层合并通过 20 组用例。
 
-- [ ] 8 类运行时完成安装、切换、校验。
+- [ ] 9 类运行时完成安装、切换、校验。
 
 - [ ] 至少 3 个版本管理器适配通过。
 

@@ -21,7 +21,13 @@ export { fetchIndex, parseIndex } from "./sources.js";
 export type { IndexEntry } from "./sources.js";
 export { RuntimeJobs } from "./jobs.js";
 export type { RuntimeJobContext, RuntimeJobStatus, RuntimeJobView } from "./jobs.js";
-export { compareVersions, parseVersion, selectVersion, sortVersions } from "./versions.js";
+export {
+  compareVersions,
+  parseVersion,
+  parseVersionName,
+  selectVersion,
+  sortVersions,
+} from "./versions.js";
 export type { VersionCandidate, VersionMatch } from "./versions.js";
 export {
   PATH_SCOPES,

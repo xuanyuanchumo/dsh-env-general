@@ -8,7 +8,7 @@ declare module "@deepseek-ai/cordis" {
 export { Config, EnvService } from "./service.js";
 export type { Config as EnvConfig, EnvServiceDeps, ProjectWatchView, ResolveView, } from "./service.js";
 export { EnvError, ErrorCode, isEnvError } from "./errors.js";
-export { SCOPE_ORDER, createState, ensureScope, normalizeScopeId, parseScopeId, scopeChain, scopeRank, } from "./scopes.js";
+export { SCOPE_ORDER, createState, ensureScope, normalizeScopeId, parseScopeId, resolveScopeId, scopeChain, scopeRank, } from "./scopes.js";
 export { resolveLayers, mergeLayers } from "./merge.js";
 export { interpolateValues } from "./interpolate.js";
 export { globToRegExp, matchProjectScope, projectMatches } from "./project.js";

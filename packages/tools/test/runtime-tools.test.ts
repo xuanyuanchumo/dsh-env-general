@@ -39,6 +39,8 @@ function fakeRuntime(calls: Call[]) {
     },
     remove: record("remove", undefined),
     setInstallRoot: record("setInstallRoot", { id: "node", root: "D:\\sdk\\node" }),
+    addInstallRoot: record("addInstallRoot", { id: "node", extraRoots: ["D:\\ext"] }),
+    removeInstallRoot: record("removeInstallRoot", { id: "node", extraRoots: [] }),
     use: record("use", { scope: "project", applied: 1 }),
     lockVersion: record("lockVersion", { runtimeId: "node", locked: null }),
     jobList: () => {
@@ -276,6 +278,24 @@ describe("runtime tool surface", () => {
     expect(calls.at(-1)).toEqual({
       method: "setInstallRoot",
       args: ["node", "D:\\sdk\\node"],
+    });
+
+    await tool(ctx, "runtime_set_root").execute!(
+      { runtimeId: "node", action: "add", root: " D:\\ext " },
+      {} as never,
+    );
+    expect(calls.at(-1)).toEqual({
+      method: "addInstallRoot",
+      args: ["node", "D:\\ext"],
+    });
+
+    await tool(ctx, "runtime_set_root").execute!(
+      { runtimeId: "node", action: "remove", root: "D:\\ext" },
+      {} as never,
+    );
+    expect(calls.at(-1)).toEqual({
+      method: "removeInstallRoot",
+      args: ["node", "D:\\ext"],
     });
 
     await tool(ctx, "runtime_remove").execute!(
