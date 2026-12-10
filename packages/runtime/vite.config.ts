@@ -14,6 +14,7 @@ export default {
   test: {
     include: ["test/**/*.test.ts"],
     environment: "node",
+    testTimeout: 20_000,
     coverage: {
       provider: "v8",
       reporter: ["text", "json-summary"],

@@ -16,7 +16,7 @@ export { compareVersions, parseVersion, selectVersion, sortVersions } from "./ve
 export type { VersionCandidate, VersionMatch } from "./versions.js";
 export { PATH_SCOPES, cleanPathSegment, exeDirOf, exeNames, exeSubdirOf, expandPathValue, folderVersion, matchExecutables, probeDirectory, probePath, renderPathSegment, runVersionCommand, } from "./pathprobe.js";
 export type { PathConflict, PathOrigin, PathProbeResult, PathScopeId, PathSegmentView, PathValue, ProbeInput, RuntimeHit, VersionRunner, } from "./pathprobe.js";
-export type { AdapterId, AdapterKind, InstallResult, PathResolution, PathScanSettings, PathScope, RuntimeDoc, RuntimeEnvVar, RuntimeScan, RuntimeScanRow, RuntimeSpec, RuntimeView, ScanOrigin, SourceFormat, SourceKind, SourceProbe, SourceHealth, SourceSpec, SourceView, UpdateCheck, UpdateReport, UpdateStatus, VersionInfo, } from "./types.js";
+export type { AdapterId, AdapterKind, InstallResult, PathResolution, PathScanSettings, PathScope, RuntimeDoc, RuntimeEnvVar, RuntimeScan, RuntimeScanRow, RuntimeSpec, RuntimeView, ScanOrigin, SourceFormat, SourceKind, SourceProbe, SourceHealth, SourceSpec, SourceView, UpdateCheck, UpdateReport, UpdateResult, UpdateStatus, UseResult, VersionInfo, } from "./types.js";
 /** Plugin name used in logs. */
 export declare const name = "dsh-env-runtime";
 /** The runtime manager writes through the engine. */

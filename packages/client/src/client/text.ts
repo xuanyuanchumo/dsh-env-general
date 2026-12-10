@@ -111,6 +111,7 @@ export const TEXT_EN: Record<string, string> = {
   格式: "Format",
   根目录: "Root directory",
   更新: "Update",
+  更新并切换: "Update and switch",
   更新锁定: "Update lock",
   关闭: "Close",
   "还没有绑定项目目录。子目录会继承最深匹配的项目变量。":
@@ -396,6 +397,9 @@ const TEXT_PATTERNS: Array<[RegExp, string]> = [
   [/^(\d+) 个变量$/u, "$1 variables"],
   [/^(\d+) 条$/u, "$1 entries"],
   [/^共 (\d+) 段$/u, "$1 segments total"],
+  [/^可更新 (.+)$/u, "Update to $1"],
+  [/^可升级 (.+)$/u, "Upgrade to $1"],
+  [/^已更新 (.+) 到 (.+)$/u, "Updated $1 to $2"],
   [/^安装 (.+)$/u, "Install $1"],
   [/^版本锁定 · (.+)$/u, "Version lock · $1"],
   [/^覆盖 (.+)$/u, "Override $1"],

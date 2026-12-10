@@ -578,6 +578,25 @@
           unavailable: updateRows.filter((row) => row.status === "unavailable").length,
         };
         const updateFor = (id) => updateRows.find((row) => row.runtimeId === id);
+        const openUpdate = (row, update, target) =>
+          setModal({
+            kind: "confirm",
+            title: `更新 ${row.displayName || row.id}`,
+            message: `将安装 ${target}（已安装则直接切换），并把 ${scope} 切换到该版本。当前 ${update.current || "版本"} 会保留，可随时切回；写入后仍按版本探测校验，失败自动回滚。`,
+            confirmLabel: "更新并切换",
+            onConfirm: async () => {
+              const result = await callTool("runtime_update", {
+                runtimeId: row.id,
+                scope,
+                dryRun: false,
+              });
+              planDone(
+                result.status === "updated"
+                  ? `已更新 ${row.id} 到 ${result.target || target}`
+                  : `未更新 ${row.id}：${result.status || "unknown"}`,
+              );
+            },
+          });
         const updateBadge = (row) => {
           const update = updateFor(row.id);
           if (!update) return null;
@@ -585,20 +604,31 @@
             border: "0",
             cursor: "pointer",
           };
-          if (update.status === "update")
+          if (update.status === "update") {
+            const sameMajor =
+              update.latestSameMajor && update.latestSameMajor !== update.current
+                ? update.latestSameMajor
+                : void 0;
             return h(
               "button",
               {
                 className: "dsh-env-badge warn",
                 style,
-                title: `${update.current || "未安装"} → ${update.latest || "?"}（点击查看）`,
+                title: sameMajor
+                  ? `${update.current || "未安装"} → ${sameMajor}（同主版本；点击更新并切换）`
+                  : `${update.current || "未安装"} → ${update.nextMajor || update.latest || "?"}（跨主版本；点击查看）`,
                 onClick: () =>
-                  update.latestInstalled
-                    ? openUse(row, update.latest)
-                    : openVersions(row.id, update.latest),
+                  sameMajor
+                    ? openUpdate(row, update, sameMajor)
+                    : update.latestInstalled
+                      ? openUse(row, update.latest)
+                      : openVersions(row.id, update.latest),
               },
-              `${update.latestInstalled ? "可切换" : "可更新"} ${update.latest || ""}`,
+              sameMajor
+                ? `可更新 ${sameMajor}`
+                : `可升级 ${update.nextMajor || update.latest || ""}`,
             );
+          }
           if (update.status === "available")
             return h(
               "button",
@@ -6110,6 +6140,7 @@
       格式: "Format",
       根目录: "Root directory",
       更新: "Update",
+      更新并切换: "Update and switch",
       更新锁定: "Update lock",
       关闭: "Close",
       "还没有绑定项目目录。子目录会继承最深匹配的项目变量。":
@@ -6393,6 +6424,9 @@
       [/^(\d+) 个变量$/u, "$1 variables"],
       [/^(\d+) 条$/u, "$1 entries"],
       [/^共 (\d+) 段$/u, "$1 segments total"],
+      [/^可更新 (.+)$/u, "Update to $1"],
+      [/^可升级 (.+)$/u, "Upgrade to $1"],
+      [/^已更新 (.+) 到 (.+)$/u, "Updated $1 to $2"],
       [/^安装 (.+)$/u, "Install $1"],
       [/^版本锁定 · (.+)$/u, "Version lock · $1"],
       [/^覆盖 (.+)$/u, "Override $1"],

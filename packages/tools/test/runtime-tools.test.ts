@@ -24,6 +24,14 @@ function fakeRuntime(calls: Call[]) {
       runtimes: [{ runtimeId: "node", status: "current" }],
       warnings: [],
     }),
+    update: record("update", {
+      runtimeId: "node",
+      scope: "project",
+      status: "preview",
+      current: "22.22.1",
+      target: "22.23.2",
+      installed: false,
+    }),
     install: record("install", { runtimeId: "node", version: "24.11.0", installed: true }),
     installBackground: (id: string, version: string, sourceId?: string) => {
       calls.push({ method: "installBackground", args: [id, version, sourceId] });
@@ -159,6 +167,58 @@ describe("runtime tool surface", () => {
         args: [{ runtimeIds: ["node"], prerelease: true }],
       },
     ]);
+  });
+
+  it("previews updates by default and applies only when dryRun is false", async () => {
+    const calls: Call[] = [];
+    const ctx = contextWithRuntime(calls);
+    const preview = (await tool(ctx, "runtime_update").execute!(
+      { runtimeId: "node", scope: "project" },
+      {} as never,
+    )) as { status: string; target: string };
+    expect(preview.status).toBe("preview");
+    expect(preview.target).toBe("22.23.2");
+    expect(calls[0]).toEqual({
+      method: "update",
+      args: [
+        "node",
+        {
+          scope: "project",
+          apply: false,
+          allowMajor: false,
+          force: false,
+          prerelease: false,
+          sourceId: undefined,
+        },
+      ],
+    });
+
+    await tool(ctx, "runtime_update").execute!(
+      {
+        runtimeId: "node",
+        scope: "project",
+        dryRun: false,
+        allowMajor: true,
+        force: true,
+        prerelease: true,
+        sourceId: "mirror",
+      },
+      {} as never,
+    );
+    expect(calls.at(-1)).toEqual({
+      method: "update",
+      args: [
+        "node",
+        {
+          scope: "project",
+          apply: true,
+          allowMajor: true,
+          force: true,
+          prerelease: true,
+          sourceId: "mirror",
+        },
+      ],
+    });
   });
 
   it("starts a foreground or background install", async () => {

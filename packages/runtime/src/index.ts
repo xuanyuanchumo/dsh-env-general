@@ -70,7 +70,9 @@ export type {
   SourceView,
   UpdateCheck,
   UpdateReport,
+  UpdateResult,
   UpdateStatus,
+  UseResult,
   VersionInfo,
 } from "./types.js";
 

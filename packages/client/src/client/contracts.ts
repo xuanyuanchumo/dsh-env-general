@@ -113,6 +113,8 @@ export interface UpdateCheckView {
   current?: string;
   currentSource?: string;
   latest?: string;
+  latestSameMajor?: string;
+  nextMajor?: string;
   latestInstalled?: boolean;
   warning?: string;
   [key: string]: any;

@@ -74,6 +74,8 @@ import type {
   SourceView,
   UpdateCheck,
   UpdateReport,
+  UpdateResult,
+  UseResult,
   VersionInfo,
 } from "./types.js";
 import { compareVersions, parseVersion, selectVersion, sortVersions } from "./versions.js";
@@ -84,6 +86,15 @@ const WINDOWS = process.platform === "win32";
 const EXE = WINDOWS ? ".exe" : "";
 /** Upper bound on manual probe directories kept in `runtime.json`. */
 const MAX_MANUAL_ROOTS = 64;
+
+/** Numeric major component of a semantic version, if one can be parsed. */
+function majorOf(version: string | undefined): number | undefined {
+  if (!version) return undefined;
+  const parsed = parseVersion(version);
+  if (!parsed) return undefined;
+  const major = Number.parseInt(parsed.split(".")[0] ?? "", 10);
+  return Number.isFinite(major) ? major : undefined;
+}
 
 /** Plugin configuration. */
 export interface Config {
@@ -999,9 +1010,116 @@ export class EnvRuntimeService extends Service {
     return { checkedAt: new Date().toISOString(), runtimes, warnings };
   }
 
+  /**
+   * Preview or apply a same-major update. `apply` installs the target when
+   * needed, then switches the requested scope; the current version stays
+   * installed so the user can switch back at any time. A newer major is
+   * reported as `major-available` unless `allowMajor` is set.
+   */
+  async update(
+    id: string,
+    options: {
+      scope: string;
+      apply?: boolean;
+      allowMajor?: boolean;
+      force?: boolean;
+      prerelease?: boolean;
+      sourceId?: string;
+      signal?: AbortSignal;
+      onProgress?: (line: string) => void;
+    },
+  ): Promise<UpdateResult> {
+    await this.loaded;
+    const { versions, warning } = await this.versions(id, {
+      prerelease: options.prerelease === true,
+    });
+    const installed = versions
+      .filter((row) => row.installed)
+      .map((row) => row.version)
+      .sort((a, b) => compareVersions(b, a));
+    const scoped = await this.current(id, options.scope);
+    const current = scoped ?? versions.find((row) => row.active)?.version ?? installed[0];
+    if (!current) {
+      throw new EnvError(
+        ErrorCode.versionNotFound,
+        `${id} has no current version; install and select a version before updating`,
+      );
+    }
+    const currentMajor = majorOf(current);
+    const sameMajorRow = versions.find((row) => majorOf(row.version) === currentMajor);
+    const latestSameMajor =
+      sameMajorRow && compareVersions(sameMajorRow.version, current) > 0
+        ? sameMajorRow.version
+        : current;
+    const latestRow = versions[0];
+    const nextMajor =
+      latestRow && majorOf(latestRow.version) !== currentMajor ? latestRow.version : undefined;
+    const base = { runtimeId: id, scope: options.scope, current, latest: latestSameMajor };
+
+    if (this.config.offline) {
+      return { ...base, status: "unavailable", warning: "offline mode skips remote indexes" };
+    }
+    if (!latestRow || (warning && !versions.some((row) => !row.installed))) {
+      return {
+        ...base,
+        status: "unavailable",
+        warning: warning ?? "no version rows",
+      };
+    }
+    if (currentMajor === undefined) {
+      return {
+        ...base,
+        status: "unavailable",
+        warning: `cannot parse a major version from ${current}`,
+      };
+    }
+
+    const targetRow = options.allowMajor
+      ? latestRow && compareVersions(latestRow.version, current) > 0
+        ? latestRow
+        : undefined
+      : versions.find(
+          (row) =>
+            majorOf(row.version) === currentMajor && compareVersions(row.version, current) > 0,
+        );
+    if (!targetRow) {
+      return nextMajor
+        ? { ...base, status: "major-available", nextMajor, warning }
+        : { ...base, status: "current", warning };
+    }
+    const target = targetRow.version;
+    const installedBefore = targetRow.installed === true;
+    const resultBase: UpdateResult = {
+      ...base,
+      status: options.apply === true ? "updated" : "preview",
+      target,
+      installed: installedBefore,
+      nextMajor,
+      warning,
+    };
+    if (options.apply !== true) return resultBase;
+
+    const locked = this.doc.locks?.[id];
+    if (locked && locked !== target && options.force !== true) {
+      throw new EnvError(
+        ErrorCode.versionLocked,
+        `${id} is locked to ${locked}; update with force or unlock it first`,
+      );
+    }
+    if (!installedBefore) {
+      await this.install(id, target, options.sourceId, options.signal, options.onProgress);
+    }
+    const activation = await this.use(id, target, options.scope, {
+      force: options.force,
+      actor: "tool:runtime_update",
+    });
+    return { ...resultBase, installed: true, activation };
+  }
+
   private async updateOf(id: string, prerelease: boolean): Promise<UpdateCheck> {
     const spec = this.spec(id);
     const { versions, warning } = await this.versions(id, { prerelease });
+
     const active = versions.find((row) => row.active)?.version;
     const installed = versions
       .filter((row) => row.installed)
@@ -1015,6 +1133,13 @@ export class EnvRuntimeService extends Service {
         : "none";
     const latestRow = versions[0];
     const latest = latestRow?.version;
+    const currentMajor = majorOf(current);
+    const sameMajorRow = versions.find((row) => majorOf(row.version) === currentMajor);
+    const latestSameMajor =
+      sameMajorRow && current && compareVersions(sameMajorRow.version, current) > 0
+        ? sameMajorRow.version
+        : current;
+    const nextMajor = latest && majorOf(latest) !== currentMajor ? latest : undefined;
     const base = { runtimeId: id, displayName: spec.displayName, currentSource };
 
     if (this.config.offline) {
@@ -1022,12 +1147,22 @@ export class EnvRuntimeService extends Service {
         ...base,
         current,
         latest,
+        latestSameMajor,
+        nextMajor,
         status: "unavailable",
         warning: "offline mode skips remote indexes",
       };
     }
     if (warning && !versions.some((row) => !row.installed)) {
-      return { ...base, current, latest, status: "unavailable", warning };
+      return {
+        ...base,
+        current,
+        latest,
+        latestSameMajor,
+        nextMajor,
+        status: "unavailable",
+        warning,
+      };
     }
     if (!latest) {
       return { ...base, current, status: "unavailable", warning: warning ?? "no version rows" };
@@ -1045,6 +1180,8 @@ export class EnvRuntimeService extends Service {
       ...base,
       current,
       latest,
+      latestSameMajor,
+      nextMajor,
       latestInstalled: latestRow?.installed,
       status: compareVersions(latest, current) > 0 ? "update" : "current",
       warning,
@@ -1387,16 +1524,8 @@ export class EnvRuntimeService extends Service {
     id: string,
     version: string,
     scope: string,
-    options: { force?: boolean; verify?: boolean; dryRun?: boolean } = {},
-  ): Promise<
-    ApplyResult & {
-      verified: boolean;
-      reported?: string;
-      warnings: string[];
-      planId?: string;
-      dryRun?: boolean;
-    }
-  > {
+    options: { force?: boolean; verify?: boolean; dryRun?: boolean; actor?: string } = {},
+  ): Promise<UseResult> {
     await this.loaded;
     const spec = this.spec(id);
     const kind = await this.adapter(spec);
@@ -1425,7 +1554,7 @@ export class EnvRuntimeService extends Service {
       home: target,
       segment: dirname(binary),
       version: normalized,
-      actor: "tool:runtime_use",
+      actor: options.actor ?? "tool:runtime_use",
       kind,
       extra,
       verifyVersion: options.verify,

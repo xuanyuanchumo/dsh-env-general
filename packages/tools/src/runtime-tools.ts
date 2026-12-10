@@ -111,6 +111,59 @@ export function runtimeTools(ctx: Context): ToolDefinition[] {
     }),
 
     defineTool({
+      name: "runtime_update",
+      description:
+        "Preview or apply a same-major runtime update. The current version stays installed for " +
+        "rollback; a newer major is reported as major-available instead of being installed. " +
+        "Applying installs the target when needed and switches the scope in one step.",
+      parameters: {
+        runtimeId: runtimeIdParam,
+        scope: {
+          type: "string",
+          description:
+            "Scope to switch after the update: project, session, profile, dshGlobal or user.",
+          required: true,
+        },
+        dryRun: {
+          type: "boolean",
+          description:
+            "Preview current, target and installed state without installing or switching. " +
+            "Defaults to true; set false to install and switch.",
+        },
+        allowMajor: {
+          type: "boolean",
+          description: "Allow a newer major version to become the target.",
+        },
+        force: {
+          type: "boolean",
+          description: "Update even when the runtime is pinned to another version.",
+        },
+        prerelease: {
+          type: "boolean",
+          description: "Treat rc, beta and nightly rows as candidates.",
+        },
+        sourceId: {
+          type: "string",
+          description: "Source id used when the target must be installed.",
+        },
+      },
+      output: { schema: OUT, render: renderJson },
+      async execute(args) {
+        const runtime = runtimeOf(ctx);
+        return asJson(
+          await runtime.update(args.runtimeId, {
+            scope: args.scope,
+            apply: args.dryRun === false,
+            allowMajor: args.allowMajor === true,
+            force: args.force === true,
+            prerelease: args.prerelease === true,
+            sourceId: args.sourceId,
+          }),
+        );
+      },
+    }),
+
+    defineTool({
       name: "runtime_install",
       description:
         "Install one runtime version through its adapter: native download, nvm, sdkman, pyenv, gvm or rustup. " +

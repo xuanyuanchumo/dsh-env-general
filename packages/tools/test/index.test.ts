@@ -4,8 +4,8 @@ import { apply, Config, inject, name } from "../src/index.js";
 import { coreOf, renderJson, runtimeOf } from "../src/helpers.js";
 
 describe("tools plugin", () => {
-  it("registers all thirty-eight tools through one effect and disposes them", () => {
-    const disposers = Array.from({ length: 38 }, () => vi.fn());
+  it("registers all thirty-nine tools through one effect and disposes them", () => {
+    const disposers = Array.from({ length: 39 }, () => vi.fn());
     let index = 0;
     const register = vi.fn(() => disposers[index++]!);
     let disposeAll: (() => void) | undefined;
@@ -22,7 +22,7 @@ describe("tools plugin", () => {
       syncUserScope: true,
       allowSystemWrite: false,
     });
-    expect(register).toHaveBeenCalledTimes(38);
+    expect(register).toHaveBeenCalledTimes(39);
     disposeAll?.();
     for (const dispose of disposers) expect(dispose).toHaveBeenCalledTimes(1);
   });

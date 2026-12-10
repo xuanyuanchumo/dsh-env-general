@@ -3,7 +3,7 @@ import Schema from "@deepseek-ai/schemastery";
 import { type ApplyResult } from "dsh-env-core";
 import { type RuntimeJobView } from "./jobs.js";
 import { type PathProbeResult, type VersionRunner } from "./pathprobe.js";
-import type { AdapterId, InstallResult, PathResolution, PathScanSettings, RuntimeScan, RuntimeSpec, RuntimeView, SourceProbe, SourceSpec, SourceView, UpdateReport, VersionInfo } from "./types.js";
+import type { AdapterId, InstallResult, PathResolution, PathScanSettings, RuntimeScan, RuntimeSpec, RuntimeView, SourceProbe, SourceSpec, SourceView, UpdateReport, UpdateResult, UseResult, VersionInfo } from "./types.js";
 /** Plugin configuration. */
 export interface Config {
     runtimes: RuntimeSpec[];
@@ -138,6 +138,22 @@ export declare class EnvRuntimeService extends Service {
         prerelease?: boolean;
         concurrency?: number;
     }): Promise<UpdateReport>;
+    /**
+     * Preview or apply a same-major update. `apply` installs the target when
+     * needed, then switches the requested scope; the current version stays
+     * installed so the user can switch back at any time. A newer major is
+     * reported as `major-available` unless `allowMajor` is set.
+     */
+    update(id: string, options: {
+        scope: string;
+        apply?: boolean;
+        allowMajor?: boolean;
+        force?: boolean;
+        prerelease?: boolean;
+        sourceId?: string;
+        signal?: AbortSignal;
+        onProgress?: (line: string) => void;
+    }): Promise<UpdateResult>;
     private updateOf;
     private lock;
     /**
@@ -168,13 +184,8 @@ export declare class EnvRuntimeService extends Service {
         force?: boolean;
         verify?: boolean;
         dryRun?: boolean;
-    }): Promise<ApplyResult & {
-        verified: boolean;
-        reported?: string;
-        warnings: string[];
-        planId?: string;
-        dryRun?: boolean;
-    }>;
+        actor?: string;
+    }): Promise<UseResult>;
     /**
      * Point a scope at a directory discovered outside the install root, for
      * example a JDK that `PATH` already exposes. The directory itself becomes the

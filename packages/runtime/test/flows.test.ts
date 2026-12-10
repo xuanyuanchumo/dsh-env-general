@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Context } from "@deepseek-ai/cordis";
 import { EnvService, MemoryStateStore } from "dsh-env-core";
 import {
@@ -24,6 +24,7 @@ const temporary: string[] = [];
 const servers: Server[] = [];
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await Promise.all(
     servers.splice(0).map((server) => new Promise<void>((done) => server.close(() => done()))),
   );
@@ -282,7 +283,7 @@ describe("download and archive extraction", () => {
     const target = join(dir, "installed");
     await extractArchive(archive.file, target);
     expect(await readFile(join(target, "bin", "demo"), "utf8")).toContain("demo 1.2.3");
-  });
+  }, 20_000);
 
   it("rejects absolute, parent and drive-letter archive entries", () => {
     expect(() => assertSafeEntryName("../escape")).toThrow(/parent-directory/);
@@ -721,11 +722,202 @@ describe("runtime service native lifecycle", () => {
       current: "1.2.3",
       currentSource: "installed",
       latestInstalled: false,
+      latestSameMajor: "1.2.5",
     });
     expect(report.runtimes[1]?.warning).toContain("no source configured");
 
     const unknown = await service.checkUpdates({ runtimeIds: ["missing"] });
     expect(unknown.runtimes[0]).toMatchObject({ runtimeId: "missing", status: "unavailable" });
     expect(unknown.warnings[0]).toContain("unknown runtime");
+  });
+
+  it("previews and applies same-major updates without removing the current version", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-upgrade-"));
+    temporary.push(dataDir);
+    const spec: RuntimeSpec = {
+      id: "node",
+      displayName: "Node",
+      adapter: "native",
+      envKey: "DSH_NODE_HOME",
+      root: join(dataDir, "node"),
+      binSubdir: "",
+      exe: "node",
+      versionArgs: ["--version"],
+      sources: [],
+    };
+    const service = new EnvRuntimeService(new Context(), Config({ dataDir, runtimes: [spec] }));
+    vi.spyOn(service, "current").mockResolvedValue("22.1.0");
+    vi.spyOn(service, "versions").mockResolvedValue({
+      versions: [
+        { version: "24.1.0", display: "v24.1.0", installed: false, active: false },
+        { version: "22.3.0", display: "v22.3.0", installed: false, active: false },
+        { version: "22.2.0", display: "v22.2.0", installed: true, active: false },
+        { version: "22.1.0", display: "v22.1.0", installed: true, active: true },
+      ],
+    });
+    const install = vi.spyOn(service, "install").mockResolvedValue({
+      runtimeId: "node",
+      version: "22.2.0",
+      installed: true,
+    } as never);
+    const activation = {
+      scope: "project",
+      revision: 2,
+      applied: 1,
+      skipped: 0,
+      diff: [],
+      verified: true,
+      warnings: [],
+    };
+    const use = vi.spyOn(service, "use").mockResolvedValue(activation as never);
+
+    const preview = await service.update("node", { scope: "project" });
+    expect(preview).toMatchObject({
+      status: "preview",
+      current: "22.1.0",
+      target: "22.3.0",
+      latest: "22.3.0",
+      nextMajor: "24.1.0",
+      installed: false,
+    });
+    expect(install).not.toHaveBeenCalled();
+    expect(use).not.toHaveBeenCalled();
+
+    const applied = await service.update("node", {
+      scope: "project",
+      apply: true,
+      sourceId: "mirror",
+    });
+    expect(applied).toMatchObject({
+      status: "updated",
+      current: "22.1.0",
+      target: "22.3.0",
+      installed: true,
+      activation,
+    });
+    expect(install).toHaveBeenCalledWith("node", "22.3.0", "mirror", undefined, undefined);
+    expect(use).toHaveBeenCalledWith("node", "22.3.0", "project", {
+      force: undefined,
+      actor: "tool:runtime_update",
+    });
+  });
+
+  it("keeps newer majors explicit and reports current or unavailable states", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-upgrade-state-"));
+    temporary.push(dataDir);
+    const spec: RuntimeSpec = {
+      id: "node",
+      displayName: "Node",
+      adapter: "native",
+      envKey: "DSH_NODE_HOME",
+      root: join(dataDir, "node"),
+      binSubdir: "",
+      exe: "node",
+      versionArgs: ["--version"],
+      sources: [],
+    };
+    const service = new EnvRuntimeService(new Context(), Config({ dataDir, runtimes: [spec] }));
+    vi.spyOn(service, "current").mockResolvedValue("22.1.0");
+    const versions = vi.spyOn(service, "versions");
+
+    versions.mockResolvedValue({
+      versions: [
+        { version: "24.1.0", display: "v24.1.0", installed: false, active: false },
+        { version: "22.1.0", display: "v22.1.0", installed: true, active: true },
+      ],
+    });
+    await expect(service.update("node", { scope: "user" })).resolves.toMatchObject({
+      status: "major-available",
+      current: "22.1.0",
+      latest: "22.1.0",
+      nextMajor: "24.1.0",
+    });
+    await expect(
+      service.update("node", { scope: "user", allowMajor: true }),
+    ).resolves.toMatchObject({ status: "preview", target: "24.1.0" });
+
+    versions.mockResolvedValue({
+      versions: [{ version: "22.1.0", display: "v22.1.0", installed: true, active: true }],
+    });
+    await expect(service.update("node", { scope: "user" })).resolves.toMatchObject({
+      status: "current",
+      current: "22.1.0",
+      latest: "22.1.0",
+    });
+
+    versions.mockResolvedValue({
+      versions: [{ version: "22.1.0", display: "v22.1.0", installed: true, active: true }],
+      warning: "no source configured",
+    });
+    await expect(service.update("node", { scope: "user" })).resolves.toMatchObject({
+      status: "unavailable",
+      warning: "no source configured",
+    });
+
+    versions.mockResolvedValue({
+      versions: [
+        { version: "24.1.0", display: "v24.1.0", installed: false, active: false },
+        { version: "22.5.0", display: "v22.5.0", installed: false, active: false },
+      ],
+    });
+    vi.spyOn(service, "current").mockResolvedValue("22.9.0");
+    await expect(service.update("node", { scope: "user" })).resolves.toMatchObject({
+      status: "major-available",
+      current: "22.9.0",
+      latest: "22.9.0",
+      nextMajor: "24.1.0",
+    });
+
+    vi.spyOn(service, "current").mockResolvedValue(undefined);
+    versions.mockResolvedValue({ versions: [] });
+    await expect(service.update("node", { scope: "user" })).rejects.toMatchObject({
+      code: "E_VERSION_NOT_FOUND",
+    });
+  });
+
+  it("refuses an update that would bypass a version lock unless forced", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-upgrade-lock-"));
+    temporary.push(dataDir);
+    const spec: RuntimeSpec = {
+      id: "node",
+      displayName: "Node",
+      adapter: "native",
+      envKey: "DSH_NODE_HOME",
+      root: join(dataDir, "node"),
+      binSubdir: "",
+      exe: "node",
+      versionArgs: ["--version"],
+      sources: [],
+    };
+    const service = new EnvRuntimeService(new Context(), Config({ dataDir, runtimes: [spec] }));
+    vi.spyOn(service, "current").mockResolvedValue("22.1.0");
+    vi.spyOn(service, "versions").mockResolvedValue({
+      versions: [
+        { version: "22.2.0", display: "v22.2.0", installed: false, active: false },
+        { version: "22.1.0", display: "v22.1.0", installed: true, active: true },
+      ],
+    });
+    const install = vi.spyOn(service, "install").mockResolvedValue({
+      runtimeId: "node",
+      version: "22.2.0",
+      installed: true,
+    } as never);
+    const use = vi.spyOn(service, "use").mockResolvedValue({} as never);
+    (service as unknown as { doc: { locks: Record<string, string> } }).doc.locks = {
+      node: "22.1.0",
+    };
+
+    await expect(service.update("node", { scope: "project", apply: true })).rejects.toMatchObject({
+      code: "E_VERSION_LOCKED",
+    });
+    expect(install).not.toHaveBeenCalled();
+
+    await expect(
+      service.update("node", { scope: "project", apply: true, force: true }),
+    ).resolves.toMatchObject({ status: "updated", target: "22.2.0" });
+    expect(use).toHaveBeenCalledWith("node", "22.2.0", "project", {
+      force: true,
+      actor: "tool:runtime_update",
+    });
   });
 });

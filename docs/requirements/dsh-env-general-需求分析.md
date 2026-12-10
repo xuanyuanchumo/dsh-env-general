@@ -939,7 +939,7 @@ function diff(a: Map, b: Map):
 | FR-TOOL-01 | `env_list` / `env_get` / `env_set` / `env_delete`       | 变量操作   |
 | FR-TOOL-02 | `env_diff` / `env_apply` / `env_rollback`               | 变更与回滚 |
 | FR-TOOL-03 | `runtime_list` / `runtime_versions`                     | 运行时查询 |
-| FR-TOOL-04 | `runtime_install` / `runtime_switch` / `runtime_remove` | 生命周期   |
+| FR-TOOL-04 | `runtime_install` / `runtime_update` / `runtime_switch` / `runtime_remove` | 生命周期   |
 | FR-TOOL-05 | `source_add` / `source_remove` / `source_test` / `mirror_set` | 源与镜像 |
 | FR-TOOL-06 | `diagnose`                                              | 体检       |
 

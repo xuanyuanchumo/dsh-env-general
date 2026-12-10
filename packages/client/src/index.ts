@@ -69,6 +69,7 @@ const TOOL_NAMES = new Set([
   "runtime_select",
   "runtime_versions",
   "runtime_check_updates",
+  "runtime_update",
   "runtime_install",
   "runtime_remove",
   "runtime_use",

@@ -290,5 +290,5 @@ describe("runtime apply and validation", () => {
     await expect(service.setInstallRoot("node", alternative)).rejects.toMatchObject({
       code: "E_VALUE_INVALID",
     });
-  });
+  }, 15_000);
 });

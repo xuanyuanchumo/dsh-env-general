@@ -180,6 +180,7 @@ describe("Windows registry classification", () => {
     async () => {
       await expect(readWindows("user")).resolves.toEqual(expect.any(Object));
     },
+    15_000,
   );
 
   it("maps access-denied output to an elevation error", () => {

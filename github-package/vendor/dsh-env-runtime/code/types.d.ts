@@ -1,4 +1,5 @@
 /** Runtime manager types. */
+import type { ApplyResult } from "dsh-env-core";
 /** Where a version list comes from. */
 export type SourceKind = "official" | "custom" | "mirror";
 /** Version managers that can own an installed runtime. */
@@ -164,6 +165,10 @@ export interface UpdateCheck {
     currentSource: "active" | "installed" | "none";
     /** Newest version visible in the configured indexes. */
     latest?: string;
+    /** Newest version in the same major as `current`; equals current when none is newer. */
+    latestSameMajor?: string;
+    /** Newest version in a later major, when one exists. */
+    nextMajor?: string;
     /** True when the newest version is already on disk. */
     latestInstalled?: boolean;
     warning?: string;
@@ -173,6 +178,31 @@ export interface UpdateReport {
     checkedAt: string;
     runtimes: UpdateCheck[];
     warnings: string[];
+}
+/** Activation result after switching to a version. */
+export interface UseResult extends ApplyResult {
+    verified: boolean;
+    reported?: string;
+    warnings: string[];
+    planId?: string;
+    dryRun?: boolean;
+}
+/** Result of a same-major update preview or application. */
+export interface UpdateResult {
+    runtimeId: string;
+    scope: string;
+    status: "current" | "major-available" | "preview" | "updated" | "unavailable";
+    current?: string;
+    /** Newest version in the current major, including the current version. */
+    latest?: string;
+    /** Newest version in a later major, when one exists. */
+    nextMajor?: string;
+    /** Chosen same-major target; omitted for current, major-available and unavailable. */
+    target?: string;
+    /** True when the target is already installed. */
+    installed?: boolean;
+    activation?: UseResult;
+    warning?: string;
 }
 /** Result of an install. */
 export interface InstallResult {

@@ -355,23 +355,50 @@ export function createApp(ui: Ui, parts: ClientParts) {
     };
     const updateFor = (id: string) =>
       updateRows.find((row: UpdateCheckView) => row.runtimeId === id);
+    const openUpdate = (row: RuntimeView, update: UpdateCheckView, target: string) =>
+      setModal({
+        kind: "confirm",
+        title: `更新 ${row.displayName || row.id}`,
+        message: `将安装 ${target}（已安装则直接切换），并把 ${scope} 切换到该版本。当前 ${update.current || "版本"} 会保留，可随时切回；写入后仍按版本探测校验，失败自动回滚。`,
+        confirmLabel: "更新并切换",
+        onConfirm: async () => {
+          const result = (await callTool("runtime_update", {
+            runtimeId: row.id,
+            scope,
+            dryRun: false,
+          })) as { status?: string; target?: string };
+          planDone(
+            result.status === "updated"
+              ? `已更新 ${row.id} 到 ${result.target || target}`
+              : `未更新 ${row.id}：${result.status || "unknown"}`,
+          );
+        },
+      });
     const updateBadge = (row: RuntimeView) => {
       const update = updateFor(row.id);
       if (!update) return null;
       const style = { border: "0", cursor: "pointer" };
       if (update.status === "update") {
+        const sameMajor =
+          update.latestSameMajor && update.latestSameMajor !== update.current
+            ? update.latestSameMajor
+            : undefined;
         return h(
           "button",
           {
             className: "dsh-env-badge warn",
             style,
-            title: `${update.current || "未安装"} → ${update.latest || "?"}（点击查看）`,
+            title: sameMajor
+              ? `${update.current || "未安装"} → ${sameMajor}（同主版本；点击更新并切换）`
+              : `${update.current || "未安装"} → ${update.nextMajor || update.latest || "?"}（跨主版本；点击查看）`,
             onClick: () =>
-              update.latestInstalled
-                ? openUse(row, update.latest)
-                : openVersions(row.id, update.latest),
+              sameMajor
+                ? openUpdate(row, update, sameMajor)
+                : update.latestInstalled
+                  ? openUse(row, update.latest)
+                  : openVersions(row.id, update.latest),
           },
-          `${update.latestInstalled ? "可切换" : "可更新"} ${update.latest || ""}`,
+          sameMajor ? `可更新 ${sameMajor}` : `可升级 ${update.nextMajor || update.latest || ""}`,
         );
       }
       if (update.status === "available") {

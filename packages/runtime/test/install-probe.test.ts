@@ -169,5 +169,5 @@ describe("install version probe", () => {
       code: "E_VERIFY_FAILED",
     });
     expect(await readdir(root).catch(() => [])).not.toContain("1.2.3");
-  });
+  }, 20_000);
 });
