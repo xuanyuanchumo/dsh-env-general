@@ -235,7 +235,13 @@ function isSameOrigin(req: IncomingMessage, requireOrigin = false): boolean {
   const origin = req.headers.origin;
   if (!origin) return !requireOrigin;
   try {
-    if (new URL(origin).host !== req.headers.host) return false;
+    const parsed = new URL(origin);
+    // DSH Desktop loads panels from its dsh-app://app scheme. The custom
+    // protocol forwards API calls to the loopback web server, so the Origin
+    // host is "app" rather than the loopback Host. Accept only that exact
+    // scheme; non-loopback Hosts and cross-site fetches are still rejected.
+    const desktopAppOrigin = parsed.protocol === "dsh-app:" && parsed.host === "app";
+    if (!desktopAppOrigin && parsed.host !== req.headers.host) return false;
   } catch {
     return false;
   }

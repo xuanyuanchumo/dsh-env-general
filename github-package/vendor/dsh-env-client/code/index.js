@@ -168,7 +168,8 @@ function isSameOrigin(req, requireOrigin = false) {
 	const origin = req.headers.origin;
 	if (!origin) return !requireOrigin;
 	try {
-		if (new URL(origin).host !== req.headers.host) return false;
+		const parsed = new URL(origin);
+		if (!(parsed.protocol === "dsh-app:" && parsed.host === "app") && parsed.host !== req.headers.host) return false;
 	} catch {
 		return false;
 	}

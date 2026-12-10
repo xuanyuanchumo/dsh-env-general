@@ -358,6 +358,30 @@ describe("panel HTTP routes", () => {
     expect(res.headers["referrer-policy"]).toBe("no-referrer");
   });
 
+  it("accepts the DSH desktop dsh-app://app origin on loopback", async () => {
+    const healthResponse = await call(
+      health,
+      request({ headers: { host: "127.0.0.1:3000", origin: "dsh-app://app" } }),
+    );
+    expect(healthResponse.statusCode).toBe(200);
+
+    const toolResponse = await call(
+      tool,
+      request({
+        method: "POST",
+        body: JSON.stringify({ name: "env_list", args: { scope: "user" } }),
+        headers: {
+          host: "127.0.0.1:3000",
+          origin: "dsh-app://app",
+          "sec-fetch-site": "same-origin",
+          "content-type": "application/json",
+        },
+      }),
+    );
+    expect(toolResponse.statusCode).toBe(200);
+    expect(jsonBody(toolResponse)).toMatchObject({ ok: true });
+  });
+
   it("rejects non-loopback callers and cross-origin requests", async () => {
     const remote = await call(
       health,
