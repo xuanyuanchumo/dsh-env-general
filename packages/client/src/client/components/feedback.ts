@@ -72,7 +72,7 @@ export function createFeedbackModal(ui: Ui) {
         "div",
         { className: "dsh-env-field" },
         h("label", null, t("feedback.diagnosticsLabel")),
-        h("pre", { className: "dsh-env-codeblock" }, diagnostics),
+        h("pre", { className: "dsh-env-codeblock dsh-env-feedback-diagnostics" }, diagnostics),
       ),
       h("div", { className: "dsh-env-muted" }, t("feedback.privacy")),
     );

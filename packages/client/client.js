@@ -1386,7 +1386,7 @@
             "div",
             { className: "dsh-env-field" },
             h("label", null, t("feedback.diagnosticsLabel")),
-            h("pre", { className: "dsh-env-codeblock" }, diagnostics),
+            h("pre", { className: "dsh-env-codeblock dsh-env-feedback-diagnostics" }, diagnostics),
           ),
           h("div", { className: "dsh-env-muted" }, t("feedback.privacy")),
         );
@@ -6602,6 +6602,7 @@
 .dsh-env-banner-actions{display:flex;align-items:center;gap:10px;flex:0 0 auto}
 .dsh-env-feedback-intro{line-height:1.65;margin-bottom:10px}
 .dsh-env-feedback-actions{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 14px}
+.dsh-env-feedback-diagnostics{white-space:pre-wrap;word-break:break-word;margin:0;max-height:240px;overflow:auto}
 .dsh-env-machine{display:flex;align-items:flex-start;gap:8px}
 .dsh-env-machine-icon{display:flex;align-items:center;padding-top:1px;color:var(--dsh-env-accent-ink)}
 .dsh-env-machine-copy{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
