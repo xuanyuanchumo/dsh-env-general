@@ -181,6 +181,39 @@ export interface ProjectActivation {
     cwd: string;
     activatedAt: string;
 }
+/**
+ * Read-only view of what `activateProject` would change. Used by the panel to
+ * show a diff before the user commits the marker's `[env]` entries.
+ */
+export interface ProjectActivationPreview {
+    cwd: string;
+    /** False when no marker was found from `cwd`. */
+    found: boolean;
+    file?: string;
+    root?: string;
+    name?: string;
+    scope?: ScopeId;
+    globs?: string[];
+    env?: Record<string, string>;
+    /** True when the project scope already exists in state. */
+    bound: boolean;
+    /** True when this scope is the current active project. */
+    active: boolean;
+    /** Set when the name is already bound to a different origin. */
+    conflict?: string;
+    /** Keys currently owned by the marker. */
+    managed: string[];
+    /** Keys the marker declares, with add/update relative to the project scope. */
+    set: Array<{
+        key: string;
+        value: string;
+        action: "add" | "update";
+    }>;
+    /** Managed keys the marker no longer declares; activating removes them. */
+    unset: string[];
+    /** Manually added project entries that activation leaves untouched. */
+    manual: number;
+}
 /** View of one entry handed to tools. */
 export interface EntryView {
     key: string;

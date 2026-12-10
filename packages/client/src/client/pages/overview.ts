@@ -33,14 +33,21 @@ export function createOverviewPage(ui: Ui) {
       }
       setProjectBusy(row.id);
       try {
-        await callTool(
-          "env_project",
-          deactivate
-            ? { action: "deactivate" }
-            : { action: "activate", cwd: row.origin, apply: true },
-        );
-        notify(deactivate ? "已取消项目激活" : `已激活 ${row.id.replace(/^project:/u, "")}`);
-        await load();
+        if (deactivate) {
+          await callTool("env_project", { action: "deactivate" });
+          notify("已取消项目激活");
+          await load();
+        } else {
+          const preview = await callTool("env_project", {
+            action: "preview",
+            cwd: row.origin,
+          });
+          if (!preview?.found) {
+            notify(`未在 ${row.origin} 找到 .dshenv.toml，请先添加项目标记文件`, "error");
+            return;
+          }
+          setModal({ kind: "project-activate", preview, title: `激活 ${row.id}` });
+        }
       } catch (reason) {
         notify(errorText(reason), "error");
       } finally {

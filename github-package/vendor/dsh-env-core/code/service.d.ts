@@ -2,7 +2,7 @@ import { Service, type Context } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
 import { type ProjectFileInfo } from "./project-file.js";
 import { type StateStore } from "./store.js";
-import type { ApplyResult, ChangePlan, Diagnostic, DiffItem, EntryView, EnvEntry, EnvOp, JournalRecord, PathLedger, ProjectActivation, ScopeId, ScopeNode, SetOptions, Snapshot } from "./types.js";
+import type { ApplyResult, ChangePlan, Diagnostic, DiffItem, EntryView, EnvEntry, EnvOp, JournalRecord, PathLedger, ProjectActivation, ProjectActivationPreview, ScopeId, ScopeNode, SetOptions, Snapshot } from "./types.js";
 /** Plugin configuration for the engine. */
 export interface Config {
     /** Root that keeps `state.json`, snapshots and the journal. */
@@ -117,6 +117,14 @@ export declare class EnvService extends Service {
     projectFor(cwd: string): Promise<ScopeNode | undefined>;
     /** Read the nearest `.dshenv.toml` without changing state. */
     discoverProject(cwd: string, fileName?: string): Promise<ProjectFileInfo | undefined>;
+    /**
+     * Describe what activating the nearest marker would change, without binding
+     * the project, writing entries, starting a watcher or touching
+     * `activeProject`. The panel uses this to show a diff before committing.
+     */
+    previewProjectActivation(cwd: string, options?: {
+        fileName?: string;
+    }): Promise<ProjectActivationPreview>;
     /**
      * Bind the scope described by the nearest marker and copy its `[env]` entries
      * into the project scope. Only project configuration is written; the OS is

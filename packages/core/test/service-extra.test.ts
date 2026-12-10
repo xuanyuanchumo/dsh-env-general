@@ -266,6 +266,78 @@ describe("snapshot payload fallbacks", () => {
   });
 });
 
+describe("project activation preview", () => {
+  it("reports a missing marker without changing state", async () => {
+    const core = new EnvService(new Context(), config, { store: new MemoryStateStore() });
+    const empty = await mkdtemp(join(tmpdir(), "dsh-env-preview-empty-"));
+    temporary.push(empty);
+    const preview = await core.previewProjectActivation(empty);
+    expect(preview).toMatchObject({
+      found: false,
+      bound: false,
+      active: false,
+      set: [],
+      unset: [],
+      manual: 0,
+    });
+    expect(await core.projects()).toEqual([]);
+    expect((await core.currentProject()).active).toBeUndefined();
+    await core.dispose();
+  });
+
+  it("reports adds, updates and stale removals without binding", async () => {
+    const core = new EnvService(new Context(), config, { store: new MemoryStateStore() });
+    const project = await mkdtemp(join(tmpdir(), "dsh-env-preview-"));
+    temporary.push(project);
+    const marker = join(project, ".dshenv.toml");
+    await writeFile(marker, '[project]\nname = "demo"\n[env]\nA = "1"\nB = "2"\n', "utf8");
+
+    const first = await core.previewProjectActivation(project);
+    expect(first).toMatchObject({
+      found: true,
+      bound: false,
+      active: false,
+      scope: "project:demo",
+    });
+    expect(first.set).toEqual([
+      { key: "A", value: "1", action: "add" },
+      { key: "B", value: "2", action: "add" },
+    ]);
+    expect(await core.projects()).toEqual([]);
+
+    await core.activateProject(project, { apply: true, watch: false });
+    await core.apply((await core.planSet("project:demo", "MANUAL", "x")).id);
+    await writeFile(marker, '[project]\nname = "demo"\n[env]\nA = "3"\nC = "4"\n', "utf8");
+
+    const second = await core.previewProjectActivation(project);
+    expect(second).toMatchObject({ bound: true, active: true, unset: ["B"], manual: 1 });
+    expect(second.set).toEqual([
+      { key: "A", value: "3", action: "update" },
+      { key: "C", value: "4", action: "add" },
+    ]);
+    const before = await core.resolve("project:demo");
+    expect(before.values.A?.value).toBe("1");
+    expect(before.values.B?.value).toBe("2");
+    expect(before.values.C).toBeUndefined();
+    await core.dispose();
+  });
+
+  it("reports an origin conflict instead of throwing", async () => {
+    const core = new EnvService(new Context(), config, { store: new MemoryStateStore() });
+    const first = await mkdtemp(join(tmpdir(), "dsh-env-preview-one-"));
+    const second = await mkdtemp(join(tmpdir(), "dsh-env-preview-two-"));
+    temporary.push(first, second);
+    for (const directory of [first, second]) {
+      await writeFile(join(directory, ".dshenv.toml"), '[project]\nname = "demo"\n', "utf8");
+    }
+    await core.bindProject("demo", first, []);
+    const preview = await core.previewProjectActivation(second);
+    expect(preview.bound).toBe(true);
+    expect(preview.conflict).toContain("already bound");
+    await core.dispose();
+  });
+});
+
 describe("project directory sync", () => {
   it("returns none without a marker and activates one when present", async () => {
     const service = new EnvService(new Context(), config, { store: new MemoryStateStore() });

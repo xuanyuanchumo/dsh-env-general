@@ -30,6 +30,7 @@ export type ModalKind =
   | "version-sources"
   | "runtime-select"
   | "project"
+  | "project-activate"
   | "sources";
 
 export interface ModalState {
@@ -227,6 +228,7 @@ export interface ClientParts {
   RuntimeRootModal: ReactNS.ComponentType<AnyProps>;
   RuntimeSourcesModal: ReactNS.ComponentType<AnyProps>;
   ProjectModal: ReactNS.ComponentType<AnyProps>;
+  ProjectActivateModal: ReactNS.ComponentType<AnyProps>;
   PathPanel: ReactNS.ComponentType<AnyProps>;
   InstallModal: ReactNS.ComponentType<AnyProps>;
   UseModal: ReactNS.ComponentType<AnyProps>;

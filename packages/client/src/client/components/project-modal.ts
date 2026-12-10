@@ -5,7 +5,7 @@ export function createProjectModal(ui: Ui) {
   const { React, h, useState, callTool, Modal } = ui;
 
   function ProjectModal(props: AnyProps) {
-    const { onClose, onDone } = props;
+    const { onClose, onDone, onPreview } = props;
     const [name, setName] = useState("");
     const [origin, setOrigin] = useState("");
     const [globs, setGlobs] = useState("");
@@ -43,6 +43,18 @@ export function createProjectModal(ui: Ui) {
       setBusy(true);
       setError("");
       try {
+        const preview = await callTool("env_project", {
+          action: "preview",
+          cwd: origin.trim(),
+        });
+        if (!preview?.found) {
+          setError(`未在 ${origin.trim()} 找到 .dshenv.toml`);
+          return;
+        }
+        if (typeof onPreview === "function") {
+          onPreview(preview);
+          return;
+        }
         const result = await callTool("env_project", {
           action: "activate",
           cwd: origin.trim(),
@@ -69,7 +81,7 @@ export function createProjectModal(ui: Ui) {
           h(
             "button",
             { className: "dsh-env-btn ghost", onClick: activate, disabled: busy },
-            "从 .dshenv.toml 激活",
+            "预览并激活",
           ),
           h(
             "button",

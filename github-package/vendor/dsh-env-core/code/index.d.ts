@@ -24,7 +24,7 @@ export type { EnvFileFormat, EnvFileRecord } from "./envfile.js";
 export { isPathKey, isWindowsPlatform, joinPath, keyId, normalizeSegment, previewPath, reconcilePath, splitPath, } from "./path.js";
 export { FileBlobStore, FileStateStore, KvStateStore, MemoryBlobStore, MemoryStateStore, defaultDataDir, normalizeState, openKvStore, } from "./store.js";
 export type { BlobStore, StateStore } from "./store.js";
-export type { ApplyResult, ChangePlan, Diagnostic, DiagnosticCode, DiffItem, EntryView, EnvEntry, EnvKind, EnvOp, EnvState, JournalRecord, JournalSegment, PathLedger, ProjectActivation, ResolvedValue, ScopeId, ScopeKind, ScopeNode, SetOptions, Severity, Snapshot, Strategy, } from "./types.js";
+export type { ApplyResult, ChangePlan, Diagnostic, DiagnosticCode, DiffItem, EntryView, EnvEntry, EnvKind, EnvOp, EnvState, JournalRecord, JournalSegment, PathLedger, ProjectActivation, ProjectActivationPreview, ResolvedValue, ScopeId, ScopeKind, ScopeNode, SetOptions, Severity, Snapshot, Strategy, } from "./types.js";
 /** Plugin name used in logs. */
 export declare const name = "dsh-env-core";
 /** Structural view of the host working-directory service. */

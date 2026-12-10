@@ -6,6 +6,7 @@ import { createMachineModeBar } from "./components/machine-mode.js";
 import { createPathPanel } from "./components/path-panel.js";
 import { createPlanModal } from "./components/plan-modal.js";
 import { createProjectModal } from "./components/project-modal.js";
+import { createProjectActivateModal } from "./components/project-activate-modal.js";
 import { createRuntimeActions } from "./components/runtime-actions.js";
 import { createRuntimeEditor } from "./components/runtime-editor.js";
 import { createRuntimeSources } from "./components/runtime-sources.js";
@@ -68,6 +69,7 @@ export function createClient(React: typeof ReactNS) {
       ...createEditModal(ui),
       ...createPlanModal(ui),
       ...createProjectModal(ui),
+      ...createProjectActivateModal(ui),
       ...createPathPanel(ui),
       ...createVariablesModals(ui),
       ...createVersionsModal(ui),

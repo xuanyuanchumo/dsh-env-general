@@ -771,11 +771,11 @@ function envTools(ctx, options) {
 		}),
 		defineTool({
 			name: "env_project",
-			description: "Bind, list or resolve project scopes by directory. A working directory matches the deepest project root; globs (`**`, `*`, `?`) are relative to that root. `discover` reads the nearest .dshenv.toml; `activate` binds it, copies `[env]` entries and starts watching the marker; `deactivate` clears the active binding without deleting the project scope; `watch`/`unwatch` manage that watcher explicitly.",
+			description: "Bind, list or resolve project scopes by directory. A working directory matches the deepest project root; globs (`**`, `*`, `?`) are relative to that root. `discover` reads the nearest .dshenv.toml; `preview` reports the bind target and the [env] diff without changing state; `activate` binds it, copies `[env]` entries and starts watching the marker; `deactivate` clears the active binding without deleting the project scope; `watch`/`unwatch` manage that watcher explicitly.",
 			parameters: {
 				action: {
 					type: "string",
-					description: "bind, list, match, discover, activate, deactivate, watch, unwatch or current.",
+					description: "bind, list, match, discover, preview, activate, deactivate, watch, unwatch or current.",
 					required: true
 				},
 				name: {
@@ -817,6 +817,10 @@ function envTools(ctx, options) {
 						cwd,
 						file: await core.discoverProject(cwd, args.file) ?? null
 					});
+				}
+				if (args.action === "preview") {
+					const cwd = args.cwd || process.cwd();
+					return asJson(await core.previewProjectActivation(cwd, { fileName: args.file }));
 				}
 				if (args.action === "activate") {
 					const cwd = args.cwd || process.cwd();

@@ -80,6 +80,7 @@ export type {
   JournalSegment,
   PathLedger,
   ProjectActivation,
+  ProjectActivationPreview,
   ResolvedValue,
   ScopeId,
   ScopeKind,

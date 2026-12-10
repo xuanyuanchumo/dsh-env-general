@@ -27,7 +27,7 @@
     "version:sync": "node scripts/sync-version.mjs",
     "version:check": "node scripts/sync-version.mjs --check",
     "docs:check": "node scripts/check-doc-numbers.mjs",
-    "gate": "node scripts/sync-version.mjs --check && pnpm -r run check && pnpm run test:coverage && pnpm run docs:check && pnpm -r run build && pnpm run package:github"
+    "gate": "node scripts/sync-version.mjs --check && pnpm -r run build && pnpm -r run check && pnpm run test:coverage && pnpm run docs:check && pnpm run package:github"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "^4.1.0",

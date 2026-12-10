@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -17,6 +17,7 @@ const profile = `dsh-env-e2e-${suffix}`;
 const sandbox = await mkdtemp(join(tmpdir(), "dsh-env-e2e-"));
 const env = { ...process.env, DSH_HOME: join(sandbox, "home") };
 const profileDir = join(sandbox, "home", "profiles", profile);
+const projectDir = join(sandbox, "demo-project");
 const checks = [];
 let server;
 let browser;
@@ -121,6 +122,13 @@ async function main() {
   check("profile created", existsSync(profileDir), profileDir);
   await dsh(["plugin", "--profile", profile, "add", ...packages.map((path) => `link:${path}`)]);
 
+  await mkdir(projectDir, { recursive: true });
+  await writeFile(
+    join(projectDir, ".dshenv.toml"),
+    '[project]\nname = "e2e-demo"\n[env]\nE2E_PROJECT_KEY = "from-marker"\n',
+    "utf8",
+  );
+
   const patch = join(profileDir, "cordis.patch.yml");
   await writeFile(
     patch,
@@ -215,6 +223,33 @@ async function main() {
   check("env_get round-trip", read.body.data?.value === "sandbox-only");
 
   const ids = runtimeRows.map((row) => row.id);
+
+  const bound = await api("env_project", {
+    action: "bind",
+    name: "e2e-demo",
+    origin: projectDir,
+    globs: [],
+  });
+  check("project bound", bound.body.data?.project?.id === "project:e2e-demo");
+
+  const preview = await api("env_project", { action: "preview", cwd: projectDir });
+  check(
+    "project preview is read-only",
+    preview.body.data?.found === true &&
+      preview.body.data?.scope === "project:e2e-demo" &&
+      preview.body.data?.active === false &&
+      Array.isArray(preview.body.data?.set) &&
+      preview.body.data.set[0]?.key === "E2E_PROJECT_KEY" &&
+      preview.body.data.set[0]?.action === "add",
+    JSON.stringify(preview.body.data?.set ?? null),
+  );
+  const currentAfterPreview = await api("env_project", { action: "current" });
+  check(
+    "preview does not activate",
+    currentAfterPreview.body.data?.active === undefined,
+    JSON.stringify(currentAfterPreview.body.data ?? null),
+  );
+
   const selection = await api("runtime_select", { runtimeIds: ids.slice(0, 2) });
   check("runtime_select records choice", selection.body.data?.selected?.length === 2);
   const jobs = overview.body.data.jobs;
@@ -239,6 +274,76 @@ async function main() {
       check(`tab ${tab} renders`, false, "tab not found");
     }
   }
+  await page.getByText("总览", { exact: true }).first().click({ force: true });
+  await page.waitForTimeout(1200);
+  const overviewText = await page.locator("body").innerText();
+  check(
+    "project row offers variables",
+    overviewText.includes("e2e-demo") && overviewText.includes("查看变量"),
+  );
+
+  const openScope = page.getByText("查看变量", { exact: true }).first();
+  if (await openScope.count()) {
+    await openScope.click({ force: true });
+    await page.waitForTimeout(1200);
+    const body = await page.locator("body").innerText();
+    check("named project scope page", body.includes("项目 · e2e-demo"), body.slice(0, 160));
+  } else {
+    check("named project scope page", false, "查看变量 not found");
+  }
+
+  await page.getByText("总览", { exact: true }).first().click({ force: true });
+  await page.waitForTimeout(1000);
+  const activateButton = page.getByText("激活", { exact: true }).first();
+  if (await activateButton.count()) {
+    await activateButton.click({ force: true });
+    await page.waitForTimeout(1000);
+    const modalBody = await page.locator("body").innerText();
+    check(
+      "activation preview modal",
+      modalBody.includes("确认激活") &&
+        modalBody.includes("E2E_PROJECT_KEY") &&
+        modalBody.includes("新增"),
+    );
+    const confirm = page.getByText("确认激活", { exact: true }).first();
+    if (await confirm.count()) {
+      await confirm.click({ force: true });
+      await page.waitForTimeout(1500);
+      const after = await page.locator("body").innerText();
+      check("project activated from preview", after.includes("已激活") && after.includes("当前"));
+    } else {
+      check("project activated from preview", false, "confirm button missing");
+    }
+  } else {
+    check("activation preview modal", false, "激活 not found");
+    check("project activated from preview", false, "激活 not found");
+  }
+
+  const reopenScope = page.getByText("查看变量", { exact: true }).first();
+  if (await reopenScope.count()) {
+    await reopenScope.click({ force: true });
+    await page.waitForTimeout(1200);
+    const body = await page.locator("body").innerText();
+    check(
+      "named project variables after activation",
+      body.includes("项目 · e2e-demo") &&
+        body.includes("E2E_PROJECT_KEY") &&
+        body.includes("from-marker"),
+      body.slice(0, 200),
+    );
+  } else {
+    check("named project variables after activation", false, "查看变量 not found");
+  }
+
+  const activatedEntries = await api("env_list", { scope: "project:e2e-demo" });
+  check(
+    "project entries applied",
+    Array.isArray(activatedEntries.body.data?.entries) &&
+      activatedEntries.body.data.entries.some(
+        (entry) => entry.key === "E2E_PROJECT_KEY" && entry.value === "from-marker",
+      ),
+  );
+
   const runtimeTab = page.getByText("运行时", { exact: true }).first();
   if (await runtimeTab.count()) await runtimeTab.click({ force: true });
   await page.waitForTimeout(200);

@@ -413,6 +413,16 @@ describe("env tool workflows", () => {
       env: { FILE_ONLY: "yes" },
     });
 
+    const preview = await run("env_project", { action: "preview", cwd: dataDir });
+    expect(preview).toMatchObject({
+      found: true,
+      scope: "project:file-demo",
+      bound: false,
+      active: false,
+    });
+    expect(preview.set).toEqual([{ key: "FILE_ONLY", value: "yes", action: "add" }]);
+    expect((await run("env_project", { action: "current" })).active).toBeUndefined();
+
     const activated = await run("env_project", { action: "activate", cwd: dataDir });
     expect(activated.project).toMatchObject({ id: "project:file-demo", origin: dataDir });
     expect(activated.applied).toMatchObject({ applied: 1 });

@@ -9,7 +9,7 @@ import type {
   SnapshotView,
   UpdateCheckView,
 } from "./contracts.js";
-import type { ClientParts, ModalState, PanelModel, Ui } from "./types.js";
+import type { AnyRecord, ClientParts, ModalState, PanelModel, Ui } from "./types.js";
 import { errorText } from "./types.js";
 import { useAudit, useOverview, useToast, useUpdateReport, useVariableFilters } from "./hooks.js";
 
@@ -42,6 +42,7 @@ export function createApp(ui: Ui, parts: ClientParts) {
     RuntimeRootModal,
     RuntimeSourcesModal,
     ProjectModal,
+    ProjectActivateModal,
     PathPanel,
     InstallModal,
     UseModal,
@@ -737,6 +738,20 @@ export function createApp(ui: Ui, parts: ClientParts) {
         : null,
       modal?.kind === "project"
         ? h(ProjectModal, {
+            onClose: () => setModal(null),
+            onPreview: (preview: AnyRecord) =>
+              setModal({ kind: "project-activate", preview, title: "确认激活项目" }),
+            onDone: (message: string) => {
+              setModal(null);
+              notify(message);
+              reload();
+            },
+          })
+        : null,
+      modal?.kind === "project-activate"
+        ? h(ProjectActivateModal, {
+            preview: modal.preview,
+            title: modal.title,
             onClose: () => setModal(null),
             onDone: (message: string) => {
               setModal(null);

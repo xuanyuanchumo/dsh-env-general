@@ -1266,6 +1266,58 @@ var EnvService = class extends Service {
 		return discoverProjectFile(cwd, fileName);
 	}
 	/**
+	* Describe what activating the nearest marker would change, without binding
+	* the project, writing entries, starting a watcher or touching
+	* `activeProject`. The panel uses this to show a diff before committing.
+	*/
+	async previewProjectActivation(cwd, options = {}) {
+		await this.ready();
+		const normalized = resolve(cwd);
+		const found = await this.discoverProject(normalized, options.fileName);
+		if (!found) return {
+			cwd: normalized,
+			found: false,
+			bound: false,
+			active: false,
+			managed: [],
+			set: [],
+			unset: [],
+			manual: 0
+		};
+		const scopeId = normalizeScopeId(`project:${found.name}`);
+		const existing = this.state.scopes[scopeId];
+		const entries = this.state.entries[scopeId] ?? {};
+		const managed = existing?.managed ? [...existing.managed] : Object.values(entries).filter((entry) => entry.updatedBy === "project-file").map((entry) => entry.key);
+		const managedIds = new Set(managed.map((key) => keyId(key)));
+		const nextIds = new Set(Object.keys(found.env).map((key) => keyId(key)));
+		const unset = managed.filter((key) => !nextIds.has(keyId(key)));
+		const set = Object.keys(found.env).map((key) => ({
+			key,
+			value: found.env[key],
+			action: keyId(key) in entries ? "update" : "add"
+		}));
+		const manual = Object.values(entries).filter((entry) => !managedIds.has(keyId(entry.key))).length;
+		let conflict;
+		if (existing?.origin && !this.sameProjectRoot(existing.origin, found.root)) conflict = `project:${found.name} is already bound to ${existing.origin}; change [project].name in ${found.file}`;
+		return {
+			cwd: normalized,
+			found: true,
+			file: found.file,
+			root: found.root,
+			name: found.name,
+			scope: scopeId,
+			globs: found.globs,
+			env: { ...found.env },
+			bound: Boolean(existing),
+			active: this.state.activeProject?.scope === scopeId,
+			conflict,
+			managed,
+			set,
+			unset,
+			manual
+		};
+	}
+	/**
 	* Bind the scope described by the nearest marker and copy its `[env]` entries
 	* into the project scope. Only project configuration is written; the OS is
 	* not touched. `apply:false` returns the plan without committing it.
