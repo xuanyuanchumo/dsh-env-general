@@ -6,8 +6,16 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 const root = resolve(import.meta.dirname, "..");
-const packageDir = process.argv[2] ? resolve(process.argv[2]) : join(root, "github-package");
-const manifest = JSON.parse(await readFile(join(packageDir, "package.json"), "utf8"));
+const useTarball = process.argv[2] === "--tgz";
+const version = (await readFile(join(root, "VERSION"), "utf8")).trim();
+const packageDir = useTarball
+  ? join(root, "dist", `dsh-env-general-${version}.tgz`)
+  : process.argv[2]
+    ? resolve(process.argv[2])
+    : join(root, "github-package");
+const manifest = useTarball
+  ? { version }
+  : JSON.parse(await readFile(join(packageDir, "package.json"), "utf8"));
 const profile = `dsh-env-pkg-${process.pid}-${Date.now().toString(36)}`;
 const sandbox = await mkdtemp(join(tmpdir(), "dsh-env-package-"));
 const env = { ...process.env, DSH_HOME: join(sandbox, "home") };
@@ -71,7 +79,6 @@ try {
     300_000,
   );
   check("package installs into a fresh profile", true);
-
   child = spawn("dsh", ["--profile", profile, "--no-open", "--port", "0"], {
     cwd: root,
     env,

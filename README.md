@@ -85,6 +85,7 @@ pnpm -r run build     # vp pack + tsc 声明
 pnpm package:github   # 生成可直装的 github-package/（需先 build）
 pnpm e2e:sandbox      # 临时 DSH_HOME/profile + 真实 Chrome 冒烟
 pnpm e2e:package      # 临时 DSH_HOME 装配 github-package 并启动 Web
+pnpm e2e:dsh-package  # 用 dsh plugin add 安装单包 tarball（走 pnpm）并启动 Web
 pnpm e2e:first-screen # 真实 Chrome 首屏基准（4 作用域×2000 条）
 pnpm verify:real      # 真机只读：注册表、shell profile、运行时探测
 pnpm verify           # gate + 沙箱 E2E + 首屏基准 + 真机校验
@@ -152,7 +153,7 @@ dsh plugin --profile desktop add file:D:/Projects/TraeProjects/dsh-env-general/g
 - `dsh-env-<包>-<版本>.tgz`：五个实现包的独立 tarball，仅在需要单独锁定某一层时使用
 - `SHA256SUMS.txt`：全部附件的校验和
 
-单包产物由 `pnpm package:npm` 生成，`pnpm e2e:npm-package` 会在空白目录安装该 tarball 并跑一遍 DSH 装配检查。
+单包产物由 `pnpm package:npm` 生成。两条验证路径都覆盖：`pnpm e2e:npm-package` 在空白目录用 npm 安装 tarball，`pnpm e2e:dsh-package` 走 DSH 真实的 `dsh plugin add`（内部 pnpm）路径安装同一个 tarball，两者都会跑一遍 DSH 装配检查。
 
 ```bash
 # 以 0.9.16 为例，锁定该版本的产物
