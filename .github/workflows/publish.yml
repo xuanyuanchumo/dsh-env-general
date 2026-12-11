@@ -52,7 +52,7 @@ jobs:
       # 构建使用触发本次运行的提交（dispatch 时默认分支的最新提交），
       # 由下一步的版本断言保证它与标签版本严格一致。
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           fetch-depth: 0
 
@@ -60,10 +60,9 @@ jobs:
         uses: pnpm/action-setup@v4
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: '24'
-          package-manager-cache: false
 
       - name: Ensure npm CLI supports trusted publishing
         run: |
