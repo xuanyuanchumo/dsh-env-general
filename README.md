@@ -145,6 +145,19 @@ dsh my-web --no-open
 dsh plugin --profile desktop add file:D:/Projects/TraeProjects/dsh-env-general/github-package
 ```
 
+每个版本的 GitHub Release 都附带 CI 构建的产物，适合锁定版本或离线安装：
+
+- `dsh-env-general-<版本>-github-package.tar.gz`：自包含直装包，解压后按上面的 `file:` 方式安装
+- `dsh-env-<包>-<版本>.tgz`：六个 npm 包 tarball，可离线 `npm i ./dsh-env-core-<版本>.tgz`
+- `SHA256SUMS.txt`：全部附件的校验和
+
+```bash
+# 以 0.9.16 为例，锁定该版本的产物
+curl -LO https://github.com/xuanyuanchumo/dsh-env-general/releases/download/v0.9.16/dsh-env-general-0.9.16-github-package.tar.gz
+tar -xzf dsh-env-general-0.9.16-github-package.tar.gz
+dsh plugin --profile desktop add file:./github-package
+```
+
 ## Web 面板
 
 安装组合包后启动 Web profile，在左侧边栏点击「环境」：

@@ -1,0 +1,136 @@
+name: release
+
+# 通过 GitHub Actions 产出可直接安装的发布附件，不依赖任何 npm 凭据。
+#
+# 附件内容：
+#   dsh-env-general-<version>-github-package.tar.gz  自包含直装包（vendor 已内联）
+#   dsh-env-<pkg>-<version>.tgz                      六个 npm 包 tarball
+#   SHA256SUMS.txt                                   附件校验和
+#
+# 安装方式（任选）：
+#   dsh plugin --profile desktop add github:xuanyuanchumo/dsh-env-general#path:/github-package
+#   dsh plugin --profile desktop add <解压后的 github-package 目录>
+#   npm i <解压后的 github-package>            或   npm i ./dsh-env-general-<version>.tgz
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 要产出的标签名（例如 v0.9.16）
+        required: true
+        type: string
+      prerelease:
+        description: 标记为预发布
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
+  NPM_CONFIG_FUND: 'false'
+  NPM_CONFIG_AUDIT: 'false'
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Resolve version and tag
+        run: |
+          set -euo pipefail
+          tag="${{ github.event.inputs.tag }}"
+          if [ -z "$tag" ]; then
+            tag="${GITHUB_REF_NAME}"
+          fi
+          version="$(tr -d '[:space:]' < VERSION)"
+          if [ "v$version" != "$tag" ]; then
+            echo "::error::tag $tag does not match VERSION $version"
+            exit 1
+          fi
+          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+          echo "PACKAGE_VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: pnpm -r build
+
+      - name: Build self-contained package
+        run: pnpm package:github
+
+      - name: Collect assets
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for pkg in core system runtime tools client bundle; do
+            ( cd "packages/$pkg" && pnpm pack --pack-destination "$GITHUB_WORKSPACE/dist" )
+          done
+          tar -czf "dist/dsh-env-general-${PACKAGE_VERSION}-github-package.tar.gz" github-package
+          ( cd dist && sha256sum ./* > SHA256SUMS.txt )
+          ls -l dist
+          cat dist/SHA256SUMS.txt
+
+      - name: Verify self-contained package
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/verify"
+          mkdir -p "$work"
+          tar -xzf "dist/dsh-env-general-${PACKAGE_VERSION}-github-package.tar.gz" -C "$work"
+          test -f "$work/github-package/cordis.patch.yml"
+          test -f "$work/github-package/LICENSE"
+          for pkg in core system runtime tools client; do
+            test -f "$work/github-package/vendor/dsh-env-$pkg/code/index.js"
+          done
+          node -e "const fs=require('fs');const p=JSON.parse(fs.readFileSync('$work/github-package/package.json','utf8'));if(p.name!=='dsh-env-general')throw new Error('bad name');if(!Object.values(p.dependencies).every((v)=>String(v).startsWith('file:')))throw new Error('dependencies must stay file:');console.log('self-contained package OK', p.version)"
+
+      - name: Ensure release exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "release $RELEASE_TAG exists"
+          else
+            flags=(--title "$RELEASE_TAG" --verify-tag)
+            if [ "${{ github.event.inputs.prerelease }}" = "true" ]; then
+              flags+=(--prerelease)
+            fi
+            gh release create "$RELEASE_TAG" "${flags[@]}" --notes "Release $RELEASE_TAG"
+          fi
+
+      - name: Upload assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release upload "$RELEASE_TAG" dist/* --clobber
+
+      - name: Summarize
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release view "$RELEASE_TAG" --json tagName,assets --jq '.tagName, (.assets[] | "\(.name) \(.size)")'
