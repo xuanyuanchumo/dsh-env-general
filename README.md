@@ -103,7 +103,7 @@ pnpm --filter dsh-env-general pack --pack-destination dist
 
 ## 安装
 
-桌面端与网页端共用 profile 机制。组合包版本为 `0.9.14`，推荐直接安装：
+桌面端与网页端共用 profile 机制。组合包版本为 `0.9.16`，推荐直接安装：
 
 ```bash
 # 桌面端
@@ -114,7 +114,7 @@ dsh plugin --profile web add dsh-env-general
 dsh web
 ```
 
-`dsh` 会从 npm registry 解析 `dsh-env-client`、`dsh-env-core`、`dsh-env-system`、`dsh-env-runtime`、`dsh-env-tools` 五个实现包；不需要本地 workspace 或 `file:` 链接。
+从 0.9.16 起，`dsh-env-general` 是自包含单包：`dsh-env-client`、`dsh-env-core`、`dsh-env-system`、`dsh-env-runtime`、`dsh-env-tools` 五层实现以 `bundledDependencies` 内联在 tarball 内，`dsh` 只解析这一个包，不再需要单独拉取五个实现包；也不需要本地 workspace 或 `file:` 链接。
 
 如果不想使用 npm registry，也可以直接从 GitHub 仓库安装自包含直装包：
 
@@ -147,9 +147,12 @@ dsh plugin --profile desktop add file:D:/Projects/TraeProjects/dsh-env-general/g
 
 每个版本的 GitHub Release 都附带 CI 构建的产物，适合锁定版本或离线安装：
 
+- `dsh-env-general-<版本>.tgz`：自包含单包（五层实现已 bundled），`npm i ./dsh-env-general-<版本>.tgz` 即可离线安装
 - `dsh-env-general-<版本>-github-package.tar.gz`：自包含直装包，解压后按上面的 `file:` 方式安装
-- `dsh-env-<包>-<版本>.tgz`：六个 npm 包 tarball，可离线 `npm i ./dsh-env-core-<版本>.tgz`
+- `dsh-env-<包>-<版本>.tgz`：五个实现包的独立 tarball，仅在需要单独锁定某一层时使用
 - `SHA256SUMS.txt`：全部附件的校验和
+
+单包产物由 `pnpm package:npm` 生成，`pnpm e2e:npm-package` 会在空白目录安装该 tarball 并跑一遍 DSH 装配检查。
 
 ```bash
 # 以 0.9.16 为例，锁定该版本的产物

@@ -3,14 +3,16 @@ name: release
 # 通过 GitHub Actions 产出可直接安装的发布附件，不依赖任何 npm 凭据。
 #
 # 附件内容：
+#   dsh-env-general-<version>.tgz                   自包含单包（五层实现 bundled，npm 可直接离线安装）
 #   dsh-env-general-<version>-github-package.tar.gz  自包含直装包（vendor 已内联）
-#   dsh-env-<pkg>-<version>.tgz                      六个 npm 包 tarball
+#   dsh-env-<pkg>-<version>.tgz                      五个实现层 tarball
 #   SHA256SUMS.txt                                   附件校验和
 #
 # 安装方式（任选）：
+#   dsh plugin --profile desktop add dsh-env-general          （registry 安装单包）
+#   npm i ./dsh-env-general-<version>.tgz                     （离线安装单包）
 #   dsh plugin --profile desktop add github:xuanyuanchumo/dsh-env-general#path:/github-package
 #   dsh plugin --profile desktop add <解压后的 github-package 目录>
-#   npm i <解压后的 github-package>            或   npm i ./dsh-env-general-<version>.tgz
 
 on:
   push:
@@ -81,17 +83,44 @@ jobs:
       - name: Build self-contained package
         run: pnpm package:github
 
+      - name: Build single npm package
+        run: pnpm package:npm
+
       - name: Collect assets
         run: |
           set -euo pipefail
           mkdir -p dist
-          for pkg in core system runtime tools client bundle; do
+          # bundle 层不单独打包：它的文件名与单包相同，且 file: 依赖无法独立使用，
+          # 单包 dsh-env-general-<version>.tgz 已取代它的角色。
+          for pkg in core system runtime tools client; do
             ( cd "packages/$pkg" && pnpm pack --pack-destination "$GITHUB_WORKSPACE/dist" )
           done
           tar -czf "dist/dsh-env-general-${PACKAGE_VERSION}-github-package.tar.gz" github-package
-          ( cd dist && sha256sum ./* > SHA256SUMS.txt )
+          ( cd dist && sha256sum ./*.tgz ./*.tar.gz > SHA256SUMS.txt )
           ls -l dist
           cat dist/SHA256SUMS.txt
+
+      - name: Verify single npm package
+        run: |
+          set -euo pipefail
+          tgz="dist/dsh-env-general-${PACKAGE_VERSION}.tgz"
+          test -f "$tgz"
+          listing="$(tar -tzf "$tgz")"
+          for f in package/package.json package/cordis.patch.yml package/LICENSE \
+                   package/node_modules/dsh-env-core/lib/index.js \
+                   package/node_modules/dsh-env-system/lib/index.js \
+                   package/node_modules/dsh-env-runtime/lib/index.js \
+                   package/node_modules/dsh-env-tools/lib/index.js \
+                   package/node_modules/dsh-env-client/lib/index.js \
+                   package/node_modules/dsh-env-client/client.js; do
+            echo "$listing" | grep -qxF "$f" || { echo "::error::missing $f"; exit 1; }
+          done
+          work="$RUNNER_TEMP/npm-install"
+          mkdir -p "$work"
+          cd "$work"
+          printf '{"name":"ci-sandbox","private":true}\n' > package.json
+          npm install "$GITHUB_WORKSPACE/$tgz" --legacy-peer-deps --ignore-scripts --no-audit --no-fund
+          node -e "const names=['core','system','runtime','tools','client'];for(const n of names){require.resolve('dsh-env-'+n,{paths:[process.cwd()]})}console.log('single package resolves all five layers')"
 
       - name: Verify self-contained package
         run: |
@@ -126,7 +155,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          gh release upload "$RELEASE_TAG" dist/* --clobber
+          gh release upload "$RELEASE_TAG" dist/*.tgz dist/*.tar.gz dist/SHA256SUMS.txt --clobber
 
       - name: Summarize
         env:

@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 const root = resolve(import.meta.dirname, "..");
-const packageDir = join(root, "github-package");
+const packageDir = process.argv[2] ? resolve(process.argv[2]) : join(root, "github-package");
 const manifest = JSON.parse(await readFile(join(packageDir, "package.json"), "utf8"));
 const profile = `dsh-env-pkg-${process.pid}-${Date.now().toString(36)}`;
 const sandbox = await mkdtemp(join(tmpdir(), "dsh-env-package-"));
