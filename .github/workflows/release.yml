@@ -120,7 +120,7 @@ jobs:
           cd "$work"
           printf '{"name":"ci-sandbox","private":true}\n' > package.json
           npm install "$GITHUB_WORKSPACE/$tgz" --legacy-peer-deps --ignore-scripts --no-audit --no-fund
-          node -e "const names=['core','system','runtime','tools','client'];for(const n of names){require.resolve('dsh-env-'+n,{paths:[process.cwd()]})}console.log('single package resolves all five layers')"
+          node -e "const path=require('path');const root=path.dirname(require.resolve('dsh-env-general/package.json',{paths:[process.cwd()]}));for(const n of ['core','system','runtime','tools','client']){require.resolve('dsh-env-'+n,{paths:[root]})}console.log('single package resolves all five layers from its own node_modules')"
 
       - name: Verify self-contained package
         run: |
