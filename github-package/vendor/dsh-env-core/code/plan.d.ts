@@ -17,5 +17,5 @@ export declare function diffValues(before: ReadonlyMap<string, {
     value: string;
     kind?: string;
 }>): DiffItem[];
-/** Create an immutable plan for a scope. */
-export declare function createPlan(state: EnvState, scope: ScopeId, ops: EnvOp[], diff: DiffItem[], actor: string, ttlMs?: number, ledger?: PathLedger): ChangePlan;
+/** Create an immutable plan for a scope. `now` lets callers share one clock. */
+export declare function createPlan(state: EnvState, scope: ScopeId, ops: EnvOp[], diff: DiffItem[], actor: string, ttlMs?: number, ledger?: PathLedger, now?: Date): ChangePlan;

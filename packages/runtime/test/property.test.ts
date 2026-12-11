@@ -15,7 +15,11 @@ describe("version ordering properties", () => {
     fc.assert(
       fc.property(version, version, (a, b) => {
         expect(compareVersions(a, a)).toBe(0);
-        expect(compareVersions(a, b)).toBe(-compareVersions(b, a));
+        const forward = compareVersions(a, b);
+        const backward = compareVersions(b, a);
+        // `-0` is a valid comparator result; normalize equal pairs before
+        // checking antisymmetry so Object.is(-0, 0) does not create flakes.
+        expect(forward === 0 ? 0 : forward).toBe(backward === 0 ? 0 : -backward);
       }),
       { numRuns: 1_000 },
     );

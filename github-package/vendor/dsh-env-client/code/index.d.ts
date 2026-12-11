@@ -37,11 +37,22 @@ export interface CoreFace {
         readOnly?: boolean;
         origin?: string;
     }>>;
+    /** Cheap first-paint count; avoids materialising every entry in summary mode. */
+    count?: (scope: string) => Promise<{
+        scope: string;
+        revision: number;
+        total: number;
+    }>;
     machineWriteEnabled?: () => boolean;
     machineWriteAllowed?: () => boolean;
     setMachineWriteEnabled?: (enabled: boolean) => Promise<{
         enabled: boolean;
     }>;
+    /**
+     * Optional panel bridge: run one request under the host session named by
+     * `X-DSH-Env-Session`. Older cores omit it and keep the global behavior.
+     */
+    runInSession?: <T>(id: string | undefined, run: () => T | Promise<T>) => Promise<T>;
 }
 /** One exact HTTP route accepted by the host web server. */
 interface Route {
@@ -85,6 +96,8 @@ export declare function buildOverview(tools: ToolRegistry, requestedScope: strin
     mode?: "full" | "summary";
     /** Optional per-route cache; reuses the body when scope revisions are unchanged. */
     cache?: Map<string, OverviewCacheEntry>;
+    /** Panel session id; keeps two sessions from sharing one cached body. */
+    session?: string;
 }): Promise<Record<string, unknown>>;
 /** Build the PATH probe payload: saved selection plus the probed segments. */
 export declare function buildPaths(tools: ToolRegistry, options?: {

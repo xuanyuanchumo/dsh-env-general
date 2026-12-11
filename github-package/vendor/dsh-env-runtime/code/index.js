@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
-import { chmod, lstat, mkdir, readFile, readdir, readlink, rename, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, readlink, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
 import { promisify } from "node:util";
 import { Service } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
@@ -10,7 +10,524 @@ import { sanitizeEnv, syncSystemScope } from "dsh-env-system";
 import { createReadStream, createWriteStream } from "node:fs";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
+// src/metrics.ts
+const counters = {
+	signatureAttempts: 0,
+	signatureAccepted: 0,
+	signatureRejected: 0,
+	signatureNoActiveKey: 0,
+	signatureThresholdFailed: 0,
+	keysRevoked: 0,
+	keysExpired: 0,
+	gpgAttempts: 0,
+	gpgFailed: 0,
+	indexCacheHits: 0,
+	indexCacheMisses: 0,
+	indexReplayRejected: 0
+};
+/** Names of the counters, for stable iteration in exports. */
+const METRIC_NAMES = Object.keys(counters);
+/**
+* Increment one counter by a positive integer `delta` (default 1). Unknown
+* names and non-positive or fractional deltas are ignored so the hot path never
+* throws and the counters stay integral.
+*/
+function recordMetric(name, delta = 1) {
+	if (!Number.isInteger(delta) || delta <= 0) return;
+	if (!Object.hasOwn(counters, name)) return;
+	counters[name] += delta;
+}
+/** Immutable snapshot of every counter. */
+function metricsSnapshot() {
+	return { ...counters };
+}
+/** Reset every counter; used by tests and an explicit operator action. */
+function resetMetrics() {
+	for (const name of METRIC_NAMES) counters[name] = 0;
+}
+/**
+* Canonical audit export rows, sorted by metric name. The export carries only
+* aggregate counters and a generation timestamp — never request payloads.
+*/
+function metricsAuditRows(now = Date.now()) {
+	const rows = METRIC_NAMES.map((metric) => ({
+		metric,
+		value: counters[metric]
+	})).sort((a, b) => a.metric < b.metric ? -1 : a.metric > b.metric ? 1 : 0);
+	return {
+		generatedAt: new Date(now).toISOString(),
+		rows
+	};
+}
+// src/signature.ts
+const execFileAsync$3 = promisify(execFile);
+/** Size cap for a detached signature file or base64 payload. */
+const MAX_SOURCE_SIGNATURE_BYTES = 65536;
+/** Hard cap for one signature keyring; bounds per-archive verify attempts. */
+const MAX_SIGNATURE_KEYS = 8;
+/** Schema name and version of a signed index manifest. */
+const INDEX_MANIFEST_SCHEMA = "dsh-env-index-manifest";
+const INDEX_MANIFEST_VERSION = 1;
+/** Allowed clock skew for a manifest issued slightly in the future. */
+const MANIFEST_CLOCK_SKEW_MS = 3e5;
+/**
+* Default cap for the signed `expiresAt - issuedAt` window. A publisher cannot
+* silently sign a decade-long manifest; a longer window needs an explicit
+* `maxValidityMs` in the source configuration.
+*/
+const MANIFEST_MAX_VALIDITY_MS = 2592e6;
+/**
+* Canonical bytes signed by an index manifest. Publishers and verifiers must
+* use this exact line-delimited form; JSON whitespace is not signed.
+*/
+function indexManifestMessage(fields) {
+	return Buffer.from([
+		INDEX_MANIFEST_SCHEMA,
+		String(1),
+		"ed25519-sha256",
+		fields.sha256.toLowerCase(),
+		fields.issuedAt,
+		fields.expiresAt,
+		String(fields.sequence),
+		fields.url,
+		""
+	].join("\n"), "utf8");
+}
+/**
+* Parse a PEM SPKI public key or a base64 raw 32-byte Ed25519 key.
+* A malformed key is a configuration error, not a transient download error.
+*/
+function parseSignaturePublicKey(value) {
+	const text = value.trim();
+	if (!text) throw new EnvError(ErrorCode.signatureInvalid, "signature public key is empty");
+	try {
+		let key;
+		if (text.includes("BEGIN PUBLIC KEY")) key = createPublicKey(text);
+		else {
+			const raw = Buffer.from(text, "base64");
+			if (raw.length !== 32) throw new Error("raw Ed25519 public key must be 32 bytes");
+			key = createPublicKey({
+				key: {
+					kty: "OKP",
+					crv: "Ed25519",
+					x: raw.toString("base64url")
+				},
+				format: "jwk"
+			});
+		}
+		if (key.asymmetricKeyType !== "ed25519") throw new Error(`expected an Ed25519 key, got ${key.asymmetricKeyType ?? "unknown"}`);
+		return key;
+	} catch (error) {
+		throw new EnvError(ErrorCode.signatureInvalid, `invalid Ed25519 public key: ${error.message}`);
+	}
+}
+/**
+* Keys still trusted at `now`: not revoked and before their `notAfter`. A key
+* expires exactly at `notAfter`, matching the manifest `expiresAt` boundary.
+*/
+function activeSignatureKeys(keys, now = Date.now()) {
+	return keys.filter((entry) => !entry.revoked && (entry.notAfter === void 0 || now < entry.notAfter));
+}
+/**
+* Merge `publicKey` and `publicKeys` into one parsed keyring. Any one trusted
+* key may verify, which lets a publisher overlap an old and a new key during
+* rotation. Structural problems (no key, too many keys, duplicate or malformed
+* ids, non-Ed25519 material) fail closed here, both at configuration time and
+* before any verification.
+*/
+function signatureKeyList(spec) {
+	const entries = [...spec.publicKey !== void 0 && spec.publicKey.trim() !== "" ? [{ publicKey: spec.publicKey }] : [], ...spec.publicKeys ?? []];
+	if (entries.length === 0) throw new EnvError(ErrorCode.signatureInvalid, "signature has no public key");
+	if (entries.length > 8) throw new EnvError(ErrorCode.signatureInvalid, `signature trusts more than 8 keys`);
+	const seen = /* @__PURE__ */ new Set();
+	const revokedIds = /* @__PURE__ */ new Set();
+	for (const id of spec.revokedKeyIds ?? []) {
+		if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(id)) throw new EnvError(ErrorCode.signatureInvalid, `invalid revoked key id: ${id}`);
+		revokedIds.add(id);
+	}
+	return entries.map((entry) => {
+		let id;
+		if (entry.id !== void 0) {
+			if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(entry.id)) throw new EnvError(ErrorCode.signatureInvalid, `invalid signature key id: ${entry.id}`);
+			if (seen.has(entry.id)) throw new EnvError(ErrorCode.signatureInvalid, `duplicate signature key id: ${entry.id}`);
+			seen.add(entry.id);
+			id = entry.id;
+		}
+		let notAfter;
+		if (entry.notAfter !== void 0) {
+			const date = new Date(entry.notAfter);
+			if (!Number.isFinite(date.getTime()) || date.toISOString() !== entry.notAfter) throw new EnvError(ErrorCode.signatureInvalid, `signature key notAfter must be a canonical UTC ISO timestamp: ${entry.notAfter}`);
+			notAfter = date.getTime();
+		}
+		return {
+			...id !== void 0 ? { id } : {},
+			key: parseSignaturePublicKey(entry.publicKey),
+			revoked: entry.revoked === true || id !== void 0 && revokedIds.has(id),
+			...notAfter !== void 0 ? { notAfter } : {}
+		};
+	});
+}
+/** Expand the signature URL template; only HTTP(S) is accepted. */
+function signatureUrlFor(spec, archiveUrl) {
+	const expanded = spec.url.includes("{url}") ? spec.url.replaceAll("{url}", archiveUrl) : spec.url;
+	let parsed;
+	try {
+		parsed = new URL(expanded);
+	} catch {
+		throw new EnvError(ErrorCode.signatureInvalid, `invalid signature URL template: ${spec.url}`);
+	}
+	if (parsed.protocol !== "https:" && parsed.protocol !== "http:") throw new EnvError(ErrorCode.signatureInvalid, `signature URL must use http or https: ${spec.url}`);
+	return parsed.toString();
+}
+/** Read a response body without ever buffering more than the signature cap. */
+async function readSignatureBytes(body) {
+	if (!body) return Buffer.alloc(0);
+	const reader = body.getReader();
+	const chunks = [];
+	let total = 0;
+	try {
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (!value) continue;
+			total += value.byteLength;
+			if (total > 65536) {
+				await reader.cancel().catch(() => void 0);
+				throw new EnvError(ErrorCode.signatureInvalid, `signature is larger than ${MAX_SOURCE_SIGNATURE_BYTES} bytes`);
+			}
+			chunks.push(Buffer.from(value));
+		}
+	} finally {
+		reader.releaseLock();
+	}
+	return Buffer.concat(chunks, total);
+}
+/** Fetch a detached signature payload with a hard size cap and abort support. */
+async function fetchSignaturePayload(url, timeoutMs, signal) {
+	const timeout = AbortSignal.timeout(timeoutMs);
+	const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+	let response;
+	try {
+		response = await fetch(url, {
+			signal: combined,
+			redirect: "follow"
+		});
+	} catch (error) {
+		throw new EnvError(ErrorCode.signatureInvalid, `signature download failed: ${error.message}`);
+	}
+	if (!response.ok) throw new EnvError(ErrorCode.signatureInvalid, `signature download failed: HTTP ${response.status}`);
+	const length = Number(response.headers.get("content-length") ?? "0") || void 0;
+	if (length !== void 0 && length > 65536) throw new EnvError(ErrorCode.signatureInvalid, `signature is larger than ${MAX_SOURCE_SIGNATURE_BYTES} bytes`);
+	try {
+		return await readSignatureBytes(response.body);
+	} catch (error) {
+		if (error instanceof EnvError) throw error;
+		throw new EnvError(ErrorCode.signatureInvalid, `signature read failed: ${error.message}`);
+	}
+}
+/** Decode a 64-byte raw or base64 detached Ed25519 signature. */
+function decodeDetachedSignature(bytes) {
+	if (bytes.length === 64) return bytes;
+	const text = bytes.toString("utf8").trim();
+	if (!text) throw new EnvError(ErrorCode.signatureInvalid, "signature payload is empty");
+	const decoded = Buffer.from(text.replace(/\s+/gu, ""), "base64");
+	if (decoded.length !== 64) throw new EnvError(ErrorCode.signatureInvalid, "Ed25519 signature must be 64 bytes");
+	return decoded;
+}
+/** Require the canonical UTC ISO form used in a signed manifest. */
+function manifestTime(value, field) {
+	if (typeof value !== "string") throw new EnvError(ErrorCode.signatureInvalid, `index manifest ${field} must be a string`);
+	const date = new Date(value);
+	if (!Number.isFinite(date.getTime()) || date.toISOString() !== value) throw new EnvError(ErrorCode.signatureInvalid, `index manifest ${field} must be a canonical UTC ISO timestamp`);
+	return value;
+}
+/** Verify a JSON index manifest and return its freshness metadata. */
+function verifyManifestPayload(payload, digest, keys, targetUrl, maxValidityMs) {
+	let parsed;
+	try {
+		parsed = JSON.parse(payload.toString("utf8"));
+	} catch (error) {
+		throw new EnvError(ErrorCode.signatureInvalid, `index manifest is not valid JSON: ${error.message}`);
+	}
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new EnvError(ErrorCode.signatureInvalid, "index manifest must be a JSON object");
+	const manifest = parsed;
+	if (manifest.schema !== "dsh-env-index-manifest") throw new EnvError(ErrorCode.signatureInvalid, `index manifest schema must be ${INDEX_MANIFEST_SCHEMA}`);
+	if (manifest.version !== 1) throw new EnvError(ErrorCode.signatureInvalid, `index manifest version must be 1`);
+	if (manifest.algorithm !== "ed25519-sha256") throw new EnvError(ErrorCode.signatureInvalid, `index manifest algorithm must be ed25519-sha256`);
+	if (typeof manifest.sha256 !== "string" || !/^[0-9a-f]{64}$/u.test(manifest.sha256)) throw new EnvError(ErrorCode.signatureInvalid, "index manifest sha256 must be 64 lower-case hex characters");
+	if (manifest.sha256 !== digest.toString("hex")) throw new EnvError(ErrorCode.signatureInvalid, `index manifest digest does not match ${targetUrl}`);
+	if (typeof manifest.sequence !== "number" || !Number.isSafeInteger(manifest.sequence) || manifest.sequence < 0) throw new EnvError(ErrorCode.signatureInvalid, "index manifest sequence must be a non-negative safe integer");
+	const issuedAt = manifestTime(manifest.issuedAt, "issuedAt");
+	const expiresAt = manifestTime(manifest.expiresAt, "expiresAt");
+	const issued = Date.parse(issuedAt);
+	const expires = Date.parse(expiresAt);
+	if (expires <= issued) throw new EnvError(ErrorCode.signatureInvalid, "index manifest expiresAt must be after issuedAt");
+	const maxValidity = maxValidityMs ?? 2592e6;
+	if (maxValidity > 0 && expires - issued > maxValidity) throw new EnvError(ErrorCode.signatureInvalid, `index manifest validity window exceeds the ${maxValidity} ms cap; shorten expiresAt or raise maxValidityMs explicitly`);
+	if (typeof manifest.signature !== "string") throw new EnvError(ErrorCode.signatureInvalid, "index manifest signature must be a string");
+	const detached = Buffer.from(manifest.signature.replace(/\s+/gu, ""), "base64");
+	if (detached.length !== 64) throw new EnvError(ErrorCode.signatureInvalid, "Ed25519 signature must be 64 bytes");
+	const message = indexManifestMessage({
+		sha256: manifest.sha256,
+		issuedAt,
+		expiresAt,
+		sequence: manifest.sequence,
+		url: targetUrl
+	});
+	let matched;
+	for (const candidate of keys) {
+		let valid = false;
+		try {
+			valid = verify(null, message, candidate.key, detached);
+		} catch (error) {
+			throw new EnvError(ErrorCode.signatureInvalid, `signature verification failed: ${error.message}`);
+		}
+		if (valid) {
+			matched = candidate;
+			break;
+		}
+	}
+	if (!matched) throw new EnvError(ErrorCode.signatureInvalid, `signature does not match ${targetUrl} (tried ${keys.length} key${keys.length === 1 ? "" : "s"})`);
+	const now = Date.now();
+	if (expires <= now) throw new EnvError(ErrorCode.signatureInvalid, `index manifest expired at ${expiresAt}`);
+	if (issued > now + MANIFEST_CLOCK_SKEW_MS) throw new EnvError(ErrorCode.signatureInvalid, `index manifest issuedAt is in the future: ${issuedAt}`);
+	return {
+		sequence: manifest.sequence,
+		digest: manifest.sha256,
+		issuedAt,
+		expiresAt,
+		...matched.id !== void 0 ? { keyId: matched.id } : {}
+	};
+}
+/** SHA-256 digest of one file as raw bytes, used as the signed message. */
+async function sha256Digest(file) {
+	const hash = createHash("sha256");
+	await pipeline(createReadStream(file), hash);
+	return hash.digest();
+}
+/** Stable identity of one parsed key for threshold distinctness. */
+function keyIdentity(entry) {
+	if (entry.id !== void 0) return `id:${entry.id}`;
+	const der = entry.key.export({
+		type: "spki",
+		format: "der"
+	});
+	return `fp:${createHash("sha256").update(der).digest("hex")}`;
+}
+/** Validate the M-of-N threshold policy shared by config and verification. */
+function thresholdOf(signature, format) {
+	const threshold = signature.threshold ?? 1;
+	if (!Number.isInteger(threshold) || threshold < 1 || threshold > 8) throw new EnvError(ErrorCode.signatureInvalid, `threshold must be an integer between 1 and 8`);
+	if (threshold > 1 && format !== "raw") throw new EnvError(ErrorCode.signatureInvalid, "threshold above 1 is only valid for raw Ed25519 signatures");
+	return threshold;
+}
+/** Verify a detached Ed25519 signature over a raw SHA-256 digest. */
+async function verifyDigestSignature(digest, signature, targetUrl, options) {
+	recordMetric("signatureAttempts");
+	if (signature.algorithm !== "ed25519-sha256") {
+		recordMetric("signatureRejected");
+		throw new EnvError(ErrorCode.signatureInvalid, `unsupported signature algorithm: ${String(signature.algorithm)}`);
+	}
+	const format = signature.format ?? "raw";
+	if (format !== "raw" && format !== "manifest") {
+		recordMetric("signatureRejected");
+		throw new EnvError(ErrorCode.signatureInvalid, `unsupported signature format: ${String(format)}`);
+	}
+	if (signature.maxValidityMs !== void 0 && format !== "manifest") {
+		recordMetric("signatureRejected");
+		throw new EnvError(ErrorCode.signatureInvalid, "maxValidityMs is only valid for a manifest index signature");
+	}
+	const threshold = thresholdOf(signature, format);
+	const all = signatureKeyList(signature);
+	const now = Date.now();
+	recordMetric("keysRevoked", all.filter((entry) => entry.revoked).length);
+	recordMetric("keysExpired", all.filter((entry) => !entry.revoked && entry.notAfter !== void 0 && now >= entry.notAfter).length);
+	const keys = activeSignatureKeys(all, now);
+	if (keys.length === 0) {
+		recordMetric("signatureNoActiveKey");
+		recordMetric("signatureRejected");
+		throw new EnvError(ErrorCode.signatureInvalid, `no active trusted key for ${targetUrl} (all keys revoked or expired)`);
+	}
+	const payload = await fetchSignaturePayload(signatureUrlFor(signature, targetUrl), options.timeoutMs, options.signal);
+	if (format === "manifest") {
+		const meta = verifyManifestPayload(payload, digest, keys, targetUrl, signature.maxValidityMs);
+		recordMetric("signatureAccepted");
+		return meta;
+	}
+	if (threshold > 1) {
+		verifyThresholdBundle(payload, digest, keys, targetUrl, threshold);
+		recordMetric("signatureAccepted");
+		return;
+	}
+	const detached = decodeDetachedSignature(payload);
+	for (const candidate of keys) {
+		let valid = false;
+		try {
+			valid = verify(null, digest, candidate.key, detached);
+		} catch (error) {
+			recordMetric("signatureRejected");
+			throw new EnvError(ErrorCode.signatureInvalid, `signature verification failed: ${error.message}`);
+		}
+		if (valid) {
+			recordMetric("signatureAccepted");
+			return;
+		}
+	}
+	recordMetric("signatureRejected");
+	throw new EnvError(ErrorCode.signatureInvalid, `signature does not match ${targetUrl} (tried ${keys.length} key${keys.length === 1 ? "" : "s"})`);
+}
+/**
+* Verify an M-of-N raw signature bundle: a JSON `{ signatures: [{ keyId?,
+* signature }] }` payload where at least `threshold` entries must verify with
+* distinct active keys. An entry that names a `keyId` only counts when that
+* exact active key verifies it.
+*/
+function verifyThresholdBundle(payload, digest, keys, targetUrl, threshold) {
+	let parsed;
+	try {
+		parsed = JSON.parse(payload.toString("utf8"));
+	} catch {
+		recordMetric("signatureRejected");
+		throw new EnvError(ErrorCode.signatureInvalid, "threshold signature payload is not valid JSON");
+	}
+	const entries = parsed.signatures;
+	if (!Array.isArray(entries) || entries.length === 0) {
+		recordMetric("signatureRejected");
+		throw new EnvError(ErrorCode.signatureInvalid, "threshold signature payload must carry a non-empty signatures array");
+	}
+	const verified = /* @__PURE__ */ new Set();
+	for (const entry of entries) {
+		const record = entry;
+		if (typeof record.signature !== "string" || !record.signature.trim()) continue;
+		let detached;
+		try {
+			detached = decodeDetachedSignature(Buffer.from(record.signature, "utf8"));
+		} catch {
+			continue;
+		}
+		const namedId = typeof record.keyId === "string" ? record.keyId : void 0;
+		for (const candidate of keys) {
+			const identity = keyIdentity(candidate);
+			if (verified.has(identity)) continue;
+			if (namedId !== void 0 && candidate.id !== namedId) continue;
+			let valid = false;
+			try {
+				valid = verify(null, digest, candidate.key, detached);
+			} catch {
+				valid = false;
+			}
+			if (valid) {
+				verified.add(identity);
+				break;
+			}
+		}
+		if (verified.size >= threshold) break;
+	}
+	if (verified.size < threshold) {
+		recordMetric("signatureThresholdFailed");
+		recordMetric("signatureRejected");
+		throw new EnvError(ErrorCode.signatureInvalid, `signature threshold not met for ${targetUrl} (${verified.size}/${threshold} distinct keys)`);
+	}
+}
+/** Default GPG runner: system `gpg` with a sanitized environment. */
+const defaultGpgRunner = async (args, timeoutMs, signal) => {
+	try {
+		const { stdout, stderr } = await execFileAsync$3("gpg", [...args], {
+			timeout: timeoutMs,
+			signal,
+			windowsHide: true,
+			maxBuffer: 4194304,
+			env: sanitizeEnv(process.env)
+		});
+		return {
+			code: 0,
+			stdout,
+			stderr
+		};
+	} catch (error) {
+		const value = error;
+		return {
+			code: typeof value.code === "number" ? value.code : 1,
+			stdout: value.stdout ?? "",
+			stderr: value.stderr ?? value.message ?? String(error)
+		};
+	}
+};
+/**
+* Verify a GPG detached signature over an archive file against a configured
+* trusted keyring. Fails closed when `gpg`, the keyring or the signature is
+* unavailable or invalid. Only the raw archive format is supported.
+*/
+async function verifyGpgSignature(file, signature, archiveUrl, options) {
+	recordMetric("signatureAttempts");
+	recordMetric("gpgAttempts");
+	const fail = (message) => {
+		recordMetric("gpgFailed");
+		recordMetric("signatureRejected");
+		throw new EnvError(ErrorCode.signatureInvalid, message);
+	};
+	if ((signature.format ?? "raw") !== "raw") fail("gpg signatures must use the raw format");
+	if (signature.threshold !== void 0 && signature.threshold > 1) fail("gpg signatures do not support a threshold above 1");
+	const keyring = signature.gpgKeyring?.trim();
+	if (!keyring) fail("gpg signature requires a gpgKeyring trust root");
+	const runner = options.gpgRunner ?? defaultGpgRunner;
+	const payload = await fetchSignaturePayload(signatureUrlFor(signature, archiveUrl), options.timeoutMs, options.signal);
+	const dir = await mkdtemp(join(tmpdir(), "dsh-env-gpg-"));
+	try {
+		const sigPath = join(dir, "payload.sig");
+		await writeFile(sigPath, payload);
+		const home = signature.gpgHome?.trim() || join(dir, "home");
+		await mkdir(home, { recursive: true });
+		const result = await runner([
+			"--homedir",
+			home,
+			"--no-default-keyring",
+			"--keyring",
+			keyring,
+			"--trust-model",
+			"always",
+			"--batch",
+			"--verify",
+			sigPath,
+			file
+		], options.timeoutMs, options.signal);
+		if (result.code !== 0) fail(`gpg verification failed for ${archiveUrl}: ${result.stderr.slice(0, 200)}`);
+		recordMetric("signatureAccepted");
+	} finally {
+		await rm(dir, {
+			recursive: true,
+			force: true
+		});
+	}
+}
+/**
+* Verify a detached signature over an archive file. `ed25519-sha256` signs the
+* SHA-256 digest; `gpg` verifies the file against a trusted keyring. Any failure
+* removes the partial archive and fails closed.
+*/
+async function verifySourceSignature(file, signature, archiveUrl, options) {
+	if (signature.algorithm === "gpg") {
+		await verifyGpgSignature(file, signature, archiveUrl, options);
+		return;
+	}
+	if ((signature.format ?? "raw") === "manifest") throw new EnvError(ErrorCode.signatureInvalid, "manifest signatures are only supported for version indexes");
+	await verifyDigestSignature(await sha256Digest(file), signature, archiveUrl, options);
+}
+/**
+* Verify a detached signature over an in-memory body (for example a version
+* index) before the bytes are parsed or cached. A `manifest` signature returns
+* its freshness metadata; a `raw` signature returns `undefined`. GPG needs a
+* file and is rejected here.
+*/
+async function verifySourceSignatureBytes(content, signature, targetUrl, options) {
+	if (signature.algorithm === "gpg") {
+		recordMetric("signatureAttempts");
+		recordMetric("signatureRejected");
+		throw new EnvError(ErrorCode.signatureInvalid, "gpg signatures are only supported for archive files, not in-memory indexes");
+	}
+	return verifyDigestSignature(createHash("sha256").update(content).digest(), signature, targetUrl, options);
+}
 // src/download.ts
 const execFileAsync$2 = promisify(execFile);
 /** Hash one file with SHA-256. */
@@ -136,6 +653,15 @@ async function download(url, target, options) {
 			await rm(part, { force: true });
 			throw new EnvError(ErrorCode.checksumMismatch, `checksum mismatch for ${basename(url)}: expected ${options.expectedSha512}, got ${actual}`);
 		}
+	}
+	if (options.signature) try {
+		await verifySourceSignature(part, options.signature, url, {
+			timeoutMs: options.timeoutMs,
+			signal
+		});
+	} catch (error) {
+		await rm(part, { force: true });
+		throw error;
 	}
 	if (part !== target) {
 		await rm(target, { force: true });
@@ -640,6 +1166,24 @@ function adapterBinSubdir(kind, platform = process.platform) {
 	if (kind === "rustup") return "bin";
 	return "";
 }
+// src/types.ts
+/** Index formats understood by the resolver. */
+const SOURCE_FORMATS = [
+	"node",
+	"go",
+	"json",
+	"npm",
+	"text",
+	"adoptium",
+	"maven",
+	"gradle",
+	"github",
+	"html"
+];
+/** Detached signature algorithms accepted by the runtime downloader. */
+const SOURCE_SIGNATURE_ALGORITHMS = ["ed25519-sha256", "gpg"];
+/** Payload shape of a detached source signature. */
+const SOURCE_SIGNATURE_FORMATS = ["raw", "manifest"];
 // src/versions.ts
 const SEMVER = /v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\+[0-9A-Za-z.-]+)?/;
 /** Extract the first semantic version from text. */
@@ -724,6 +1268,86 @@ function compareVersions(a, b) {
 function sortVersions(rows) {
 	return [...rows].sort((a, b) => compareVersions(b.version, a.version));
 }
+function padVersion(value) {
+	const parts = value.replace(/^v/iu, "").split(".");
+	if (parts.length > 3 || parts.some((part) => !/^\d+$/u.test(part))) return void 0;
+	while (parts.length < 3) parts.push("0");
+	return parts.join(".");
+}
+/** Parse one npm-style range token; `undefined` means the token is not a range. */
+function rangeToken(token) {
+	const wildcard = /^(\d+)(?:\.(\d+))?\.[x*]$/iu.exec(token);
+	if (wildcard) {
+		const major = Number(wildcard[1]);
+		const minor = wildcard[2];
+		const low = `${major}.${minor ?? "0"}.0`;
+		const high = minor === void 0 ? `${major + 1}.0.0` : `${major}.${Number(minor) + 1}.0`;
+		return [{
+			op: ">=",
+			version: low
+		}, {
+			op: "<",
+			version: high
+		}];
+	}
+	if (token === "*" || token === "x") return [];
+	const caret = /^(\^|~)(\d+(?:\.\d+){0,2})$/u.exec(token);
+	if (caret) {
+		const low = padVersion(caret[2]);
+		if (!low) return void 0;
+		const [major, minor, patch] = low.split(".").map(Number);
+		const specified = caret[2].split(".").length;
+		let high;
+		if (caret[1] === "~") high = specified >= 2 ? `${major}.${minor + 1}.0` : `${major + 1}.0.0`;
+		else if (major > 0) high = `${major + 1}.0.0`;
+		else if (minor > 0) high = `0.${minor + 1}.0`;
+		else if (specified >= 3) high = `0.0.${patch + 1}`;
+		else if (specified === 2) high = "0.1.0";
+		else high = "1.0.0";
+		return [{
+			op: ">=",
+			version: low
+		}, {
+			op: "<",
+			version: high
+		}];
+	}
+	const comparator = /^(>=|<=|>|<|=)?v?(\d+(?:\.\d+){0,2})$/u.exec(token);
+	if (!comparator) return void 0;
+	const version = padVersion(comparator[2]);
+	if (!version) return void 0;
+	return [{
+		op: comparator[1] ?? "=",
+		version
+	}];
+}
+/** compile a whitespace/comma separated range, or `undefined` when malformed. */
+function compileRange(request) {
+	const hyphen = /^(\d+(?:\.\d+){0,2})\s+-\s+(\d+(?:\.\d+){0,2})$/u.exec(request);
+	let tokens;
+	if (hyphen) {
+		const upper = hyphen[2].split(".").map(Number);
+		const major = upper[0];
+		const minor = upper[1];
+		const upperComparator = upper.length === 3 ? `<=${hyphen[2]}` : upper.length === 2 ? `<${major}.${(minor ?? 0) + 1}.0` : `<${major + 1}.0.0`;
+		tokens = [`>=${hyphen[1]}`, upperComparator];
+	} else tokens = request.split(/[\s,]+/u).filter(Boolean);
+	if (tokens.length === 0) return void 0;
+	const comparators = [];
+	for (const token of tokens) {
+		const parsed = rangeToken(token);
+		if (!parsed) return void 0;
+		comparators.push(...parsed);
+	}
+	return (version) => comparators.every(({ op, version: target }) => {
+		const diff = compareVersions(version, target);
+		if (op === ">=") return diff >= 0;
+		if (op === ">") return diff > 0;
+		if (op === "<=") return diff <= 0;
+		if (op === "<") return diff < 0;
+		return diff === 0;
+	});
+}
 /** Resolve `20.11.0`, `20.x`, `lts`, `latest` or a channel against candidate rows. */
 function selectVersion(rows, request, options = {}) {
 	const wanted = request.trim().toLowerCase();
@@ -746,7 +1370,7 @@ function selectVersion(rows, request, options = {}) {
 			matchedBy: "latest"
 		} : void 0;
 	}
-	if (wanted === "lts") {
+	if (wanted === "lts" || wanted === "lts/*") {
 		const row = sorted.find((item) => stable(item) && item.lts !== void 0 && item.lts !== false);
 		return row ? {
 			row,
@@ -760,7 +1384,7 @@ function selectVersion(rows, request, options = {}) {
 			matchedBy: "stable"
 		} : void 0;
 	}
-	if (/^[a-z][a-z0-9-]*$/.test(wanted)) {
+	if (/^[a-z][a-z0-9-]*$/.test(wanted) && wanted !== "x") {
 		const row = sorted.find((item) => (item.channel ?? "").toLowerCase() === wanted);
 		return row ? {
 			row,
@@ -768,14 +1392,45 @@ function selectVersion(rows, request, options = {}) {
 		} : void 0;
 	}
 	const prefix = wanted.replace(/^v/, "").replace(/[.*x]$/, "").replace(/\.$/, "");
-	if (!/^\d+(?:\.\d+)?$/.test(prefix)) return void 0;
-	const row = sorted.find((item) => stable(item) && item.version.startsWith(`${prefix}.`));
-	return row ? {
-		row,
-		matchedBy: "prefix"
-	} : void 0;
+	if (/^\d+(?:\.\d+)?$/.test(prefix)) {
+		const row = sorted.find((item) => stable(item) && item.version.startsWith(`${prefix}.`));
+		if (row) return {
+			row,
+			matchedBy: "prefix"
+		};
+		return;
+	}
+	const range = compileRange(wanted);
+	if (range) {
+		const row = sorted.find((item) => stable(item) && range(item.version));
+		if (row) return {
+			row,
+			matchedBy: "range"
+		};
+	}
 }
 // src/sources.ts
+/** Hard cap for one index response body; protects memory from runaway indexes. */
+const MAX_SOURCE_INDEX_BYTES = 16777216;
+/**
+* Hard cap for parsed index rows. The byte cap bounds the wire payload; this
+* bounds the row objects kept in memory and cached. Legitimate runtime indexes
+* list hundreds to a few thousand versions, far below this limit.
+*/
+const MAX_SOURCE_INDEX_ROWS = 5e4;
+/**
+* Hard cap for HTML anchors examined by the link parser, and the window each
+* anchor's tag and inner text may span. Together they bound the parser to
+* linear work: without them, dense unclosed anchors make the lazy inner-text
+* scan quadratic over the payload.
+*/
+const MAX_HTML_INDEX_ANCHORS = 5e4;
+const HTML_ANCHOR_WINDOW = 4096;
+/** Append one parsed row, failing fast once the row cap is reached. */
+function pushRow(rows, entry) {
+	if (rows.length >= 5e4) throw new EnvError(ErrorCode.network, `version index exceeds ${MAX_SOURCE_INDEX_ROWS} rows`);
+	rows.push(entry);
+}
 const NODE_OS = {
 	win32: "win",
 	darwin: "darwin",
@@ -796,6 +1451,168 @@ const GO_ARCH = {
 	arm64: "arm64",
 	ia32: "386"
 };
+const ARCHIVE_PATH = /\.(?:zip|tar\.gz|tgz|tar\.xz|tar\.bz2|7z|msi|exe|pkg)$/iu;
+const ARCHIVE_TEXT = /\.(?:zip|tar\.gz|tgz|tar\.xz|tar\.bz2|7z|msi|exe|pkg)(?:$|[\s"'<>])/iu;
+const GITHUB_PLATFORM_TOKENS = {
+	win32: [
+		"windows",
+		"win32",
+		"win64",
+		"win"
+	],
+	darwin: [
+		"macos",
+		"darwin",
+		"osx",
+		"mac"
+	],
+	linux: ["linux"],
+	freebsd: ["freebsd"]
+};
+const GITHUB_ARCH_TOKENS = {
+	x64: [
+		"x86_64",
+		"amd64",
+		"x64"
+	],
+	arm64: ["aarch64", "arm64"],
+	ia32: [
+		"i686",
+		"i386",
+		"x86"
+	],
+	arm: [
+		"armv7",
+		"armhf",
+		"arm"
+	]
+};
+/** True when `value` names one of the supported index formats. */
+function isSourceFormat(value) {
+	return SOURCE_FORMATS.includes(value);
+}
+/** Match a separator-delimited token without letting `darwin` match `win`. */
+function hasToken(name, tokens) {
+	for (const token of tokens) {
+		const escaped = token.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+		if (new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, "iu").test(name)) return true;
+	}
+	return false;
+}
+/** Pick the GitHub asset for this platform without accepting another OS build. */
+function githubAsset(assets, platform, arch) {
+	const named = assets.filter((asset) => typeof asset.name === "string" && typeof asset.browser_download_url === "string" && ARCHIVE_PATH.test(asset.browser_download_url.split(/[?#]/u)[0] ?? ""));
+	if (named.length === 0) return void 0;
+	const platformOf = (name) => {
+		for (const [id, tokens] of Object.entries(GITHUB_PLATFORM_TOKENS)) if (hasToken(name, tokens)) return id;
+	};
+	const names = new Map(named.map((asset) => [asset, String(asset.name ?? "").toLowerCase()]));
+	const current = named.filter((asset) => platformOf(names.get(asset) ?? "") === platform);
+	const neutral = named.filter((asset) => platformOf(names.get(asset) ?? "") === void 0);
+	const pool = current.length > 0 ? current : neutral;
+	if (pool.length === 0) return void 0;
+	const archTokens = GITHUB_ARCH_TOKENS[arch];
+	const archMatch = archTokens ? pool.filter((asset) => hasToken(names.get(asset) ?? "", archTokens)) : [];
+	if (archMatch.length > 0) return archMatch[0];
+	const otherArch = Object.entries(GITHUB_ARCH_TOKENS).filter(([id]) => id !== arch).flatMap(([, tokens]) => tokens);
+	if (pool.some((asset) => hasToken(names.get(asset) ?? "", otherArch))) return void 0;
+	return pool[0];
+}
+/** Parse the GitHub Releases API array into the common index shape. */
+function githubEntries(payload, platform, arch) {
+	let data;
+	try {
+		data = JSON.parse(payload);
+	} catch {
+		throw new EnvError(ErrorCode.providerFailed, "GitHub releases index is not valid JSON");
+	}
+	if (!Array.isArray(data)) throw new EnvError(ErrorCode.providerFailed, "GitHub releases index must be an array");
+	const rows = [];
+	const seen = /* @__PURE__ */ new Set();
+	for (const item of data) {
+		if (!item || typeof item !== "object") continue;
+		const release = item;
+		if (release.draft === true) continue;
+		const version = parseVersion(typeof release.tag_name === "string" ? release.tag_name : typeof release.name === "string" ? release.name : "");
+		if (!version || seen.has(version)) continue;
+		if (release.prerelease === true && !version.includes("-")) continue;
+		const chosen = githubAsset(Array.isArray(release.assets) ? release.assets.filter((asset) => Boolean(asset) && typeof asset === "object" && !Array.isArray(asset)) : [], platform, arch);
+		if (!chosen || typeof chosen.browser_download_url !== "string") continue;
+		const digest = typeof chosen.digest === "string" ? /^sha256:([0-9a-f]{64})$/iu.exec(chosen.digest) : null;
+		seen.add(version);
+		pushRow(rows, {
+			version,
+			url: chosen.browser_download_url,
+			sha256: digest?.[1]?.toLowerCase(),
+			size: typeof chosen.size === "number" ? chosen.size : void 0,
+			...release.prerelease === true ? { channel: "next" } : {}
+		});
+	}
+	return rows;
+}
+function decodeHtml(value) {
+	const entities = {
+		"&amp;": "&",
+		"&quot;": "\"",
+		"&#39;": "'",
+		"&lt;": "<",
+		"&gt;": ">",
+		"&nbsp;": " "
+	};
+	return value.replace(/&(?:amp|quot|#39|lt|gt|nbsp);/gu, (match) => entities[match] ?? match);
+}
+/**
+* Extract a version from an archive path or link text. A full semver parser
+* would swallow filename suffixes such as `-linux-x64`, so only the numeric
+* core plus a recognised pre-release marker is kept.
+*/
+function versionFromLink(value) {
+	const core = /\d+\.\d+\.\d+/u.exec(value);
+	if (!core) return void 0;
+	const rest = value.slice(core.index + core[0].length);
+	const pre = /^[.-](rc|alpha|beta|pre|ea|snapshot|m)(?:[.-]?(\d+))?/iu.exec(rest);
+	return pre ? `${core[0]}-${pre[1].toLowerCase()}${pre[2] ? `.${pre[2]}` : ""}` : core[0];
+}
+/** Extract archive links and their versions from an official HTML index page. */
+function htmlEntries(payload, sourceUrl) {
+	if (!sourceUrl) throw new EnvError(ErrorCode.providerFailed, "HTML index requires a source URL");
+	const probe = /<a\b/giu;
+	let anchors = 0;
+	while (probe.exec(payload) !== null) {
+		anchors += 1;
+		if (anchors > 5e4) throw new EnvError(ErrorCode.network, `HTML index exceeds ${MAX_HTML_INDEX_ANCHORS} anchors`);
+	}
+	const rows = [];
+	const seen = /* @__PURE__ */ new Set();
+	const anchor = new RegExp(`<a\\b[^>]{0,${HTML_ANCHOR_WINDOW}}\\bhref\\s*=\\s*(?:"([^"]{0,${HTML_ANCHOR_WINDOW}})"|'([^']{0,${HTML_ANCHOR_WINDOW}})'|([^\\s>]{1,${HTML_ANCHOR_WINDOW}}))[^>]{0,${HTML_ANCHOR_WINDOW}}>([\\s\\S]{0,${HTML_ANCHOR_WINDOW}}?)<\\/a>`, "giu");
+	for (const match of payload.matchAll(anchor)) {
+		const href = decodeHtml((match[1] ?? match[2] ?? match[3] ?? "").trim());
+		if (!href || href.startsWith("#")) continue;
+		let url;
+		try {
+			url = new URL(href, sourceUrl);
+		} catch {
+			continue;
+		}
+		if (url.protocol !== "http:" && url.protocol !== "https:") continue;
+		let path = url.pathname;
+		try {
+			path = decodeURIComponent(path);
+		} catch {}
+		const text = decodeHtml((match[4] ?? "").replace(/<[^>]*>/gu, " ")).trim();
+		if (!ARCHIVE_PATH.test(path) && !ARCHIVE_TEXT.test(text)) continue;
+		const version = versionFromLink(path) ?? versionFromLink(text);
+		if (!version || seen.has(version)) continue;
+		seen.add(version);
+		url.hash = "";
+		pushRow(rows, {
+			version,
+			url: url.href
+		});
+	}
+	if (rows.length === 0) throw new EnvError(ErrorCode.providerFailed, "HTML index has no archive links with versions");
+	return rows;
+}
 /** Pick the archive that matches this platform. */
 function nodeEntry(raw, platform, arch) {
 	const version = raw.version ? parseVersion(raw.version) : void 0;
@@ -860,10 +1677,10 @@ function mavenBase(sourceUrl) {
 function mavenEntries(payload, sourceUrl) {
 	const base = mavenBase(sourceUrl);
 	const rows = [];
-	for (const match of payload.matchAll(/<version>\s*([^<\s]+)\s*<\/version>/g)) {
+	for (const match of payload.matchAll(/<version>\s{0,64}([^<\s]{1,128})\s{0,64}<\/version>/g)) {
 		const raw = match[1];
 		if (!raw || !/^\d+\.\d+\.\d+$/.test(raw)) continue;
-		rows.push({
+		pushRow(rows, {
 			version: raw,
 			url: `${base}/org/apache/maven/apache-maven/${raw}/apache-maven-${raw}-bin.zip`
 		});
@@ -887,7 +1704,7 @@ function gradleEntries(payload) {
 		const raw = record.version.trim();
 		const version = parseVersion(raw) ?? (/^\d+\.\d+$/u.test(raw) ? `${raw}.0` : void 0);
 		if (!version) continue;
-		rows.push({
+		pushRow(rows, {
 			version,
 			url: record.downloadUrl,
 			sha256: typeof record.checksum === "string" ? record.checksum : void 0
@@ -927,7 +1744,7 @@ function npmEntries(payload) {
 		if (!dist || typeof dist !== "object") continue;
 		const distRecord = dist;
 		if (typeof distRecord.tarball !== "string") continue;
-		rows.push({
+		pushRow(rows, {
 			version,
 			url: distRecord.tarball,
 			sha512: integrityToSha512(distRecord.integrity),
@@ -965,12 +1782,15 @@ function genericEntry(raw) {
 function parseIndex(format, payload, platform = process.platform, arch = process.arch, sourceUrl) {
 	if (format === "text") {
 		const rows = [];
-		for (const line of payload.split(/\r?\n/)) {
-			const trimmed = line.trim();
-			if (trimmed.length === 0 || trimmed.startsWith("#")) continue;
-			const [rawVersion, url, sha256] = trimmed.split(/\s+/);
+		let start = 0;
+		while (start <= payload.length) {
+			const end = payload.indexOf("\n", start);
+			const line = (end < 0 ? payload.slice(start) : payload.slice(start, end)).trim();
+			start = end < 0 ? payload.length + 1 : end + 1;
+			if (line.length === 0 || line.startsWith("#")) continue;
+			const [rawVersion, url, sha256] = line.split(/\s+/);
 			const version = rawVersion ? parseVersion(rawVersion) : void 0;
-			if (version && url) rows.push({
+			if (version && url) pushRow(rows, {
 				version,
 				url,
 				sha256
@@ -981,6 +1801,8 @@ function parseIndex(format, payload, platform = process.platform, arch = process
 	if (format === "maven") return mavenEntries(payload, sourceUrl);
 	if (format === "npm") return npmEntries(payload);
 	if (format === "gradle") return gradleEntries(payload);
+	if (format === "github") return githubEntries(payload, platform, arch);
+	if (format === "html") return htmlEntries(payload, sourceUrl);
 	let data;
 	try {
 		data = JSON.parse(payload);
@@ -993,9 +1815,38 @@ function parseIndex(format, payload, platform = process.platform, arch = process
 		if (!item || typeof item !== "object") continue;
 		const record = item;
 		const entry = format === "node" ? nodeEntry(record, platform, arch) : format === "go" ? goEntry(record, platform, arch) : format === "adoptium" ? adoptiumEntry(record) : genericEntry(record);
-		if (entry) rows.push(entry);
+		if (entry) pushRow(rows, entry);
 	}
 	return rows;
+}
+/** Read an index body with a hard cap, cancelling the stream once it is exceeded. */
+async function readIndexBody(response, url) {
+	const length = Number(response.headers.get("content-length") ?? "0") || void 0;
+	if (length !== void 0 && length > 16777216) throw new EnvError(ErrorCode.network, `index ${url} is larger than ${MAX_SOURCE_INDEX_BYTES} bytes`);
+	const body = response.body;
+	if (!body) return Buffer.alloc(0);
+	const reader = body.getReader();
+	const chunks = [];
+	let total = 0;
+	try {
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (!value) continue;
+			total += value.byteLength;
+			if (total > 16777216) {
+				await reader.cancel().catch(() => void 0);
+				throw new EnvError(ErrorCode.network, `index ${url} is larger than ${MAX_SOURCE_INDEX_BYTES} bytes`);
+			}
+			chunks.push(Buffer.from(value));
+		}
+	} catch (error) {
+		if (error instanceof EnvError) throw error;
+		throw new EnvError(ErrorCode.network, `cannot read ${url}: ${error.message}`);
+	} finally {
+		reader.releaseLock();
+	}
+	return Buffer.concat(chunks, total);
 }
 /** Fetch and parse one source index with optional ETag revalidation. */
 async function fetchIndexMeta(source, timeoutMs, signal, etag) {
@@ -1017,10 +1868,17 @@ async function fetchIndexMeta(source, timeoutMs, signal, etag) {
 		notModified: true
 	};
 	if (!response.ok) throw new EnvError(ErrorCode.network, `${source.url} returned HTTP ${response.status}`);
+	const content = await readIndexBody(response, source.url);
+	let signature;
+	if (source.indexSignature) signature = await verifySourceSignatureBytes(content, source.indexSignature, source.url, {
+		timeoutMs,
+		signal
+	});
 	return {
-		rows: parseIndex(source.format, await response.text(), process.platform, process.arch, source.url),
+		rows: parseIndex(source.format, content.toString("utf8"), process.platform, process.arch, source.url),
 		etag: response.headers.get("etag") ?? void 0,
-		notModified: false
+		notModified: false,
+		...signature ? { signature } : {}
 	};
 }
 /** Fetch and parse one source index. */
@@ -1468,6 +2326,707 @@ async function probePath(input) {
 		summary
 	};
 }
+// src/version-files.ts
+/**
+* Read-only import of ecosystem version files.
+*
+* The parser never writes the source files. It maps common version pins
+* (`.nvmrc`, `.python-version`, `.tool-versions`, `global.json`, ...) to the
+* runtime families this plugin manages, so a project can be inspected before
+* any scope is changed.
+*/
+/** File formats understood by the importer. */
+const VERSION_FILE_FORMATS = [
+	"nvm",
+	"node-version",
+	"python-version",
+	"ruby-version",
+	"mise",
+	"tool-versions",
+	"rust-toolchain",
+	"global-json",
+	"sdkman",
+	"java-version",
+	"package-json"
+];
+/** Runtime id aliases used by asdf/mise-style files. */
+const TOOL_ALIASES = {
+	node: "node",
+	nodejs: "node",
+	"node.js": "node",
+	python: "python",
+	python3: "python",
+	ruby: "ruby",
+	yarn: "yarn",
+	go: "go",
+	golang: "go",
+	rust: "rust",
+	java: "java",
+	maven: "maven",
+	gradle: "gradle",
+	dotnet: "dotnet",
+	"dotnet-core": "dotnet"
+};
+/** Files scanned in this order; the first pin per runtime wins. */
+const FILE_FORMATS = [
+	{
+		file: ".nvmrc",
+		format: "nvm"
+	},
+	{
+		file: ".node-version",
+		format: "node-version"
+	},
+	{
+		file: ".python-version",
+		format: "python-version"
+	},
+	{
+		file: ".ruby-version",
+		format: "ruby-version"
+	},
+	{
+		file: ".java-version",
+		format: "java-version"
+	},
+	{
+		file: ".sdkmanrc",
+		format: "sdkman"
+	},
+	{
+		file: "mise.toml",
+		format: "mise"
+	},
+	{
+		file: ".mise.toml",
+		format: "mise"
+	},
+	{
+		file: ".tool-versions",
+		format: "tool-versions"
+	},
+	{
+		file: "rust-toolchain.toml",
+		format: "rust-toolchain"
+	},
+	{
+		file: "rust-toolchain",
+		format: "rust-toolchain"
+	},
+	{
+		file: "global.json",
+		format: "global-json"
+	},
+	{
+		file: "package.json",
+		format: "package-json"
+	}
+];
+/** Strip a leading `v` only when it prefixes a numeric version. */
+function cleanValue(value) {
+	return value.trim().replace(/^v(?=\d)/u, "");
+}
+/** Extract the numeric core from a vendor-prefixed value such as `temurin-21`. */
+function numericVersion(value) {
+	return (/(\d+(?:\.\d+){0,2})(?:[-+_].*)?$/u.exec(value) ?? /(\d+(?:\.\d+){0,2})/u.exec(value))?.[1] ?? value;
+}
+/** Remove a TOML comment while leaving `#` inside quoted strings untouched. */
+function stripTomlComment(source) {
+	let quote;
+	let escaped = false;
+	for (let index = 0; index < source.length; index += 1) {
+		const char = source[index];
+		if (quote) {
+			if (quote === "\"" && escaped) {
+				escaped = false;
+				continue;
+			}
+			if (quote === "\"" && char === "\\") {
+				escaped = true;
+				continue;
+			}
+			if (char === quote) quote = void 0;
+			continue;
+		}
+		if (char === "\"" || char === "'") {
+			quote = char;
+			continue;
+		}
+		if (char === "#") return source.slice(0, index);
+	}
+	return source;
+}
+/** Track array/inline-table nesting outside quoted strings. */
+function tomlDepth(source) {
+	let depth = 0;
+	let quote;
+	let escaped = false;
+	for (const char of source) {
+		if (quote) {
+			if (quote === "\"" && escaped) {
+				escaped = false;
+				continue;
+			}
+			if (quote === "\"" && char === "\\") {
+				escaped = true;
+				continue;
+			}
+			if (char === quote) quote = void 0;
+			continue;
+		}
+		if (char === "\"" || char === "'") {
+			quote = char;
+			continue;
+		}
+		if (char === "[" || char === "{") depth += 1;
+		else if (char === "]" || char === "}") depth -= 1;
+	}
+	return depth;
+}
+/**
+* Split TOML source into logical assignments. Multi-line arrays and inline
+* tables stay in one statement, so a version declaration cannot be lost just
+* because the project wrapped it.
+*/
+function tomlStatements(source) {
+	const statements = [];
+	let buffer = "";
+	let start = 1;
+	for (const [index, raw] of source.split(/\r?\n/u).entries()) {
+		const line = stripTomlComment(raw);
+		if (!buffer && !line.trim()) continue;
+		if (!buffer) start = index + 1;
+		buffer = buffer ? `${buffer}\n${line}` : line;
+		if (tomlDepth(buffer) <= 0) {
+			if (buffer.trim()) statements.push({
+				text: buffer,
+				line: start
+			});
+			buffer = "";
+		}
+	}
+	if (buffer.trim()) statements.push({
+		text: buffer,
+		line: start
+	});
+	return statements;
+}
+/** Find the first `=` outside a quoted TOML key. */
+function splitTomlAssignment(source) {
+	let quote;
+	let escaped = false;
+	for (const [index, char] of [...source].entries()) {
+		if (quote) {
+			if (quote === "\"" && escaped) {
+				escaped = false;
+				continue;
+			}
+			if (quote === "\"" && char === "\\") {
+				escaped = true;
+				continue;
+			}
+			if (char === quote) quote = void 0;
+			continue;
+		}
+		if (char === "\"" || char === "'") {
+			quote = char;
+			continue;
+		}
+		if (char === "=") return {
+			key: source.slice(0, index),
+			value: source.slice(index + 1)
+		};
+	}
+}
+/** Decode the simple quoted-string forms used by version declarations. */
+function decodeTomlString(source) {
+	if (source.length < 2) return void 0;
+	const quote = source[0];
+	if (quote !== "\"" && quote !== "'" || source.at(-1) !== quote) return void 0;
+	const body = source.slice(1, -1);
+	if (quote === "'") return body;
+	return body.replace(/\\(["\\])/gu, "$1").replace(/\\n/gu, "\n").replace(/\\t/gu, "	");
+}
+function unquoteTomlKey(source) {
+	return decodeTomlString(source.trim()) ?? source.trim();
+}
+/** Parse a TOML string array, reporting bare (non-string) entries. */
+function parseTomlStringArray(source) {
+	const body = source.slice(1, -1);
+	const matches = [...body.matchAll(/("(?:\\.|[^"\\])*"|'(?:[^']*)')/gu)].map((match) => decodeTomlString(match[1] ?? "") ?? "");
+	if (body.replace(/("(?:\\.|[^"\\])*"|'(?:[^']*)')/gu, "").replace(/[\s,]/gu, "")) return {
+		values: matches,
+		warning: "版本数组只能包含字符串"
+	};
+	return { values: matches };
+}
+/** Parse a mise tool value: string, string array, or `{ version = ... }`. */
+function parseMiseValue(source) {
+	const value = source.trim();
+	const scalar = decodeTomlString(value);
+	if (scalar !== void 0) return { versions: [scalar] };
+	if (value.startsWith("[")) {
+		if (!value.endsWith("]")) return {
+			versions: [],
+			warning: "版本数组缺少 ]"
+		};
+		const parsed = parseTomlStringArray(value);
+		return {
+			versions: parsed.values,
+			...parsed.warning ? { warning: parsed.warning } : {}
+		};
+	}
+	if (value.startsWith("{")) {
+		if (!value.endsWith("}")) return {
+			versions: [],
+			warning: "inline table 缺少 }"
+		};
+		const match = /(?:^|[,{}])\s*version\s*=\s*("(?:\\.|[^"\\])*"|'(?:[^']*)'|\[[^\]]*\])/u.exec(value);
+		if (!match) return {
+			versions: [],
+			warning: "inline table 缺少 version"
+		};
+		return parseMiseValue(match[1] ?? "");
+	}
+	return {
+		versions: [],
+		warning: "值必须是字符串、字符串数组或含 version 的 inline table"
+	};
+}
+/**
+* Parse `mise.toml` `[tools]` declarations. Only runtime pins are read; env,
+* tasks, settings and unknown namespaced tools stay untouched. A bare tool
+* name maps through the same aliases as `.tool-versions`.
+*/
+function parseMise(file, text) {
+	const pins = [];
+	const warnings = [];
+	let section = "";
+	for (const statement of tomlStatements(text)) {
+		const trimmed = statement.text.trim();
+		if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+			section = trimmed.replace(/^\[+/u, "").replace(/\]+$/u, "").trim();
+			continue;
+		}
+		if (section !== "tools" && !section.startsWith("tools.")) continue;
+		const assignment = splitTomlAssignment(statement.text);
+		if (!assignment) continue;
+		const key = unquoteTomlKey(assignment.key);
+		let toolName = key;
+		if (section.startsWith("tools.")) {
+			if (key !== "version") continue;
+			toolName = unquoteTomlKey(section.slice(6));
+		}
+		const runtimeId = TOOL_ALIASES[toolName.toLowerCase()];
+		if (!runtimeId) {
+			if (!toolName.includes(":")) warnings.push(`${file}:${statement.line}: 未识别的工具 ${toolName}`);
+			continue;
+		}
+		const parsed = parseMiseValue(assignment.value);
+		if (parsed.warning) warnings.push(`${file}:${statement.line}: ${toolName}: ${parsed.warning}`);
+		const clean = parsed.versions.map(cleanValue).filter((value) => value && value !== "system");
+		if (clean.length === 0) continue;
+		pins.push({
+			file,
+			format: "mise",
+			runtimeId,
+			raw: clean[0],
+			requested: numericVersion(clean[0]),
+			alternatives: clean.slice(1),
+			line: statement.line
+		});
+	}
+	return {
+		pins,
+		warnings
+	};
+}
+/** Parse one line-oriented file into pins. */
+function parseLines(file, format, text, runtimeId) {
+	const pins = [];
+	const warnings = [];
+	const lines = text.split(/\r?\n/u);
+	for (const [index, source] of lines.entries()) {
+		const line = source.trim();
+		if (!line || line.startsWith("#")) continue;
+		if (format === "tool-versions" || format === "sdkman") {
+			const parts = line.split(/\s+/u);
+			let key;
+			let values;
+			if (format === "sdkman") {
+				const [name, value] = line.split("=", 2);
+				if (!name || !value) continue;
+				key = name.trim();
+				values = [value.trim()];
+			} else {
+				key = parts.shift() ?? "";
+				values = parts;
+			}
+			const mapped = TOOL_ALIASES[key.toLowerCase()];
+			if (!mapped) {
+				warnings.push(`${file}:${index + 1}: 未识别的工具 ${key}`);
+				continue;
+			}
+			const clean = values.map(cleanValue).filter((value) => value && value !== "system");
+			if (clean.length === 0) continue;
+			pins.push({
+				file,
+				format,
+				runtimeId: mapped,
+				raw: clean[0],
+				requested: numericVersion(clean[0]),
+				alternatives: clean.slice(1),
+				line: index + 1
+			});
+			continue;
+		}
+		const value = cleanValue(line);
+		if (!value || value === "system") continue;
+		const requested = format === "python-version" || format === "ruby-version" ? numericVersion(value) : runtimeId === "node" && (value === "node" || /^lts(?:\/|$)/iu.test(value)) ? value === "node" ? "latest" : "lts" : value;
+		pins.push({
+			file,
+			format,
+			runtimeId: runtimeId ?? "node",
+			raw: value,
+			requested,
+			line: index + 1
+		});
+	}
+	return {
+		pins,
+		warnings
+	};
+}
+/** Parse a single version file. */
+function parseVersionFile(file, format, text) {
+	if (format === "mise") return parseMise(file, text);
+	if (format === "package-json") {
+		let parsed;
+		try {
+			parsed = JSON.parse(text);
+		} catch {
+			return {
+				pins: [],
+				warnings: [`${file}: JSON 解析失败`]
+			};
+		}
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {
+			pins: [],
+			warnings: [`${file}: 顶层必须是 JSON 对象`]
+		};
+		const root = parsed;
+		const pins = [];
+		const warnings = [];
+		const seen = /* @__PURE__ */ new Set();
+		const volta = root.volta;
+		if (volta !== void 0 && (!volta || typeof volta !== "object" || Array.isArray(volta))) warnings.push(`${file}: volta 必须是对象`);
+		else if (volta && typeof volta === "object") for (const [runtimeId, key] of [
+			["node", "node"],
+			["npm", "npm"],
+			["pnpm", "pnpm"],
+			["yarn", "yarn"]
+		]) {
+			const value = volta[key];
+			if (value === void 0) continue;
+			if (typeof value !== "string" || !value.trim()) {
+				warnings.push(`${file}: volta.${key} 必须是非空字符串`);
+				continue;
+			}
+			const raw = value.trim();
+			pins.push({
+				file,
+				format,
+				runtimeId,
+				raw,
+				requested: cleanValue(raw)
+			});
+			seen.add(runtimeId);
+		}
+		const packageManager = root.packageManager;
+		if (packageManager !== void 0) {
+			if (typeof packageManager !== "string" || !packageManager.trim()) warnings.push(`${file}: packageManager 必须是非空字符串`);
+			else {
+				const value = packageManager.trim();
+				const parsed = /^(@[^@/\s]+\/[^@\s]+|[^@\s]+)@([^+\s]+)(?:\+.*)?$/u.exec(value);
+				if (!parsed) warnings.push(`${file}: packageManager 必须是 name@version，实际为 ${value}`);
+				else {
+					const runtimeId = parsed[1].toLowerCase();
+					const raw = parsed[2];
+					const current = pins.find((pin) => pin.runtimeId === runtimeId);
+					if (current) {
+						if (current.requested !== cleanValue(raw)) warnings.push(`${file}: packageManager ${runtimeId}@${raw} 与 Volta 的 ${current.requested} 冲突；保留 Volta`);
+					} else {
+						pins.push({
+							file,
+							format,
+							runtimeId,
+							raw,
+							requested: cleanValue(raw)
+						});
+						seen.add(runtimeId);
+					}
+				}
+			}
+		}
+		const engines = root.engines;
+		if (engines !== void 0) {
+			if (!engines || typeof engines !== "object" || Array.isArray(engines)) warnings.push(`${file}: engines 必须是对象`);
+			else for (const runtimeId of [
+				"node",
+				"npm",
+				"pnpm"
+			]) {
+				if (seen.has(runtimeId)) continue;
+				const value = engines[runtimeId];
+				if (typeof value === "string" && value.trim()) {
+					const raw = value.trim();
+					pins.push({
+						file,
+						format,
+						runtimeId,
+						raw,
+						requested: raw,
+						range: true
+					});
+					seen.add(runtimeId);
+				} else if (value !== void 0) warnings.push(`${file}: engines.${runtimeId} 必须是字符串`);
+			}
+		}
+		return {
+			pins,
+			warnings
+		};
+	}
+	if (format === "global-json") try {
+		const parsed = JSON.parse(text);
+		const value = typeof parsed.sdk?.version === "string" ? parsed.sdk.version.trim() : "";
+		if (!value) return {
+			pins: [],
+			warnings: [`${file}: sdk.version 缺失`]
+		};
+		return {
+			pins: [{
+				file,
+				format,
+				runtimeId: "dotnet",
+				raw: value,
+				requested: numericVersion(value)
+			}],
+			warnings: []
+		};
+	} catch {
+		return {
+			pins: [],
+			warnings: [`${file}: JSON 解析失败`]
+		};
+	}
+	if (format === "rust-toolchain") {
+		const value = cleanValue(/^\s*channel\s*=\s*"([^"]+)"/mu.exec(text)?.[1] ?? "");
+		if (!value) return {
+			pins: [],
+			warnings: [`${file}: 未找到 toolchain.channel`]
+		};
+		return {
+			pins: [{
+				file,
+				format,
+				runtimeId: "rust",
+				raw: value,
+				requested: value
+			}],
+			warnings: []
+		};
+	}
+	if (format === "ruby-version") return parseLines(file, format, text, "ruby");
+	if (format === "nvm" || format === "node-version") return parseLines(file, format, text, "node");
+	if (format === "python-version") return parseLines(file, format, text, "python");
+	if (format === "java-version") {
+		const lines = text.split(/\r?\n/u).map((line) => line.trim()).filter((line) => line && !line.startsWith("#"));
+		if (lines.length === 0) return {
+			pins: [],
+			warnings: []
+		};
+		const value = cleanValue(lines[0]);
+		return {
+			pins: [{
+				file,
+				format,
+				runtimeId: "java",
+				raw: value,
+				requested: numericVersion(value)
+			}],
+			warnings: []
+		};
+	}
+	return parseLines(file, format, text);
+}
+/** Merge pins by runtime, preserving the first file's precedence. */
+function collect(root, entries) {
+	const pins = [];
+	const warnings = [];
+	const seen = /* @__PURE__ */ new Map();
+	for (const entry of entries) {
+		const parsed = parseVersionFile(entry.file, entry.format, entry.text);
+		warnings.push(...parsed.warnings);
+		for (const pin of parsed.pins) {
+			const first = seen.get(pin.runtimeId);
+			if (first) {
+				pin.shadowed = true;
+				if (first.requested !== pin.requested) warnings.push(`${pin.file}: ${pin.runtimeId} 请求 ${pin.requested}，与 ${first.file} 的 ${first.requested} 冲突；保留前者`);
+				pins.push(pin);
+				continue;
+			}
+			seen.set(pin.runtimeId, pin);
+			pins.push(pin);
+		}
+	}
+	return {
+		root,
+		files: entries.map(({ file, format }) => ({
+			file,
+			format
+		})),
+		pins,
+		warnings
+	};
+}
+/**
+* Bounded streaming preview cap. A read-only preview never loads an arbitrarily
+* large project file into memory: it streams at most this many bytes. Files
+* within the cap parse in full; larger line-oriented files parse their leading
+* complete lines, while larger structured (JSON/TOML) documents are skipped
+* because a partial parse would be unsafe.
+*/
+const VERSION_FILE_PREVIEW_BYTES = 262144;
+/** Formats whose grammar cannot be parsed safely from a truncated prefix. */
+const STRUCTURED_FORMATS = /* @__PURE__ */ new Set([
+	"mise",
+	"rust-toolchain",
+	"global-json",
+	"package-json"
+]);
+/** Stream at most `cap` bytes of one file; constant memory regardless of size. */
+async function readBounded(path, cap) {
+	const chunks = [];
+	let total = 0;
+	const stream = createReadStream(path, { highWaterMark: 16384 });
+	for await (const chunk of stream) {
+		const buffer = chunk;
+		if (total + buffer.length >= cap) {
+			chunks.push(buffer.subarray(0, cap - total));
+			stream.destroy();
+			break;
+		}
+		chunks.push(buffer);
+		total += buffer.length;
+	}
+	return Buffer.concat(chunks).toString("utf8");
+}
+/** Read every known version file under `root`; missing files are skipped. */
+async function scanVersionFiles(root) {
+	const entries = [];
+	const skipped = [];
+	const cap = VERSION_FILE_PREVIEW_BYTES;
+	for (const { file, format } of FILE_FORMATS) try {
+		const path = join(root, file);
+		const info = await stat(path);
+		if (!info.isFile()) continue;
+		const truncated = info.size > cap;
+		if (truncated && STRUCTURED_FORMATS.has(format)) {
+			skipped.push(`${file}: 超过 ${Math.round(cap / 1024)} KiB 预览上限，结构化文件无法部分解析，已跳过`);
+			continue;
+		}
+		let text = truncated ? await readBounded(path, cap) : await readFile(path, "utf8");
+		if (truncated) {
+			const lastBreak = text.lastIndexOf("\n");
+			text = lastBreak >= 0 ? text.slice(0, lastBreak + 1) : "";
+			skipped.push(`${file}: 超过 ${Math.round(cap / 1024)} KiB 预览上限，仅解析前导完整行`);
+		}
+		entries.push({
+			file,
+			format,
+			text
+		});
+	} catch {}
+	const result = collect(root, entries);
+	result.warnings.unshift(...skipped);
+	return result;
+}
+// src/lockfile.ts
+const RUNTIME_LOCK_SCHEMA = "dsh-env-runtime-lock";
+const RUNTIME_LOCK_VERSION = 1;
+const RUNTIME_LOCK_FILE = "dsh-env.runtime.lock.json";
+const MAX_LOCK_BYTES = 2097152;
+const ID = /^[a-z0-9][a-z0-9._-]*$/iu;
+const VERSION = /^[0-9a-z][0-9a-z._+-]*$/iu;
+const SHA256 = /^[a-f0-9]{64}$/iu;
+const SHA512 = /^[a-f0-9]{128}$/iu;
+function requiredString(value, field) {
+	if (typeof value !== "string" || !value.trim()) throw new Error(`${field} must be a non-empty string`);
+	return value.trim();
+}
+function optionalString(value, field) {
+	if (value === void 0 || value === null || value === "") return void 0;
+	return requiredString(value, field);
+}
+function optionalDigest(value, field, pattern) {
+	const text = optionalString(value, field);
+	if (text === void 0) return void 0;
+	if (!pattern.test(text)) throw new Error(`${field} must be a hexadecimal digest`);
+	return text.toLowerCase();
+}
+/** Parse and validate one lock document. Throws a plain Error with a precise reason. */
+function parseRuntimeLock(text) {
+	if (Buffer.byteLength(text, "utf8") > MAX_LOCK_BYTES) throw new Error(`lock file exceeds ${MAX_LOCK_BYTES} bytes`);
+	let raw;
+	try {
+		raw = JSON.parse(text);
+	} catch {
+		throw new Error("lock file is not valid JSON");
+	}
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("lock file must be a JSON object");
+	const source = raw;
+	if (source.schema !== "dsh-env-runtime-lock") throw new Error(`schema must be ${RUNTIME_LOCK_SCHEMA}`);
+	if (source.version !== 1) throw new Error(`version must be 1`);
+	const generatedAt = requiredString(source.generatedAt, "generatedAt");
+	if (!Array.isArray(source.runtimes)) throw new Error("runtimes must be an array");
+	const seen = /* @__PURE__ */ new Set();
+	const runtimes = source.runtimes.map((item, index) => {
+		if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error(`runtimes[${index}] must be an object`);
+		const row = item;
+		const id = requiredString(row.id, `runtimes[${index}].id`);
+		if (!ID.test(id)) throw new Error(`runtimes[${index}].id is not a valid runtime id`);
+		if (seen.has(id)) throw new Error(`duplicate runtime id: ${id}`);
+		seen.add(id);
+		const version = requiredString(row.version, `runtimes[${index}].version`);
+		if (!VERSION.test(version)) throw new Error(`runtimes[${index}].version contains unsupported characters`);
+		const sourceId = optionalString(row.sourceId, `runtimes[${index}].sourceId`);
+		const url = optionalString(row.url, `runtimes[${index}].url`);
+		const sha256 = optionalDigest(row.sha256, `runtimes[${index}].sha256`, SHA256);
+		const sha512 = optionalDigest(row.sha512, `runtimes[${index}].sha512`, SHA512);
+		if (url && !/^https?:\/\//iu.test(url)) throw new Error(`runtimes[${index}].url must use http or https`);
+		return {
+			id,
+			adapter: requiredString(row.adapter, `runtimes[${index}].adapter`),
+			version,
+			...sourceId ? { sourceId } : {},
+			...url ? { url } : {},
+			...sha256 ? { sha256 } : {},
+			...sha512 ? { sha512 } : {},
+			...optionalString(row.installedAt, `runtimes[${index}].installedAt`) ? { installedAt: requiredString(row.installedAt, `runtimes[${index}].installedAt`) } : {}
+		};
+	});
+	return {
+		schema: RUNTIME_LOCK_SCHEMA,
+		version: 1,
+		generatedAt,
+		runtimes
+	};
+}
+/** Serialize a lock document in the canonical two-space JSON form. */
+function serializeRuntimeLock(lock) {
+	return `${JSON.stringify(lock, null, 2)}\n`;
+}
 // src/service.ts
 const execFileAsync = promisify(execFile);
 const WINDOWS = process.platform === "win32";
@@ -1669,6 +3228,25 @@ function defaultRuntimes(dataDir) {
 		}
 	];
 }
+const SignatureKeySchema = Schema.object({
+	id: Schema.string(),
+	publicKey: Schema.string().required(),
+	notAfter: Schema.string(),
+	revoked: Schema.boolean()
+});
+/** Shared shape of the archive and index signature configuration. */
+const SignatureSchema = Schema.object({
+	algorithm: Schema.union([...SOURCE_SIGNATURE_ALGORITHMS]).required(),
+	publicKey: Schema.string(),
+	publicKeys: Schema.array(SignatureKeySchema),
+	url: Schema.string().required(),
+	format: Schema.union([...SOURCE_SIGNATURE_FORMATS]).default("raw"),
+	maxValidityMs: Schema.natural(),
+	revokedKeyIds: Schema.array(Schema.string()),
+	threshold: Schema.natural(),
+	gpgKeyring: Schema.string(),
+	gpgHome: Schema.string()
+});
 const SourceSchema = Schema.object({
 	id: Schema.string().required(),
 	kind: Schema.union([
@@ -1679,16 +3257,18 @@ const SourceSchema = Schema.object({
 	url: Schema.string().required(),
 	/** Higher values are tried first during install; defaults to 0. */
 	priority: Schema.number().default(0),
-	format: Schema.union([
-		"node",
-		"go",
-		"json",
-		"npm",
-		"text",
-		"adoptium",
-		"maven",
-		"gradle"
-	]).default("json")
+	format: Schema.union([...SOURCE_FORMATS]).default("json"),
+	/** Per-source override; inherit keeps the service-wide policy. */
+	checksumPolicy: Schema.union([
+		"inherit",
+		"off",
+		"warn",
+		"require"
+	]).default("inherit"),
+	/** Optional detached signature; every archive must verify when present. */
+	signature: SignatureSchema.required(false).default(void 0),
+	/** Optional detached signature over the raw index body. */
+	indexSignature: SignatureSchema.required(false).default(void 0)
 });
 const RuntimeEnvSchema = Schema.object({
 	key: Schema.string().required(),
@@ -1766,6 +3346,12 @@ var EnvRuntimeService = class extends Service {
 	locationCache = /* @__PURE__ */ new Map();
 	versionPathCache = /* @__PURE__ */ new Map();
 	indexCache = /* @__PURE__ */ new Map();
+	/**
+	* Concurrent no-signal reads of one source share a single fetch. Signals are
+	* caller-owned, so a caller that can abort never joins another caller's
+	* request.
+	*/
+	indexInflight = /* @__PURE__ */ new Map();
 	sourceHealth = /* @__PURE__ */ new Map();
 	jobs = new RuntimeJobs();
 	constructor(ctx, config) {
@@ -1787,11 +3373,13 @@ var EnvRuntimeService = class extends Service {
 			if (error.code !== "ENOENT") throw error;
 		}
 	}
-	async saveDoc() {
-		await mkdir(dirname(this.docPath), { recursive: true });
-		const tmp = `${this.docPath}.tmp-${randomUUID().slice(0, 8)}`;
-		await writeFile(tmp, JSON.stringify(this.doc, null, 2), { mode: 384 });
-		await rename(tmp, this.docPath);
+	saveDoc() {
+		return this.lock("doc-save", async () => {
+			await mkdir(dirname(this.docPath), { recursive: true });
+			const tmp = `${this.docPath}.tmp-${randomUUID().slice(0, 8)}`;
+			await writeFile(tmp, JSON.stringify(this.doc, null, 2), { mode: 384 });
+			await rename(tmp, this.docPath);
+		});
 	}
 	async runCommand(command, args, options) {
 		try {
@@ -2022,9 +3610,11 @@ var EnvRuntimeService = class extends Service {
 		if (installed.length > 0 && options.force !== true) throw new EnvError(ErrorCode.stateInconsistent, `${id} still has ${installed.length} installed version(s); pass force to forget it`);
 		this.doc.custom = (this.doc.custom ?? []).filter((item) => item.id !== id);
 		if (this.doc.locks) delete this.doc.locks[id];
+		if (this.doc.installs) delete this.doc.installs[id];
 		if (this.doc.rootOverrides) delete this.doc.rootOverrides[id];
 		if (this.doc.extraRoots) delete this.doc.extraRoots[id];
 		delete this.doc.sources[id];
+		this.forgetIndexSequences(id);
 		await this.saveDoc();
 		this.invalidateRuntime(id);
 		this.invalidateIndexes(id);
@@ -2038,51 +3628,130 @@ var EnvRuntimeService = class extends Service {
 		return [...spec.sources, ...this.doc.sources[spec.id] ?? []];
 	}
 	sourceKey(runtimeId, source) {
-		return `${runtimeId}|${source.id}|${source.url}`;
+		const spec = source.indexSignature;
+		const signature = spec ? createHash("sha256").update([`${spec.algorithm}\0${spec.format ?? "raw"}\0${spec.url}\0${spec.publicKey ?? ""}`, ...(spec.publicKeys ?? []).map((key) => `${key.id ?? ""}\0${key.publicKey}`)].join("\0")).digest("hex") : "unsigned";
+		return `${runtimeId}|${source.id}|${source.url}|${source.format}|${signature}`;
+	}
+	/** Drop manifest sequence records that can no longer match any source. */
+	forgetIndexSequences(runtimeId, sourceId) {
+		if (!this.doc.indexSequences) return;
+		const prefix = `${runtimeId}|${sourceId ?? ""}`;
+		for (const key of Object.keys(this.doc.indexSequences)) if (key.startsWith(prefix)) delete this.doc.indexSequences[key];
 	}
 	/** Fetch one index through the TTL cache. Errors are not cached. */
 	async indexFor(runtimeId, source, signal, force = false) {
 		const key = this.sourceKey(runtimeId, source);
 		const cached = this.indexCache.get(key);
-		if (!force && cached && Date.now() - cached.at < this.config.indexCacheMs) return cached.rows;
+		if (!force && cached && this.indexCacheFresh(cached)) {
+			recordMetric("indexCacheHits");
+			return cached.rows;
+		}
+		recordMetric("indexCacheMisses");
+		const pending = !force && signal === void 0 ? this.indexInflight.get(key) : void 0;
+		if (pending) return pending;
+		const task = this.loadIndex(key, source, signal, cached);
+		if (!force && signal === void 0) {
+			this.indexInflight.set(key, task);
+			const cleanup = () => {
+				if (this.indexInflight.get(key) === task) this.indexInflight.delete(key);
+			};
+			task.then(cleanup, cleanup);
+		}
+		return task;
+	}
+	/** A signed index cache entry is only fresh until its manifest expires. */
+	indexCacheFresh(entry) {
+		if (Date.now() - entry.at >= this.config.indexCacheMs) return false;
+		return !entry.expiresAt || Date.parse(entry.expiresAt) > Date.now();
+	}
+	/** Aggregate trust/index counters; never carries URLs or key material. */
+	metrics() {
+		return metricsSnapshot();
+	}
+	/** Canonical audit export of the counters with a generation timestamp. */
+	metricsAudit() {
+		return metricsAuditRows();
+	}
+	/** Run one index request and update the cache and source health. */
+	async loadIndex(key, source, signal, cached) {
+		const expiredCache = cached?.expiresAt !== void 0 && Date.parse(cached.expiresAt) <= Date.now();
+		const conditional = expiredCache ? void 0 : cached?.etag;
 		try {
-			const result = await fetchIndexMeta(source, this.config.indexTimeoutMs, signal, cached?.etag);
+			const result = await fetchIndexMeta(source, this.config.indexTimeoutMs, signal, conditional);
+			if (result.signature) await this.acceptIndexSequence(key, result.signature);
 			const at = Date.now();
-			if (result.notModified && cached) {
+			if (result.notModified && cached && !expiredCache) {
 				this.indexCache.set(key, {
 					at,
 					rows: cached.rows,
-					etag: result.etag
+					etag: result.etag,
+					...cached.expiresAt ? { expiresAt: cached.expiresAt } : {}
 				});
 				this.sourceHealth.set(key, {
 					ok: true,
 					at,
-					etag: result.etag
+					etag: result.etag,
+					confidence: this.nextConfidence(key, true)
 				});
 				return cached.rows;
 			}
+			if (result.notModified) throw new EnvError(ErrorCode.signatureInvalid, "signed index cache expired and the server returned 304 without a fresh manifest");
 			this.indexCache.set(key, {
 				at,
 				rows: result.rows,
-				etag: result.etag
+				etag: result.etag,
+				...result.signature?.expiresAt ? { expiresAt: result.signature.expiresAt } : {}
 			});
 			this.sourceHealth.set(key, {
 				ok: true,
 				at,
-				etag: result.etag
+				etag: result.etag,
+				confidence: this.nextConfidence(key, true)
 			});
 			return result.rows;
 		} catch (error) {
 			const at = Date.now();
+			const hardFailure = error instanceof EnvError && (error.code === ErrorCode.signatureInvalid || error.code === ErrorCode.stateInconsistent);
 			this.sourceHealth.set(key, {
 				ok: false,
 				at,
 				error: error.message,
-				stale: cached !== void 0
+				stale: cached !== void 0 && !hardFailure && !expiredCache,
+				confidence: this.nextConfidence(key, false)
 			});
-			if (cached) return cached.rows;
+			if (cached && !hardFailure && !expiredCache) return cached.rows;
 			throw error;
 		}
+	}
+	/**
+	* Accept a signed manifest only when its sequence advances, or repeats the
+	* exact digest already accepted. The record is persisted before the index is
+	* cached, so a restart cannot forget the last seen sequence.
+	*/
+	async acceptIndexSequence(key, meta) {
+		await this.lock("index-sequences", async () => {
+			const previous = this.doc.indexSequences?.[key];
+			if (previous) {
+				if (meta.sequence < previous.sequence) {
+					recordMetric("indexReplayRejected");
+					throw new EnvError(ErrorCode.signatureInvalid, `index sequence ${meta.sequence} is older than accepted sequence ${previous.sequence}`);
+				}
+				if (meta.sequence === previous.sequence && meta.digest !== previous.digest) {
+					recordMetric("indexReplayRejected");
+					throw new EnvError(ErrorCode.signatureInvalid, `index sequence ${meta.sequence} was already used by another digest`);
+				}
+				if (meta.sequence === previous.sequence && meta.digest === previous.digest) return;
+			}
+			this.doc.indexSequences ??= {};
+			this.doc.indexSequences[key] = { ...meta };
+			try {
+				await this.saveDoc();
+			} catch (error) {
+				if (previous) this.doc.indexSequences[key] = previous;
+				else delete this.doc.indexSequences[key];
+				throw new EnvError(ErrorCode.stateInconsistent, `cannot persist index sequence state: ${error.message}`);
+			}
+		});
 	}
 	/** Drop cached indexes of one family. */
 	invalidateIndexes(runtimeId) {
@@ -2108,6 +3777,11 @@ var EnvRuntimeService = class extends Service {
 			};
 		})];
 	}
+	/** Exponential moving average of successful index fetches. */
+	nextConfidence(key, ok) {
+		const next = (this.sourceHealth.get(key)?.confidence ?? .5) * .7 + (ok ? .3 : 0);
+		return Math.round(next * 1e3) / 1e3;
+	}
 	/**
 	* Health-aware source ordering. A failed index drops below an untested one,
 	* a stale cache sits between them, and `defaultMirror` breaks ties between
@@ -2115,7 +3789,8 @@ var EnvRuntimeService = class extends Service {
 	* operators can still force a preference.
 	*/
 	sourceScore(source, health) {
-		const availability = health ? health.ok ? 100 : health.stale ? 55 : 20 : 70;
+		const confidence = health?.confidence;
+		const availability = health ? health.stale ? 55 : health.ok ? confidence === void 0 ? 100 : 20 + 80 * confidence : 20 : 70;
 		const priority = Math.max(0, Math.min(100, source.priority ?? 0)) * 10;
 		const preferred = source.kind === "official" && this.config.defaultMirror === "official" || source.kind === "custom" && this.config.defaultMirror === "custom" ? 10 : 0;
 		return availability + priority + preferred;
@@ -2286,16 +3961,22 @@ var EnvRuntimeService = class extends Service {
 				const sources = this.sourcesFor(spec);
 				if (sources.length === 0) warning = `no source configured for ${id}; showing installed versions only`;
 				else {
-					const results = await Promise.allSettled(sources.map((source) => this.indexFor(id, source, void 0, options.force === true)));
+					const ranked = sources.map((source) => ({
+						source,
+						score: this.sourceScore(source, this.sourceHealth.get(this.sourceKey(id, source)))
+					})).sort((left, right) => right.score - left.score);
+					const results = await Promise.allSettled(ranked.map(({ source }) => this.indexFor(id, source, void 0, options.force === true)));
 					for (const [index, result] of results.entries()) {
+						const source = ranked[index].source;
 						if (result.status === "rejected") {
 							warning ??= result.reason.message;
 							continue;
 						}
-						const health = this.sourceHealth.get(this.sourceKey(id, sources[index]));
-						if (health?.stale) warning ??= `索引 ${sources[index].id} 离线，使用缓存：${health.error ?? "unknown"}`;
+						const health = this.sourceHealth.get(this.sourceKey(id, source));
+						if (health?.stale) warning ??= `索引 ${source.id} 离线，使用缓存：${health.error ?? "unknown"}`;
 						for (const entry of result.value) {
 							const existing = rows.get(entry.version);
+							if (existing?.url) continue;
 							rows.set(entry.version, {
 								version: entry.version,
 								display: `v${entry.version}`,
@@ -2307,9 +3988,9 @@ var EnvRuntimeService = class extends Service {
 								path: existing?.path,
 								external: existing?.external,
 								active: active === entry.version,
-								sourceId: sources[index]?.id,
-								lts: entry.lts,
-								channel: entry.channel
+								sourceId: source.id,
+								lts: entry.lts ?? existing?.lts,
+								channel: entry.channel ?? existing?.channel
 							});
 						}
 					}
@@ -2320,6 +4001,130 @@ var EnvRuntimeService = class extends Service {
 		return {
 			versions: sortVersions([...rows.values()].filter((row) => row.installed || !stableOnly || !row.version.includes("-"))),
 			warning
+		};
+	}
+	/**
+	* Scan a project's ecosystem version files and resolve each pin against the
+	* versions already installed for this plugin. This is read-only: it does not
+	* install, activate or edit the source files.
+	*/
+	async previewVersionFiles(cwd, scope = "project") {
+		await this.loaded;
+		const root = resolve(cwd);
+		let info;
+		try {
+			info = await stat(root);
+		} catch {
+			throw new EnvError(ErrorCode.valueInvalid, `project directory not found: ${cwd}`);
+		}
+		if (!info.isDirectory()) throw new EnvError(ErrorCode.valueInvalid, `project path is not a directory: ${cwd}`);
+		const scan = await scanVersionFiles(root);
+		const known = new Set(this.allSpecs().map((item) => item.id));
+		const rows = [];
+		for (const pin of scan.pins) {
+			if (!known.has(pin.runtimeId)) {
+				rows.push({
+					...pin,
+					installed: false,
+					action: "missing-runtime",
+					note: `未配置 ${pin.runtimeId} 运行时族`
+				});
+				continue;
+			}
+			const spec = this.spec(pin.runtimeId);
+			const installed = await this.installedVersions(spec);
+			const resolved = installed.find((version) => version === pin.requested) ?? selectVersion(installed.map((version) => ({ version })), pin.requested)?.row.version;
+			const current = await this.current(pin.runtimeId, scope).catch(() => void 0);
+			const action = pin.shadowed ? "shadowed" : !resolved ? pin.range ? "range-unmatched" : "install" : current === resolved ? "current" : "use";
+			rows.push({
+				...pin,
+				installed: resolved !== void 0,
+				resolved,
+				current,
+				action,
+				note: action === "install" ? `未安装 ${pin.requested}；先运行 runtime_install` : action === "range-unmatched" ? `兼容范围 ${pin.requested} 未匹配已安装版本；不会自动安装范围` : pin.shadowed ? "被更高优先级的文件覆盖" : void 0
+			});
+		}
+		return {
+			root,
+			scope,
+			files: scan.files,
+			pins: rows,
+			warnings: scan.warnings
+		};
+	}
+	/**
+	* Apply the installed pins from {@link previewVersionFiles}. `apply:false`
+	* returns the preview unchanged. Missing versions are reported, never
+	* installed implicitly; source files are never edited.
+	*/
+	async applyVersionFiles(cwd, scope, options = {}) {
+		const preview = await this.previewVersionFiles(cwd, scope);
+		const applied = [];
+		const skipped = [];
+		if (options.apply !== true) return {
+			...preview,
+			applied,
+			skipped
+		};
+		const wanted = new Set((options.runtimes ?? []).map((id) => id.trim()).filter(Boolean));
+		const done = /* @__PURE__ */ new Set();
+		for (const row of preview.pins) {
+			if (done.has(row.runtimeId)) {
+				if (row.shadowed) skipped.push({
+					runtimeId: row.runtimeId,
+					requested: row.requested,
+					reason: "被更高优先级的文件覆盖"
+				});
+				continue;
+			}
+			done.add(row.runtimeId);
+			if (wanted.size > 0 && !wanted.has(row.runtimeId)) {
+				skipped.push({
+					runtimeId: row.runtimeId,
+					requested: row.requested,
+					reason: "未选择"
+				});
+				continue;
+			}
+			if (row.action === "current") {
+				skipped.push({
+					runtimeId: row.runtimeId,
+					requested: row.requested,
+					reason: "已是当前版本"
+				});
+				continue;
+			}
+			if (row.action !== "use" || !row.resolved) {
+				skipped.push({
+					runtimeId: row.runtimeId,
+					requested: row.requested,
+					reason: row.note ?? "不可应用"
+				});
+				continue;
+			}
+			try {
+				await this.use(row.runtimeId, row.resolved, scope, {
+					force: options.force,
+					actor: "tool:runtime_import"
+				});
+				applied.push({
+					runtimeId: row.runtimeId,
+					version: row.resolved,
+					scope
+				});
+			} catch (error) {
+				skipped.push({
+					runtimeId: row.runtimeId,
+					requested: row.requested,
+					reason: error.message
+				});
+			}
+		}
+		return {
+			...preview,
+			applied,
+			skipped
 		};
 	}
 	/**
@@ -2539,9 +4344,11 @@ var EnvRuntimeService = class extends Service {
 		}
 	}
 	/** Install one version through its adapter. */
-	async install(id, version, sourceId, signal, onProgress) {
+	async install(id, version, sourceId, signal, onProgress, expected) {
 		await this.loaded;
 		const spec = this.spec(id);
+		if (sourceId && expected?.sourceId && sourceId !== expected.sourceId) throw new EnvError(ErrorCode.valueInvalid, `source ${sourceId} does not match lock source ${expected.sourceId}`);
+		const wantedSource = sourceId ?? expected?.sourceId;
 		const primaryRoot = resolve(await this.root(spec));
 		const withinPrimary = (target) => {
 			const normalized = resolve(target);
@@ -2603,9 +4410,10 @@ var EnvRuntimeService = class extends Service {
 				maxAgeMs: this.config.partialMaxAgeMs,
 				maxBytes: this.config.partialMaxBytes
 			});
-			const candidates = (sourceId ? sources.filter((item) => item.id === sourceId) : sources).slice().sort((a, b) => this.sourceScore(b, this.sourceHealth.get(this.sourceKey(id, b))) - this.sourceScore(a, this.sourceHealth.get(this.sourceKey(id, a))));
+			const candidates = (wantedSource ? sources.filter((item) => item.id === wantedSource) : sources).slice().sort((a, b) => this.sourceScore(b, this.sourceHealth.get(this.sourceKey(id, b))) - this.sourceScore(a, this.sourceHealth.get(this.sourceKey(id, a))));
 			if (candidates.length === 0) throw new EnvError(ErrorCode.versionNotFound, `no source configured for ${id}`);
 			const matches = [];
+			let signatureError;
 			onProgress?.("读取远端版本索引");
 			for (const candidate of candidates) try {
 				const hit = (await this.indexFor(id, candidate, signal)).find((item) => item.version === requested);
@@ -2614,27 +4422,48 @@ var EnvRuntimeService = class extends Service {
 					entry: hit
 				});
 			} catch (error) {
+				if (error instanceof EnvError && error.code === ErrorCode.signatureInvalid) signatureError ??= error;
 				onProgress?.(`索引 ${candidate.id} 不可用：${error.message}`);
 			}
-			if (matches.length === 0) throw new EnvError(ErrorCode.versionNotFound, `${id} ${requested} is not in ${candidates.map((item) => item.id).join(", ")}`);
+			if (matches.length === 0) {
+				if (signatureError) throw signatureError;
+				throw new EnvError(ErrorCode.versionNotFound, `${id} ${requested} is not in ${candidates.map((item) => item.id).join(", ")}`);
+			}
 			const failures = [];
 			let lastError;
 			for (const match of matches) {
 				const { source, entry } = match;
-				if (!entry.sha256 && !entry.sha512 && this.config.checksumPolicy === "require") {
+				const checksumPolicy = source.checksumPolicy && source.checksumPolicy !== "inherit" ? source.checksumPolicy : this.config.checksumPolicy;
+				const expectedSha256 = expected?.sha256?.toLowerCase();
+				const expectedSha512 = expected?.sha512?.toLowerCase();
+				if (expectedSha256 && entry.sha256 && expectedSha256 !== entry.sha256.toLowerCase()) {
+					failures.push(`${source.id}: SHA-256 与 lock 不一致`);
+					lastError = new EnvError(ErrorCode.checksumMismatch, `${id} ${entry.version} SHA-256 differs from the lock file in source ${source.id}`);
+					continue;
+				}
+				if (expectedSha512 && entry.sha512 && expectedSha512 !== entry.sha512.toLowerCase()) {
+					failures.push(`${source.id}: SHA-512 与 lock 不一致`);
+					lastError = new EnvError(ErrorCode.checksumMismatch, `${id} ${entry.version} SHA-512 differs from the lock file in source ${source.id}`);
+					continue;
+				}
+				const hasExpected = Boolean(expectedSha256 || expectedSha512);
+				if (!entry.sha256 && !entry.sha512 && !hasExpected && checksumPolicy === "require") {
 					failures.push(`${source.id}: 缺少 SHA-256/SHA-512`);
 					lastError = new EnvError(ErrorCode.checksumRequired, `${id} ${entry.version} has no SHA-256 or SHA-512 in source ${source.id}`);
 					continue;
 				}
-				if (!entry.sha256 && !entry.sha512 && this.config.checksumPolicy === "warn") onProgress?.(`警告：${source.id} 未提供 SHA-256/SHA-512，跳过校验`);
+				if (!entry.sha256 && !entry.sha512 && !hasExpected && checksumPolicy === "warn") onProgress?.(`警告：${source.id} 未提供 SHA-256/SHA-512，跳过校验`);
+				const verifiedSha256 = expectedSha256 ?? (checksumPolicy === "off" ? void 0 : entry.sha256);
+				const verifiedSha512 = expectedSha512 ?? (checksumPolicy === "off" ? void 0 : entry.sha512);
 				const archiveName = archiveNameFor(entry.url, `runtime-${requested}`);
 				const archive = join(spec.root, ".cache", archiveName);
 				try {
 					const bytes = await download(entry.url, archive, {
 						timeoutMs: this.config.downloadTimeoutMs,
 						signal,
-						expectedSha256: entry.sha256,
-						expectedSha512: entry.sha512,
+						expectedSha256: verifiedSha256,
+						expectedSha512: verifiedSha512,
+						...source.signature ? { signature: source.signature } : {},
 						partialMaxAgeMs: this.config.partialMaxAgeMs,
 						partialMaxBytes: this.config.partialMaxBytes,
 						onProgress: (received, total) => {
@@ -2662,6 +4491,14 @@ var EnvRuntimeService = class extends Service {
 						path: existing
 					});
 					this.invalidateRuntime(id);
+					await this.recordInstall(id, requested, {
+						sourceId: source.id,
+						adapter: kind,
+						url: entry.url,
+						sha256: expectedSha256 ?? entry.sha256,
+						sha512: expectedSha512 ?? entry.sha512,
+						installedAt: (/* @__PURE__ */ new Date()).toISOString()
+					}, onProgress);
 					return {
 						runtimeId: id,
 						version: requested,
@@ -2734,6 +4571,10 @@ var EnvRuntimeService = class extends Service {
 		});
 		this.invalidateRuntime(id);
 		this.invalidateIndexes(id);
+		if (this.doc.installs?.[id]?.[normalized]) {
+			delete this.doc.installs[id][normalized];
+			await this.saveDoc().catch(() => {});
+		}
 	}
 	/** Point a scope at one installed version. */
 	async use(id, version, scope, options = {}) {
@@ -2807,10 +4648,11 @@ var EnvRuntimeService = class extends Service {
 			actor: "tool:runtime_use_path",
 			kind,
 			extra: this.runtimeEnv(spec, home, version),
-			verifyVersion: options.verify
+			verifyVersion: options.verify,
+			dryRun: options.dryRun === true
 		});
 		if (mismatch) result.warnings.push(`目录名给出 ${folder}，但 ${spec.exe} 报告 ${reported}；记录采用目录版本 ${version}`);
-		this.emit("runtime/activated", {
+		if (result.dryRun !== true) this.emit("runtime/activated", {
 			runtimeId: id,
 			version,
 			scope,
@@ -3697,13 +5539,358 @@ var EnvRuntimeService = class extends Service {
 		await this.loaded;
 		return { ...this.doc.locks };
 	}
+	/** Resolve the portable lock path for a project directory. */
+	lockPath(cwd, file) {
+		const root = resolve(cwd);
+		return file?.trim() ? resolve(root, file.trim()) : join(root, RUNTIME_LOCK_FILE);
+	}
+	/** Read and parse a lock file; a missing file is a normal preview state. */
+	async readRuntimeLock(file) {
+		let text;
+		try {
+			text = await readFile(file, "utf8");
+		} catch (error) {
+			if (error.code === "ENOENT") return {
+				found: false,
+				warnings: [`lock file not found: ${file}`]
+			};
+			throw error;
+		}
+		try {
+			return {
+				found: true,
+				lock: parseRuntimeLock(text),
+				warnings: []
+			};
+		} catch (error) {
+			throw new EnvError(ErrorCode.valueInvalid, `${file}: ${error.message}`);
+		}
+	}
+	/** Persist install provenance; failure is a warning, never an install failure. */
+	async recordInstall(id, version, record, onProgress) {
+		this.doc.installs ??= {};
+		this.doc.installs[id] ??= {};
+		this.doc.installs[id][version] = {
+			...record,
+			...record.sha256 ? { sha256: record.sha256.toLowerCase() } : {},
+			...record.sha512 ? { sha512: record.sha512.toLowerCase() } : {}
+		};
+		try {
+			await this.saveDoc();
+		} catch (error) {
+			onProgress?.(`警告：安装来源写入失败，lock 导出将缺少校验和：${error.message}`);
+		}
+	}
+	/** Compare a lock entry with the recorded local install. */
+	lockChecksum(entry, record) {
+		if (!entry.sha256 && !entry.sha512) return "missing";
+		if (!record || !record.sha256 && !record.sha512) return "unknown";
+		const checks = [];
+		if (entry.sha256 && record.sha256) checks.push(entry.sha256 === record.sha256);
+		if (entry.sha512 && record.sha512) checks.push(entry.sha512 === record.sha512);
+		if (checks.length === 0) return "unknown";
+		return checks.every(Boolean) ? "match" : "mismatch";
+	}
+	/**
+	* Export a portable lock for the versions currently selected in one scope.
+	* Checksums come from the install provenance, so the result stays usable
+	* offline; missing provenance is reported instead of silently fabricated.
+	*/
+	async exportRuntimeLock(options) {
+		await this.loaded;
+		const file = this.lockPath(options.cwd, options.file);
+		const scope = options.scope?.trim() || "project";
+		const requested = [...new Set((options.runtimes ?? []).map((id) => id.trim()).filter(Boolean))];
+		const ids = requested.length ? requested : await this.chosen();
+		const warnings = [];
+		const runtimes = [];
+		for (const id of ids) {
+			let spec;
+			try {
+				spec = this.spec(id);
+			} catch (error) {
+				warnings.push(`${id}: ${error.message}`);
+				continue;
+			}
+			const current = await this.current(id, scope).catch(() => void 0);
+			if (!current) {
+				warnings.push(`${id}: ${scope} 没有当前版本，已跳过`);
+				continue;
+			}
+			if (!(await this.installedVersions(spec)).includes(current)) {
+				warnings.push(`${id} ${current}: 当前版本不在安装目录，已跳过`);
+				continue;
+			}
+			const record = this.doc.installs?.[id]?.[current];
+			const adapter = await this.adapter(spec).catch(() => record?.adapter ?? (spec.adapter === "auto" ? "native" : spec.adapter) ?? "native");
+			runtimes.push({
+				id,
+				adapter,
+				version: current,
+				...record?.sourceId ? { sourceId: record.sourceId } : {},
+				...record?.url ? { url: record.url } : {},
+				...record?.sha256 ? { sha256: record.sha256 } : {},
+				...record?.sha512 ? { sha512: record.sha512 } : {},
+				...record?.installedAt ? { installedAt: record.installedAt } : {}
+			});
+			if (!record?.sourceId) warnings.push(`${id} ${current}: 缺少安装来源`);
+			if (!record?.sha256 && !record?.sha512) warnings.push(`${id} ${current}: 缺少校验和，lock 无法证明归档完整性`);
+		}
+		const lock = {
+			schema: "dsh-env-runtime-lock",
+			version: 1,
+			generatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+			runtimes
+		};
+		let written = false;
+		if (options.write === true) {
+			let same = false;
+			let existing;
+			try {
+				existing = parseRuntimeLock(await readFile(file, "utf8"));
+			} catch {}
+			if (existing && JSON.stringify(existing.runtimes) === JSON.stringify(lock.runtimes)) lock.generatedAt = existing.generatedAt;
+			const text = serializeRuntimeLock(lock);
+			if (existing) same = serializeRuntimeLock(existing) === text;
+			if (!same) {
+				await mkdir(dirname(file), { recursive: true });
+				const tmp = `${file}.tmp-${randomUUID().slice(0, 8)}`;
+				await writeFile(tmp, text, { mode: 384 });
+				await rename(tmp, file);
+				written = true;
+			}
+		}
+		return {
+			file,
+			lock,
+			written,
+			warnings
+		};
+	}
+	/** Resolve one lock entry against installed versions and the install ledger. */
+	async lockRow(entry, scope) {
+		let spec;
+		try {
+			spec = this.spec(entry.id);
+		} catch (error) {
+			return {
+				...entry,
+				installed: false,
+				checksum: "unknown",
+				action: "missing-runtime",
+				note: error.message
+			};
+		}
+		const isInstalled = (await this.installedVersions(spec)).includes(entry.version);
+		const current = await this.current(entry.id, scope).catch(() => void 0);
+		const record = this.doc.installs?.[entry.id]?.[entry.version];
+		const checksum = this.lockChecksum(entry, record);
+		let action;
+		if (checksum === "mismatch") action = "checksum-mismatch";
+		else if (!isInstalled) action = "install";
+		else if (current !== entry.version) action = "switch";
+		else action = "ok";
+		return {
+			...entry,
+			installed: isInstalled,
+			...current ? { current } : {},
+			checksum,
+			action,
+			...action === "checksum-mismatch" ? { note: "本地安装记录与 lock 校验和不一致" } : {},
+			...action === "install" ? { note: `未安装 ${entry.version}` } : {},
+			...action === "switch" ? { note: `当前为 ${current ?? "未设置"}` } : {}
+		};
+	}
+	/** Verify a lock file without changing any runtime or scope. */
+	async verifyRuntimeLock(options) {
+		await this.loaded;
+		const file = this.lockPath(options.cwd, options.file);
+		const read = await this.readRuntimeLock(file);
+		if (!read.found || !read.lock) return {
+			file,
+			found: false,
+			runtimes: [],
+			warnings: read.warnings
+		};
+		const scope = options.scope?.trim() || "project";
+		const runtimes = [];
+		const warnings = [...read.warnings];
+		for (const entry of read.lock.runtimes) {
+			const row = await this.lockRow(entry, scope);
+			runtimes.push(row);
+			if (row.checksum === "missing") warnings.push(`${entry.id}: lock 未包含校验和`);
+			if (row.checksum === "unknown") warnings.push(`${entry.id}: 本地没有校验和记录，无法验证归档`);
+			if (row.action === "missing-runtime") warnings.push(`${entry.id}: 未配置该运行时族`);
+			if (row.action === "checksum-mismatch") warnings.push(`${entry.id}: 本地安装记录与 lock 校验和不一致`);
+		}
+		return {
+			file,
+			found: true,
+			lock: read.lock,
+			runtimes,
+			warnings
+		};
+	}
+	/**
+	* Apply a lock file. `apply:false` is a preview. Exact installs use the
+	* recorded source and checksum; `strict` refuses any row that cannot be
+	* verified before the first write.
+	*/
+	async applyRuntimeLock(options) {
+		const verification = await this.verifyRuntimeLock(options);
+		const applied = [];
+		const skipped = [];
+		if (options.apply !== true) return {
+			...verification,
+			applied,
+			skipped
+		};
+		const scope = options.scope?.trim() || "project";
+		if (options.strict === true) {
+			const blocked = verification.runtimes.filter((row) => row.action === "missing-runtime" || row.action === "checksum-mismatch" || row.checksum === "unknown" || row.checksum === "missing");
+			if (blocked.length > 0) {
+				const mismatch = blocked.some((row) => row.action === "checksum-mismatch");
+				const detail = blocked.map((row) => `${row.id} ${row.version} (${row.action}/${row.checksum})`).join(", ");
+				throw new EnvError(mismatch ? ErrorCode.checksumMismatch : ErrorCode.verifyFailed, `strict lock verification refused: ${detail}`);
+			}
+		}
+		for (const row of verification.runtimes) {
+			if (row.action === "checksum-mismatch" || row.action === "missing-runtime") {
+				skipped.push({
+					runtimeId: row.id,
+					version: row.version,
+					reason: row.note ?? row.action
+				});
+				continue;
+			}
+			if (row.action === "ok") {
+				skipped.push({
+					runtimeId: row.id,
+					version: row.version,
+					reason: "已是目标版本"
+				});
+				continue;
+			}
+			let installedNow = row.installed;
+			if (row.action === "install") {
+				let installSource = row.sourceId;
+				if (installSource) {
+					let configured = false;
+					try {
+						configured = this.sourcesFor(this.spec(row.id)).some((source) => source.id === installSource);
+					} catch {}
+					if (!configured) {
+						if (!row.sha256 && !row.sha512) {
+							skipped.push({
+								runtimeId: row.id,
+								version: row.version,
+								reason: `目标机没有源 ${installSource}，且 lock 没有校验和，无法安全回退`
+							});
+							continue;
+						}
+						verification.warnings.push(`${row.id} ${row.version}: 目标机没有源 ${installSource}，改按 lock 校验和尝试其他源`);
+						installSource = void 0;
+					}
+				}
+				try {
+					await this.install(row.id, row.version, installSource, void 0, void 0, {
+						...installSource ? { sourceId: installSource } : {},
+						...row.sha256 ? { sha256: row.sha256 } : {},
+						...row.sha512 ? { sha512: row.sha512 } : {}
+					});
+					installedNow = true;
+				} catch (error) {
+					skipped.push({
+						runtimeId: row.id,
+						version: row.version,
+						reason: error.message
+					});
+					continue;
+				}
+			}
+			try {
+				await this.use(row.id, row.version, scope, {
+					force: options.force === true,
+					actor: "tool:runtime_lockfile"
+				});
+				applied.push({
+					runtimeId: row.id,
+					version: row.version,
+					scope,
+					installed: installedNow
+				});
+			} catch (error) {
+				skipped.push({
+					runtimeId: row.id,
+					version: row.version,
+					reason: error.message
+				});
+			}
+		}
+		return {
+			...verification,
+			applied,
+			skipped
+		};
+	}
 	/** Add a custom source and persist it. */
 	async addSource(runtimeId, source) {
 		await this.loaded;
 		const spec = this.spec(runtimeId);
 		if (!/^https?:\/\//i.test(source.url)) throw new EnvError(ErrorCode.valueInvalid, "source URL must use http or https");
+		if (!isSourceFormat(source.format)) throw new EnvError(ErrorCode.valueInvalid, `unsupported source format: ${String(source.format)}; expected ${SOURCE_FORMATS.join(", ")}`);
+		if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(source.id)) throw new EnvError(ErrorCode.valueInvalid, "source id must be 1-64 letters, digits, dots, underscores or dashes");
+		const priority = source.priority ?? 0;
+		if (!Number.isFinite(priority)) throw new EnvError(ErrorCode.valueInvalid, "source priority must be a finite number");
+		const checksumPolicy = source.checksumPolicy ?? "inherit";
+		if (![
+			"inherit",
+			"off",
+			"warn",
+			"require"
+		].includes(checksumPolicy)) throw new EnvError(ErrorCode.valueInvalid, `unsupported checksum policy: ${String(checksumPolicy)}; expected inherit, off, warn or require`);
 		if (spec.sources.some((item) => item.id === source.id)) throw new EnvError(ErrorCode.valueInvalid, `source ${source.id} is built into ${runtimeId}; override it in Config`);
-		const next = { ...source };
+		if (source.signature || source.indexSignature) {
+			if ((source.signature?.format ?? "raw") === "manifest") throw new EnvError(ErrorCode.valueInvalid, "manifest signature format is only supported for indexSignature");
+			for (const signature of [source.signature, source.indexSignature]) {
+				if (!signature) continue;
+				if (!SOURCE_SIGNATURE_ALGORITHMS.includes(signature.algorithm)) throw new EnvError(ErrorCode.valueInvalid, `unsupported signature algorithm: ${String(signature.algorithm)}`);
+				const format = signature.format ?? "raw";
+				if (!SOURCE_SIGNATURE_FORMATS.includes(format)) throw new EnvError(ErrorCode.valueInvalid, `unsupported signature format: ${String(format)}`);
+				if (signature.algorithm === "gpg") {
+					if (signature !== source.signature) throw new EnvError(ErrorCode.valueInvalid, "gpg signatures are only supported for archive signatures, not indexSignature");
+					if (format !== "raw") throw new EnvError(ErrorCode.valueInvalid, "gpg signatures must use the raw format");
+					if (signature.threshold !== void 0 && signature.threshold > 1) throw new EnvError(ErrorCode.valueInvalid, "gpg signatures do not support a threshold above 1");
+					if (!signature.gpgKeyring?.trim()) throw new EnvError(ErrorCode.signatureInvalid, "gpg signature requires a gpgKeyring");
+					signatureUrlFor(signature, "https://example.test/archive");
+					continue;
+				}
+				if (signature.maxValidityMs !== void 0) {
+					if (signature !== source.indexSignature || format !== "manifest") throw new EnvError(ErrorCode.valueInvalid, "maxValidityMs is only valid for a manifest index signature");
+					if (!Number.isSafeInteger(signature.maxValidityMs) || signature.maxValidityMs < 0) throw new EnvError(ErrorCode.valueInvalid, "maxValidityMs must be a non-negative safe integer");
+				}
+				const threshold = signature.threshold ?? 1;
+				if (!Number.isInteger(threshold) || threshold < 1 || threshold > 8) throw new EnvError(ErrorCode.signatureInvalid, `threshold must be an integer between 1 and 8`);
+				if (threshold > 1 && format !== "raw") throw new EnvError(ErrorCode.signatureInvalid, "threshold above 1 is only valid for raw Ed25519 signatures");
+				const parsedKeys = signatureKeyList(signature);
+				if (parsedKeys.every((key) => key.revoked)) throw new EnvError(ErrorCode.signatureInvalid, "all signature keys are revoked");
+				if (threshold > parsedKeys.length) throw new EnvError(ErrorCode.signatureInvalid, `threshold ${threshold} exceeds the ${parsedKeys.length} configured keys`);
+				signatureUrlFor(signature, "https://example.test/archive");
+			}
+		}
+		const next = {
+			...source,
+			priority,
+			checksumPolicy,
+			...source.signature ? { signature: {
+				...source.signature,
+				format: source.signature.format ?? "raw"
+			} } : {},
+			...source.indexSignature ? { indexSignature: {
+				...source.indexSignature,
+				format: source.indexSignature.format ?? "raw"
+			} } : {}
+		};
 		const userSources = this.doc.sources[runtimeId] ?? [];
 		this.doc.sources[runtimeId] = [...userSources.filter((item) => item.id !== source.id), next];
 		await this.saveDoc();
@@ -3723,6 +5910,7 @@ var EnvRuntimeService = class extends Service {
 		if (next.length === current.length) throw new EnvError(ErrorCode.valueInvalid, `source ${sourceId} not found for ${runtimeId}`);
 		if (next.length > 0) this.doc.sources[runtimeId] = next;
 		else delete this.doc.sources[runtimeId];
+		this.forgetIndexSequences(runtimeId, sourceId);
 		await this.saveDoc();
 		this.invalidateIndexes(runtimeId);
 		this.emit("runtime/source-removed", {
@@ -3789,4 +5977,4 @@ const inject = ["envCore"];
 function apply(ctx, config) {
 	new EnvRuntimeService(ctx, config);
 }
-export { Config, EnvRuntimeService, PATH_SCOPES, RuntimeJobs, apply, assertSafeEntryName, cleanPathSegment, compareVersions, download, exeDirOf, exeNames, exeSubdirOf, expandPathValue, extractArchive, fetchIndex, folderVersion, inject, matchExecutables, name, parseIndex, parseVersion, parseVersionName, partialPath, probeDirectory, probePath, renderPathSegment, runVersionCommand, selectVersion, sha256File, sortVersions, sweepPartials };
+export { Config, EnvRuntimeService, INDEX_MANIFEST_SCHEMA, INDEX_MANIFEST_VERSION, MANIFEST_MAX_VALIDITY_MS, MAX_HTML_INDEX_ANCHORS, MAX_SIGNATURE_KEYS, MAX_SOURCE_INDEX_BYTES, MAX_SOURCE_INDEX_ROWS, MAX_SOURCE_SIGNATURE_BYTES, METRIC_NAMES, PATH_SCOPES, RUNTIME_LOCK_FILE, RUNTIME_LOCK_SCHEMA, RUNTIME_LOCK_VERSION, RuntimeJobs, SOURCE_FORMATS, SOURCE_SIGNATURE_ALGORITHMS, SOURCE_SIGNATURE_FORMATS, VERSION_FILE_FORMATS, VERSION_FILE_PREVIEW_BYTES, activeSignatureKeys, apply, assertSafeEntryName, cleanPathSegment, compareVersions, download, exeDirOf, exeNames, exeSubdirOf, expandPathValue, extractArchive, fetchIndex, folderVersion, indexManifestMessage, inject, isSourceFormat, matchExecutables, metricsAuditRows, metricsSnapshot, name, parseIndex, parseRuntimeLock, parseSignaturePublicKey, parseVersion, parseVersionFile, parseVersionName, partialPath, probeDirectory, probePath, recordMetric, renderPathSegment, resetMetrics, runVersionCommand, scanVersionFiles, selectVersion, serializeRuntimeLock, sha256File, signatureKeyList, signatureUrlFor, sortVersions, sweepPartials, verifySourceSignature, verifySourceSignatureBytes };

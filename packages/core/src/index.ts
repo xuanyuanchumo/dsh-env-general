@@ -1,4 +1,5 @@
 import type { Context } from "@deepseek-ai/cordis";
+import { runWithSession } from "./session.js";
 import { Config, EnvService } from "./service.js";
 
 declare module "@deepseek-ai/cordis" {
@@ -8,6 +9,7 @@ declare module "@deepseek-ai/cordis" {
 }
 
 export { Config, EnvService } from "./service.js";
+export { currentSession, runWithSession } from "./session.js";
 export type {
   Config as EnvConfig,
   EnvServiceDeps,
@@ -15,6 +17,7 @@ export type {
   ResolveView,
 } from "./service.js";
 export { EnvError, ErrorCode, isEnvError } from "./errors.js";
+export { DIAGNOSTIC_CODES } from "./types.js";
 export {
   SCOPE_ORDER,
   createState,
@@ -71,6 +74,7 @@ export type {
   Diagnostic,
   DiagnosticCode,
   DiffItem,
+  EntryDetail,
   EntryView,
   EnvEntry,
   EnvKind,
@@ -78,6 +82,7 @@ export type {
   EnvState,
   JournalRecord,
   JournalSegment,
+  LayerValue,
   PathLedger,
   ProjectActivation,
   ProjectActivationPreview,
@@ -123,6 +128,8 @@ export function mountProjectAutoActivation(
   if (!directory || typeof directory.get !== "function" || typeof host.on !== "function")
     return false;
   const seen = new WeakMap<object, string>();
+  const pending = new WeakMap<object, string>();
+  const queues = new WeakMap<object, Promise<void>>();
   const handler = (payload: unknown, next: () => unknown): unknown => {
     const session = (payload as { agent?: { session?: object } }).agent?.session;
     if (!session || typeof session !== "object") return next();
@@ -133,16 +140,62 @@ export function mountProjectAutoActivation(
       host.logger?.warn(`dsh-env: working directory read failed: ${String(error)}`);
       return next();
     }
-    if (!cwd || seen.get(session) === cwd) return next();
-    seen.set(session, cwd);
-    return Promise.resolve()
-      .then(() => service.syncProjectDirectory(cwd))
-      .catch((error: unknown) => {
-        host.logger?.warn(`dsh-env: project auto activation failed for ${cwd}: ${String(error)}`);
-      })
-      .then(() => next());
+    if (!cwd) return next();
+    if (seen.get(session) === cwd && !pending.has(session)) return next();
+    if (pending.get(session) === cwd) return next();
+    const target = cwd;
+    pending.set(session, target);
+    const previous = queues.get(session) ?? Promise.resolve();
+    const job = previous
+      .catch(() => undefined)
+      .then(async () => {
+        try {
+          await runWithSession(session, () => service.syncProjectDirectory(target));
+          // Only remember a successful sync. A transient failure must retry on
+          // the next pre-step instead of disabling auto activation for the
+          // rest of the session.
+          seen.set(session, target);
+        } catch (error) {
+          host.logger?.warn(
+            `dsh-env: project auto activation failed for ${target}: ${String(error)}`,
+          );
+        } finally {
+          if (pending.get(session) === target) pending.delete(session);
+        }
+      });
+    queues.set(session, job);
+    return job.then(() => {
+      // A later pre-step may already have queued another cwd; only the last
+      // job owns cleanup.
+      if (queues.get(session) === job) queues.delete(session);
+      return next();
+    });
   };
   host.on("agent/pre-step", handler);
+  return true;
+}
+
+/**
+ * Release a session's project pointer and watcher interest when the host
+ * disposes that agent. Without this hook a session that closes without an
+ * explicit `env_project deactivate` would keep the shared watcher and its
+ * owner entry alive until the whole process exits.
+ */
+export function mountProjectDisposal(
+  ctx: Context,
+  service: EnvService,
+  options: { enabled?: boolean } = {},
+): boolean {
+  if (options.enabled === false) return false;
+  const host = ctx as unknown as HostBridgeContext;
+  if (typeof host.on !== "function") return false;
+  host.on("agent/disposed", (payload: unknown) => {
+    const session = (payload as { agent?: { session?: object } }).agent?.session;
+    if (!session || typeof session !== "object") return;
+    void runWithSession(session, () => service.deactivateProject()).catch((error: unknown) => {
+      host.logger?.warn(`dsh-env: project release on session disposal failed: ${String(error)}`);
+    });
+  });
   return true;
 }
 
@@ -150,6 +203,7 @@ export function mountProjectAutoActivation(
 export function apply(ctx: Context, config: Config): Promise<void> {
   const service = new EnvService(ctx, config);
   mountProjectAutoActivation(ctx, service, { enabled: config.autoProjectActivation !== false });
+  mountProjectDisposal(ctx, service);
   ctx.effect(() => () => {
     void service.dispose();
   });

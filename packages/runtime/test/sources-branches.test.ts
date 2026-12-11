@@ -1,6 +1,7 @@
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { createServer, type Server } from "node:http";
-import { afterEach, describe, expect, it } from "vitest";
-import { fetchIndexMeta, parseIndex } from "../src/sources.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { fetchIndexMeta, MAX_SOURCE_INDEX_BYTES, parseIndex } from "../src/sources.js";
 import type { SourceSpec } from "../src/types.js";
 
 const servers: Server[] = [];
@@ -347,5 +348,89 @@ describe("conditional index fetches", () => {
     await expect(fetchIndexMeta(source(url), 5_000, controller.signal)).rejects.toMatchObject({
       code: "E_NETWORK",
     });
+  });
+
+  it("verifies signed index bodies before parsing and fails closed on tamper", async () => {
+    const pair = generateKeyPairSync("ed25519");
+    const body = JSON.stringify([{ version: "1.2.3", url: "https://x.test/a.tgz" }]);
+    const signature = sign(null, createHash("sha256").update(body).digest(), pair.privateKey);
+    const jwk = pair.publicKey.export({ format: "jwk" });
+    if (!jwk.x) throw new Error("missing Ed25519 JWK x");
+    const publicKey = Buffer.from(jwk.x, "base64url").toString("base64");
+    let payload = body;
+    const url = await serve((request, response) => {
+      if (request.url?.endsWith(".sig")) {
+        response.end(signature);
+        return;
+      }
+      response.end(payload);
+    });
+    const signed: SourceSpec = {
+      ...source(url),
+      indexSignature: { algorithm: "ed25519-sha256", publicKey, url: "{url}.sig" },
+    };
+    await expect(fetchIndexMeta(signed, 5_000)).resolves.toMatchObject({
+      rows: [{ version: "1.2.3", url: "https://x.test/a.tgz" }],
+      notModified: false,
+    });
+
+    payload = body.replace("1.2.3", "1.2.4");
+    await expect(fetchIndexMeta(signed, 5_000)).rejects.toMatchObject({
+      code: "E_SIGNATURE_INVALID",
+    });
+
+    const missing: SourceSpec = {
+      ...source(url),
+      indexSignature: { algorithm: "ed25519-sha256", publicKey, url: "{url}.missing" },
+    };
+    await expect(fetchIndexMeta(missing, 5_000)).rejects.toMatchObject({
+      code: "E_SIGNATURE_INVALID",
+    });
+
+    const oversizedHeader = new Response("[]", {
+      status: 200,
+      headers: { "content-length": String(MAX_SOURCE_INDEX_BYTES + 1) },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => oversizedHeader),
+    );
+    try {
+      await expect(
+        fetchIndexMeta(source("https://x.test/oversized-header"), 5_000),
+      ).rejects.toMatchObject({
+        code: "E_NETWORK",
+        message: expect.stringContaining("larger than"),
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    const chunk = new Uint8Array(1024 * 1024);
+    let sent = 0;
+    const oversized = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sent > MAX_SOURCE_INDEX_BYTES) {
+          controller.close();
+          return;
+        }
+        sent += chunk.byteLength;
+        controller.enqueue(chunk);
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(oversized, { status: 200 })),
+    );
+    try {
+      await expect(fetchIndexMeta(source("https://x.test/oversized"), 5_000)).rejects.toMatchObject(
+        {
+          code: "E_NETWORK",
+          message: expect.stringContaining("larger than"),
+        },
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

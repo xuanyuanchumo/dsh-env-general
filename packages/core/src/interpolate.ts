@@ -12,19 +12,28 @@ const ESCAPE = "\u0000";
 
 function expand(text: string, values: Map<string, ResolvedValue>, windows: boolean): string {
   const stack: string[] = [];
-  const expandOne = (current: string): string => {
-    let output = current;
+  const expandOne = (input: string): string => {
+    // Escapes are neutralized on every entry, including recursive expansion of
+    // a referenced value, so `$${X}` stays literal even when another value
+    // inlines it through a `${VAR}` chain.
+    let output = input.replaceAll("$${", `${ESCAPE}{`);
+    // Search resumes after each resolved or skipped reference. An unknown name
+    // must not hide known references that follow it: `%A%;${UNKNOWN};${B}`
+    // still has to expand B and leave only UNKNOWN literal.
+    let offset = 0;
     let guard = 0;
-    while (true) {
-      const match = REFERENCE.exec(output);
+    while (offset < output.length) {
+      const match = REFERENCE.exec(output.slice(offset));
       if (!match) return output;
+      const start = offset + (match.index ?? 0);
       const name = match[1]!;
       const id = keyId(name, windows);
       const found = values.get(id);
       if (!found) {
         // Unknown references stay literal: PATH templates often name
         // process variables the model does not own.
-        return output;
+        offset = start + match[0].length;
+        continue;
       }
       if (stack.includes(id)) {
         throw new EnvError(
@@ -39,9 +48,10 @@ function expand(text: string, values: Map<string, ResolvedValue>, windows: boole
       stack.push(id);
       const replacement = expandOne(found.value);
       stack.pop();
-      output =
-        output.slice(0, match.index) + replacement + output.slice(match.index + match[0].length);
+      output = output.slice(0, start) + replacement + output.slice(start + match[0].length);
+      offset = start + replacement.length;
     }
+    return output;
   };
   return expandOne(text);
 }
@@ -57,11 +67,16 @@ export function interpolateValues(
   values: Map<string, ResolvedValue>,
   windows = process.platform === "win32",
 ): void {
-  for (const [key, item] of values) {
-    const escaped = item.value.replaceAll("$${", `${ESCAPE}{`);
+  // Expansion reads a snapshot of the raw layer output. Reading the map being
+  // rewritten made results depend on iteration order: an earlier entry inlined
+  // a raw escaped value, a later entry inlined an already-expanded one, and the
+  // two disagreed. With the snapshot, expansion is a pure function of the
+  // merged layers and every entry sees the same references.
+  const raw = new Map(values);
+  for (const [key, item] of raw) {
     values.set(key, {
       ...item,
-      value: expand(escaped, values, windows).replaceAll(`${ESCAPE}{`, "${"),
+      value: expand(item.value, raw, windows).replaceAll(`${ESCAPE}{`, "${"),
     });
   }
 }

@@ -29,7 +29,7 @@ export const MESSAGES: Record<Locale, Record<string, string>> = {
     "common.retry": "重试",
     "feedback.title": "反馈与支持",
     "feedback.projectDesc":
-      "DeepSeek Harness 的统一环境与运行时管理器：六层作用域、9 族运行时、39 个工具。",
+      "DeepSeek Harness 的统一环境与运行时管理器：六层作用域、9 族运行时、41 个工具。",
     "feedback.repo": "项目仓库",
     "feedback.issues": "问题列表",
     "feedback.releases": "版本发布",
@@ -75,7 +75,7 @@ export const MESSAGES: Record<Locale, Record<string, string>> = {
     "common.retry": "Retry",
     "feedback.title": "Feedback & support",
     "feedback.projectDesc":
-      "Unified environment and runtime manager for DeepSeek Harness with six scopes, nine runtime families, and 39 tools.",
+      "Unified environment and runtime manager for DeepSeek Harness with six scopes, nine runtime families, and 41 tools.",
     "feedback.repo": "Repository",
     "feedback.issues": "Issues",
     "feedback.releases": "Releases",

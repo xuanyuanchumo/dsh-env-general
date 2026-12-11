@@ -15,5 +15,5 @@ export declare const Config: Schema<Config>;
 export declare const name = "dsh-env-tools";
 /** Wait for the tool registry and the services the tools call. */
 export declare const inject: string[];
-/** Register the 34 model-facing tools. */
+/** Register the 41 model-facing tools. */
 export declare function apply(ctx: Context, config: Config): void;

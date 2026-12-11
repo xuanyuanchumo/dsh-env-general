@@ -14,6 +14,7 @@ export declare const ErrorCode: {
     readonly verifyFailed: "E_VERIFY_FAILED";
     readonly checksumMismatch: "E_CHECKSUM_MISMATCH";
     readonly checksumRequired: "E_CHECKSUM_REQUIRED";
+    readonly signatureInvalid: "E_SIGNATURE_INVALID";
     readonly archiveUnsafe: "E_ARCHIVE_UNSAFE";
     readonly network: "E_NETWORK";
     readonly versionNotFound: "E_VERSION_NOT_FOUND";
@@ -21,6 +22,7 @@ export declare const ErrorCode: {
     readonly diskFull: "E_DISK_FULL";
     readonly journalGap: "E_JOURNAL_GAP";
     readonly stateInconsistent: "E_STATE_INCONSISTENT";
+    readonly stateLocked: "E_STATE_LOCKED";
     readonly snapshotMissing: "E_SNAPSHOT_MISSING";
     readonly aborted: "E_ABORTED";
 };

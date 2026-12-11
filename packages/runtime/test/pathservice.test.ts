@@ -238,6 +238,15 @@ describe("switching an external directory", () => {
       Config({ dataDir, runtimes: [spec("node", nodeName, join(dataDir, "runtimes", "node"))] }),
     );
 
+    const preview = await service.usePath("node", external, "project", {
+      verify: false,
+      dryRun: true,
+    });
+    expect(preview.dryRun).toBe(true);
+    expect(preview.planId).toBeTruthy();
+    expect(await ctx.envCore.rawEntries("project")).toEqual({});
+    expect(await service.current("node", "project")).toBeUndefined();
+
     const result = await service.usePath("node", external, "project", { verify: false });
     expect(result.verified).toBe(false);
     expect(result.warnings).toEqual([]);

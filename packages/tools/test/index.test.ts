@@ -1,11 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Context } from "@deepseek-ai/cordis";
+import { currentSession } from "dsh-env-core";
 import { apply, Config, inject, name } from "../src/index.js";
 import { coreOf, renderJson, runtimeOf } from "../src/helpers.js";
 
 describe("tools plugin", () => {
-  it("registers all thirty-nine tools through one effect and disposes them", () => {
-    const disposers = Array.from({ length: 39 }, () => vi.fn());
+  it("registers all forty-two tools through one effect and disposes them", () => {
+    const disposers = Array.from({ length: 42 }, () => vi.fn());
     let index = 0;
     const register = vi.fn(() => disposers[index++]!);
     let disposeAll: (() => void) | undefined;
@@ -22,9 +23,49 @@ describe("tools plugin", () => {
       syncUserScope: true,
       allowSystemWrite: false,
     });
-    expect(register).toHaveBeenCalledTimes(39);
+    expect(register).toHaveBeenCalledTimes(42);
     disposeAll?.();
     for (const dispose of disposers) expect(dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it("binds every tool execution to the calling session", async () => {
+    const definitions: Array<{
+      name: string;
+      execute: (args: unknown, exec: unknown) => Promise<unknown>;
+    }> = [];
+    let seen: object | undefined;
+    const core = {
+      list: async () => {
+        seen = currentSession();
+        return { scope: "project", revision: 0, entries: [], total: 0 };
+      },
+    };
+    const fake = {
+      envCore: core,
+      tools: {
+        register: (definition: {
+          name: string;
+          execute: (args: unknown, exec: unknown) => Promise<unknown>;
+        }) => {
+          definitions.push(definition);
+          return () => {};
+        },
+      },
+      effect: (factory: () => () => void) => {
+        factory();
+      },
+    };
+    apply(fake as unknown as Context, {
+      dryRunByDefault: true,
+      revealRequiresApproval: true,
+      defaultScope: "project",
+      syncUserScope: true,
+      allowSystemWrite: false,
+    });
+    const list = definitions.find((definition) => definition.name === "env_list");
+    const session = {};
+    await list!.execute({ scope: "project" }, { agent: { session } } as never);
+    expect(seen).toBe(session);
   });
 
   it("exposes stable plugin metadata and defaults", () => {

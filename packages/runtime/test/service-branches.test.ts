@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -249,12 +250,59 @@ describe("source scoring and native scans", () => {
 
     expect(internals.sourceScore(source({}))).toBe(70);
     expect(internals.sourceScore(source({ priority: 150 }), { ok: true, at: 0 })).toBe(1100);
+    expect(internals.sourceScore(source({}), { ok: true, at: 0, confidence: 0.65 })).toBe(72);
+    expect(internals.sourceScore(source({}), { ok: true, at: 0, confidence: 1 })).toBe(100);
+    expect(internals.sourceScore(source({}), { ok: true, at: 0, confidence: 0 })).toBe(20);
+    expect(
+      internals.sourceScore(source({}), { ok: false, stale: true, at: 0, confidence: 1 }),
+    ).toBe(55);
     expect(internals.sourceScore(source({}), { ok: false, stale: true, at: 0 })).toBe(55);
     expect(internals.sourceScore(source({}), { ok: false, stale: false, at: 0 })).toBe(20);
     expect(internals.sourceScore(source({ kind: "official" }))).toBe(80);
     expect(internals.sourceScore(source({ kind: "mirror" }))).toBe(70);
     (service.config as unknown as { defaultMirror: string }).defaultMirror = "custom";
     expect(internals.sourceScore(source({ kind: "custom" }))).toBe(80);
+  });
+
+  it("prefers the highest-scored source for duplicate version metadata", async () => {
+    const dir = await dataDir("dsh-env-source-order-");
+    const spec = runtime({
+      sources: [
+        {
+          id: "official",
+          kind: "official",
+          url: "https://official.test/index.json",
+          format: "json",
+          priority: 0,
+        },
+        {
+          id: "mirror",
+          kind: "custom",
+          url: "https://mirror.test/index.json",
+          format: "json",
+          priority: 5,
+        },
+      ],
+    });
+    const service = serviceWith(dir, [spec], { offline: false });
+    const internals = service as unknown as {
+      indexFor: (
+        id: string,
+        source: SourceSpec,
+      ) => Promise<Array<{ version: string; url: string; sha256: string }>>;
+    };
+    vi.spyOn(internals, "indexFor").mockImplementation(async (_id, source) =>
+      source.id === "mirror"
+        ? [{ version: "20.1.0", url: "https://mirror.test/node.zip", sha256: "mirror" }]
+        : [{ version: "20.1.0", url: "https://official.test/node.zip", sha256: "official" }],
+    );
+    const result = await service.versions("go");
+    expect(result.versions[0]).toMatchObject({
+      version: "20.1.0",
+      url: "https://mirror.test/node.zip",
+      sha256: "mirror",
+      sourceId: "mirror",
+    });
   });
 
   it("ranks directory names, probes, name heuristics and extra roots", async () => {
@@ -665,7 +713,7 @@ describe("install, launcher and removal guards", () => {
       sourceHealth: Map<string, SourceHealth>;
     };
     vi.spyOn(internals, "indexFor").mockResolvedValue([]);
-    internals.sourceHealth.set("go|a|https://a.test", {
+    internals.sourceHealth.set("go|a|https://a.test|json|unsigned", {
       ok: false,
       at: 0,
       error: "offline",
@@ -683,5 +731,200 @@ describe("install, launcher and removal guards", () => {
     await expect(bare.current("go", "project")).rejects.toMatchObject({
       code: "E_STATE_INCONSISTENT",
     });
+  });
+});
+
+describe("signature keyring configuration", () => {
+  const rawKey = Buffer.alloc(32, 7).toString("base64");
+
+  it("accepts overlap keyrings and rejects malformed ones at addSource", async () => {
+    const dir = await dataDir("dsh-env-keyring-");
+    const service = serviceWith(dir, [runtime()]);
+    const base = { url: "https://mirror.test/index.json", format: "json" as const };
+
+    const added = await service.addSource("go", {
+      ...base,
+      id: "signed",
+      indexSignature: {
+        algorithm: "ed25519-sha256",
+        publicKeys: [{ id: "2026-a", publicKey: rawKey }],
+        url: "{url}.sig",
+        format: "manifest",
+        maxValidityMs: 60 * 86_400_000,
+      },
+    });
+    expect(added.indexSignature?.publicKeys).toEqual([{ id: "2026-a", publicKey: rawKey }]);
+    expect(added.indexSignature?.maxValidityMs).toBe(60 * 86_400_000);
+
+    await expect(
+      service.addSource("go", {
+        ...base,
+        id: "dup",
+        indexSignature: {
+          algorithm: "ed25519-sha256",
+          publicKeys: [
+            { id: "a", publicKey: rawKey },
+            { id: "a", publicKey: rawKey },
+          ],
+          url: "{url}.sig",
+        },
+      }),
+    ).rejects.toMatchObject({ code: "E_SIGNATURE_INVALID" });
+
+    await expect(
+      service.addSource("go", {
+        ...base,
+        id: "nokey",
+        indexSignature: { algorithm: "ed25519-sha256", url: "{url}.sig" },
+      }),
+    ).rejects.toMatchObject({ code: "E_SIGNATURE_INVALID" });
+
+    await expect(
+      service.addSource("go", {
+        ...base,
+        id: "badcap",
+        signature: {
+          algorithm: "ed25519-sha256",
+          publicKey: rawKey,
+          url: "{url}.sig",
+          maxValidityMs: 1_000,
+        },
+      }),
+    ).rejects.toMatchObject({ code: "E_VALUE_INVALID" });
+
+    await expect(
+      service.addSource("go", {
+        ...base,
+        id: "rawcap",
+        indexSignature: {
+          algorithm: "ed25519-sha256",
+          publicKey: rawKey,
+          url: "{url}.sig",
+          maxValidityMs: 1_000,
+        },
+      }),
+    ).rejects.toMatchObject({ code: "E_VALUE_INVALID" });
+
+    await expect(
+      service.addSource("go", {
+        ...base,
+        id: "negcap",
+        indexSignature: {
+          algorithm: "ed25519-sha256",
+          publicKey: rawKey,
+          url: "{url}.sig",
+          format: "manifest",
+          maxValidityMs: -1,
+        },
+      }),
+    ).rejects.toMatchObject({ code: "E_VALUE_INVALID" });
+  });
+
+  it("keeps the legacy cache fingerprint and extends it only for keyrings", async () => {
+    const dir = await dataDir("dsh-env-fingerprint-");
+    const service = serviceWith(dir, [runtime()]);
+    const internals = service as unknown as {
+      sourceKey(runtimeId: string, source: SourceSpec): string;
+    };
+    const legacy: SourceSpec = {
+      id: "s",
+      kind: "custom",
+      url: "https://m.test/i.json",
+      format: "json",
+      indexSignature: {
+        algorithm: "ed25519-sha256",
+        publicKey: rawKey,
+        url: "{url}.sig",
+      },
+    };
+    // The pre-keyring formula must stay byte-for-byte identical so an upgrade
+    // keeps cached indexes and accepted manifest sequences.
+    const digest = createHash("sha256")
+      .update(`ed25519-sha256\0raw\0{url}.sig\0${rawKey}`)
+      .digest("hex");
+    expect(internals.sourceKey("go", legacy)).toBe(`go|s|https://m.test/i.json|json|${digest}`);
+
+    const withRing: SourceSpec = {
+      ...legacy,
+      indexSignature: {
+        ...legacy.indexSignature!,
+        publicKeys: [{ id: "b", publicKey: rawKey }],
+      },
+    };
+    expect(internals.sourceKey("go", withRing)).not.toBe(internals.sourceKey("go", legacy));
+
+    // maxValidityMs is a local verification policy, not part of the trust
+    // root: changing it must not reset the accepted sequence history.
+    const withCap: SourceSpec = {
+      ...legacy,
+      indexSignature: { ...legacy.indexSignature!, maxValidityMs: 0 },
+    };
+    expect(internals.sourceKey("go", withCap)).toBe(internals.sourceKey("go", legacy));
+
+    // Revocation and key-level expiry are trust policy, not key material: they
+    // must not reset the accepted sequence history either.
+    const withStatus: SourceSpec = {
+      ...legacy,
+      indexSignature: {
+        ...legacy.indexSignature!,
+        publicKeys: [
+          { id: "b", publicKey: rawKey, revoked: true, notAfter: "2020-01-01T00:00:00.000Z" },
+        ],
+      },
+    };
+    const plainRing: SourceSpec = {
+      ...legacy,
+      indexSignature: { ...legacy.indexSignature!, publicKeys: [{ id: "b", publicKey: rawKey }] },
+    };
+    expect(internals.sourceKey("go", withStatus)).toBe(internals.sourceKey("go", plainRing));
+  });
+
+  it("rejects an all-revoked keyring and preserves key status through addSource", async () => {
+    const dir = await dataDir("dsh-env-revoke-");
+    const service = serviceWith(dir, [runtime()]);
+    const base = { url: "https://mirror.test/index.json", format: "json" as const };
+
+    await expect(
+      service.addSource("go", {
+        ...base,
+        id: "allrevoked",
+        indexSignature: {
+          algorithm: "ed25519-sha256",
+          publicKeys: [{ publicKey: rawKey, revoked: true }],
+          url: "{url}.sig",
+        },
+      }),
+    ).rejects.toMatchObject({ code: "E_SIGNATURE_INVALID" });
+
+    // A non-canonical notAfter is a signature configuration error.
+    await expect(
+      service.addSource("go", {
+        ...base,
+        id: "badexpiry",
+        indexSignature: {
+          algorithm: "ed25519-sha256",
+          publicKeys: [{ publicKey: rawKey, notAfter: "2027-01-01" }],
+          url: "{url}.sig",
+        },
+      }),
+    ).rejects.toMatchObject({ code: "E_SIGNATURE_INVALID" });
+
+    // A mixed keyring keeps one active key and round-trips the status fields.
+    const added = await service.addSource("go", {
+      ...base,
+      id: "mixed",
+      indexSignature: {
+        algorithm: "ed25519-sha256",
+        publicKeys: [
+          { id: "old", publicKey: rawKey, revoked: true },
+          { id: "new", publicKey: rawKey, notAfter: "2027-01-01T00:00:00.000Z" },
+        ],
+        url: "{url}.sig",
+      },
+    });
+    expect(added.indexSignature?.publicKeys).toEqual([
+      { id: "old", publicKey: rawKey, revoked: true },
+      { id: "new", publicKey: rawKey, notAfter: "2027-01-01T00:00:00.000Z" },
+    ]);
   });
 });

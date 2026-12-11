@@ -1,3 +1,4 @@
+import type { SourceSignatureSpec } from "./types.js";
 /** Hash one file with SHA-256. */
 export declare function sha256File(file: string): Promise<string>;
 /** Hash one file with SHA-512, used by npm registry integrity metadata. */
@@ -17,6 +18,8 @@ export declare function download(url: string, target: string, options: {
     signal?: AbortSignal;
     expectedSha256?: string;
     expectedSha512?: string;
+    /** Optional detached signature over the archive's SHA-256 digest. */
+    signature?: SourceSignatureSpec;
     resume?: boolean;
     /** Delete a `.part` older than this before resuming; 0 disables the age check. */
     partialMaxAgeMs?: number;

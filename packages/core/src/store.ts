@@ -1,4 +1,4 @@
-import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { randomUUID } from "node:crypto";
@@ -17,11 +17,69 @@ export interface StateStore {
 
 /** Flat file storage for large, immutable artefacts (snapshots, journal segments). */
 export interface BlobStore {
-  put(name: string, data: string): Promise<void>;
+  /**
+   * Write one blob. `durable` asks the backend to flush the file and its
+   * directory before resolving; backends without a disk journal may ignore it.
+   */
+  put(name: string, data: string, options?: { durable?: boolean }): Promise<void>;
   get(name: string): Promise<string | undefined>;
   delete(name: string): Promise<void>;
   /** One-level listing under a prefix such as `snapshots` or `journal`. */
   list(prefix: string): Promise<string[]>;
+}
+
+/**
+ * Flush one file with `fsync`. Directory handles are not syncable on Windows,
+ * so callers skip that half there and keep the file flush.
+ */
+async function syncFile(path: string): Promise<void> {
+  // Windows rejects FlushFileBuffers on a read-only handle, so open the
+  // temporary file for update before flushing it.
+  const handle = await open(path, "r+");
+  try {
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * Flush a directory entry after rename. Windows cannot flush a directory
+ * handle and returns `EPERM`; that is treated as an unsupported platform
+ * capability rather than a failed write.
+ */
+async function syncDirectory(path: string): Promise<void> {
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(path, "r");
+    await handle.sync();
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (!code || !["EACCES", "EBADF", "EINVAL", "EISDIR", "ENOTSUP", "EPERM"].includes(code)) {
+      throw error;
+    }
+  } finally {
+    await handle?.close();
+  }
+}
+
+/** Write one string through an exclusive temporary file and an atomic rename. */
+async function writeDurableFile(file: string, data: string, durable: boolean): Promise<void> {
+  await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+  const tmp = `${file}.tmp-${randomUUID().slice(0, 8)}`;
+  try {
+    await writeFile(tmp, data, { mode: 0o600 });
+    if (durable) await syncFile(tmp);
+    await rename(tmp, file);
+    if (durable) await syncDirectory(dirname(file));
+  } catch (error) {
+    try {
+      await rm(tmp, { force: true });
+    } catch {
+      // Best-effort cleanup; preserve the original write failure.
+    }
+    throw error;
+  }
 }
 
 /** In-memory blobs for tests and previews. */
@@ -62,12 +120,8 @@ export class FileBlobStore implements BlobStore {
     return join(this.root, ...parts);
   }
 
-  async put(name: string, data: string): Promise<void> {
-    const file = this.pathFor(name);
-    await mkdir(dirname(file), { recursive: true, mode: 0o700 });
-    const tmp = `${file}.tmp-${randomUUID().slice(0, 8)}`;
-    await writeFile(tmp, data, { mode: 0o600 });
-    await rename(tmp, file);
+  async put(name: string, data: string, options: { durable?: boolean } = {}): Promise<void> {
+    await writeDurableFile(this.pathFor(name), data, options.durable === true);
   }
 
   async get(name: string): Promise<string | undefined> {
@@ -178,10 +232,13 @@ export class MemoryStateStore implements StateStore {
 /** Single-document JSON store with atomic replace. */
 export class FileStateStore implements StateStore {
   private readonly file: string;
+  private readonly fsync: boolean;
+  private writes: Promise<void> = Promise.resolve();
   readonly blobs: FileBlobStore;
 
-  constructor(dataDir: string = defaultDataDir()) {
+  constructor(dataDir: string = defaultDataDir(), options: { fsync?: boolean } = {}) {
     this.file = join(dataDir, "state.json");
+    this.fsync = options.fsync === true;
     this.blobs = new FileBlobStore(dataDir);
   }
 
@@ -200,10 +257,12 @@ export class FileStateStore implements StateStore {
   }
 
   async save(state: EnvState): Promise<void> {
-    await mkdir(dirname(this.file), { recursive: true, mode: 0o700 });
-    const tmp = `${this.file}.tmp-${randomUUID().slice(0, 8)}`;
-    await writeFile(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
-    await rename(tmp, this.file);
+    // Serialize document writes. Two concurrent saves used to race their
+    // renames, so an older snapshot could win after a newer one.
+    const text = JSON.stringify(state, null, 2);
+    const write = this.writes.then(() => writeDurableFile(this.file, text, this.fsync));
+    this.writes = write.catch(() => undefined);
+    await write;
   }
 }
 

@@ -115,10 +115,14 @@ export interface ActiveScopes {
  * nearest `.dshenv.toml`. A named scope stays addressable as `project:<name>`;
  * without an active project the bare scope remains the generic fallback.
  */
-export function resolveScopeId(state: EnvState, id: string): ScopeId {
+export function resolveScopeId(
+  state: EnvState,
+  id: string,
+  activeProject: EnvState["activeProject"] | null = state.activeProject,
+): ScopeId {
   const normalized = normalizeScopeId(id);
-  if (normalized === "project" && state.activeProject?.scope) {
-    return normalizeScopeId(state.activeProject.scope);
+  if (normalized === "project" && activeProject?.scope) {
+    return normalizeScopeId(activeProject.scope);
   }
   return normalized;
 }
@@ -131,7 +135,10 @@ function qualify(kind: ScopeKind, value: string): string {
 
 /** Ordered ancestry from the weakest existing root to the scope itself. */
 export function scopeChain(state: EnvState, id: string, active: ActiveScopes = {}): ScopeNode[] {
-  const target = ensureScope(state, resolveScopeId(state, id));
+  // Callers resolve the `project` alias with their session context first. Do
+  // not re-resolve it here: the default would read the global last-activation
+  // hint and leak another session's project into this chain.
+  const target = ensureScope(state, normalizeScopeId(id));
   const chain: ScopeNode[] = [target];
   let cursor = target.parent;
   const seen = new Set<string>([target.id]);
@@ -153,10 +160,15 @@ export function scopeChain(state: EnvState, id: string, active: ActiveScopes = {
     if (index < 0) ordered.push(node);
     else ordered.splice(index, 0, node);
   };
-  if (target.kind !== "sys" && target.kind !== "user" && target.kind !== "dshGlobal") {
+  const targetRank = scopeRank(target.kind);
+  // A bare `profile` / `session` views the current selection on top of the
+  // generic layer. An explicitly named `profile:<name>` or `session:<name>`
+  // must not stack the currently active peer from the same rank, otherwise a
+  // query for another profile would silently inherit desktop/session values.
+  if (targetRank > scopeRank("profile") || target.id === "profile") {
     insert("profile", active.profile);
   }
-  if (target.kind === "session" || target.kind === "project") {
+  if (targetRank > scopeRank("session") || target.id === "session") {
     insert("session", active.session);
   }
   return ordered;

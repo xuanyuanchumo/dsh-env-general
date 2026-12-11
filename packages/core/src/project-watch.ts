@@ -11,6 +11,12 @@
 import { watch, type FSWatcher } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 
+/** Optional watcher factory; tests use it to drive callbacks without filesystem timing. */
+export type WatchFactory = (
+  dir: string,
+  listener: (event: string, fileName: string | Buffer | null) => void,
+) => FSWatcher;
+
 /** Options accepted by {@link watchProjectDirs}. */
 export interface ProjectWatchOptions {
   /** Marker name, default `.dshenv.toml`. */
@@ -19,6 +25,8 @@ export interface ProjectWatchOptions {
   debounceMs?: number;
   /** Maximum ancestor directories to watch; default 32. */
   maxDepth?: number;
+  /** Testing seam; production uses `node:fs.watch`. */
+  watchFactory?: WatchFactory;
   /** Called after a marker event settles. */
   onChange: (cwd: string) => void;
 }
@@ -53,6 +61,8 @@ export function watchProjectDirs(cwd: string, options: ProjectWatchOptions): Pro
   const debounceMs = Math.max(0, options.debounceMs ?? 250);
   const watchers: FSWatcher[] = [];
   const directories: string[] = [];
+  const watchFactory: WatchFactory =
+    options.watchFactory ?? ((dir, listener) => watch(dir, { persistent: false }, listener));
   let timer: ReturnType<typeof setTimeout> | undefined;
   let closed = false;
 
@@ -69,7 +79,7 @@ export function watchProjectDirs(cwd: string, options: ProjectWatchOptions): Pro
   let dir = root;
   for (let depth = 0; depth <= maxDepth; depth += 1) {
     try {
-      const watcher = watch(dir, { persistent: false }, (_event, fileName) => {
+      const watcher = watchFactory(dir, (_event, fileName) => {
         if (markerMatches(fileName, marker)) schedule();
       });
       // fs.watch can emit asynchronous errors (EMFILE, deleted parent, network

@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -39,6 +39,32 @@ describe("FileStateStore", () => {
     temporary.push(dir);
     await writeFile(join(dir, "state.json"), "{not-json");
     await expect(new FileStateStore(dir).load()).rejects.toBeInstanceOf(SyntaxError);
+  });
+
+  it("serializes concurrent saves and can flush the document", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dsh-env-store-"));
+    temporary.push(dir);
+    const store = new FileStateStore(dir, { fsync: true });
+    const states = Array.from({ length: 8 }, (_, index) => {
+      const state = createState();
+      state.seq = index + 1;
+      return state;
+    });
+    await Promise.all(states.map((state) => store.save(state)));
+    expect((await store.load()).seq).toBe(8);
+  });
+
+  it("keeps the write queue usable after a failed replace", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dsh-env-store-"));
+    temporary.push(dir);
+    await mkdir(join(dir, "state.json"));
+    const store = new FileStateStore(dir);
+    const state = createState();
+    state.seq = 3;
+    await expect(store.save(state)).rejects.toBeTruthy();
+    await rm(join(dir, "state.json"), { recursive: true, force: true });
+    await store.save(state);
+    expect((await store.load()).seq).toBe(3);
   });
 
   it("normalizes older documents including the sys guard and defaults", () => {
@@ -129,7 +155,7 @@ describe("blob stores", () => {
     const dir = await mkdtemp(join(tmpdir(), "dsh-env-blob-"));
     temporary.push(dir);
     const store = new FileBlobStore(dir);
-    await store.put("snapshots/abc.json", "payload");
+    await store.put("snapshots/abc.json", "payload", { durable: true });
     expect(await store.get("snapshots/abc.json")).toBe("payload");
     expect(await store.list("snapshots")).toEqual(["snapshots/abc.json"]);
     expect(await store.get("snapshots/missing.json")).toBeUndefined();
@@ -137,5 +163,15 @@ describe("blob stores", () => {
     await store.delete("snapshots/abc.json");
     expect(await store.get("snapshots/abc.json")).toBeUndefined();
     await expect(store.put("../escape.json", "x")).rejects.toThrow("unsafe blob name");
+  });
+
+  it("surfaces non-missing read and list failures", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dsh-env-blob-"));
+    temporary.push(dir);
+    await mkdir(join(dir, "snapshots", "blocked.json"), { recursive: true });
+    await writeFile(join(dir, "journal"), "not a directory");
+    const store = new FileBlobStore(dir);
+    await expect(store.get("snapshots/blocked.json")).rejects.toBeTruthy();
+    await expect(store.list("journal")).rejects.toBeTruthy();
   });
 });

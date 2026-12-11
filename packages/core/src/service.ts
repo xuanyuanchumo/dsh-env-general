@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { Service, type Context } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
 import { EnvError, ErrorCode } from "./errors.js";
@@ -13,6 +13,9 @@ import { matchProjectScope } from "./project.js";
 import { discoverProjectFile, type ProjectFileInfo } from "./project-file.js";
 import { watchProjectDirs, type ProjectWatchHandle } from "./project-watch.js";
 import { ensureScope, normalizeScopeId, resolveScopeId, scopeChain } from "./scopes.js";
+import { SerialQueue } from "./serial.js";
+import { acquireDataDirOwner, type OwnerLease } from "./owner.js";
+import { currentSession, runWithSession } from "./session.js";
 import {
   FileStateStore,
   defaultDataDir,
@@ -26,10 +29,13 @@ import type {
   Diagnostic,
   DiffItem,
   EntryView,
+  EntryDetail,
   EnvEntry,
+  EnvKind,
   EnvOp,
   EnvState,
   JournalRecord,
+  LayerValue,
   PathLedger,
   ProjectActivation,
   ProjectActivationPreview,
@@ -38,6 +44,80 @@ import type {
   SetOptions,
   Snapshot,
 } from "./types.js";
+
+/** True for the session layer and every `session:<name>` node. */
+function isSessionScope(id: string): boolean {
+  return id === "session" || id.startsWith("session:");
+}
+
+/** Build the per-layer view used by the provenance panel. */
+function buildLayerChain(
+  layers: { scope: ScopeId; entries: Record<string, EnvEntry> }[],
+  key: string,
+  reveal: boolean,
+): LayerValue[] {
+  const wanted = keyId(key);
+  const rows = layers.map(({ scope, entries }) => {
+    let best: EnvEntry | undefined;
+    for (const entry of Object.values(entries)) {
+      if (keyId(entry.key) !== wanted) continue;
+      if (
+        !best ||
+        entry.priority > best.priority ||
+        (entry.priority === best.priority && entry.updatedAt > best.updatedAt)
+      ) {
+        best = entry;
+      }
+    }
+    return { scope, entry: best };
+  });
+  let lastMask = -1;
+  let lastPathReplace = -1;
+  for (let index = 0; index < rows.length; index += 1) {
+    const entry = rows[index]?.entry;
+    if (entry?.strategy === "mask") lastMask = index;
+    if (wanted === "PATH" && entry?.strategy === "replace") lastPathReplace = index;
+  }
+  const isPath = wanted === "PATH";
+  const lastReset = Math.max(lastMask, lastPathReplace);
+  let winner = -1;
+  if (!isPath) {
+    for (let index = lastMask + 1; index < rows.length; index += 1) {
+      const entry = rows[index]?.entry;
+      if (entry && entry.strategy !== "mask") winner = index;
+    }
+  }
+  return rows.map(({ scope, entry }, index) => {
+    if (!entry) {
+      return { scope, present: false, masked: false, state: "absent" };
+    }
+    const masked = entry.kind === "secret" && !reveal;
+    const state: LayerValue["state"] =
+      entry.strategy === "mask"
+        ? "masked"
+        : index < lastReset
+          ? "shadowed"
+          : isPath
+            ? entry.strategy === "replace"
+              ? "winner"
+              : "composed"
+            : index === winner
+              ? "winner"
+              : "shadowed";
+    return {
+      scope,
+      present: true,
+      kind: entry.kind,
+      masked,
+      value: masked ? "****" : entry.value,
+      strategy: entry.strategy,
+      priority: entry.priority,
+      updatedAt: entry.updatedAt,
+      updatedBy: entry.updatedBy,
+      state,
+    };
+  });
+}
 
 /** Plugin configuration for the engine. */
 export interface Config {
@@ -57,6 +137,8 @@ export interface Config {
   journalMaxSegments: number;
   /** Drop archived journal segments older than this many days; 0 disables the age check. */
   journalRetentionDays: number;
+  /** Flush journal files and the state pointer to disk before resolving. */
+  journalFsync?: boolean;
   /**
    * Deprecated compatibility key. Machine writes are now enabled only from
    * the panel for the current session; this value is accepted but ignored.
@@ -68,6 +150,11 @@ export interface Config {
   activeSession?: string;
   /** Follow the host session working directory and bind/clear the active project automatically. */
   autoProjectActivation?: boolean;
+  /**
+   * Refuse writes when another process owns the same data directory. Reads
+   * remain available; the second writer gets `E_STATE_LOCKED`.
+   */
+  singleWriter?: boolean;
 }
 
 /** Schemastery schema of {@link Config}. */
@@ -80,10 +167,12 @@ export const Config: Schema<Config> = Schema.object({
   journalLimit: Schema.natural().default(1000),
   journalMaxSegments: Schema.natural().default(50),
   journalRetentionDays: Schema.natural().default(30),
+  journalFsync: Schema.boolean().default(false),
   allowSystemWrite: Schema.boolean().default(false),
   activeProfile: Schema.string(),
   activeSession: Schema.string(),
   autoProjectActivation: Schema.boolean().default(true),
+  singleWriter: Schema.boolean().default(true),
 });
 
 /** Where the engine keeps state. */
@@ -96,7 +185,7 @@ export interface EnvServiceDeps {
 export interface ResolveView {
   scope: ScopeId;
   revision: number;
-  values: Record<string, { value: string; kind: string; secret: boolean; sources: ScopeId[] }>;
+  values: Record<string, { value: string; kind: EnvKind; secret: boolean; sources: ScopeId[] }>;
 }
 
 /** Result of registering a project marker watcher. */
@@ -109,6 +198,19 @@ export interface ProjectWatchView {
   reused: boolean;
 }
 
+/** One filesystem watcher plus the sessions that opted into it. */
+interface ProjectWatch {
+  readonly handle: ProjectWatchHandle;
+  /**
+   * Host sessions that opted into this root. Weak references keep a session
+   * object collectable after the host closes it; dead entries are pruned on
+   * every owner lookup.
+   */
+  readonly owners: WeakRef<object>[];
+  /** One panel/no-session interest, shared by every stateless request. */
+  panel: boolean;
+}
+
 /** Engine API exposed as `ctx.envCore`. */
 export class EnvService extends Service {
   readonly config: Config;
@@ -119,11 +221,35 @@ export class EnvService extends Service {
   private readonly now: () => Date;
   private initialized = false;
   private readonly initPromise: Promise<void>;
-  private readonly projectWatches = new Map<string, ProjectWatchHandle>();
+  private readonly projectWatches = new Map<string, ProjectWatch>();
+  /**
+   * Session-local project pointers. `state.activeProject` remains the last
+   * activation for the panel and for callers without a session, but a tool
+   * call must never resolve `project` through another session's pointer.
+   */
+  private readonly sessionProjects = new WeakMap<object, ProjectActivation>();
+  /**
+   * Live sessions by durable id, used by stateless panel HTTP requests. A
+   * `WeakRef` keeps a closed session collectable while its activation still
+   * owns a shared watcher or the panel hint.
+   */
+  private readonly sessionRefs = new Map<string, WeakRef<object>>();
+  /**
+   * Panel-only sessions that have no host object yet (or anymore). The stub
+   * is kept stable so two panel requests for the same session share one
+   * project pointer. The cap bounds memory from arbitrary header values.
+   */
+  private readonly sessionStubs = new Map<string, object>();
+  /** Session that wrote the current global panel hint; not persisted. */
+  private activeProjectOwner: WeakRef<object> | undefined;
   private journalChecked = false;
   private readonly journalDeletes: string[] = [];
   /** Session-only human opt-in for machine-wide writes; never persisted. */
   private machineWrite = false;
+  /** Commits that mutate the state document run one at a time. */
+  private readonly commits = new SerialQueue();
+  /** Cross-process single-writer lease; absent for injected stores and opt-out. */
+  private ownerLease: OwnerLease | undefined;
 
   constructor(ctx: Context, config: Config, deps: EnvServiceDeps = {}) {
     super(ctx, "envCore");
@@ -131,32 +257,45 @@ export class EnvService extends Service {
     this.now = deps.now ?? (() => new Date());
     const dataDir = config.dataDir ?? defaultDataDir();
     this.dataDir = dataDir;
-    this.store = deps.store ?? new FileStateStore(dataDir);
+    this.store = deps.store ?? new FileStateStore(dataDir, { fsync: config.journalFsync });
     this.blobs = this.store.blobs;
     this.initPromise = this.init(deps.store !== undefined, config.storageBackend);
   }
 
   private async init(hasExplicitStore: boolean, backendName: string): Promise<void> {
-    if (!hasExplicitStore) {
-      const ctx = this.ctx as unknown as {
-        get?: (name: string) => Parameters<typeof openKvStore>[0] | undefined;
-      };
-      const storage = ctx.get?.("storage");
-      if (storage) {
-        const kv = await openKvStore(storage, backendName, this.dataDir);
-        if (kv) {
-          this.store = kv;
-          this.blobs = kv.blobs;
+    if (!hasExplicitStore && this.config.singleWriter !== false) {
+      this.ownerLease = await acquireDataDirOwner(this.dataDir);
+    }
+    try {
+      if (!hasExplicitStore) {
+        const ctx = this.ctx as unknown as {
+          get?: (name: string) => Parameters<typeof openKvStore>[0] | undefined;
+        };
+        const storage = ctx.get?.("storage");
+        if (storage) {
+          const kv = await openKvStore(storage, backendName, this.dataDir);
+          if (kv) {
+            this.store = kv;
+            this.blobs = kv.blobs;
+          }
         }
       }
+      this.state = await this.store.load();
+      let changed = this.purgeSessions();
+      // A plan that was staged but never applied must not accumulate across
+      // restarts. Ten-minute TTLs make this a bounded, cheap sweep.
+      if (this.prunePlans()) changed = true;
+      if (changed) {
+        await this.flushJournal();
+        await this.persist();
+      }
+      this.initialized = true;
+    } catch (error) {
+      const lease = this.ownerLease;
+      this.ownerLease = undefined;
+      await lease?.release();
+      throw error;
     }
-    this.state = await this.store.load();
-    let changed = this.purgeSessions();
-    // A plan that was staged but never applied must not accumulate across
-    // restarts. Ten-minute TTLs make this a bounded, cheap sweep.
-    if (this.prunePlans()) changed = true;
-    if (changed) await this.store.save(this.state);
-    this.initialized = true;
   }
 
   /** Drop plans whose TTL elapsed before this process started. */
@@ -178,8 +317,159 @@ export class EnvService extends Service {
     return { profile: this.config.activeProfile, session: this.config.activeSession };
   }
 
+  /**
+   * Remember a DSH session object by its durable id. A resumed session can
+   * replace an older object with the same id; move the project pointer when
+   * the replacement has none, so the panel and the host keep one answer.
+   */
+  private rememberSession(session: object): void {
+    const id = (session as { id?: unknown }).id;
+    if (typeof id !== "string" || id.length === 0) return;
+    const previous = this.sessionRefs.get(id)?.deref();
+    if (previous === session) return;
+    const stub = this.sessionStubs.get(id);
+    // A panel stub is already stable in its own map; promoting it to the
+    // weak live-session map would let it be collected between two requests.
+    if (stub === session) return;
+    const source = previous ?? stub;
+    const pointer = source ? this.sessionProjects.get(source) : undefined;
+    this.sessionRefs.set(id, new WeakRef(session));
+    if (source && source !== session) {
+      if (pointer && !this.sessionProjects.has(session)) {
+        this.sessionProjects.set(session, pointer);
+      }
+      this.sessionProjects.delete(source);
+    }
+    this.sessionStubs.delete(id);
+  }
+
+  private sessionFor(id: string): object {
+    const ref = this.sessionRefs.get(id);
+    const live = ref?.deref();
+    if (live) return live;
+    if (ref) this.sessionRefs.delete(id);
+    const existing = this.sessionStubs.get(id);
+    if (existing) return existing;
+    const stub = Object.create(null) as object;
+    Object.defineProperty(stub, "id", { value: id, enumerable: true });
+    if (this.sessionStubs.size >= 128) {
+      // The cap check guarantees a first key and a live stub.
+      const oldest = this.sessionStubs.keys().next().value!;
+      const stale = this.sessionStubs.get(oldest)!;
+      this.sessionProjects.delete(stale);
+      this.sessionStubs.delete(oldest);
+    }
+    this.sessionStubs.set(id, stub);
+    return stub;
+  }
+
+  /**
+   * Run a stateless panel request under the session named by its URL. The
+   * id is only a lookup key: an unknown or stale id gets an empty session,
+   * never the global last activation.
+   */
+  async runInSession<T>(id: string | undefined, run: () => T | Promise<T>): Promise<T> {
+    if (!id) return run();
+    return runWithSession(this.sessionFor(id), run);
+  }
+
+  /** Live owners of one watcher, pruning collected and duplicate references. */
+  private liveWatchOwners(watch: ProjectWatch): object[] {
+    const live: object[] = [];
+    let write = 0;
+    for (const ref of watch.owners) {
+      const owner = ref.deref();
+      if (!owner) continue;
+      live.push(owner);
+      watch.owners[write] = ref;
+      write += 1;
+    }
+    watch.owners.length = write;
+    return live;
+  }
+
+  private addWatchOwner(watch: ProjectWatch, session: object | null): void {
+    if (!session) {
+      watch.panel = true;
+      return;
+    }
+    if (!this.liveWatchOwners(watch).includes(session)) {
+      watch.owners.push(new WeakRef(session));
+    }
+  }
+
+  /**
+   * Release one session's (or the panel's) interest in a root. The watcher
+   * closes only when no session and no panel interest remain, so a panel
+   * deactivation can never stop a watcher another session still uses.
+   */
+  private releaseWatchOwner(root: string, session: object | null): boolean {
+    const watch = this.projectWatches.get(root);
+    if (!watch) return false;
+    if (session === null) {
+      if (!watch.panel) {
+        this.closeWatchIfUnowned(root, watch);
+        return false;
+      }
+      watch.panel = false;
+    } else {
+      const owners = this.liveWatchOwners(watch);
+      const index = owners.indexOf(session);
+      if (index < 0) {
+        this.closeWatchIfUnowned(root, watch);
+        return false;
+      }
+      owners.splice(index, 1);
+      watch.owners.splice(0, watch.owners.length, ...owners.map((owner) => new WeakRef(owner)));
+    }
+    this.closeWatchIfUnowned(root, watch);
+    return true;
+  }
+
+  /** Close a watcher whose last session/panel owner is gone. */
+  private closeWatchIfUnowned(root: string, watch: ProjectWatch): boolean {
+    if (watch.panel || this.liveWatchOwners(watch).length > 0) return false;
+    watch.handle.close();
+    this.projectWatches.delete(root);
+    return true;
+  }
+
+  /** Active project for the current session, or the panel-wide last activation. */
+  private activeProject(): ProjectActivation | undefined {
+    const session = currentSession();
+    if (session) {
+      // Registering here covers a host session that only reads state before
+      // its first activation, so a later panel request can find it by id.
+      this.rememberSession(session);
+      return this.sessionProjects.get(session);
+    }
+    return this.state.activeProject;
+  }
+
+  /** True when a live session or the panel hint still points at one scope. */
+  private scopeInUse(scope: ScopeId): boolean {
+    if (this.state.activeProject?.scope === scope) return true;
+    const check = (session: object | undefined): boolean =>
+      session !== undefined && this.sessionProjects.get(session)?.scope === scope;
+    for (const ref of this.sessionRefs.values()) {
+      if (check(ref.deref())) return true;
+    }
+    for (const stub of this.sessionStubs.values()) {
+      if (check(stub)) return true;
+    }
+    return false;
+  }
+
   /** Resolve the public `project` alias against the active project marker. */
   private scopeId(scope: string): ScopeId {
+    const session = currentSession();
+    if (session) {
+      this.rememberSession(session);
+      // An explicit null tells `resolveScopeId` there is no project for this
+      // session. Passing undefined would trigger its default and leak the
+      // panel-wide last activation into an unactivated session.
+      return resolveScopeId(this.state, scope, this.sessionProjects.get(session) ?? null);
+    }
     return resolveScopeId(this.state, scope);
   }
 
@@ -202,6 +492,32 @@ export class EnvService extends Service {
         if (snapshot.scope === id) delete this.state.snapshots[ref];
       }
       removed = true;
+    }
+    // Older releases could journal a session write before the scope was
+    // purged. Keep the invariant for documents written by those versions too.
+    const journal = this.state.journal.filter((record) => !isSessionScope(record.scope));
+    if (journal.length !== this.state.journal.length) {
+      this.state.journal = journal;
+      removed = true;
+    }
+    for (const [id, segment] of Object.entries(this.state.journalSegments ?? {})) {
+      if (!segment.records) continue;
+      const kept = segment.records.filter((record) => !isSessionScope(record.scope));
+      if (kept.length === segment.records.length) continue;
+      removed = true;
+      if (kept.length === 0) {
+        if (segment.file) this.journalDeletes.push(segment.file);
+        delete this.state.journalSegments?.[id];
+        continue;
+      }
+      segment.records = kept;
+      segment.from = kept[0]!.seq;
+      segment.to = kept.at(-1)!.seq;
+      segment.count = kept.length;
+      if (segment.file) {
+        this.journalDeletes.push(segment.file);
+        delete segment.file;
+      }
     }
     return removed;
   }
@@ -248,6 +564,50 @@ export class EnvService extends Service {
     return this.now().toISOString();
   }
 
+  /** Session scopes are process-local: they never enter the persisted document. */
+  private persistableState(): EnvState {
+    const persistent = (id: string): boolean => !isSessionScope(id);
+    const scopes: EnvState["scopes"] = {};
+    for (const [id, node] of Object.entries(this.state.scopes)) {
+      if (persistent(id) && node.kind !== "session") scopes[id] = node;
+    }
+    const entries: EnvState["entries"] = {};
+    for (const [id, rows] of Object.entries(this.state.entries)) {
+      if (scopes[id]) entries[id] = rows;
+    }
+    const revisions: EnvState["revisions"] = {};
+    for (const [id, revision] of Object.entries(this.state.revisions)) {
+      if (scopes[id]) revisions[id] = revision;
+    }
+    const ledgers: EnvState["ledgers"] = {};
+    for (const [id, ledger] of Object.entries(this.state.ledgers)) {
+      if (scopes[id]) ledgers[id] = ledger;
+    }
+    const plans: EnvState["plans"] = {};
+    for (const [id, plan] of Object.entries(this.state.plans)) {
+      if (persistent(plan.scope)) plans[id] = plan;
+    }
+    const snapshots: EnvState["snapshots"] = {};
+    for (const [ref, snapshot] of Object.entries(this.state.snapshots)) {
+      if (persistent(snapshot.scope)) snapshots[ref] = snapshot;
+    }
+    return {
+      ...this.state,
+      scopes,
+      entries,
+      revisions,
+      ledgers,
+      plans,
+      snapshots,
+      journal: this.state.journal.filter((record) => persistent(record.scope)),
+    };
+  }
+
+  /** Persist everything except session-local scopes. */
+  private persist(): Promise<void> {
+    return this.store.save(this.persistableState());
+  }
+
   private get entries(): EnvState["entries"] {
     return this.state.entries;
   }
@@ -282,7 +642,7 @@ export class EnvService extends Service {
     node.globs = globs.map((glob) => glob.trim()).filter((glob) => glob.length > 0);
     node.label = name;
     this.state.revisions[id] = (this.state.revisions[id] ?? 0) + 1;
-    await this.store.save(this.state);
+    await this.persist();
     return structuredClone(node);
   }
 
@@ -293,6 +653,137 @@ export class EnvService extends Service {
       .filter((node) => node.kind === "project" && node.origin)
       .sort((left, right) => left.id.localeCompare(right.id))
       .map((node) => structuredClone(node));
+  }
+
+  /**
+   * Delete one project scope and its owned data. The active project and every
+   * live session pointer must be released first; otherwise a later marker
+   * event could resurrect a half-deleted scope. Existing entries require
+   * `force` so an accidental click cannot erase a project's variables.
+   */
+  async removeProject(
+    name: string,
+    options: { force?: boolean } = {},
+  ): Promise<{
+    removed: true;
+    scope: ScopeId;
+    entries: number;
+    snapshots: number;
+    warnings?: string[];
+  }> {
+    await this.ready();
+    // Removing a scope races every other state mutation; keep it in the same
+    // commit queue as apply/rollback/external so a concurrent plan cannot
+    // resurrect entries that this call just removed.
+    return this.commits.run(() => this.removeProjectEntries(name, options));
+  }
+
+  private async removeProjectEntries(
+    name: string,
+    options: { force?: boolean },
+  ): Promise<{
+    removed: true;
+    scope: ScopeId;
+    entries: number;
+    snapshots: number;
+    warnings?: string[];
+  }> {
+    const id = normalizeScopeId(name.includes(":") ? name : `project:${name}`);
+    const node = this.state.scopes[id];
+    if (!node || node.kind !== "project") {
+      throw new EnvError(ErrorCode.scopeNotFound, `unknown project scope: ${id}`);
+    }
+    if (this.scopeInUse(id)) {
+      throw new EnvError(
+        ErrorCode.stateInconsistent,
+        `project ${id} is still active; run env_project deactivate first`,
+      );
+    }
+    const entries = Object.keys(this.state.entries[id] ?? {}).length;
+    if (entries > 0 && options.force !== true) {
+      throw new EnvError(
+        ErrorCode.stateInconsistent,
+        `project ${id} owns ${entries} entries; pass force to delete them`,
+      );
+    }
+    const origin = node.origin ? resolve(node.origin) : undefined;
+    const watch = origin ? this.projectWatches.get(origin) : undefined;
+    if (watch) {
+      const owners = this.liveWatchOwners(watch);
+      if (watch.panel || owners.length > 0) {
+        throw new EnvError(
+          ErrorCode.stateInconsistent,
+          `project ${id} still has an active watcher; run env_project deactivate first`,
+        );
+      }
+    }
+
+    const snapshotRefs = Object.values(this.state.snapshots)
+      .filter((snapshot) => snapshot.scope === id)
+      .map((snapshot) => snapshot.ref);
+    const removedPlans = Object.entries(this.state.plans).filter(([, plan]) => plan.scope === id);
+    const removedSnapshots = Object.entries(this.state.snapshots).filter(
+      ([, snapshot]) => snapshot.scope === id,
+    );
+    const restore = {
+      node,
+      entries: this.state.entries[id],
+      revision: this.state.revisions[id],
+      ledger: this.state.ledgers[id],
+    };
+    for (const [planId] of removedPlans) delete this.state.plans[planId];
+    for (const [ref] of removedSnapshots) delete this.state.snapshots[ref];
+    delete this.state.scopes[id];
+    delete this.state.entries[id];
+    delete this.state.revisions[id];
+    delete this.state.ledgers[id];
+    try {
+      await this.persist();
+    } catch (error) {
+      // The document did not reach disk. Restore every map so memory still
+      // describes the last saved revision; the caller may retry the removal.
+      this.state.scopes[id] = restore.node;
+      if (restore.entries) this.state.entries[id] = restore.entries;
+      if (restore.revision !== undefined) this.state.revisions[id] = restore.revision;
+      if (restore.ledger) this.state.ledgers[id] = restore.ledger;
+      for (const [planId, plan] of removedPlans) this.state.plans[planId] = plan;
+      for (const [ref, snapshot] of removedSnapshots) this.state.snapshots[ref] = snapshot;
+      try {
+        await this.persist();
+      } catch {
+        // Keep the original failure; memory is back to the pre-removal shape
+        // and the next save will retry from a consistent document.
+      }
+      throw new EnvError(
+        ErrorCode.stateInconsistent,
+        `project ${id} removal could not be saved: ${error instanceof Error ? error.message : String(error)}`,
+        { cause: error },
+      );
+    }
+
+    // Close an unowned watcher only after the removal reached disk. A failed
+    // save leaves the watcher untouched, so a retry starts from the same state.
+    if (watch && origin) {
+      watch.handle.close();
+      this.projectWatches.delete(origin);
+    }
+
+    const warnings: string[] = [];
+    for (const ref of snapshotRefs) {
+      try {
+        await this.blobs?.delete(`snapshots/${ref}.json`);
+      } catch (error) {
+        warnings.push(`snapshot ${ref} cleanup failed: ${(error as Error).message}`);
+      }
+    }
+    this.emit("env/projectRemoved", { scope: id, origin, entries });
+    return {
+      removed: true,
+      scope: id,
+      entries,
+      snapshots: snapshotRefs.length,
+      ...(warnings.length > 0 ? { warnings } : {}),
+    };
   }
 
   /** Deepest project scope matching one working directory. */
@@ -369,7 +860,7 @@ export class EnvService extends Service {
       globs: found.globs,
       env: { ...found.env },
       bound: Boolean(existing),
-      active: this.state.activeProject?.scope === scopeId,
+      active: this.activeProject()?.scope === scopeId,
       conflict,
       managed,
       set,
@@ -446,7 +937,7 @@ export class EnvService extends Service {
       // bindProject returns a clone, so update the node held by state.
       const stored = ensureScope(this.state, node.id);
       stored.managed = enabled;
-      await this.store.save(this.state);
+      await this.persist();
     }
     const active: ProjectActivation = {
       scope: node.id,
@@ -454,15 +945,35 @@ export class EnvService extends Service {
       cwd: resolve(cwd),
       activatedAt: this.now().toISOString(),
     };
+    const session = currentSession();
+    if (session) this.rememberSession(session);
+    const previous = session ? this.sessionProjects.get(session) : this.state.activeProject;
+    if (previous && !this.sameProjectRoot(dirname(previous.file), found.root)) {
+      // Switching roots must release the old interest before the new pointer
+      // is written. Otherwise the old watcher stays alive and a later marker
+      // edit there can reactivate the project this session just left.
+      const previousRoot = dirname(previous.file);
+      this.releaseWatchOwner(
+        this.projectWatches.has(previousRoot) ? previousRoot : previous.cwd,
+        session ?? null,
+      );
+    }
+    if (session) this.sessionProjects.set(session, structuredClone(active));
     this.state.activeProject = active;
-    await this.store.save(this.state);
+    this.activeProjectOwner = session ? new WeakRef(session) : undefined;
+    await this.persist();
     if (options.watch !== false) {
-      // Activating a project opts into marker watching. The watcher only files
-      // events; it never opens a second watcher when `refreshProject` re-enters.
-      await this.watchProject(cwd, {
+      // Watch the project root, not the caller's subdirectory. Activating the
+      // same project from two subdirectories must reuse one watcher.
+      await this.watchProject(found.root, {
         fileName: options.fileName,
         apply: options.apply !== false,
       });
+      // A markerless subdirectory watcher installed before this marker existed
+      // observes the same ancestors as the new root watcher. Release this
+      // session's stale descendant interest so a later marker edit cannot
+      // reactivate the parent after this session moved elsewhere.
+      await this.releaseSubsumedWatches(found.root, session, options.fileName);
     }
     return {
       project: structuredClone(node),
@@ -485,32 +996,76 @@ export class EnvService extends Service {
     options: { fileName?: string; apply?: boolean; debounceMs?: number } = {},
   ): Promise<ProjectWatchView> {
     await this.ready();
-    const root = resolve(cwd);
+    const requested = resolve(cwd);
     const fileName = options.fileName ?? this.config.defaultProjectFile;
+    const found = await this.discoverProject(requested, fileName);
+    // Canonicalize to the nearest marker. A project may be entered from any
+    // subdirectory; keying by the requested cwd would create one watcher per
+    // subdirectory even though all of them observe the same marker.
+    const root = found?.root ?? requested;
+    const session = currentSession();
+    if (session) this.rememberSession(session);
     const existing = this.projectWatches.get(root);
     if (existing) {
-      const found = await this.discoverProject(root, fileName);
+      // A second session may share the same project root. Keep the watcher
+      // alive until every session (and the panel, if any) releases it.
+      this.addWatchOwner(existing, session ?? null);
       return {
         cwd: root,
         file: found,
         root: found?.root,
         watching: true,
-        directories: [...existing.directories],
+        directories: [...existing.handle.directories],
         reused: true,
       };
     }
+    let watch!: ProjectWatch;
     const handle = watchProjectDirs(root, {
       fileName,
       debounceMs: options.debounceMs,
       onChange: (changed) => {
-        void this.refreshProject(changed, {
-          fileName,
-          apply: options.apply !== false,
-        });
+        // The watcher callback runs outside the host's pre-step, so restore an
+        // activating session before rebinding. Pick a live owner rather than
+        // the first creator: the creator may have deactivated while another
+        // session still shares this root.
+        const owners = this.liveWatchOwners(watch);
+        if (!watch.panel && owners.length === 0) {
+          // Every session that opted in was collected; the pending event must
+          // not keep an ownerless watcher alive.
+          watch.handle.close();
+          this.projectWatches.delete(root);
+          return;
+        }
+        const primary = owners[0];
+        const refresh = async () => {
+          const active = await this.refreshProject(changed, {
+            fileName,
+            apply: options.apply !== false,
+          });
+          if (active === null) {
+            // The marker disappeared. Every session sharing this root must
+            // drop its pointer, not only the session that ran the refresh.
+            for (const owner of owners) {
+              await runWithSession(owner, () => this.deactivateProject());
+            }
+          } else if (active) {
+            // The shared project scope is common; propagate the refreshed
+            // activation to the other sessions without applying it again.
+            for (const owner of owners) {
+              // A session may have deactivated while the marker refresh was
+              // in flight; never resurrect a pointer it already dropped.
+              if (this.sessionProjects.has(owner)) {
+                this.sessionProjects.set(owner, structuredClone(active));
+              }
+            }
+          }
+        };
+        void (primary ? runWithSession(primary, refresh) : refresh());
       },
     });
-    this.projectWatches.set(root, handle);
-    const found = await this.discoverProject(root, fileName);
+    watch = { handle, owners: [], panel: false };
+    this.addWatchOwner(watch, session ?? null);
+    this.projectWatches.set(root, watch);
     return {
       cwd: root,
       file: found,
@@ -521,25 +1076,95 @@ export class EnvService extends Service {
     };
   }
 
-  /** Stop watching one directory. Returns false when no watcher was installed. */
-  async unwatchProject(cwd: string): Promise<{ cwd: string; watching: false; removed: boolean }> {
+  /**
+   * Release the activating session's (or panel's) watchers that sit under a
+   * newly activated root and no longer have a marker of their own. They were
+   * installed before the root marker existed and observe the same ancestors, so
+   * keeping them would let a later marker edit reactivate the parent after the
+   * session moved elsewhere. A nested directory with its own marker is a
+   * separate project and is kept.
+   */
+  private async releaseSubsumedWatches(
+    root: string,
+    session: object | null | undefined,
+    fileName?: string,
+  ): Promise<void> {
+    const marker = fileName ?? this.config.defaultProjectFile;
+    for (const key of Array.from(this.projectWatches.keys())) {
+      if (this.sameProjectRoot(key, root) || !this.isDescendantPath(root, key)) continue;
+      const found = await this.discoverProject(key, marker);
+      if (found && this.sameProjectRoot(found.root, key)) continue;
+      this.releaseWatchOwner(key, session ?? null);
+    }
+  }
+
+  /** True when `candidate` is strictly below `root`. */
+  private isDescendantPath(root: string, candidate: string): boolean {
+    // `path.relative` is case-insensitive on Windows, so normalizing case by
+    // hand would be wrong on POSIX and unnecessary here.
+    const rel = relative(resolve(root), resolve(candidate));
+    return rel.length > 0 && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+  }
+
+  /**
+   * Map a caller directory to the watcher key. Watchers are keyed by the
+   * canonical project root, while callers may still hold the subdirectory they
+   * activated from.
+   */
+  private async watchRootForRelease(cwd: string, fileName: string): Promise<string> {
+    const requested = resolve(cwd);
+    if (this.projectWatches.has(requested)) return requested;
+    const found = await this.discoverProject(requested, fileName);
+    if (found && this.projectWatches.has(found.root)) return found.root;
+    const active = this.activeProject();
+    if (active && this.sameProjectRoot(active.cwd, requested)) {
+      const activeRoot = dirname(active.file);
+      if (this.projectWatches.has(activeRoot)) return activeRoot;
+    }
+    return requested;
+  }
+
+  /**
+   * Release this session's watch interest. A no-session call releases only
+   * the panel slot, so it cannot stop a watcher a host session still uses.
+   */
+  async unwatchProject(cwd: string): Promise<{ cwd: string; watching: boolean; removed: boolean }> {
     await this.ready();
-    const root = resolve(cwd);
-    const handle = this.projectWatches.get(root);
-    if (!handle) return { cwd: root, watching: false, removed: false };
-    handle.close();
-    this.projectWatches.delete(root);
-    return { cwd: root, watching: false, removed: true };
+    const root = await this.watchRootForRelease(cwd, this.config.defaultProjectFile);
+    const session = currentSession();
+    const removed = this.releaseWatchOwner(root, session ?? null);
+    return { cwd: root, watching: this.projectWatches.has(root), removed };
   }
 
   /** Clear the active project without deleting its scope or entries. */
   async deactivateProject(): Promise<boolean> {
     await this.ready();
+    const session = currentSession();
+    if (session) {
+      this.rememberSession(session);
+      const own = this.sessionProjects.get(session);
+      if (!own) return false;
+      // Release the watcher interest before dropping the pointer: a marker
+      // event racing with deactivation must not resolve this half-closed
+      // session and reactivate the project.
+      await this.unwatchProject(own.cwd);
+      this.sessionProjects.delete(session);
+      // The last activation is only a panel hint. Clear it only when this
+      // session wrote it; another session may have activated the same project
+      // afterwards, and its hint must survive this deactivation.
+      if (this.activeProjectOwner?.deref() === session) {
+        delete this.state.activeProject;
+        this.activeProjectOwner = undefined;
+        await this.persist();
+      }
+      return true;
+    }
     const active = this.state.activeProject;
     if (!active) return false;
     await this.unwatchProject(active.cwd);
     delete this.state.activeProject;
-    await this.store.save(this.state);
+    this.activeProjectOwner = undefined;
+    await this.persist();
     return true;
   }
 
@@ -562,7 +1187,7 @@ export class EnvService extends Service {
     await this.ready();
     const normalized = resolve(cwd);
     const found = await this.discoverProject(normalized, options.fileName);
-    const active = this.state.activeProject;
+    const active = this.activeProject();
     if (!found) {
       if (!active) return { action: "none", cwd: normalized };
       await this.deactivateProject();
@@ -590,14 +1215,15 @@ export class EnvService extends Service {
       : resolve(left) === resolve(right);
   }
 
+  /** Rebind a marker change; `null` means the marker disappeared. */
   private async refreshProject(
     cwd: string,
     options: { fileName?: string; apply?: boolean },
-  ): Promise<void> {
+  ): Promise<ProjectActivation | null | undefined> {
     try {
       const found = await this.discoverProject(cwd, options.fileName);
       if (!found) {
-        const active = this.state.activeProject;
+        const active = this.activeProject();
         if (active && this.sameProjectRoot(active.cwd, resolve(cwd))) {
           // The marker that established the active project disappeared. Close
           // the watcher and clear the binding so the next pre-step cannot keep
@@ -605,7 +1231,7 @@ export class EnvService extends Service {
           await this.deactivateProject();
         }
         this.emit("env/projectMissing", { cwd: resolve(cwd) });
-        return;
+        return null;
       }
       const result = await this.activateProject(cwd, {
         fileName: options.fileName,
@@ -613,11 +1239,13 @@ export class EnvService extends Service {
         watch: false,
       });
       this.emit("env/projectActivated", result.active);
+      return result.active;
     } catch (error) {
       this.emit("env/projectError", {
         cwd: resolve(cwd),
         message: error instanceof Error ? error.message : String(error),
       });
+      return undefined;
     }
   }
 
@@ -628,12 +1256,12 @@ export class EnvService extends Service {
     file?: ProjectFileInfo;
   }> {
     await this.ready();
-    const active = this.state.activeProject ? structuredClone(this.state.activeProject) : undefined;
+    const active = this.activeProject();
     if (!active) return {};
     const node = this.state.scopes[active.scope];
     const file = await this.discoverProject(active.cwd);
     return {
-      active,
+      active: structuredClone(active),
       project: node ? structuredClone(node) : undefined,
       file,
     };
@@ -694,6 +1322,22 @@ export class EnvService extends Service {
     };
   }
 
+  /**
+   * Count one scope without materialising or sorting its entries. The panel's
+   * first-paint summary only needs revision and total, so this keeps an
+   * 8k-entry scope off the allocation-heavy `list()` path.
+   */
+  async count(scope: string): Promise<{ scope: ScopeId; revision: number; total: number }> {
+    await this.ready();
+    const id = this.scopeId(scope);
+    ensureScope(this.state, id);
+    return {
+      scope: id,
+      revision: this.state.revisions[id]!,
+      total: Object.keys(this.state.entries[id]!).length,
+    };
+  }
+
   private toView(entry: EnvEntry, reveal: boolean): EntryView {
     const masked = entry.kind === "secret" && !reveal;
     return {
@@ -707,27 +1351,48 @@ export class EnvService extends Service {
     };
   }
 
-  /** Read one resolved value with provenance. */
-  async get(
-    key: string,
-    scope: string,
-    options: { reveal?: boolean } = {},
-  ): Promise<{ key: string; kind: string; value?: string; masked: boolean; sources: ScopeId[] }> {
+  /** Read one resolved value with provenance and the per-layer chain. */
+  async get(key: string, scope: string, options: { reveal?: boolean } = {}): Promise<EntryDetail> {
     await this.ready();
     const id = this.scopeId(scope);
     const resolved = await this.resolve(id);
     const found = resolved.values[keyId(key)];
+    const reveal = options.reveal === true;
+    const layers = this.layerChain(id, key, reveal);
     if (!found) {
+      const masks = layers.filter((row) => row.state === "masked");
+      if (masks.length > 0) {
+        const maskedBy = masks.map((row) => row.scope);
+        return {
+          key,
+          kind: "string",
+          masked: true,
+          hidden: true,
+          maskedBy,
+          sources: maskedBy,
+          layers,
+        };
+      }
       throw new EnvError(ErrorCode.valueInvalid, `environment variable not found: ${key}`);
     }
-    const masked = found.secret && options.reveal !== true;
+    const masked = found.secret && !reveal;
     return {
       key,
       kind: found.kind,
       value: masked ? undefined : found.value,
       masked,
       sources: found.sources,
+      layers,
     };
+  }
+
+  /** One row per scope in the chain, including the losing layers. */
+  private layerChain(
+    id: ScopeId,
+    key: string,
+    reveal: boolean,
+  ): ReturnType<typeof buildLayerChain> {
+    return buildLayerChain(this.layersFor(id), key, reveal);
   }
 
   private layersFor(id: ScopeId) {
@@ -772,7 +1437,7 @@ export class EnvService extends Service {
     await this.ready();
     if (!(planId in this.state.plans)) return false;
     delete this.state.plans[planId];
-    await this.store.save(this.state);
+    await this.persist();
     return true;
   }
 
@@ -799,9 +1464,11 @@ export class EnvService extends Service {
       diff,
       options.actor ?? "tool:env_set",
       this.config.planTtlMs,
+      undefined,
+      this.now(),
     );
     this.savePlan(plan);
-    await this.store.save(this.state);
+    await this.persist();
     return plan;
   }
 
@@ -820,9 +1487,18 @@ export class EnvService extends Service {
     const ops: EnvOp[] = keys.map((key) => ({ op: "unset" as const, key: validateKey(key) }));
     const nextEntries = applyOps(this.state.entries[id] ?? {}, ops);
     const diff = this.diffFor(id, nextEntries);
-    const plan = createPlan(this.state, id, ops, diff, actor, this.config.planTtlMs);
+    const plan = createPlan(
+      this.state,
+      id,
+      ops,
+      diff,
+      actor,
+      this.config.planTtlMs,
+      undefined,
+      this.now(),
+    );
     this.savePlan(plan);
-    await this.store.save(this.state);
+    await this.persist();
     return plan;
   }
 
@@ -904,9 +1580,10 @@ export class EnvService extends Service {
       options.actor ?? "tool:env_set",
       this.config.planTtlMs,
       ledger,
+      this.now(),
     );
     this.savePlan(plan);
-    await this.store.save(this.state);
+    await this.persist();
     return plan;
   }
 
@@ -925,9 +1602,18 @@ export class EnvService extends Service {
     }
     const nextEntries = applyOps(this.state.entries[id] ?? {}, ops);
     const diff = this.diffFor(id, nextEntries);
-    const plan = createPlan(this.state, id, ops, diff, actor, this.config.planTtlMs, ledger);
+    const plan = createPlan(
+      this.state,
+      id,
+      ops,
+      diff,
+      actor,
+      this.config.planTtlMs,
+      ledger,
+      this.now(),
+    );
     this.savePlan(plan);
-    await this.store.save(this.state);
+    await this.persist();
     return plan;
   }
 
@@ -977,7 +1663,8 @@ export class EnvService extends Service {
       }
     }
 
-    const pathEntry = Object.values(entries).find((entry) => keyId(entry.key) === "PATH");
+    const pathKey = seen.get("PATH");
+    const pathEntry = pathKey === undefined ? undefined : entries[pathKey];
     const ledger = structuredClone(this.state.ledgers[id] ?? { managed: {}, order: [] });
     let ledgerChanged = false;
     const missing: string[] = [];
@@ -1140,7 +1827,9 @@ export class EnvService extends Service {
         if (segment.file || !segment.records || segment.records.length === 0) continue;
         try {
           const name = `journal/${segment.id}.ndjson`;
-          await this.blobs.put(name, segment.records.map((row) => JSON.stringify(row)).join("\n"));
+          await this.blobs.put(name, segment.records.map((row) => JSON.stringify(row)).join("\n"), {
+            durable: this.config.journalFsync,
+          });
           segment.file = name;
           segment.count = segment.records.length;
         } catch {
@@ -1222,9 +1911,10 @@ export class EnvService extends Service {
       actor,
       this.config.planTtlMs,
       ledger,
+      this.now(),
     );
     this.savePlan(plan);
-    await this.store.save(this.state);
+    await this.persist();
     return plan;
   }
 
@@ -1236,14 +1926,34 @@ export class EnvService extends Service {
     return plan;
   }
 
-  /** Apply a staged plan. */
+  /** Apply a staged plan. Commits are serialized so one plan applies once. */
   async apply(planId: string, actor = "tool:env_apply"): Promise<ApplyResult> {
     await this.ready();
+    return this.commits.run(() => this.commitPlan(planId, actor));
+  }
+
+  private async commitPlan(planId: string, actor: string): Promise<ApplyResult> {
     const plan = this.state.plans[planId];
     if (!plan) throw new EnvError(ErrorCode.planExpired, `plan not found: ${planId}`);
     if (new Date(plan.expiresAt).getTime() < this.now().getTime()) {
       delete this.state.plans[planId];
-      await this.store.save(this.state);
+      try {
+        await this.persist();
+      } catch (error) {
+        // The plan is unusable either way, but a failed cleanup must not leave
+        // memory and disk disagreeing about whether it still exists.
+        this.state.plans[planId] = plan;
+        try {
+          await this.persist();
+        } catch {
+          // Report the original cleanup failure; the plan stays retryable.
+        }
+        throw new EnvError(
+          ErrorCode.stateInconsistent,
+          `plan ${planId} expired, but its cleanup could not be saved: ${error instanceof Error ? error.message : String(error)}`,
+          { cause: error },
+        );
+      }
       throw new EnvError(ErrorCode.planExpired, `plan expired: ${planId}`);
     }
     const current = this.state.revisions[plan.scope] ?? 0;
@@ -1257,28 +1967,57 @@ export class EnvService extends Service {
     const before = this.state.entries[plan.scope] ?? {};
     const snapshot = await this.prepareSnapshot(plan.scope, before);
     const next = applyOps(before, plan.ops);
-    this.state.entries[plan.scope] = next;
-    this.state.revisions[plan.scope] = current + 1;
-    if (plan.ledger) this.state.ledgers[plan.scope] = plan.ledger;
-    delete this.state.plans[planId];
     const keys = plan.ops.map((op) => (op.op === "set" ? op.entry.key : op.key));
-
-    this.state.seq += 1;
-    this.appendJournal({
+    const restore = {
+      revision: current,
+      ledger: this.state.ledgers[plan.scope],
       seq: this.state.seq,
-      ts: this.stamp(),
-      op: "apply",
-      scope: plan.scope,
-      before: snapshot,
-      after: keys.join(","),
-      actor,
-      result: "ok",
-      warnings: [],
-      keys,
-      diff: plan.diff,
-    });
-    await this.flushJournal();
-    await this.store.save(this.state);
+      journal: [...this.state.journal],
+      segments: structuredClone(this.state.journalSegments ?? {}),
+    };
+    try {
+      this.state.entries[plan.scope] = next;
+      this.state.revisions[plan.scope] = current + 1;
+      if (plan.ledger) this.state.ledgers[plan.scope] = plan.ledger;
+      delete this.state.plans[planId];
+      if (!isSessionScope(plan.scope)) {
+        this.state.seq += 1;
+        this.appendJournal({
+          seq: this.state.seq,
+          ts: this.stamp(),
+          op: "apply",
+          scope: plan.scope,
+          before: snapshot,
+          after: String(this.state.revisions[plan.scope]),
+          actor,
+          result: "ok",
+          warnings: [],
+          keys,
+          diff: plan.diff,
+        });
+        await this.flushJournal();
+      }
+      await this.persist();
+    } catch (error) {
+      // The document did not reach disk. Put memory back in the pre-apply
+      // shape and keep the plan so the caller can retry instead of living in a
+      // state no restart would reproduce.
+      this.state.entries[plan.scope] = before;
+      this.state.revisions[plan.scope] = restore.revision;
+      if (restore.ledger) this.state.ledgers[plan.scope] = restore.ledger;
+      else delete this.state.ledgers[plan.scope];
+      this.state.plans[planId] = plan;
+      this.state.seq = restore.seq;
+      this.state.journal = restore.journal;
+      this.state.journalSegments = restore.segments;
+      try {
+        await this.persist();
+      } catch {
+        // A second failure is reported by the original error; the restored
+        // memory state is still what the next successful write would persist.
+      }
+      throw error;
+    }
     this.emit("env/changed", {
       scope: plan.scope,
       keys,
@@ -1344,6 +2083,8 @@ export class EnvService extends Service {
   private async prepareSnapshot(
     scope: ScopeId,
     entries: Record<string, EnvEntry>,
+    reason: Snapshot["reason"] = "apply",
+    protect?: string,
   ): Promise<string> {
     const ledger = structuredClone(this.state.ledgers[scope] ?? { managed: {}, order: [] });
     const payload = JSON.stringify({
@@ -1386,18 +2127,26 @@ export class EnvService extends Service {
       createdAt,
       keyCount: Object.keys(entries).length,
       ledger,
+      reason,
     };
-    if (this.blobs) {
+    if (this.blobs && !isSessionScope(scope)) {
       await this.blobs.put(this.snapshotBlob(base), JSON.stringify({ entries, ledger }));
       this.state.snapshots[ref] = base;
     } else {
+      // Session snapshots stay in memory only; writing their payload to a blob
+      // would put process-local values back on disk.
       this.state.snapshots[ref] = { ...base, entries: structuredClone(entries) };
     }
     const refs = Object.values(this.state.snapshots)
       .filter((item) => item.scope === scope)
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
     while (refs.length > this.config.maxSnapshots) {
-      const oldest = refs.shift();
+      // A rollback is reading `protect`; evicting it here would leave the
+      // journal's `after` ref dangling while the compensation snapshot is
+      // still being created.
+      const index = refs.findIndex((item) => item.ref !== protect);
+      if (index < 0) break;
+      const oldest = refs.splice(index, 1)[0];
       if (oldest) delete this.state.snapshots[oldest.ref];
     }
     await this.collectSnapshotBlobs();
@@ -1421,33 +2170,63 @@ export class EnvService extends Service {
     }
   }
 
-  /** Restore one snapshot. */
+  /** Restore one snapshot as a new, itself undoable revision. */
   async rollback(ref: string, actor = "tool:env_rollback"): Promise<ApplyResult> {
     await this.ready();
+    return this.commits.run(() => this.commitRollback(ref, actor));
+  }
+
+  private async commitRollback(ref: string, actor: string): Promise<ApplyResult> {
     const snapshot = await this.readSnapshot(ref, true);
     const entries = snapshot.entries ?? {};
     const scope = snapshot.scope;
     const current = this.state.entries[scope] ?? {};
+    const revisionBefore = this.state.revisions[scope] ?? 0;
     const diff = this.diffFor(scope, entries);
-    this.state.entries[scope] = structuredClone(entries);
-    if (snapshot.ledger) this.state.ledgers[scope] = structuredClone(snapshot.ledger);
-    this.state.revisions[scope] = (this.state.revisions[scope] ?? 0) + 1;
-    this.state.seq += 1;
-    this.appendJournal({
+    const compensation = await this.prepareSnapshot(scope, current, "rollback", ref);
+    const restore = {
+      ledger: this.state.ledgers[scope],
+      journal: [...this.state.journal],
+      segments: structuredClone(this.state.journalSegments ?? {}),
       seq: this.state.seq,
-      ts: this.stamp(),
-      op: "rollback",
-      scope,
-      before: ref,
-      after: String(this.state.revisions[scope]),
-      actor,
-      result: "ok",
-      warnings: [],
-      keys: diff.filter((row) => row.action !== "unchanged").map((row) => row.key),
-      diff,
-    });
-    await this.flushJournal();
-    await this.store.save(this.state);
+    };
+    try {
+      this.state.entries[scope] = structuredClone(entries);
+      if (snapshot.ledger) this.state.ledgers[scope] = structuredClone(snapshot.ledger);
+      this.state.revisions[scope] = revisionBefore + 1;
+      if (!isSessionScope(scope)) {
+        this.state.seq += 1;
+        this.appendJournal({
+          seq: this.state.seq,
+          ts: this.stamp(),
+          op: "rollback",
+          scope,
+          before: compensation,
+          after: ref,
+          actor,
+          result: "ok",
+          warnings: [],
+          keys: diff.filter((row) => row.action !== "unchanged").map((row) => row.key),
+          diff,
+        });
+        await this.flushJournal();
+      }
+      await this.persist();
+    } catch (error) {
+      this.state.entries[scope] = current;
+      this.state.revisions[scope] = revisionBefore;
+      if (restore.ledger) this.state.ledgers[scope] = restore.ledger;
+      else delete this.state.ledgers[scope];
+      this.state.journal = restore.journal;
+      this.state.journalSegments = restore.segments;
+      this.state.seq = restore.seq;
+      try {
+        await this.persist();
+      } catch {
+        // keep the original failure
+      }
+      throw error;
+    }
     this.emit("env/changed", {
       scope,
       keys: Object.keys(current),
@@ -1460,14 +2239,16 @@ export class EnvService extends Service {
       applied: Object.keys(entries).length,
       skipped: 0,
       diff,
+      snapshotRef: compensation,
     };
   }
 
   /** Run diagnostics for one scope or every scope. */
   async diagnose(scope?: string): Promise<Diagnostic[]> {
     await this.ready();
-    if (scope) return diagnoseScope(this.state, this.scopeId(scope), this.activeScopes());
-    return diagnoseAll(this.state, this.activeScopes());
+    const windows = isWindowsPlatform();
+    if (scope) return diagnoseScope(this.state, this.scopeId(scope), this.activeScopes(), windows);
+    return diagnoseAll(this.state, this.activeScopes(), windows);
   }
 
   /** Remove duplicate PATH segments in one scope. */
@@ -1479,7 +2260,7 @@ export class EnvService extends Service {
     if (!path) return undefined;
     const windows = isWindowsPlatform();
     const seen = new Set<string>();
-    const segments = splitPath(path.value).filter((segment) => {
+    const segments = splitPath(path.value, windows).filter((segment) => {
       const key = normalizeSegment(segment, windows);
       if (!key || seen.has(key)) return false;
       seen.add(key);
@@ -1535,17 +2316,119 @@ export class EnvService extends Service {
     return structuredClone(this.state.entries[this.scopeId(scope)] ?? {});
   }
 
-  /** Replace one scope's entries after an external provider succeeded. */
-  async commitExternal(scope: string, values: Record<string, string>): Promise<number> {
+  /**
+   * Apply one external provider snapshot. The default `replace` mode matches a
+   * full provider export and drops unlisted keys; `merge` updates only the keys
+   * present in `values`. Vault references are never replaced by plaintext in
+   * either mode.
+   */
+  async commitExternal(
+    scope: string,
+    values: Record<string, string>,
+    options: { mode?: "replace" | "merge" } = {},
+  ): Promise<number> {
     await this.ready();
-    const id = this.scopeId(scope);
-    const entries: Record<string, EnvEntry> = {};
-    for (const [key, value] of Object.entries(values)) {
-      entries[key] = createEntry(key, value, { actor: "provider" });
+    const mode = options.mode ?? "replace";
+    if (mode !== "replace" && mode !== "merge") {
+      throw new EnvError(ErrorCode.valueInvalid, `unknown external commit mode: ${String(mode)}`);
     }
-    this.state.entries[id] = entries;
-    this.state.revisions[id] = (this.state.revisions[id] ?? 0) + 1;
-    await this.store.save(this.state);
+    return this.commits.run(() => this.commitExternalEntries(scope, values, mode));
+  }
+
+  private async commitExternalEntries(
+    scope: string,
+    values: Record<string, string>,
+    mode: "replace" | "merge",
+  ): Promise<number> {
+    const id = this.scopeId(scope);
+    const node = ensureScope(this.state, id);
+    if (node.readOnly) {
+      throw new EnvError(ErrorCode.scopeNotWritable, `scope ${id} is read-only`);
+    }
+    const before = this.state.entries[id] ?? {};
+    const byId = new Map(Object.values(before).map((entry) => [keyId(entry.key), entry]));
+    const entries: Record<string, EnvEntry> = mode === "merge" ? { ...before } : {};
+    const warnings: string[] = [];
+    for (const [key, value] of Object.entries(values)) {
+      const existing = byId.get(keyId(key));
+      if (existing?.kind === "ref") {
+        // The provider only exposes resolved plaintext. Re-importing it would
+        // turn a vault reference into a literal secret, so keep the reference
+        // and tell the caller the external value was not adopted.
+        entries[existing.key] = existing;
+        warnings.push(`kept vault reference for ${existing.key}; external plaintext ignored`);
+        continue;
+      }
+      if (existing) {
+        // Keep kind/strategy/priority: an external provider changed the value,
+        // not how the layer contributes to the merge.
+        const updated = {
+          ...existing,
+          value: createEntry(existing.key, value).value,
+          updatedAt: this.stamp(),
+          updatedBy: "provider",
+        } as EnvEntry;
+        entries[existing.key] = updated;
+        byId.set(keyId(existing.key), updated);
+      } else {
+        const created = createEntry(key, value, { actor: "provider" });
+        entries[created.key] = created;
+        // Track the new key immediately. Otherwise a later key that differs
+        // only by case would create a second entry in the same Windows scope.
+        byId.set(keyId(created.key), created);
+      }
+    }
+    const diff = this.diffFor(id, entries);
+    const snapshot = await this.prepareSnapshot(id, before, "external");
+    const previousRevision = this.state.revisions[id] ?? 0;
+    const restore = {
+      seq: this.state.seq,
+      journal: [...this.state.journal],
+      segments: structuredClone(this.state.journalSegments ?? {}),
+    };
+    try {
+      this.state.entries[id] = entries;
+      this.state.revisions[id] = previousRevision + 1;
+      if (!isSessionScope(id)) {
+        this.state.seq += 1;
+        this.appendJournal({
+          seq: this.state.seq,
+          ts: this.stamp(),
+          op: "external",
+          scope: id,
+          before: snapshot,
+          after: String(this.state.revisions[id]),
+          actor: "provider",
+          result: "ok",
+          warnings,
+          keys: diff.filter((row) => row.action !== "unchanged").map((row) => row.key),
+          diff,
+        });
+        await this.flushJournal();
+      }
+      await this.persist();
+    } catch (error) {
+      // The provider snapshot did not reach disk. Restore the pre-commit
+      // entries and audit chain so a retry starts from the same revision.
+      this.state.entries[id] = before;
+      this.state.revisions[id] = previousRevision;
+      this.state.seq = restore.seq;
+      this.state.journal = restore.journal;
+      this.state.journalSegments = restore.segments;
+      try {
+        await this.persist();
+      } catch {
+        // The original failure stays authoritative; restored memory is the
+        // shape the next successful write will persist.
+      }
+      throw error;
+    }
+    this.emit("env/changed", {
+      scope: id,
+      keys: Object.keys(entries),
+      revision: this.state.revisions[id],
+      op: "external",
+    });
     return this.state.revisions[id] ?? 0;
   }
 
@@ -1557,10 +2440,16 @@ export class EnvService extends Service {
     return out;
   }
 
-  /** Release the store and all project watchers; called by the plugin disposer. */
+  /** Release the store, project watchers and the cross-process writer lease. */
   async dispose(): Promise<void> {
-    for (const handle of this.projectWatches.values()) handle.close();
+    for (const watch of this.projectWatches.values()) watch.handle.close();
     this.projectWatches.clear();
-    await this.store.close?.();
+    try {
+      await this.store.close?.();
+    } finally {
+      const lease = this.ownerLease;
+      this.ownerLease = undefined;
+      await lease?.release();
+    }
   }
 }

@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -14,7 +14,9 @@ import {
   assertSafeEntryName,
   download,
   extractArchive,
+  metricsSnapshot,
   partialPath,
+  resetMetrics,
   sweepPartials,
   type RuntimeSpec,
 } from "../src/index.js";
@@ -32,9 +34,18 @@ afterEach(async () => {
   delete process.env.DSH_DEMO_HOME;
 });
 
-async function serve(payload: string | (() => string), archive?: string) {
+async function serve(
+  payload: string | (() => string),
+  archive?: string,
+  signature?: Buffer,
+  indexSignature?: (body: string) => Buffer,
+) {
   const text = () => (typeof payload === "function" ? payload() : payload);
   const server = createServer(async (request, response) => {
+    if (request.url === "/index.json.sig" && indexSignature) {
+      response.end(indexSignature(text()));
+      return;
+    }
     if (request.url === "/index.json") {
       const etag = `"${createHash("sha1").update(text()).digest("hex").slice(0, 12)}"`;
       response.setHeader("content-type", "application/json");
@@ -45,6 +56,10 @@ async function serve(payload: string | (() => string), archive?: string) {
         return;
       }
       response.end(text());
+      return;
+    }
+    if (request.url === "/demo.tgz.sig" && signature) {
+      response.end(signature);
       return;
     }
     if (request.url === "/demo.tgz" && archive) {
@@ -384,6 +399,130 @@ describe("runtime service native lifecycle", () => {
     expect(await core.ready()).toBeUndefined();
   });
 
+  it("installs from an Ed25519-signed source and fails closed with a wrong key", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-signed-"));
+    temporary.push(dataDir);
+    const archive = await buildArchive(dataDir);
+    const pair = generateKeyPairSync("ed25519");
+    const digest = createHash("sha256")
+      .update(await readFile(archive.file))
+      .digest();
+    const signature = sign(null, digest, pair.privateKey);
+    const jwk = pair.publicKey.export({ format: "jwk" });
+    if (!jwk.x) throw new Error("missing Ed25519 JWK x");
+    const publicKey = Buffer.from(jwk.x, "base64url").toString("base64");
+    const indexSignature = (body: string): Buffer =>
+      sign(null, createHash("sha256").update(body).digest(), pair.privateKey);
+
+    let version = "1.2.3";
+    let base = "";
+    const url = await serve(
+      () => JSON.stringify([{ version, url: `${base}/demo.tgz`, sha256: archive.sha256 }]),
+      archive.file,
+      signature,
+      indexSignature,
+    );
+    base = url;
+    const spec: RuntimeSpec = {
+      id: "demo",
+      displayName: "Demo",
+      adapter: "native",
+      envKey: "DSH_DEMO_HOME",
+      root: join(dataDir, "runtimes", "demo"),
+      binSubdir: "bin",
+      exe: "demo",
+      versionArgs: ["--version"],
+      sources: [
+        {
+          id: "signed",
+          kind: "custom",
+          url: `${base}/index.json`,
+          format: "json",
+          signature: {
+            algorithm: "ed25519-sha256",
+            publicKey,
+            url: "{url}.sig",
+          },
+          indexSignature: {
+            algorithm: "ed25519-sha256",
+            publicKey,
+            url: "{url}.sig",
+          },
+        },
+      ],
+    };
+    const ctx = new Context();
+    new EnvService(
+      ctx,
+      {
+        storageBackend: "json",
+        dataDir,
+        defaultProjectFile: ".dshenv.toml",
+        planTtlMs: 600_000,
+        maxSnapshots: 5,
+        journalLimit: 100,
+      },
+      { store: new MemoryStateStore() },
+    );
+    const service = new EnvRuntimeService(ctx, Config({ dataDir, runtimes: [spec] }));
+    expect(await service.install("demo", "1.2.3")).toMatchObject({
+      runtimeId: "demo",
+      version: "1.2.3",
+      source: "signed",
+    });
+
+    version = "1.2.4";
+    const wrongJwk = generateKeyPairSync("ed25519").publicKey.export({ format: "jwk" });
+    if (!wrongJwk.x) throw new Error("missing wrong Ed25519 JWK x");
+    const wrongKey = Buffer.from(wrongJwk.x, "base64url").toString("base64");
+    const ctx2 = new Context();
+    new EnvService(
+      ctx2,
+      {
+        storageBackend: "json",
+        dataDir,
+        defaultProjectFile: ".dshenv.toml",
+        planTtlMs: 600_000,
+        maxSnapshots: 5,
+        journalLimit: 100,
+      },
+      { store: new MemoryStateStore() },
+    );
+    const wrongService = new EnvRuntimeService(
+      ctx2,
+      Config({
+        dataDir,
+        runtimes: [
+          {
+            ...spec,
+            sources: [
+              {
+                id: "signed",
+                kind: "custom",
+                url: `${base}/index.json`,
+                format: "json",
+                signature: {
+                  algorithm: "ed25519-sha256",
+                  publicKey: wrongKey,
+                  url: "{url}.sig",
+                },
+                indexSignature: {
+                  algorithm: "ed25519-sha256",
+                  publicKey: wrongKey,
+                  url: "{url}.sig",
+                },
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    await expect(wrongService.install("demo", "1.2.4")).rejects.toMatchObject({
+      code: "E_SIGNATURE_INVALID",
+    });
+    expect((await wrongService.list())[0]?.installed).toEqual(["1.2.3"]);
+  });
+
   it("falls back to the next source when the first download fails", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-failover-"));
     temporary.push(dataDir);
@@ -557,6 +696,9 @@ describe("runtime service native lifecycle", () => {
       sources: [{ id: "official", kind: "official", url: `${base}/index.json`, format: "json" }],
     };
     const service = new EnvRuntimeService(ctx, Config({ dataDir, runtimes: [spec] }));
+    const jwk = generateKeyPairSync("ed25519").publicKey.export({ format: "jwk" });
+    if (!jwk.x) throw new Error("missing Ed25519 JWK x");
+    const publicKey = Buffer.from(jwk.x, "base64url").toString("base64");
 
     const added = await service.addSource("demo", {
       id: "local",
@@ -570,7 +712,9 @@ describe("runtime service native lifecycle", () => {
     ]);
     const scored = await service.sources("demo");
     expect(scored.find((source) => source.id === "official")?.score).toBe(80);
-    expect(scored.find((source) => source.id === "local")?.score).toBe(100);
+    const local = scored.find((source) => source.id === "local");
+    expect(local?.health?.confidence).toBe(0.65);
+    expect(local?.score).toBe(72);
     const customDefault = new EnvRuntimeService(
       new Context(),
       Config({ dataDir, runtimes: [spec], defaultMirror: "custom" }),
@@ -601,6 +745,139 @@ describe("runtime service native lifecycle", () => {
     await expect(
       service.addSource("demo", { id: "bad", kind: "custom", url: "ftp://x", format: "json" }),
     ).rejects.toMatchObject({ code: "E_VALUE_INVALID" });
+    await expect(
+      service.addSource("demo", {
+        id: "bad-format",
+        kind: "custom",
+        url: "https://x.test/index",
+        format: "yaml" as never,
+      }),
+    ).rejects.toMatchObject({ code: "E_VALUE_INVALID" });
+    await expect(
+      service.addSource("demo", {
+        id: "bad id",
+        kind: "custom",
+        url: "https://x.test/index",
+        format: "json",
+      }),
+    ).rejects.toMatchObject({ code: "E_VALUE_INVALID" });
+    await expect(
+      service.addSource("demo", {
+        id: "bad-priority",
+        kind: "custom",
+        url: "https://x.test/index",
+        format: "json",
+        priority: Number.NaN,
+      }),
+    ).rejects.toMatchObject({ code: "E_VALUE_INVALID" });
+    const signed = await service.addSource("demo", {
+      id: "signed",
+      kind: "custom",
+      url: "https://x.test/index",
+      format: "json",
+      signature: {
+        algorithm: "ed25519-sha256",
+        publicKey,
+        url: "{url}.sig",
+      },
+      indexSignature: {
+        algorithm: "ed25519-sha256",
+        publicKey,
+        url: "{url}.idx.sig",
+      },
+    });
+    expect(signed.signature?.algorithm).toBe("ed25519-sha256");
+    expect(signed.indexSignature?.url).toBe("{url}.idx.sig");
+    expect(signed.indexSignature?.format).toBe("raw");
+    const manifest = await service.addSource("demo", {
+      id: "manifest",
+      kind: "custom",
+      url: "https://x.test/manifest-index",
+      format: "json",
+      indexSignature: {
+        algorithm: "ed25519-sha256",
+        publicKey,
+        url: "{url}.sig",
+        format: "manifest",
+      },
+    });
+    expect(manifest.indexSignature?.format).toBe("manifest");
+    await expect(
+      service.addSource("demo", {
+        id: "manifest-archive",
+        kind: "custom",
+        url: "https://x.test/archive",
+        format: "json",
+        signature: {
+          algorithm: "ed25519-sha256",
+          publicKey,
+          url: "{url}.sig",
+          format: "manifest",
+        },
+      }),
+    ).rejects.toMatchObject({ code: "E_VALUE_INVALID" });
+    await expect(
+      service.addSource("demo", {
+        id: "bad-format",
+        kind: "custom",
+        url: "https://x.test/index",
+        format: "json",
+        indexSignature: {
+          algorithm: "ed25519-sha256",
+          publicKey,
+          url: "{url}.sig",
+          format: "bundle" as never,
+        },
+      }),
+    ).rejects.toMatchObject({ code: "E_VALUE_INVALID" });
+    await expect(
+      service.addSource("demo", {
+        id: "bad-algorithm",
+        kind: "custom",
+        url: "https://x.test/index",
+        format: "json",
+        signature: { algorithm: "rsa-sha256" as never, publicKey, url: "https://x.test/sig" },
+      }),
+    ).rejects.toMatchObject({ code: "E_VALUE_INVALID" });
+    await expect(
+      service.addSource("demo", {
+        id: "bad-key",
+        kind: "custom",
+        url: "https://x.test/index",
+        format: "json",
+        signature: {
+          algorithm: "ed25519-sha256",
+          publicKey: "not-a-key",
+          url: "https://x.test/sig",
+        },
+      }),
+    ).rejects.toMatchObject({ code: "E_SIGNATURE_INVALID" });
+    await expect(
+      service.addSource("demo", {
+        id: "bad-index-key",
+        kind: "custom",
+        url: "https://x.test/index",
+        format: "json",
+        indexSignature: {
+          algorithm: "ed25519-sha256",
+          publicKey: "not-a-key",
+          url: "{url}.sig",
+        },
+      }),
+    ).rejects.toMatchObject({ code: "E_SIGNATURE_INVALID" });
+    await expect(
+      service.addSource("demo", {
+        id: "bad-signature-url",
+        kind: "custom",
+        url: "https://x.test/index",
+        format: "json",
+        signature: {
+          algorithm: "ed25519-sha256",
+          publicKey,
+          url: "file:///tmp/sig",
+        },
+      }),
+    ).rejects.toMatchObject({ code: "E_SIGNATURE_INVALID" });
     expect(await service.removeSource("demo", "local")).toEqual({
       runtimeId: "demo",
       sourceId: "local",
@@ -609,6 +886,208 @@ describe("runtime service native lifecycle", () => {
     await expect(service.removeSource("demo", "local")).rejects.toMatchObject({
       code: "E_VALUE_INVALID",
     });
+  });
+
+  it("validates GPG, threshold and revocation-list source policy and exposes metrics", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-policy-"));
+    temporary.push(dataDir);
+    const ctx = new Context();
+    new EnvService(
+      ctx,
+      {
+        storageBackend: "json",
+        dataDir,
+        defaultProjectFile: ".dshenv.toml",
+        planTtlMs: 600_000,
+        maxSnapshots: 5,
+        journalLimit: 100,
+      },
+      { store: new MemoryStateStore() },
+    );
+    const spec: RuntimeSpec = {
+      id: "demo",
+      displayName: "Demo",
+      adapter: "native",
+      envKey: "DSH_DEMO_HOME",
+      root: join(dataDir, "rt"),
+      binSubdir: "",
+      exe: "demo",
+      versionArgs: ["--version"],
+      sources: [],
+    };
+    const service = new EnvRuntimeService(ctx, Config({ dataDir, runtimes: [spec] }));
+    const jwk = generateKeyPairSync("ed25519").publicKey.export({ format: "jwk" });
+    if (!jwk.x) throw new Error("missing Ed25519 JWK x");
+    const publicKey = Buffer.from(jwk.x, "base64url").toString("base64");
+    const base = {
+      id: "p",
+      kind: "custom" as const,
+      url: "https://x.test/index",
+      format: "json" as const,
+    };
+
+    // GPG requires a keyring and is archive-only.
+    await expect(
+      service.addSource("demo", {
+        ...base,
+        id: "gpg-no-ring",
+        signature: { algorithm: "gpg", url: "{url}.asc" },
+      }),
+    ).rejects.toMatchObject({ code: "E_SIGNATURE_INVALID" });
+    await expect(
+      service.addSource("demo", {
+        ...base,
+        id: "gpg-index",
+        indexSignature: { algorithm: "gpg", gpgKeyring: "/ring.gpg", url: "{url}.asc" } as never,
+      }),
+    ).rejects.toMatchObject({ code: "E_VALUE_INVALID" });
+    const gpg = await service.addSource("demo", {
+      ...base,
+      id: "gpg-ok",
+      signature: { algorithm: "gpg", gpgKeyring: "/ring.gpg", url: "{url}.asc" },
+    });
+    expect(gpg.signature?.algorithm).toBe("gpg");
+    await expect(
+      service.addSource("demo", {
+        ...base,
+        id: "gpg-manifest",
+        signature: {
+          algorithm: "gpg",
+          gpgKeyring: "/ring.gpg",
+          url: "{url}.asc",
+          format: "manifest",
+        },
+      }),
+    ).rejects.toMatchObject({ code: "E_VALUE_INVALID" });
+    await expect(
+      service.addSource("demo", {
+        ...base,
+        id: "gpg-threshold",
+        signature: { algorithm: "gpg", gpgKeyring: "/ring.gpg", url: "{url}.asc", threshold: 2 },
+      }),
+    ).rejects.toMatchObject({ code: "E_VALUE_INVALID" });
+
+    // Threshold bounds and key-count / format constraints fail closed.
+    for (const threshold of [0, 9, 1.5]) {
+      await expect(
+        service.addSource("demo", {
+          ...base,
+          id: `thr-${threshold}`,
+          signature: { algorithm: "ed25519-sha256", publicKey, url: "{url}.sig", threshold },
+        }),
+      ).rejects.toThrow();
+    }
+    await expect(
+      service.addSource("demo", {
+        ...base,
+        id: "thr-exceeds",
+        signature: { algorithm: "ed25519-sha256", publicKey, url: "{url}.sig", threshold: 2 },
+      }),
+    ).rejects.toMatchObject({ code: "E_SIGNATURE_INVALID" });
+    await expect(
+      service.addSource("demo", {
+        ...base,
+        id: "thr-manifest",
+        indexSignature: {
+          algorithm: "ed25519-sha256",
+          publicKey,
+          url: "{url}.sig",
+          format: "manifest",
+          threshold: 2,
+        },
+      }),
+    ).rejects.toMatchObject({ code: "E_SIGNATURE_INVALID" });
+
+    // Revocation list ids are validated and persisted as trust policy.
+    await expect(
+      service.addSource("demo", {
+        ...base,
+        id: "crl-bad",
+        signature: {
+          algorithm: "ed25519-sha256",
+          publicKey,
+          url: "{url}.sig",
+          revokedKeyIds: ["bad id!"],
+        },
+      }),
+    ).rejects.toMatchObject({ code: "E_SIGNATURE_INVALID" });
+    const crl = await service.addSource("demo", {
+      ...base,
+      id: "crl-ok",
+      signature: {
+        algorithm: "ed25519-sha256",
+        publicKeys: [
+          { id: "a", publicKey },
+          { id: "b", publicKey },
+        ],
+        url: "{url}.sig",
+        revokedKeyIds: ["a"],
+      },
+    });
+    expect(crl.signature?.revokedKeyIds).toContain("a");
+
+    // Observability surface: counters and canonical audit export.
+    resetMetrics();
+    const metrics = service.metrics();
+    expect(metrics.signatureAttempts).toBe(0);
+    const audit = service.metricsAudit();
+    expect(audit.rows.length).toBeGreaterThan(0);
+    expect(audit.generatedAt).toBeTruthy();
+    expect(audit.rows[0]).toHaveProperty("metric");
+    expect(audit.rows[0]).toHaveProperty("value");
+    expect(metricsSnapshot().signatureAttempts).toBe(0);
+  });
+
+  it("deduplicates concurrent cache-miss index requests", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-inflight-"));
+    temporary.push(dataDir);
+    let requests = 0;
+    const server = createServer(async (request, response) => {
+      if (request.url !== "/index.json") {
+        response.statusCode = 404;
+        response.end("missing");
+        return;
+      }
+      requests += 1;
+      await new Promise((done) => setTimeout(done, 60));
+      response.setHeader("content-type", "application/json");
+      response.end(JSON.stringify([{ version: "1.0.0", url: "https://example.test/demo.tgz" }]));
+    });
+    servers.push(server);
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("server did not bind");
+    const base = `http://127.0.0.1:${address.port}`;
+    const ctx = new Context();
+    new EnvService(
+      ctx,
+      {
+        storageBackend: "json",
+        dataDir,
+        defaultProjectFile: ".dshenv.toml",
+        planTtlMs: 600_000,
+        maxSnapshots: 5,
+        journalLimit: 100,
+      },
+      { store: new MemoryStateStore() },
+    );
+    const spec: RuntimeSpec = {
+      id: "demo",
+      displayName: "Demo",
+      adapter: "native",
+      envKey: "DSH_DEMO_HOME",
+      root: join(dataDir, "rt"),
+      binSubdir: "",
+      exe: "demo",
+      versionArgs: ["--version"],
+      sources: [{ id: "official", kind: "official", url: `${base}/index.json`, format: "json" }],
+    };
+    const service = new EnvRuntimeService(ctx, Config({ dataDir, runtimes: [spec] }));
+
+    const [left, right] = await Promise.all([service.versions("demo"), service.versions("demo")]);
+    expect(requests).toBe(1);
+    expect(left.versions.map((row) => row.version)).toContain("1.0.0");
+    expect(right.versions.map((row) => row.version)).toContain("1.0.0");
   });
 
   it("revalidates indexes with ETag and falls back to cached rows offline", async () => {
@@ -650,13 +1129,18 @@ describe("runtime service native lifecycle", () => {
     expect(first.versions.map((row) => row.version)).toEqual(
       expect.arrayContaining(["1.0.0", "1.2.0"]),
     );
-    expect((await service.sources("demo"))[0]?.health?.etag).toBeTruthy();
+    const firstHealth = (await service.sources("demo"))[0];
+    expect(firstHealth?.health?.etag).toBeTruthy();
+    expect(firstHealth?.health?.confidence).toBe(0.65);
+    expect(firstHealth?.score).toBe(82);
 
     const second = await service.versions("demo", { force: true });
     expect(second.versions.map((row) => row.version)).toEqual(
       expect.arrayContaining(["1.0.0", "1.2.0"]),
     );
-    expect((await service.sources("demo"))[0]?.health?.ok).toBe(true);
+    const secondHealth = (await service.sources("demo"))[0];
+    expect(secondHealth?.health?.ok).toBe(true);
+    expect(secondHealth?.health?.confidence).toBe(0.755);
 
     const server = servers.at(-1)!;
     await new Promise<void>((done) => server.close(() => done()));
@@ -665,10 +1149,13 @@ describe("runtime service native lifecycle", () => {
       expect.arrayContaining(["1.0.0", "1.2.0"]),
     );
     expect(offline.warning).toContain("离线");
-    expect((await service.sources("demo"))[0]?.health).toMatchObject({
+    const offlineHealth = (await service.sources("demo"))[0];
+    expect(offlineHealth?.health).toMatchObject({
       ok: false,
       stale: true,
+      confidence: 0.529,
     });
+    expect(offlineHealth?.score).toBe(65);
   });
 
   it("checks several runtimes in one batch and isolates failures", async () => {

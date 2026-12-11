@@ -8,9 +8,10 @@ import {
   FileStateStore,
   MemoryStateStore,
   createState,
+  currentSession,
   mountProjectAutoActivation,
 } from "../src/index.js";
-import type { Config } from "../src/index.js";
+import type { Config, EnvState } from "../src/index.js";
 
 const temporary: string[] = [];
 
@@ -55,6 +56,36 @@ describe("service accessors", () => {
     expect((await core.rawEntries("project")).FOO?.value).toBe("bar");
   });
 
+  it("counts a scope without building a sorted page", async () => {
+    const core = service();
+    await core.apply((await core.planSet("user", "A", "1")).id);
+    await core.apply((await core.planSet("user", "B", "2")).id);
+    await expect(core.count("user")).resolves.toEqual({
+      scope: "user",
+      revision: 2,
+      total: 2,
+    });
+    await expect(core.count("dshGlobal")).resolves.toEqual({
+      scope: "dshGlobal",
+      revision: 0,
+      total: 0,
+    });
+  });
+
+  it("runs panel work directly when the request has no session id", async () => {
+    const core = service();
+    await expect(core.runInSession(undefined, () => 7)).resolves.toBe(7);
+  });
+
+  it("reports an unknown watch root without closing another watcher", async () => {
+    const core = service();
+    expect(await core.unwatchProject(join(tmpdir(), "dsh-env-not-watched"))).toEqual({
+      cwd: join(tmpdir(), "dsh-env-not-watched"),
+      watching: false,
+      removed: false,
+    });
+  });
+
   it("commits an external provider snapshot as a new revision", async () => {
     const core = service();
     await core.apply((await core.planSet("user", "OLD", "1")).id);
@@ -62,6 +93,62 @@ describe("service accessors", () => {
     expect(revision).toBe(2);
     const rows = await core.list("user");
     expect(rows.entries.map((entry) => entry.key)).toEqual(["NEW"]);
+  });
+
+  it("merges an external provider update without dropping unlisted keys", async () => {
+    const core = service();
+    await core.apply((await core.planSet("user", "KEEP", "1")).id);
+    await core.apply((await core.planSet("user", "CHANGE", "1")).id);
+    const revision = await core.commitExternal("user", { CHANGE: "2" }, { mode: "merge" });
+    expect(revision).toBe(3);
+    const rows = await core.list("user");
+    expect(rows.entries.map((entry) => [entry.key, entry.value])).toEqual([
+      ["CHANGE", "2"],
+      ["KEEP", "1"],
+    ]);
+  });
+
+  it("keeps one case-insensitive key for an external snapshot on Windows", async () => {
+    const core = service();
+    await core.commitExternal("user", { FOO: "1", foo: "2" });
+    const raw = await core.rawEntries("user");
+    if (process.platform === "win32") {
+      expect(Object.keys(raw)).toEqual(["FOO"]);
+      expect(raw.FOO?.value).toBe("2");
+    } else {
+      expect(raw.FOO?.value).toBe("1");
+      expect(raw.foo?.value).toBe("2");
+    }
+  });
+
+  it("restores memory and the journal when an external commit cannot persist", async () => {
+    const inner = new MemoryStateStore();
+    let fail = false;
+    const store = {
+      load: () => inner.load(),
+      save: async (state: EnvState) => {
+        if (fail) throw new Error("disk full");
+        await inner.save(state);
+      },
+      blobs: inner.blobs,
+    };
+    const core = new EnvService(new Context(), config, { store });
+    await core.apply((await core.planSet("user", "A", "1")).id);
+    fail = true;
+    await expect(core.commitExternal("user", { A: "2" })).rejects.toThrow("disk full");
+    expect((await core.get("A", "user")).value).toBe("1");
+    expect(await core.revision("user")).toBe(1);
+    expect((await core.journal()).records.filter((row) => row.op === "external")).toHaveLength(0);
+    fail = false;
+    expect(await core.commitExternal("user", { A: "2" })).toBe(2);
+    expect((await core.get("A", "user")).value).toBe("2");
+  });
+
+  it("rejects an unknown external commit mode", async () => {
+    const core = service();
+    await expect(
+      core.commitExternal("user", { A: "1" }, { mode: "append" as never }),
+    ).rejects.toThrow("unknown external commit mode");
   });
 
   it("builds a PATH plan and merges the runtime ledger", async () => {
@@ -183,6 +270,28 @@ describe("file-backed snapshots and journal", () => {
     const restored = await core.rollback(snapshots[0]!.ref);
     expect(restored.revision).toBe(5);
     expect((await core.get("FOO", "project")).value).toBe("three");
+    await core.dispose();
+  });
+
+  it("keeps the rollback target while creating a compensation snapshot", async () => {
+    const core = new EnvService(
+      new Context(),
+      { ...config, maxSnapshots: 2 },
+      {
+        store: new MemoryStateStore(),
+      },
+    );
+    for (const value of ["one", "two", "three"]) {
+      await core.apply((await core.planSet("project", "FOO", value)).id);
+    }
+    const target = (await core.snapshots("project")).find(
+      (snapshot) => snapshot.entries?.FOO?.value === "one",
+    );
+    expect(target).toBeDefined();
+    await core.rollback(target!.ref);
+    const after = await core.snapshots("project");
+    expect(after.some((snapshot) => snapshot.ref === target!.ref)).toBe(true);
+    expect(after.find((snapshot) => snapshot.ref === target!.ref)?.entries?.FOO?.value).toBe("one");
     await core.dispose();
   });
 
@@ -362,8 +471,48 @@ describe("project directory sync", () => {
     await service.dispose();
   });
 
+  it("serializes cwd changes for one session", async () => {
+    const order: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const sync = vi.fn(async (cwd: string) => {
+      if (cwd === "/a") await gate;
+      order.push(cwd);
+      return { action: "none" as const, cwd };
+    });
+    let current = "/a";
+    let listener: ((payload: unknown, next: () => unknown) => unknown) | undefined;
+    const ctx = {
+      get: (name: string) => (name === "workingDirectory" ? { get: () => current } : undefined),
+      on: (name: string, fn: (payload: unknown, next: () => unknown) => unknown) => {
+        if (name === "agent/pre-step") listener = fn;
+      },
+      logger: { warn: vi.fn() },
+    } as unknown as Context;
+    expect(
+      mountProjectAutoActivation(ctx, { syncProjectDirectory: sync } as unknown as EnvService),
+    ).toBe(true);
+
+    const session = {};
+    const next = vi.fn(() => undefined);
+    const first = listener!({ agent: { session } }, next);
+    current = "/b";
+    const second = listener!({ agent: { session } }, next);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(order).toEqual([]);
+    release();
+    await Promise.all([first, second]);
+    expect(order).toEqual(["/a", "/b"]);
+  });
+
   it("mounts an agent/pre-step bridge that de-duplicates and survives failures", async () => {
-    const sync = vi.fn(async () => ({ action: "none" as const, cwd: "" }));
+    let seen: object | undefined;
+    const sync = vi.fn(async () => {
+      seen = currentSession();
+      return { action: "none" as const, cwd: "" };
+    });
     const warn = vi.fn();
     let listener: ((payload: unknown, next: () => unknown) => unknown) | undefined;
     const directory = {
@@ -385,6 +534,7 @@ describe("project directory sync", () => {
     const next = vi.fn(() => ({ kind: "enter" }));
     await listener!({ agent: { session } }, next);
     expect(sync).toHaveBeenCalledWith("/work");
+    expect(seen).toBe(session);
     await listener!({ agent: { session } }, next);
     expect(sync).toHaveBeenCalledTimes(1);
     expect(next).toHaveBeenCalledTimes(2);
@@ -394,8 +544,12 @@ describe("project directory sync", () => {
     await listener!({ agent: { session: {} } }, next);
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("working directory read failed"));
     sync.mockRejectedValueOnce(new Error("sync failed"));
-    await listener!({ agent: { session: {} } }, next);
+    const flaky = {};
+    await listener!({ agent: { session: flaky } }, next);
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("auto activation failed"));
+    // A failed sync is not cached; the next pre-step retries the same cwd.
+    await listener!({ agent: { session: flaky } }, next);
+    expect(sync).toHaveBeenCalledTimes(3);
     expect(next).toHaveBeenCalled();
     expect(
       mountProjectAutoActivation(ctx, { syncProjectDirectory: sync } as unknown as EnvService, {

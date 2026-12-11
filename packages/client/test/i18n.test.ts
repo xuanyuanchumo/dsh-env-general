@@ -123,6 +123,51 @@ describe("full-page text catalogue", () => {
     expect(translateText("5 条")).toBe("5 entries");
   });
 
+  it("translates the source-modal signature and keyring literals", () => {
+    expect(translateText("校验策略")).toBe("Checksum policy");
+    expect(translateText("索引签名格式")).toBe("Index signature format");
+    expect(translateText("归档签名公钥（可选）")).toBe("Archive signature public key (optional)");
+    expect(translateText("索引签名附加公钥（轮换，可选）")).toBe(
+      "Index signature additional keys (rotation, optional)",
+    );
+    expect(translateText("添加公钥")).toBe("Add public key");
+    expect(translateText("移除")).toBe("Remove");
+    expect(translateText("已吊销")).toBe("Revoked");
+    expect(translateText("失效时间 ISO（可选，如 2027-01-01T00:00:00.000Z）")).toBe(
+      "Expiry ISO (optional, e.g. 2027-01-01T00:00:00.000Z)",
+    );
+    expect(translateText("任一未吊销且未过期的公钥验签通过即可；含主公钥最多 8 把。")).toBe(
+      "Any one unrevoked, unexpired key may verify; at most 8 keys including the primary key.",
+    );
+    expect(translateText("清单最长有效期（天，默认 30，0 为不限）")).toBe(
+      "Manifest max validity (days, default 30, 0 = unlimited)",
+    );
+    expect(translateText("已保存版本源 mirror")).toBe("Saved version source mirror");
+    expect(translateText("已更新版本源 mirror")).toBe("Updated version source mirror");
+    expect(translateText("归档 ed25519-sha256 ×2")).toBe("Archive ed25519-sha256 ×2");
+    expect(translateText("索引清单 ed25519-sha256")).toBe("Index manifest ed25519-sha256");
+    expect(translateText("索引 ed25519-sha256")).toBe("Index ed25519-sha256");
+    expect(translateText("归档签名阈值（M-of-N，1-8，默认 1）")).toBe(
+      "Archive signature threshold (M-of-N, 1-8, default 1)",
+    );
+    expect(translateText("索引签名阈值（M-of-N，1-8，默认 1）")).toBe(
+      "Index signature threshold (M-of-N, 1-8, default 1)",
+    );
+    expect(translateText("归档签名吊销列表（密钥 id，逗号分隔）")).toBe(
+      "Archive signature revocation list (key ids, comma-separated)",
+    );
+    expect(translateText("离线吊销列表：列出的密钥 id 永不验签，无需逐把标记 revoked。")).toBe(
+      "Offline revocation list: listed key ids never verify, without marking each key revoked.",
+    );
+    expect(translateText("归档签名算法")).toBe("Archive signature algorithm");
+    expect(translateText("GPG keyring 路径（受信公钥环文件）")).toBe(
+      "GPG keyring path (trusted public-key ring file)",
+    );
+    expect(translateText("GPG 仅用于归档分离签名；缺少 gpg 或 keyring 时失败关闭。")).toBe(
+      "GPG is for archive detached signatures only; it fails closed without gpg or a keyring.",
+    );
+  });
+
   it("wraps createElement children and accessible props", () => {
     const ReactStub = {
       createElement: (type: unknown, props: unknown, ...children: unknown[]) => ({

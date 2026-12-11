@@ -1,8 +1,16 @@
 import type { Context } from "@deepseek-ai/cordis";
 import { defineTool, type ToolDefinition } from "@deepseek-ai/dsh-tools";
 import { EnvError, ErrorCode } from "dsh-env-core";
-import type { RuntimeSpec, SourceFormat, SourceKind } from "dsh-env-runtime";
-import { OUT, asJson, runtimeOf, renderJson } from "./helpers.js";
+import type {
+  RuntimeSpec,
+  SourceChecksumPolicy,
+  SourceFormat,
+  SourceKind,
+  SourceSignatureAlgorithm,
+  SourceSignatureFormat,
+  SourceSignatureKey,
+} from "dsh-env-runtime";
+import { OUT, asJson, coreOf, runtimeOf, renderJson } from "./helpers.js";
 
 const runtimeIdParam = {
   type: "string" as const,
@@ -33,6 +41,60 @@ export function runtimeTools(ctx: Context): ToolDefinition[] {
             )
           : rows;
         return asJson({ runtimes: withScope });
+      },
+    }),
+
+    defineTool({
+      name: "runtime_import",
+      description:
+        "Preview or apply runtime versions pinned by a project's ecosystem files " +
+        "(.nvmrc, .node-version, .python-version, .ruby-version, mise.toml, .tool-versions, " +
+        "rust-toolchain.toml, global.json, .sdkmanrc, .java-version, package.json " +
+        "Volta/packageManager/engines). " +
+        "Preview is the default and never writes " +
+        "the files or installs anything. Apply only switches runtimes whose exact version " +
+        "is already installed; missing versions are reported for runtime_install.",
+      parameters: {
+        cwd: {
+          type: "string",
+          description: "Project directory to scan; defaults to the current directory.",
+        },
+        scope: {
+          type: "string",
+          description:
+            "Scope to change when apply is true: project (default), session, profile, dshGlobal or user.",
+        },
+        apply: {
+          type: "boolean",
+          description: "Switch installed pins. Defaults to false (preview only).",
+        },
+        runtimes: {
+          type: "array",
+          items: { type: "string" },
+          description: "Only apply these runtime ids; omit to apply every installed pin.",
+        },
+        force: {
+          type: "boolean",
+          description: "Switch even when a runtime is pinned to another version.",
+        },
+      },
+      output: { schema: OUT, render: renderJson },
+      async execute(args) {
+        const runtime = runtimeOf(ctx);
+        const core = coreOf(ctx);
+        const cwd = args.cwd?.trim() || process.cwd();
+        let scope = args.scope?.trim() || "project";
+        if (scope === "project") {
+          const project = await core.projectFor(cwd).catch(() => undefined);
+          if (project) scope = project.id;
+        }
+        return asJson(
+          await runtime.applyVersionFiles(cwd, scope, {
+            apply: args.apply === true,
+            ...(args.runtimes ? { runtimes: args.runtimes } : {}),
+            force: args.force === true,
+          }),
+        );
       },
     }),
 
@@ -168,12 +230,14 @@ export function runtimeTools(ctx: Context): ToolDefinition[] {
       name: "runtime_install",
       description:
         "Install one runtime version through its adapter: native download, nvm, sdkman, pyenv, gvm or rustup. " +
-        "Native accepts exact versions, major/minor prefixes such as 18.x, and lts/latest/stable.",
+        "Native accepts exact versions, major/minor prefixes such as 18.x, comparator ranges such as " +
+        ">=18 <20, caret/tilde ranges, and lts/latest/stable.",
       parameters: {
         runtimeId: runtimeIdParam,
         version: {
           type: "string",
-          description: "Exact version, prefix (18.x), or lts/latest/stable.",
+          description:
+            "Exact version, prefix (18.x), comparator/caret/tilde range (>=18 <20), or lts/latest/stable.",
           required: true,
         },
         sourceId: {
@@ -405,7 +469,8 @@ export function runtimeTools(ctx: Context): ToolDefinition[] {
       name: "runtime_use_path",
       description:
         "Make a directory that PATH or a manual probe found the active version: prepend it to " +
-        "PATH, write the home variable, read back the result and roll back on mismatch.",
+        "PATH, write the home variable, read back the result and roll back on mismatch. " +
+        "Use dryRun=true to preview the plan without touching PATH.",
       parameters: {
         runtimeId: runtimeIdParam,
         dir: {
@@ -430,6 +495,12 @@ export function runtimeTools(ctx: Context): ToolDefinition[] {
           type: "boolean",
           description: "Run the binary after switching; defaults to true.",
         },
+        dryRun: {
+          type: "boolean",
+          description:
+            "Preview the PATH/home change as a plan without writing it. Defaults to false; " +
+            "apply the returned planId with env_apply to switch for real.",
+        },
       },
       output: { schema: OUT, render: renderJson },
       async execute(args) {
@@ -438,6 +509,7 @@ export function runtimeTools(ctx: Context): ToolDefinition[] {
             home: args.home,
             force: args.force === true,
             verify: args.verify,
+            dryRun: args.dryRun === true,
           }),
         );
       },
@@ -458,6 +530,100 @@ export function runtimeTools(ctx: Context): ToolDefinition[] {
       async execute(args) {
         const runtime = runtimeOf(ctx);
         return asJson(await runtime.lockVersion(args.runtimeId, args.version?.trim() || null));
+      },
+    }),
+
+    defineTool({
+      name: "runtime_lockfile",
+      description:
+        "Export, verify or apply a portable dsh-env.runtime.lock.json with exact versions, " +
+        "source ids and archive checksums. Export and verify are read-only by default; apply " +
+        "only installs/switches the versions named in the file and never edits the lock.",
+      parameters: {
+        action: {
+          type: "string",
+          description: "export, verify or apply.",
+          required: true,
+        },
+        cwd: {
+          type: "string",
+          description: "Project directory; defaults to the current directory.",
+        },
+        file: {
+          type: "string",
+          description: "Lock path, relative to cwd. Defaults to dsh-env.runtime.lock.json in cwd.",
+        },
+        runtimes: {
+          type: "array",
+          items: { type: "string" },
+          description: "Runtime ids to export; defaults to the selected runtime families.",
+        },
+        scope: {
+          type: "string",
+          description:
+            "Scope whose current versions are exported or applied: project (default), session, profile, dshGlobal or user.",
+        },
+        write: {
+          type: "boolean",
+          description: "Action=export: write the lock file. Defaults to false (preview only).",
+        },
+        apply: {
+          type: "boolean",
+          description: "Action=apply: perform installs/switches. Defaults to false (preview only).",
+        },
+        force: {
+          type: "boolean",
+          description: "Action=apply: override a conflicting per-runtime runtime_lock.",
+        },
+        strict: {
+          type: "boolean",
+          description: "Action=apply: refuse any row without a matching local checksum.",
+        },
+      },
+      output: { schema: OUT, render: renderJson },
+      async execute(args) {
+        const runtime = runtimeOf(ctx);
+        const core = coreOf(ctx);
+        const cwd = args.cwd?.trim() || process.cwd();
+        let scope = args.scope?.trim() || "project";
+        if (scope === "project") {
+          const project = await core.projectFor(cwd).catch(() => undefined);
+          if (project) scope = project.id;
+        }
+        const action = args.action?.trim().toLowerCase();
+        if (action === "export") {
+          return asJson(
+            await runtime.exportRuntimeLock({
+              cwd,
+              ...(args.file ? { file: args.file } : {}),
+              ...(args.runtimes ? { runtimes: args.runtimes } : {}),
+              scope,
+              write: args.write === true,
+            }),
+          );
+        }
+        if (action === "verify") {
+          return asJson(
+            await runtime.verifyRuntimeLock({
+              cwd,
+              ...(args.file ? { file: args.file } : {}),
+              scope,
+            }),
+          );
+        }
+        if (action === "apply") {
+          return asJson(
+            await runtime.applyRuntimeLock({
+              cwd,
+              ...(args.file ? { file: args.file } : {}),
+              scope,
+              apply: args.apply === true,
+              force: args.force === true,
+              strict: args.strict === true,
+            }),
+          );
+        }
+        throw new EnvError(ErrorCode.valueInvalid, `unknown lockfile action: ${args.action}`);
       },
     }),
 
@@ -711,7 +877,8 @@ export function runtimeTools(ctx: Context): ToolDefinition[] {
         url: { type: "string", description: "HTTP(S) URL of the index.", required: true },
         format: {
           type: "string",
-          description: "Index format: node, go, maven, gradle, npm, json or text.",
+          description:
+            "Index format: node, go, maven, gradle, npm, adoptium, github, html, json or text.",
           required: true,
         },
         kind: { type: "string", description: "official, custom or mirror. Defaults to custom." },
@@ -719,16 +886,190 @@ export function runtimeTools(ctx: Context): ToolDefinition[] {
           type: "number",
           description: "Higher values are tried first when installing. Defaults to 0.",
         },
+        checksumPolicy: {
+          type: "string",
+          description:
+            "inherit (default), off, warn or require. require refuses artifacts without SHA-256/SHA-512.",
+        },
+        signatureAlgorithm: {
+          type: "string",
+          description:
+            "Optional detached signature algorithm: ed25519-sha256 (default) or gpg. " +
+            "ed25519-sha256 requires signaturePublicKey/signaturePublicKeys and signatureUrl; " +
+            "gpg requires signatureGpgKeyring and signatureUrl and verifies the archive file with the system gpg.",
+        },
+        signaturePublicKey: {
+          type: "string",
+          description:
+            "Ed25519 public key: PEM SPKI or base64 raw 32-byte key. Required with signatureAlgorithm unless signaturePublicKeys supplies keys.",
+        },
+        signaturePublicKeys: {
+          type: "array",
+          description:
+            "Additional trusted Ed25519 keys for overlap rotation: [{id?,publicKey,notAfter?,revoked?}]. Any one active key " +
+            "may verify; at most 8 keys total including signaturePublicKey. ids are unique labels. " +
+            "notAfter is a canonical UTC ISO expiry; revoked:true keeps the key for audit but never verifies.",
+          items: { type: "object", additionalProperties: true },
+        },
+        signatureUrl: {
+          type: "string",
+          description:
+            "Signature URL template; {url} is replaced with the archive's full URL. Use {url}.sig for a sibling signature. Required with signatureAlgorithm.",
+        },
+        indexSignatureAlgorithm: {
+          type: "string",
+          description:
+            "Optional detached signature over the index body: ed25519-sha256. Requires indexSignaturePublicKey and indexSignatureUrl.",
+        },
+        indexSignaturePublicKey: {
+          type: "string",
+          description:
+            "Ed25519 public key for the index signature: PEM SPKI or base64 raw 32-byte key.",
+        },
+        indexSignaturePublicKeys: {
+          type: "array",
+          description:
+            "Additional trusted Ed25519 keys for index-signature overlap rotation: [{id?,publicKey,notAfter?,revoked?}]. " +
+            "Any one active key may verify; at most 8 keys total including indexSignaturePublicKey. " +
+            "notAfter is a canonical UTC ISO expiry; revoked:true never verifies.",
+          items: { type: "object", additionalProperties: true },
+        },
+        indexSignatureUrl: {
+          type: "string",
+          description:
+            "Index signature URL template; {url} is replaced with the index URL. Use {url}.sig for a sibling signature.",
+        },
+        indexSignatureFormat: {
+          type: "string",
+          description:
+            "Index signature format: raw (default) or manifest. manifest verifies a JSON envelope with issuedAt, expiresAt and a monotonic sequence to reject stale replays.",
+        },
+        indexSignatureMaxValidityMs: {
+          type: "number",
+          description:
+            "Manifest only: maximum accepted expiresAt-issuedAt window in milliseconds. " +
+            "Defaults to 30 days; 0 disables the cap explicitly.",
+        },
+        signatureRevokedKeyIds: {
+          type: "array",
+          description:
+            "Offline revocation list for the archive signature: key ids revoked source-wide. " +
+            "A key whose id appears here never verifies, even without a per-key revoked flag.",
+          items: { type: "string" },
+        },
+        signatureThreshold: {
+          type: "number",
+          description:
+            "Raw Ed25519 only: require at least this many distinct active keys (M-of-N), 1-8, default 1. " +
+            "Above 1 the signature payload is a JSON {signatures:[{keyId?,signature}]} bundle.",
+        },
+        signatureGpgKeyring: {
+          type: "string",
+          description:
+            "GPG only (signatureAlgorithm=gpg): path to a trusted keyring file used as the trust root. " +
+            "Verification fails closed when gpg or the keyring is unavailable.",
+        },
+        signatureGpgHome: {
+          type: "string",
+          description:
+            "GPG only: optional GNUPGHOME directory; a temporary home is used otherwise.",
+        },
+        indexSignatureRevokedKeyIds: {
+          type: "array",
+          description:
+            "Offline revocation list for the index signature: key ids revoked source-wide.",
+          items: { type: "string" },
+        },
+        indexSignatureThreshold: {
+          type: "number",
+          description:
+            "Raw Ed25519 index signature only: require at least this many distinct active keys (M-of-N), 1-8, default 1.",
+        },
       },
       output: { schema: OUT, render: renderJson },
       async execute(args) {
         const runtime = runtimeOf(ctx);
+        const keyList = (value: unknown): SourceSignatureKey[] | undefined => {
+          if (!Array.isArray(value) || value.length === 0) return undefined;
+          return value.map((item) => {
+            const record = item as Record<string, unknown>;
+            const id = String(record.id ?? "").trim();
+            const notAfter = String(record.notAfter ?? "").trim();
+            return {
+              ...(id ? { id } : {}),
+              publicKey: String(record.publicKey ?? "").trim(),
+              ...(notAfter ? { notAfter } : {}),
+              ...(record.revoked === true ? { revoked: true } : {}),
+            };
+          });
+        };
+        const stringList = (value: unknown): string[] | undefined => {
+          if (!Array.isArray(value) || value.length === 0) return undefined;
+          const rows = value.map((item) => String(item).trim()).filter(Boolean);
+          return rows.length ? rows : undefined;
+        };
+        const signatureKeys = keyList(args.signaturePublicKeys);
+        const signatureRevoked = stringList(args.signatureRevokedKeyIds);
+        const signature =
+          args.signatureAlgorithm ||
+          args.signaturePublicKey ||
+          args.signatureUrl ||
+          signatureKeys ||
+          signatureRevoked ||
+          args.signatureGpgKeyring ||
+          args.signatureThreshold !== undefined
+            ? {
+                algorithm: (args.signatureAlgorithm ??
+                  "ed25519-sha256") as SourceSignatureAlgorithm,
+                ...(args.signaturePublicKey ? { publicKey: args.signaturePublicKey } : {}),
+                ...(signatureKeys ? { publicKeys: signatureKeys } : {}),
+                url: args.signatureUrl ?? "",
+                ...(signatureRevoked ? { revokedKeyIds: signatureRevoked } : {}),
+                ...(args.signatureThreshold !== undefined
+                  ? { threshold: args.signatureThreshold }
+                  : {}),
+                ...(args.signatureGpgKeyring ? { gpgKeyring: args.signatureGpgKeyring } : {}),
+                ...(args.signatureGpgHome ? { gpgHome: args.signatureGpgHome } : {}),
+              }
+            : undefined;
+        const indexKeys = keyList(args.indexSignaturePublicKeys);
+        const indexRevoked = stringList(args.indexSignatureRevokedKeyIds);
+        const indexSignature =
+          args.indexSignatureAlgorithm ||
+          args.indexSignaturePublicKey ||
+          args.indexSignatureUrl ||
+          args.indexSignatureFormat ||
+          indexKeys ||
+          indexRevoked ||
+          args.indexSignatureThreshold !== undefined ||
+          args.indexSignatureMaxValidityMs !== undefined
+            ? {
+                algorithm: (args.indexSignatureAlgorithm ??
+                  "ed25519-sha256") as SourceSignatureAlgorithm,
+                ...(args.indexSignaturePublicKey
+                  ? { publicKey: args.indexSignaturePublicKey }
+                  : {}),
+                ...(indexKeys ? { publicKeys: indexKeys } : {}),
+                url: args.indexSignatureUrl ?? "",
+                format: (args.indexSignatureFormat ?? "raw") as SourceSignatureFormat,
+                ...(args.indexSignatureMaxValidityMs !== undefined
+                  ? { maxValidityMs: args.indexSignatureMaxValidityMs }
+                  : {}),
+                ...(indexRevoked ? { revokedKeyIds: indexRevoked } : {}),
+                ...(args.indexSignatureThreshold !== undefined
+                  ? { threshold: args.indexSignatureThreshold }
+                  : {}),
+              }
+            : undefined;
         const source = await runtime.addSource(args.runtimeId, {
           id: args.id,
           url: args.url,
           format: args.format as SourceFormat,
           kind: (args.kind ?? "custom") as SourceKind,
           priority: args.priority,
+          checksumPolicy: (args.checksumPolicy ?? "inherit") as SourceChecksumPolicy,
+          ...(signature ? { signature } : {}),
+          ...(indexSignature ? { indexSignature } : {}),
         });
         return asJson({ added: source });
       },
@@ -762,6 +1103,27 @@ export function runtimeTools(ctx: Context): ToolDefinition[] {
           runtimeId: args.runtimeId,
           probes: await runtime.testSources(args.runtimeId, args.sourceId),
         });
+      },
+    }),
+
+    defineTool({
+      name: "runtime_metrics",
+      description:
+        "Read aggregate trust/index observability counters (signature attempts/accepted/rejected, " +
+        "revoked/expired keys, threshold failures, GPG attempts, cache hits/misses, replay rejections). " +
+        "Counters carry no URLs, key material or payloads. Set export=true for the canonical audit rows.",
+      parameters: {
+        export: {
+          type: "boolean",
+          description: "Return the canonical audit export rows with a generation timestamp.",
+        },
+      },
+      output: { schema: OUT, render: renderJson },
+      async execute(args) {
+        const runtime = runtimeOf(ctx);
+        return asJson(
+          args.export === true ? { audit: runtime.metricsAudit() } : { metrics: runtime.metrics() },
+        );
       },
     }),
   ];

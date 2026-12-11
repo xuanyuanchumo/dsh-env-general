@@ -10,9 +10,11 @@ import {
   formatEnvExport,
   joinPath,
   keyId,
+  mergeLayers,
   normalizeSegment,
   normalizeState,
   parseEnvFile,
+  parseScopeId,
   previewPath,
   reconcilePath,
   resolveLayers,
@@ -64,6 +66,15 @@ describe("scope hierarchy", () => {
     expect(state.scopes.sys?.readOnly).toBe(true);
   });
 
+  it("rejects unknown or empty scope ids", () => {
+    expect(() => parseScopeId("bogus")).toThrow(
+      expect.objectContaining({ code: "E_SCOPE_NOT_FOUND" }),
+    );
+    expect(() => parseScopeId("project:")).toThrow(
+      expect.objectContaining({ code: "E_SCOPE_NOT_FOUND" }),
+    );
+  });
+
   it("chains project above dshGlobal, user and sys", () => {
     const state = createState();
     const chain = scopeChain(state, "project").map((node) => node.id);
@@ -106,6 +117,12 @@ describe("path helpers", () => {
     expect(result.segments).toEqual(["/opt/a", "/usr/bin"]);
   });
 
+  it("appends managed segments after the kept ones", () => {
+    const result = reconcilePath("/keep:/old", ["/new"], ["/old"], "append", false);
+    expect(result.segments).toEqual(["/keep", "/new"]);
+    expect(result.removed).toEqual(["/old"]);
+  });
+
   it("normalizes windows case and trailing separators", () => {
     expect(keyId("Path", true)).toBe("PATH");
     expect(splitPath("C:\\A;;C:\\B", true)).toEqual(["C:\\A", "C:\\B"]);
@@ -123,6 +140,17 @@ describe("merge", () => {
     );
     expect(result.values.get("PATH")?.value).toBe("/proj/bin:/usr/bin");
     expect(result.values.get("PATH")?.sources).toEqual(["user", "project"]);
+  });
+
+  it("deduplicates composed PATH segments in first-seen order", () => {
+    const result = resolveLayers(
+      [
+        { scope: "user", entries: { PATH: entry("PATH", "/usr/bin:/opt/a", "append") } },
+        { scope: "project", entries: { PATH: entry("PATH", "/opt/a:/proj/bin", "prepend") } },
+      ],
+      false,
+    );
+    expect(result.values.get("PATH")?.value).toBe("/opt/a:/proj/bin:/usr/bin");
   });
 
   it("lets a later scalar win and records both sources", () => {
@@ -146,6 +174,17 @@ describe("merge", () => {
       false,
     );
     expect(result.values.has("TOKEN")).toBe(false);
+  });
+
+  it("rejects a PATH-only strategy on a scalar key", () => {
+    expect(() =>
+      resolveLayers([{ scope: "user", entries: { FOO: entry("FOO", "one", "prepend") } }], false),
+    ).toThrow(expect.objectContaining({ code: "E_STRATEGY_INVALID" }));
+  });
+
+  it("keeps the mergeLayers alias in sync", () => {
+    const result = mergeLayers([{ scope: "user", entries: { FOO: entry("FOO", "one") } }], false);
+    expect(result.values.get("FOO")?.value).toBe("one");
   });
 
   it("lets a layer above the mask define the key again", () => {
@@ -363,7 +402,9 @@ describe("diagnostics", () => {
   it("keeps the surviving spelling when repairing a case collision", async () => {
     if (process.platform !== "win32") return;
     const state = createState();
-    state.entries.user = { Path: entry("Path", "/a"), PATH: entry("PATH", "/b") };
+    // The removed duplicate is the first object entry. Repair must still read the
+    // surviving entry, otherwise it cleans the wrong PATH value or skips duplicates.
+    state.entries.user = { PATH: entry("PATH", "/b"), path: entry("path", "/a;/a") };
     const core = new EnvService(new Context(), config, { store: new MemoryStateStore(state) });
     const repair = await core.fixIssues("user");
     expect(repair.plan).toBeDefined();
@@ -371,7 +412,8 @@ describe("diagnostics", () => {
     await core.apply(repair.plan!.id, "test");
     const rows = await core.list("user");
     expect(rows.entries).toHaveLength(1);
-    expect((await core.get("PATH", "user")).value).toBeTruthy();
+    expect(rows.entries[0]?.key).toBe("path");
+    expect(rows.entries[0]?.value).toBe("/a");
   });
 
   it("reports duplicate PATH segments", async () => {
@@ -492,6 +534,51 @@ describe("variable references", () => {
     );
     expect(merged.values.get(keyId("KEEP", false))?.value).toBe("${HOME}/x");
     expect(merged.values.get(keyId("LITERAL", false))?.value).toBe("${NOT_MINE}/x");
+  });
+
+  it("keeps an escaped reference literal when another value inlines it", () => {
+    // A inlines B; B escapes ${LITERAL}. Expansion must agree with B's own
+    // effective value regardless of which entry is processed first.
+    for (const order of [
+      {
+        A: entry("A", "${B}"),
+        B: entry("B", "$${LITERAL}"),
+        LITERAL: entry("LITERAL", "expanded"),
+      },
+      {
+        B: entry("B", "$${LITERAL}"),
+        LITERAL: entry("LITERAL", "expanded"),
+        A: entry("A", "${B}"),
+      },
+      {
+        LITERAL: entry("LITERAL", "expanded"),
+        A: entry("A", "${B}"),
+        B: entry("B", "$${LITERAL}"),
+      },
+    ]) {
+      const merged = resolveLayers([{ scope: "project", entries: order }], false);
+      expect(merged.values.get(keyId("B", false))?.value).toBe("${LITERAL}");
+      expect(merged.values.get(keyId("A", false))?.value).toBe("${LITERAL}");
+    }
+  });
+
+  it("expands a transitive chain against the raw layers, not partial results", () => {
+    const merged = resolveLayers(
+      [
+        {
+          scope: "project",
+          entries: {
+            A: entry("A", "${B}/${B}"),
+            B: entry("B", "${C}-bin"),
+            C: entry("C", "root"),
+            D: entry("D", "$${C}:${C}"),
+          },
+        },
+      ],
+      false,
+    );
+    expect(merged.values.get(keyId("A", false))?.value).toBe("root-bin/root-bin");
+    expect(merged.values.get(keyId("D", false))?.value).toBe("${C}:root");
   });
 });
 

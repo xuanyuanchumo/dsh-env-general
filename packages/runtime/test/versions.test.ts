@@ -74,6 +74,71 @@ describe("version request selection", () => {
     expect(selectVersion(rows, "lts", { prerelease: true })?.row.version).toBe("18.20.0");
   });
 
+  it("resolves comparator, caret, tilde and hyphen ranges", () => {
+    expect(selectVersion(rows, ">=18 <20")).toMatchObject({
+      row: { version: "18.20.0" },
+      matchedBy: "range",
+    });
+    expect(selectVersion(rows, ">=18.20 <20")?.row.version).toBe("18.20.0");
+    expect(selectVersion(rows, ">=18.21 <20")).toBeUndefined();
+    expect(selectVersion(rows, "^18.0.0")?.row.version).toBe("18.20.0");
+    expect(selectVersion(rows, "~18.19.0")?.row.version).toBe("18.19.0");
+    expect(selectVersion(rows, "18 - 20")?.row.version).toBe("20.11.0");
+    expect(selectVersion(rows, ">=16 <30")?.row.version).toBe("20.11.0");
+    expect(selectVersion(rows, ">=99")).toBeUndefined();
+    expect(selectVersion(rows, "not a range")).toBeUndefined();
+  });
+
+  it("resolves wildcard, comparator and zero-major ranges", () => {
+    expect(selectVersion(rows, "18.20.*")?.row.version).toBe("18.20.0");
+    expect(selectVersion(rows, ">=18 18.20.*")?.row.version).toBe("18.20.0");
+    expect(selectVersion(rows, "*")?.row.version).toBe("20.11.0");
+    expect(selectVersion(rows, "x")?.row.version).toBe("20.11.0");
+    expect(selectVersion(rows, ">18.19.0")?.row.version).toBe("20.11.0");
+    expect(selectVersion(rows, "<=18.20.0")?.row.version).toBe("18.20.0");
+    expect(selectVersion(rows, "<18.20.0")?.row.version).toBe("18.19.0");
+    expect(selectVersion(rows, "=18.20.0")?.row.version).toBe("18.20.0");
+    const zero = [
+      { version: "0.2.4" },
+      { version: "0.0.3" },
+      { version: "0.0.4" },
+      { version: "0.2.9" },
+    ];
+    expect(selectVersion(zero, "^0.2.3")?.row.version).toBe("0.2.9");
+    expect(selectVersion(zero, "^0.0.3")?.row.version).toBe("0.0.3");
+    expect(selectVersion(rows, "~18")?.row.version).toBe("18.20.0");
+  });
+
+  it("matches npm caret and tilde semantics for zero-major requests", () => {
+    const span = [
+      { version: "0.0.0" },
+      { version: "0.0.3" },
+      { version: "0.0.9" },
+      { version: "0.1.0" },
+      { version: "0.9.0" },
+      { version: "1.0.0" },
+      { version: "2.0.0" },
+    ];
+    // ^0 bumps the major (only component pinned): >=0.0.0 <1.0.0.
+    expect(selectVersion(span, "^0")?.row.version).toBe("0.9.0");
+    // ^0.0 bumps the minor: >=0.0.0 <0.1.0.
+    expect(selectVersion(span, "^0.0")?.row.version).toBe("0.0.9");
+    // ^0.0.0 pins the patch: >=0.0.0 <0.0.1.
+    expect(selectVersion(span, "^0.0.0")?.row.version).toBe("0.0.0");
+    expect(selectVersion(span, "^0.0.3")?.row.version).toBe("0.0.3");
+    expect(selectVersion(span, "^0.1")?.row.version).toBe("0.1.0");
+    // Tilde with a zero major follows the same pinned-component rule.
+    expect(selectVersion(span, "~0.0")?.row.version).toBe("0.0.9");
+    expect(selectVersion(span, "~0")?.row.version).toBe("0.9.0");
+  });
+
+  it("rejects malformed or empty ranges", () => {
+    expect(selectVersion(rows, "^")).toBeUndefined();
+    expect(selectVersion(rows, ">=18 <")).toBeUndefined();
+    expect(selectVersion(rows, "18 -")).toBeUndefined();
+    expect(selectVersion(rows, ">=18 <=x")).toBeUndefined();
+  });
+
   it("keeps the Node LTS flag from the official index", () => {
     const payload = JSON.stringify([
       {

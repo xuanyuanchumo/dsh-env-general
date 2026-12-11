@@ -94,6 +94,32 @@ export interface ResolvedValue {
     secret: boolean;
     sources: ScopeId[];
 }
+/** One layer's contribution to a resolved key, for the override-chain view. */
+export interface LayerValue {
+    scope: ScopeId;
+    present: boolean;
+    kind?: EnvKind;
+    masked: boolean;
+    value?: string;
+    strategy?: Strategy;
+    priority?: number;
+    updatedAt?: string;
+    updatedBy?: string;
+    state: "winner" | "shadowed" | "masked" | "composed" | "absent";
+}
+/** A resolved value with its full layer-by-layer provenance. */
+export interface EntryDetail {
+    key: string;
+    kind: EnvKind;
+    value?: string;
+    masked: boolean;
+    sources: ScopeId[];
+    layers: LayerValue[];
+    /** The key is present but a higher layer used `mask` to hide every value. */
+    hidden?: boolean;
+    /** Scopes that contributed the mask tombstones. */
+    maskedBy?: ScopeId[];
+}
 /** One stored snapshot of one scope. */
 export interface Snapshot {
     ref: string;
@@ -107,6 +133,8 @@ export interface Snapshot {
     /** Entries are embedded only when the store has no blob backend. */
     entries?: Record<string, EnvEntry>;
     ledger?: PathLedger;
+    /** Why the snapshot was captured; content-addressed refs keep the first reason. */
+    reason?: "apply" | "rollback" | "external";
 }
 /** Archived journal records, kept after the live journal window fills. */
 export interface JournalSegment {
@@ -162,7 +190,9 @@ export interface SetOptions {
 /** Diagnostic severity. */
 export type Severity = "info" | "warning" | "error";
 /** Canonical conflict codes shared by core diagnostics and PATH probes. */
-export type DiagnosticCode = "C_shadow" | "C_amb" | "C_dup" | "C_ver" | "C_miss";
+export declare const DIAGNOSTIC_CODES: readonly ["C_shadow", "C_amb", "C_dup", "C_ver", "C_miss"];
+/** One canonical diagnostic code. */
+export type DiagnosticCode = (typeof DIAGNOSTIC_CODES)[number];
 /** One diagnostic row. */
 export interface Diagnostic {
     code: DiagnosticCode;

@@ -128,6 +128,14 @@ async function main() {
     '[project]\nname = "e2e-demo"\n[env]\nE2E_PROJECT_KEY = "from-marker"\n',
     "utf8",
   );
+  await writeFile(join(projectDir, ".nvmrc"), "20.11.1\n", "utf8");
+  await writeFile(join(projectDir, ".ruby-version"), "ruby-3.3.2\n", "utf8");
+  await writeFile(join(projectDir, "mise.toml"), '[tools]\npython = "3.12.2"\n', "utf8");
+  await writeFile(
+    join(projectDir, "package.json"),
+    JSON.stringify({ volta: { node: "22.0.0" }, packageManager: "pnpm@9.15.4" }),
+    "utf8",
+  );
 
   const patch = join(profileDir, "cordis.patch.yml");
   await writeFile(
@@ -257,7 +265,10 @@ async function main() {
   const restore = await api("runtime_select", { runtimeIds: ids });
   check("runtime selection restored", restore.body.data?.selected?.length === ids.length);
 
-  await page.getByText(/^环境(与运行时)?$/u).first().click({ force: true });
+  await page
+    .getByText(/^环境(与运行时)?$/u)
+    .first()
+    .click({ force: true });
   await page.waitForTimeout(5_000);
   const panel = await page.locator("body").innerText();
   check("panel title", panel.includes("环境与运行时"));
@@ -403,9 +414,110 @@ async function main() {
       body.includes("版本源") &&
         body.includes("新增或覆盖用户源") &&
         body.includes("导入用户源") &&
-        body.includes("导出用户源"),
+        body.includes("导出用户源") &&
+        body.includes("归档签名公钥（可选）") &&
+        body.includes("索引签名公钥（可选）") &&
+        body.includes("索引签名地址模板（可选）") &&
+        body.includes("索引签名格式") &&
+        body.includes("manifest · JSON 清单") &&
+        body.includes("归档签名附加公钥（轮换，可选）") &&
+        body.includes("索引签名附加公钥（轮换，可选）") &&
+        body.includes("添加公钥"),
     );
+    // Switching the index signature to manifest reveals the validity-cap input.
+    const manifestSelect = page.locator('select:has(option[value="manifest"])').first();
+    if (await manifestSelect.count()) {
+      await manifestSelect.selectOption("manifest");
+      await page.waitForTimeout(200);
+      const manifestBody = await page.locator("body").innerText();
+      check(
+        "index manifest validity cap field",
+        manifestBody.includes("清单最长有效期（天，默认 30，0 为不限）"),
+      );
+    }
+    // Adding a rotation key reveals the revocation checkbox and expiry hint.
+    const addKeyButton = page.getByText("添加公钥", { exact: true }).first();
+    if (await addKeyButton.count()) {
+      await addKeyButton.click({ force: true });
+      await page.waitForTimeout(200);
+      const keyBody = await page.locator("body").innerText();
+      check(
+        "keyring revocation and expiry fields",
+        keyBody.includes("已吊销") &&
+          keyBody.includes("任一未吊销且未过期的公钥验签通过即可；含主公钥最多 8 把。"),
+      );
+    }
+    // v0.9.16: threshold, offline revocation list and archive algorithm fields.
+    const policyBody = await page.locator("body").innerText();
+    check(
+      "threshold and revocation-list policy fields",
+      policyBody.includes("归档签名阈值（M-of-N，1-8，默认 1）") &&
+        policyBody.includes("归档签名吊销列表（密钥 id，逗号分隔）") &&
+        policyBody.includes("离线吊销列表：列出的密钥 id 永不验签，无需逐把标记 revoked。") &&
+        policyBody.includes("归档签名算法"),
+    );
+    // Choosing the GPG archive algorithm reveals the keyring trust-root input.
+    const gpgSelect = page.locator('select:has(option[value="gpg"])').first();
+    if (await gpgSelect.count()) {
+      await gpgSelect.selectOption("gpg");
+      await page.waitForTimeout(200);
+      const gpgBody = await page.locator("body").innerText();
+      check(
+        "gpg keyring trust-root field",
+        gpgBody.includes("GPG 仅用于归档分离签名；缺少 gpg 或 keyring 时失败关闭。"),
+      );
+      await gpgSelect.selectOption("ed25519-sha256");
+      await page.waitForTimeout(150);
+    }
     await page.getByText("关闭", { exact: true }).first().click({ force: true });
+  }
+  const importButton = page.getByText("导入项目版本", { exact: true }).first();
+  if (await importButton.count()) {
+    await importButton.click({ force: true });
+    await page.waitForTimeout(800);
+    const body = await page.locator("body").innerText();
+    check(
+      "runtime import modal",
+      body.includes("从项目版本文件导入") &&
+        body.includes(".nvmrc") &&
+        body.includes("node") &&
+        body.includes("需安装") &&
+        body.includes("ruby") &&
+        body.includes("无此族") &&
+        body.includes("mise.toml") &&
+        body.includes("package.json") &&
+        body.includes("pnpm"),
+      body.slice(0, 200),
+    );
+    await page.getByText("关闭", { exact: true }).last().click({ force: true });
+  } else {
+    check("runtime import modal", false, "导入项目版本 not found");
+  }
+
+  const lockButton = page.getByText("锁文件", { exact: true }).first();
+  if (await lockButton.count()) {
+    await lockButton.click({ force: true });
+    await page.waitForTimeout(300);
+    const body = await page.locator("body").innerText();
+    check(
+      "runtime lockfile modal",
+      body.includes("运行时锁文件") &&
+        body.includes("预览导出") &&
+        body.includes("写入锁文件") &&
+        body.includes("严格校验"),
+      body.slice(0, 200),
+    );
+    await page.getByText("预览导出", { exact: true }).first().click({ force: true });
+    await page.waitForTimeout(800);
+    const previewBody = await page.locator("body").innerText();
+    check(
+      "runtime lockfile preview",
+      previewBody.includes("预览完成") || previewBody.includes("尚未写入"),
+      previewBody.slice(0, 240),
+    );
+    await page.getByText("关闭", { exact: true }).last().click({ force: true });
+  } else {
+    check("runtime lockfile modal", false, "锁文件 not found");
   }
 
   const language = page.getByText("EN", { exact: true }).first();

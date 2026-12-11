@@ -2,7 +2,7 @@ import { Service, type Context } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
 import { type ProjectFileInfo } from "./project-file.js";
 import { type StateStore } from "./store.js";
-import type { ApplyResult, ChangePlan, Diagnostic, DiffItem, EntryView, EnvEntry, EnvOp, JournalRecord, PathLedger, ProjectActivation, ProjectActivationPreview, ScopeId, ScopeNode, SetOptions, Snapshot } from "./types.js";
+import type { ApplyResult, ChangePlan, Diagnostic, DiffItem, EntryView, EntryDetail, EnvEntry, EnvKind, EnvOp, JournalRecord, PathLedger, ProjectActivation, ProjectActivationPreview, ScopeId, ScopeNode, SetOptions, Snapshot } from "./types.js";
 /** Plugin configuration for the engine. */
 export interface Config {
     /** Root that keeps `state.json`, snapshots and the journal. */
@@ -21,6 +21,8 @@ export interface Config {
     journalMaxSegments: number;
     /** Drop archived journal segments older than this many days; 0 disables the age check. */
     journalRetentionDays: number;
+    /** Flush journal files and the state pointer to disk before resolving. */
+    journalFsync?: boolean;
     /**
      * Deprecated compatibility key. Machine writes are now enabled only from
      * the panel for the current session; this value is accepted but ignored.
@@ -32,6 +34,11 @@ export interface Config {
     activeSession?: string;
     /** Follow the host session working directory and bind/clear the active project automatically. */
     autoProjectActivation?: boolean;
+    /**
+     * Refuse writes when another process owns the same data directory. Reads
+     * remain available; the second writer gets `E_STATE_LOCKED`.
+     */
+    singleWriter?: boolean;
 }
 /** Schemastery schema of {@link Config}. */
 export declare const Config: Schema<Config>;
@@ -46,7 +53,7 @@ export interface ResolveView {
     revision: number;
     values: Record<string, {
         value: string;
-        kind: string;
+        kind: EnvKind;
         secret: boolean;
         sources: ScopeId[];
     }>;
@@ -71,16 +78,68 @@ export declare class EnvService extends Service {
     private initialized;
     private readonly initPromise;
     private readonly projectWatches;
+    /**
+     * Session-local project pointers. `state.activeProject` remains the last
+     * activation for the panel and for callers without a session, but a tool
+     * call must never resolve `project` through another session's pointer.
+     */
+    private readonly sessionProjects;
+    /**
+     * Live sessions by durable id, used by stateless panel HTTP requests. A
+     * `WeakRef` keeps a closed session collectable while its activation still
+     * owns a shared watcher or the panel hint.
+     */
+    private readonly sessionRefs;
+    /**
+     * Panel-only sessions that have no host object yet (or anymore). The stub
+     * is kept stable so two panel requests for the same session share one
+     * project pointer. The cap bounds memory from arbitrary header values.
+     */
+    private readonly sessionStubs;
+    /** Session that wrote the current global panel hint; not persisted. */
+    private activeProjectOwner;
     private journalChecked;
     private readonly journalDeletes;
     /** Session-only human opt-in for machine-wide writes; never persisted. */
     private machineWrite;
+    /** Commits that mutate the state document run one at a time. */
+    private readonly commits;
+    /** Cross-process single-writer lease; absent for injected stores and opt-out. */
+    private ownerLease;
     constructor(ctx: Context, config: Config, deps?: EnvServiceDeps);
     private init;
     /** Drop plans whose TTL elapsed before this process started. */
     private prunePlans;
     /** Active named scopes configured for this mount. */
     private activeScopes;
+    /**
+     * Remember a DSH session object by its durable id. A resumed session can
+     * replace an older object with the same id; move the project pointer when
+     * the replacement has none, so the panel and the host keep one answer.
+     */
+    private rememberSession;
+    private sessionFor;
+    /**
+     * Run a stateless panel request under the session named by its URL. The
+     * id is only a lookup key: an unknown or stale id gets an empty session,
+     * never the global last activation.
+     */
+    runInSession<T>(id: string | undefined, run: () => T | Promise<T>): Promise<T>;
+    /** Live owners of one watcher, pruning collected and duplicate references. */
+    private liveWatchOwners;
+    private addWatchOwner;
+    /**
+     * Release one session's (or the panel's) interest in a root. The watcher
+     * closes only when no session and no panel interest remain, so a panel
+     * deactivation can never stop a watcher another session still uses.
+     */
+    private releaseWatchOwner;
+    /** Close a watcher whose last session/panel owner is gone. */
+    private closeWatchIfUnowned;
+    /** Active project for the current session, or the panel-wide last activation. */
+    private activeProject;
+    /** True when a live session or the panel hint still points at one scope. */
+    private scopeInUse;
     /** Resolve the public `project` alias against the active project marker. */
     private scopeId;
     /**
@@ -103,6 +162,10 @@ export declare class EnvService extends Service {
         enabled: boolean;
     }>;
     private stamp;
+    /** Session scopes are process-local: they never enter the persisted document. */
+    private persistableState;
+    /** Persist everything except session-local scopes. */
+    private persist;
     private get entries();
     /** Current revision of one scope. */
     revision(scope: string): Promise<number>;
@@ -115,6 +178,22 @@ export declare class EnvService extends Service {
     bindProject(name: string, origin: string, globs?: readonly string[]): Promise<ScopeNode>;
     /** Project scopes with a registered directory root. */
     projects(): Promise<ScopeNode[]>;
+    /**
+     * Delete one project scope and its owned data. The active project and every
+     * live session pointer must be released first; otherwise a later marker
+     * event could resurrect a half-deleted scope. Existing entries require
+     * `force` so an accidental click cannot erase a project's variables.
+     */
+    removeProject(name: string, options?: {
+        force?: boolean;
+    }): Promise<{
+        removed: true;
+        scope: ScopeId;
+        entries: number;
+        snapshots: number;
+        warnings?: string[];
+    }>;
+    private removeProjectEntries;
     /** Deepest project scope matching one working directory. */
     projectFor(cwd: string): Promise<ScopeNode | undefined>;
     /** Read the nearest `.dshenv.toml` without changing state. */
@@ -155,10 +234,30 @@ export declare class EnvService extends Service {
         apply?: boolean;
         debounceMs?: number;
     }): Promise<ProjectWatchView>;
-    /** Stop watching one directory. Returns false when no watcher was installed. */
+    /**
+     * Release the activating session's (or panel's) watchers that sit under a
+     * newly activated root and no longer have a marker of their own. They were
+     * installed before the root marker existed and observe the same ancestors, so
+     * keeping them would let a later marker edit reactivate the parent after the
+     * session moved elsewhere. A nested directory with its own marker is a
+     * separate project and is kept.
+     */
+    private releaseSubsumedWatches;
+    /** True when `candidate` is strictly below `root`. */
+    private isDescendantPath;
+    /**
+     * Map a caller directory to the watcher key. Watchers are keyed by the
+     * canonical project root, while callers may still hold the subdirectory they
+     * activated from.
+     */
+    private watchRootForRelease;
+    /**
+     * Release this session's watch interest. A no-session call releases only
+     * the panel slot, so it cannot stop a watcher a host session still uses.
+     */
     unwatchProject(cwd: string): Promise<{
         cwd: string;
-        watching: false;
+        watching: boolean;
         removed: boolean;
     }>;
     /** Clear the active project without deleting its scope or entries. */
@@ -181,6 +280,7 @@ export declare class EnvService extends Service {
         previous?: ProjectActivation;
     }>;
     private sameProjectRoot;
+    /** Rebind a marker change; `null` means the marker disappeared. */
     private refreshProject;
     /** Last project activated from a marker file. */
     currentProject(): Promise<{
@@ -202,17 +302,23 @@ export declare class EnvService extends Service {
         total: number;
         truncated: boolean;
     }>;
+    /**
+     * Count one scope without materialising or sorting its entries. The panel's
+     * first-paint summary only needs revision and total, so this keeps an
+     * 8k-entry scope off the allocation-heavy `list()` path.
+     */
+    count(scope: string): Promise<{
+        scope: ScopeId;
+        revision: number;
+        total: number;
+    }>;
     private toView;
-    /** Read one resolved value with provenance. */
+    /** Read one resolved value with provenance and the per-layer chain. */
     get(key: string, scope: string, options?: {
         reveal?: boolean;
-    }): Promise<{
-        key: string;
-        kind: string;
-        value?: string;
-        masked: boolean;
-        sources: ScopeId[];
-    }>;
+    }): Promise<EntryDetail>;
+    /** One row per scope in the chain, including the losing layers. */
+    private layerChain;
     private layersFor;
     private diffFor;
     private savePlan;
@@ -282,8 +388,9 @@ export declare class EnvService extends Service {
     planPath(scope: string, value: string, managed: Record<string, string>, order: readonly string[], actor?: string): Promise<ChangePlan>;
     /** Read a staged plan. */
     getPlan(planId: string): Promise<ChangePlan>;
-    /** Apply a staged plan. */
+    /** Apply a staged plan. Commits are serialized so one plan applies once. */
     apply(planId: string, actor?: string): Promise<ApplyResult>;
+    private commitPlan;
     private emit;
     private snapshotBlob;
     private readSnapshot;
@@ -294,8 +401,9 @@ export declare class EnvService extends Service {
     private prepareSnapshot;
     /** Delete snapshot blobs that no scope metadata references any more. */
     private collectSnapshotBlobs;
-    /** Restore one snapshot. */
+    /** Restore one snapshot as a new, itself undoable revision. */
     rollback(ref: string, actor?: string): Promise<ApplyResult>;
+    private commitRollback;
     /** Run diagnostics for one scope or every scope. */
     diagnose(scope?: string): Promise<Diagnostic[]>;
     /** Remove duplicate PATH segments in one scope. */
@@ -310,10 +418,18 @@ export declare class EnvService extends Service {
     }>;
     /** Raw entry map of one scope, used by providers before writing. */
     rawEntries(scope: string): Promise<Record<string, EnvEntry>>;
-    /** Replace one scope's entries after an external provider succeeded. */
-    commitExternal(scope: string, values: Record<string, string>): Promise<number>;
+    /**
+     * Apply one external provider snapshot. The default `replace` mode matches a
+     * full provider export and drops unlisted keys; `merge` updates only the keys
+     * present in `values`. Vault references are never replaced by plaintext in
+     * either mode.
+     */
+    commitExternal(scope: string, values: Record<string, string>, options?: {
+        mode?: "replace" | "merge";
+    }): Promise<number>;
+    private commitExternalEntries;
     /** Resolved values as a plain map, for child-process environments. */
     resolvedMap(scope: string): Promise<Record<string, string>>;
-    /** Release the store and all project watchers; called by the plugin disposer. */
+    /** Release the store, project watchers and the cross-process writer lease. */
     dispose(): Promise<void>;
 }

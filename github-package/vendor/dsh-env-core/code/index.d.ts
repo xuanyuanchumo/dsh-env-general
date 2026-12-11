@@ -6,8 +6,10 @@ declare module "@deepseek-ai/cordis" {
     }
 }
 export { Config, EnvService } from "./service.js";
+export { currentSession, runWithSession } from "./session.js";
 export type { Config as EnvConfig, EnvServiceDeps, ProjectWatchView, ResolveView, } from "./service.js";
 export { EnvError, ErrorCode, isEnvError } from "./errors.js";
+export { DIAGNOSTIC_CODES } from "./types.js";
 export { SCOPE_ORDER, createState, ensureScope, normalizeScopeId, parseScopeId, resolveScopeId, scopeChain, scopeRank, } from "./scopes.js";
 export { resolveLayers, mergeLayers } from "./merge.js";
 export { interpolateValues } from "./interpolate.js";
@@ -24,7 +26,7 @@ export type { EnvFileFormat, EnvFileRecord } from "./envfile.js";
 export { isPathKey, isWindowsPlatform, joinPath, keyId, normalizeSegment, previewPath, reconcilePath, splitPath, } from "./path.js";
 export { FileBlobStore, FileStateStore, KvStateStore, MemoryBlobStore, MemoryStateStore, defaultDataDir, normalizeState, openKvStore, } from "./store.js";
 export type { BlobStore, StateStore } from "./store.js";
-export type { ApplyResult, ChangePlan, Diagnostic, DiagnosticCode, DiffItem, EntryView, EnvEntry, EnvKind, EnvOp, EnvState, JournalRecord, JournalSegment, PathLedger, ProjectActivation, ProjectActivationPreview, ResolvedValue, ScopeId, ScopeKind, ScopeNode, SetOptions, Severity, Snapshot, Strategy, } from "./types.js";
+export type { ApplyResult, ChangePlan, Diagnostic, DiagnosticCode, DiffItem, EntryDetail, EntryView, EnvEntry, EnvKind, EnvOp, EnvState, JournalRecord, JournalSegment, LayerValue, PathLedger, ProjectActivation, ProjectActivationPreview, ResolvedValue, ScopeId, ScopeKind, ScopeNode, SetOptions, Severity, Snapshot, Strategy, } from "./types.js";
 /** Plugin name used in logs. */
 export declare const name = "dsh-env-core";
 /** Structural view of the host working-directory service. */
@@ -38,6 +40,15 @@ export interface WorkingDirectoryFace {
  * block the model step.
  */
 export declare function mountProjectAutoActivation(ctx: Context, service: EnvService, options?: {
+    enabled?: boolean;
+}): boolean;
+/**
+ * Release a session's project pointer and watcher interest when the host
+ * disposes that agent. Without this hook a session that closes without an
+ * explicit `env_project deactivate` would keep the shared watcher and its
+ * owner entry alive until the whole process exits.
+ */
+export declare function mountProjectDisposal(ctx: Context, service: EnvService, options?: {
     enabled?: boolean;
 }): boolean;
 /** Mount the engine service. */

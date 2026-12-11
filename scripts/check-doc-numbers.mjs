@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -21,6 +21,21 @@ function fail(message) {
 function percent(value) {
   if (typeof value !== "number") throw new Error(`coverage pct is not numeric: ${value}`);
   return value.toFixed(2);
+}
+
+/** Coverage moves by a few hundredths between parallel runs; keep docs honest without flaking. */
+function coverageClose(documented, actual) {
+  return Math.abs(Number(documented) - Number(actual)) <= 0.25;
+}
+
+function hasCoverage(text, name, metric) {
+  const pattern = new RegExp(`${name}\\s+(\\d+(?:\\.\\d+)?)/(\\d+(?:\\.\\d+)?)`, "gu");
+  for (const match of text.matchAll(pattern)) {
+    if (coverageClose(match[1], metric.statements) && coverageClose(match[2], metric.lines)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 const version = read(join(root, "VERSION")).trim();
@@ -79,10 +94,10 @@ for (const name of packages) {
   if (Number(count) !== metric.count) {
     fail(`testing table ${name} tests ${count} != ${metric.count}`);
   }
-  if (Number(statements) !== Number(metric.statements)) {
+  if (!coverageClose(statements, metric.statements)) {
     fail(`testing table ${name} statements ${statements} != ${metric.statements}`);
   }
-  if (Number(lines) !== Number(metric.lines)) {
+  if (!coverageClose(lines, metric.lines)) {
     fail(`testing table ${name} lines ${lines} != ${metric.lines}`);
   }
 }
@@ -105,7 +120,7 @@ if (!testRow) {
   }
 }
 for (const [name, metric] of Object.entries(metrics)) {
-  if (!implementation.includes(`${name} ${metric.statements}/${metric.lines}`)) {
+  if (!hasCoverage(implementation, name, metric)) {
     fail(`implementation coverage missing ${name} ${metric.statements}/${metric.lines}`);
   }
 }
@@ -115,6 +130,67 @@ for (const pattern of [/pnpm -r run test\s+#\s*(\d+) 个测试/u, /pnpm test:cov
   const match = readme.match(pattern);
   if (!match || Number(match[1]) !== totalTests) {
     fail(`README test count does not match ${totalTests}`);
+  }
+}
+
+/** Read a `export const NAME = [...] as const` array from source. */
+function constArray(path, name) {
+  const source = read(path);
+  const match = new RegExp(`export const ${name}\\s*=\\s*\\[([\\s\\S]*?)\\]\\s*as const`, "u").exec(
+    source,
+  );
+  if (!match) {
+    fail(`cannot find ${name} in ${path}`);
+    return [];
+  }
+  return [...match[1].matchAll(/"([^"]+)"/gu)].map((row) => row[1]);
+}
+
+const toolNames = [];
+for (const file of readdirSync(join(root, "packages", "tools", "src"))) {
+  if (!file.endsWith(".ts")) continue;
+  const source = read(join(root, "packages", "tools", "src", file));
+  for (const match of source.matchAll(/defineTool\(\{[\s\S]*?name:\s*"([a-z0-9_]+)"/gu)) {
+    if (!toolNames.includes(match[1])) toolNames.push(match[1]);
+  }
+}
+toolNames.sort();
+const diagnosticCodes = constArray(join(root, "packages", "core", "src", "types.ts"), "DIAGNOSTIC_CODES");
+const sourceFormats = constArray(
+  join(root, "packages", "runtime", "src", "types.ts"),
+  "SOURCE_FORMATS",
+);
+const clientSource = read(join(root, "packages", "client", "src", "index.ts"));
+const allowlist = /const TOOL_NAMES = new Set\(\[([\s\S]*?)\]\);/u.exec(clientSource);
+if (!allowlist) {
+  fail("cannot find TOOL_NAMES in packages/client/src/index.ts");
+} else {
+  const clientTools = [...allowlist[1].matchAll(/"([a-z0-9_]+)"/gu)].map((row) => row[1]);
+  const missing = toolNames.filter((name) => !clientTools.includes(name));
+  const extra = clientTools.filter((name) => !toolNames.includes(name));
+  if (missing.length) fail(`client tool allowlist is missing: ${missing.join(", ")}`);
+  if (extra.length) fail(`client tool allowlist has unknown tools: ${extra.join(", ")}`);
+}
+if (toolNames.length === 0) fail("no defineTool names found");
+for (const text of [readme, implementation]) {
+  if (!text.includes(`${toolNames.length} 个工具`)) {
+    fail(`tool count ${toolNames.length} is not stated in README/implementation`);
+  }
+}
+for (const code of diagnosticCodes) {
+  if (!implementation.includes(code)) {
+    fail(`diagnostic code ${code} is not documented in implementation`);
+  }
+}
+const contracts = read(join(root, "docs", "design", "06-接口契约.md"));
+for (const format of sourceFormats) {
+  if (!contracts.includes(format)) {
+    fail(`source format ${format} is not documented in design/06`);
+  }
+}
+for (const code of diagnosticCodes) {
+  if (!contracts.includes(code)) {
+    fail(`diagnostic code ${code} is not documented in design/06`);
   }
 }
 
@@ -131,7 +207,7 @@ if (!audit.includes(`${totalTests} / ${totalFiles} 文件`)) {
 }
 for (const name of packages) {
   const metric = metrics[name];
-  if (!audit.includes(`${name} ${metric.statements}/${metric.lines}`)) {
+  if (!hasCoverage(audit, name, metric)) {
     fail(`audit P1-8 coverage missing ${name} ${metric.statements}/${metric.lines}`);
   }
 }

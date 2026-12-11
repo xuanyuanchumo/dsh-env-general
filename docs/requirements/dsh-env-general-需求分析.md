@@ -365,23 +365,27 @@ interface RuntimeVersion {
 ## 6.4 版本源与镜像
 
 ```
-type SourceKind = 'html' | 'json' | 'api' | 'github_release' | 'manifest'
+type SourceKind = 'official' | 'custom' | 'mirror'
+type SourceFormat =
+  | 'node' | 'go' | 'npm' | 'maven' | 'gradle' | 'adoptium'
+  | 'json' | 'text' | 'github' | 'html'
 
 interface SourceSpec {
   id: string
-  runtimeId: string
   kind: SourceKind
-  listUrl: string                  // 支持 {os} {arch} {channel}
-  downloadUrlTemplate: string      // 支持 {version} {platform} {ext}
-  parser: {
-    versionPath?: string           // JSON: data[].tag_name
-    versionRegex?: string          // HTML: jdk-(\d+)
+  url: string
+  format: SourceFormat
+  priority: number                 // 越大越优先；默认 0
+  checksumPolicy?: 'inherit' | 'off' | 'warn' | 'require'
+  signature?: {                    // v0.9.10 可选，默认关闭
+    algorithm: 'ed25519-sha256'
+    publicKey: string              // PEM SPKI 或 base64 raw 32 字节
+    url: string                    // {url} 替换为归档完整 URL
   }
-  platformMap?: Record<string, string>  // windows-x86_64 -> x64_windows
-  checksum?: { alg: 'sha256' | 'sha512' | 'md5'; urlTemplate?: string }
-  priority: number                 // 越大越优先
-  enabled: boolean
 }
+```
+
+`format` 决定解析器：`node`/`go`/`adoptium`/`maven`/`gradle`/`npm` 解析官方 API 或元数据；`github` 解析 GitHub Releases 数组并按当前 OS/arch 选择资产；`html` 从官网页面的归档链接提取版本；`json` 是通用 `[{version,url,sha256?,size?}]`；`text` 是每行 `version url [sha256]`。
 
 interface Mirror {
   id: string
@@ -520,7 +524,7 @@ $
 high.value & high.strategy = override \\
 high.value \,\|\, sep \,\|\, low.value & high.strategy = prepend \\
 low.value \,\|\, sep \,\|\, high.value & high.strategy = append \\
-low & high \text{ ä¸å« } k
+low & high \text{ 不含 } k
 \end{cases}
 $
 
@@ -594,26 +598,27 @@ $
 
 ## 7.4 冲突模型
 
-定义冲突集合：
+定义诊断集合：
 
 $
-\mathcal{C} = C_{dup} \cup C_{ver} \cup C_{miss} \cup C_{amb}
+\mathcal{C} = C_{shadow} \cup C_{ver} \cup C_{miss} \cup C_{amb} \cup C_{dup}
 $
 
-| 类型       | 定义                                 | 例子                                |
-| ---------- | ------------------------------------ | ----------------------------------- |
-| $C_{dup}$  | 同一运行时在 PATH 中出现多个版本路径 | 两个 `python` 目录                  |
-| $C_{ver}$  | 实际版本 ≠ 期望版本                  | 声明 20，实测 18                    |
-| $C_{miss}$ | 账本或变量指向的路径不存在           | 卸载后残留                          |
-| $C_{amb}$  | 同一键在多层有值且无覆盖意图         | user 与 profile 都定义 `HTTP_PROXY` |
+| 类型       | 定义                                         | 例子                                         |
+| ---------- | -------------------------------------------- | -------------------------------------------- |
+| $C_{shadow}$ | 同一键在多个可见层有不同值，且未被更高 mask 遮蔽 | user 与 project 都定义 `HTTP_PROXY`          |
+| $C_{ver}$  | 实际版本 ≠ 期望版本                          | 声明 20，实测 18                             |
+| $C_{miss}$ | 账本或变量指向的路径不存在                   | 卸载后残留                                   |
+| $C_{amb}$  | 同一作用域内同键仅大小写不同                 | Windows 同时存在 `Path` 与 `PATH`            |
+| $C_{dup}$  | 参与合成 PATH 的段重复                       | 两个 `python` 目录                           |
 
-歧义判定：
+跨层判定：
 
 $
-amb(k) = \left| \{ l \in Vis(c) \mid k \in dom(E_l) \land strategy_l \neq mask \} \right| > 1
+shadow(k) = \left| \{ l \in Vis(c) \mid k \in dom(E_l) \land strategy_l \neq mask \land l > lastMask(k) \} \right| > 1
 $
 
-`amb(k)` 为真时，系统不静默取最高层，而是标记 "存在覆盖"，并在 UI 显示全部来源。
+`shadow(k)` 为真时，系统不静默取最高层，而是标记 "存在覆盖"，并在 UI 显示全部来源。PATH 是合成语义：prepend/append 的层视为合成（`composed`），只有更高层 `replace` 会丢弃低层；被丢弃层的重复段不产生 `C_dup`。`C_amb` 只针对同一作用域的大小写重复，不再与跨层覆盖混用。
 
 ## 7.5 版本序与选择
 
@@ -628,7 +633,7 @@ $\mathcal{V}$ 为 SemVer 兼容结构 $(major, minor, patch, pre, build)$。非�
 版本偏序：
 
 $
-v_1 < v_2 \iff (major, minor, patch) \text{ å­å¸åºæ´å°ï¼ä¸åä¸»çæ¬æ¶é¢åå¸çæ´ä½}
+v_1 < v_2 \iff (major, minor, patch) \text{ 字典序更小，且同主版本时预发布版更低}
 $
 
 选择函数：
@@ -774,16 +779,20 @@ function reconcilePath(current: string[], desiredManaged: string[], ledger: Ledg
 
 ```
 function listRemote(runtime, source, mirror):
-    body = fetch(mirror.baseUrl or source.listUrl)
-    raw = source.kind switch:
-        html          -> regexAll(source.parser.versionRegex, body)
-        json | api    -> jsonPath(source.parser.versionPath, body)
-        github_release-> json(body).map(r => r.tag_name)
-        manifest      -> json(body).versions
-    return raw.map(normalizeVersion).filter(stableOnly).sortDesc()
+    body = fetch(mirror.baseUrl or source.url)
+    raw = source.format switch:
+        node | go | adoptium -> json(body) 的官方文件/二进制数组
+        npm                  -> json(body).versions{}
+        maven                -> XML <version> 节点
+        gradle               -> json(body) 的 final release 数组
+        github               -> json(body) 的 releases[].assets[]（按 OS/arch 选资产）
+        html                 -> 页面 <a href> 中的归档链接与版本
+        json                 -> json(body) 的 [{version,url,sha256?,size?}]
+        text                 -> 每行 version url [sha256]
+    return raw.map(normalizeVersion).dedupFirst().filter(stableOnly).sortDesc()
 ```
 
-稳定性过滤：默认只保留 `stable` 与 `lts`；用户显式开启后才显示 `rc/beta/nightly`。
+稳定性过滤：默认只保留 `stable` 与 `lts`；预发布版本需版本号自带 `-rc`/`-beta` 等后缀并显式开启。`github` 的预发布标记若落在干净 semver tag 上会被跳过，避免 `latest` 误选。
 
 ## 8.5 安装
 
@@ -829,7 +838,10 @@ function detect(ctx):
         if hits.length > 1: out.push(C_dup(runtime, hits))
         if env[runtime.homeVar] != adapter.homePath(...): out.push(C_ver(...))
     for each ledger entry not exists: out.push(C_miss(...))
-    for each key with amb(key): out.push(C_amb(key))
+    pathLayers = layers that still contribute after mask/replace resets
+    for each duplicated segment in pathLayers: out.push(C_dup(segment))
+    for each scope with key spellings differing only by case: out.push(C_amb(key))
+    for each key with shadow(key): out.push(C_shadow(key))
     return out
 ```
 
@@ -940,7 +952,7 @@ function diff(a: Map, b: Map):
 | FR-TOOL-02 | `env_diff` / `env_apply` / `env_rollback`               | 变更与回滚 |
 | FR-TOOL-03 | `runtime_list` / `runtime_versions`                     | 运行时查询 |
 | FR-TOOL-04 | `runtime_install` / `runtime_update` / `runtime_switch` / `runtime_remove` | 生命周期   |
-| FR-TOOL-05 | `source_add` / `source_remove` / `source_test` / `mirror_set` | 源与镜像 |
+| FR-TOOL-05 | `source_add` / `source_remove` / `source_test`（镜像用 `source_add` 的 `kind:"mirror"` 与 `priority`） | 源与镜像 |
 | FR-TOOL-06 | `diagnose`                                              | 体检       |
 
 ---

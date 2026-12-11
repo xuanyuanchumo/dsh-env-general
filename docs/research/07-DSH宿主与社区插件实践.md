@@ -1,0 +1,152 @@
+# DSH 宿主与社区插件实践
+
+> 状态：v0.9.7 调研稿。宿主基线 `@deepseek-ai/dsh-* 0.2.3-alpha.4`、`@deepseek-ai/cordis 4.1.0`；本项目为 pnpm workspace 六包插件。本文只记录可核对的宿主契约、本项目现状和可落地差距，不把宿主内部实现当作稳定 API。
+
+## 1. 宿主能力基线
+
+### 1.1 生命周期与依赖注入
+
+DSH 插件运行在 Cordis 容器中。`Service` 通过静态 `inject` 声明依赖，`ctx` 上的服务按作用域解析；插件用 `ctx.effect()` / `ctx.on()` 注册副作用，返回 disposer，卸载时统一回收。这决定了三条约束：
+
+1. 插件不得在模块顶层持有跨会话状态。会话、作用域、路由都随 `ctx` 生命周期创建和销毁。
+2. 长任务（安装、探测、抓取）必须挂在服务上并有取消/超时，不能依赖某次工具调用的 Promise 存活。
+3. 服务构造函数只做轻量初始化；读盘、拉起子进程、注册 watcher 放到 `init/ready`，失败要能降级并给出稳定错误码。
+
+本项目对应实现：`EnvService.init` 加载 store 后建立索引；`RuntimeService` 把安装放入 `RuntimeJobs`；`dispose()` 关闭 watcher、释放单写者租约；工具层用 `runWithSession` 绑定宿主会话。
+
+### 1.2 工具注册与作用域
+
+`ctx.tools.register()` 把工具注册到调用作用域，根作用域决定模型看到哪些条目；同名工具在近层遮蔽远层，同作用域重复注册直接失败。`ToolDefinition` 的稳定契约包括：
+
+- `parameters`（Schemastery/JSON Schema）与 `output`（`schema` + `render`），输出必须可序列化、可回放；
+- `execute(args, exec)`，`exec.signal` 用于取消，`exec.agent.session` 标识会话；
+- 可选 `presentationMeta`、`finalizeContent`、`guidance`、`timeout`、执行目标声明；
+- 工具错误应使用宿主错误码/结构化错误，不要把异常文本当协议。
+
+本项目 42 个工具全部声明 `output` 与 `render`，并把 `exec.agent.session` 传入核心服务；`env_*` 工具在 `execute` 外层做参数校验和错误映射。关于 `guidance`：宿主官方契约（`@deepseek-ai/dsh-tools` `contracts.d.ts`）明确它只保留既有工具的系统提示词段落，“adding guidance is discouraged, and a new tool puts what the model needs into its description and parameter descriptions”。因此本项目**不新增 guidance**，“何时用 env_apply 而不是 env_set”“plan 的 TTL 与回滚边界”这类选择依据写进工具 description 与参数描述（v0.9.14 核对并纠正了早期“补 1–2 段共享 guidance”的建议）。
+
+### 1.3 存储、凭据与审批
+
+宿主提供 `ctx.storage`（KV）与 `ctx.credentials`（凭据引用）seam。本项目的策略是：
+
+- 结构化状态走 `StateStore`，默认 `FileStateStore`（JSON，原子 rename，可选 fsync）；宿主 KV 可用时走 `KvStateStore`，但不假设宿主提供 CAS，因此用 `<dataDir>/.dsh-env.owner` 单写者租约兜底。
+- 密钥只存 `vault://<id>` 引用，明文经 `ctx.credentials` 解析；无凭据服务时拒绝落盘明文，而不是静默降级。
+- `env_get/env_list` 的 reveal 优先走 `ctx.approval`，无审批服务时回退二次确认参数；headless 与桌面行为一致。
+
+这三条是本项目最重要的宿主适配经验：**能力探测 + 明确降级 + 稳定错误码**，比“假设宿主一定有某个服务”更可靠。
+
+### 1.4 面板与 HTTP 路由
+
+宿主 `sidebar.panellist` 注册面板入口，插件可挂只监听回环的 HTTP 路由。本项目五条路由（静态页、`/api/*`、`/tool`）都校验回环地址，`/tool` 只转发白名单内的 42 个工具，避免面板变成任意工具调用代理。面板是 React 单页，无前端路由库，靠 `page` 状态切换；所有写操作都二次确认或显式按钮触发。
+
+## 2. 本项目分层与依赖方向
+
+```
+bundle (宿主装配/配置 schema)
+  ├─ client (React 面板 + HTTP)
+  ├─ tools  (39 个模型工具)
+  ├─ runtime(运行时/版本源/安装/PATH 探测)
+  ├─ system (平台探测/系统 PATH 写入)
+  └─ core   (作用域/合并/插值/计划/快照/日志/服务)
+```
+
+依赖方向严格单向：`core` 不依赖任何平台或宿主 UI；`runtime` 依赖 `core` 的 scope/plan 契约；`tools` 只做参数与错误适配；`client` 通过 HTTP 调工具层；`bundle` 只做装配。这个分层与社区成熟插件（如 mise/asdf 的“核心解析库 + CLI + shell hook + IDE 集成”）一致：**语义核心与执行入口分离**，才能同时支持工具、面板、CI 和测试。
+
+值得保留的四个契约：
+
+1. `ScopeRef` 是唯一作用域标识，`profile`/`session`/`project` 都是它的 kind，不另造“虚拟作用域”。
+2. `resolveLayers` 是唯一合并入口，`resolve`、`diagnose`、面板“来源”都复用它，避免三套语义。
+3. `Plan` 是不可变预览，`commit` 才写状态；`rollback` 生成补偿快照，保证可再回滚。
+4. 所有持久化状态带 `revision`，提交前比对 `baseRevision`，冲突返回 `E_REVISION_CONFLICT` 而不是 last-write-wins。
+
+## 3. 与社区插件的能力对照
+
+| 能力 | 社区常见做法 | 本项目现状 | 判断 |
+| --- | --- | --- | --- |
+| 项目级版本声明 | `.nvmrc`、`.tool-versions`、`.ruby-version`、`package.json` Volta/packageManager/engines、`mise.toml`、`global.json` | 读取 `.dshenv.toml` 的 `[env]`；v0.9.9 起只读导入 11 个解析格式（13 个文件名），不直接接管 | 已支持（`runtime_import`，默认预览） |
+| 自动激活 | shell hook / 目录监听 | 宿主无 cwd 事件，需 `env_project activate`；有 marker watcher | 受宿主限制，文档已说明 |
+| 多版本共存 | 安装根下按版本目录 | `RuntimeVersion` 按 scope 账本派生，安装根可覆盖 | 已覆盖 |
+| 版本源 | nodejs.org/dist、GitHub Releases、HTML 索引 | 10 种格式，含 github/html，多源评分合并；每源校验策略已补 | 哈希策略已覆盖；发布者签名仍缺（见 `08-源发布者签名信任模型.md`） |
+| 锁文件/可复现 | `.tool-versions.lock`、`mise.lock` | v0.9.7 已有项目级 `dsh-env.runtime.lock.json`；v0.9.9 补目标机缺源时的校验和回退 | 已支持（`runtime_lockfile`） |
+| 密钥管理 | 1Password/Keychain/环境变量 | vault ref + 宿主 credentials，拒绝明文落盘 | 已覆盖，需补轮换审计 |
+| 诊断 | `doctor` 子命令 | `env_diagnose` + runtime `C_ver`，面板冲突提示 | 已覆盖 |
+| 性能 | 缓存索引、并发去重 | 源索引 `indexInflight` 合并、EMA 评分、summary 计数快路径 | 已覆盖 |
+| 可观测性 | 结构化日志/事件 | journal、`env/changed`、`runtime/*` 事件 | 基本覆盖，缺 metrics |
+
+对照结论：本项目在“作用域语义、计划/回滚、密钥引用、诊断闭环、生态版本文件导入”上比多数社区工具更完整；主要差距在**跨机器 lock、shell 自动激活、可观测性**，其中 lock 是 P1，后两项受宿主能力或运维需求约束。
+
+## 4. TS/React/官方插件规范对照
+
+### 4.1 TypeScript
+
+- 保持 `strict`、`noUncheckedIndexedAccess`、`exactOptionalPropertyTypes`（以仓库 tsconfig 为准），公共导出只导出契约，不导出实现细节。
+- 用判别联合表达状态：`SourceFormat`、`ConflictCode`、`PlanAction` 都是闭合联合，新增成员必须让 `switch` 穷尽检查失败，而不是靠默认分支吞掉。
+- 错误用类/码而不是字符串前缀；跨包只抛 `EnvError`/`RuntimeError` 或宿主错误。
+- 纯函数优先：`merge`、`interpolate`、`diagnose`、`scopes` 不读时钟、不读环境，时钟/平台通过参数注入。
+
+### 4.2 React
+
+- 面板按“页面 + 模态 + 纯展示组件”组织；数据请求集中在 `api.ts`，组件不直接拼 URL。
+- 所有异步写操作有 `busy` 状态、错误条和成功刷新；破坏性操作两步确认（本轮项目删除已按此实现）。
+- 列表用稳定 key（scope id / source id），筛选与搜索在客户端做，避免每次输入打服务端。
+- 可访问性：按钮有 `aria-label`，模态有 `role="dialog"` 与 Esc 关闭，表格有表头；本轮新增删除确认沿用现有模态。
+- 文案集中在中英文字典，新增格式/删除动作必须同时补两种语言，避免半翻译。
+
+### 4.3 官方插件实践
+
+- 装配层只做 `Config` schema + `inject` + `apply`，不写业务逻辑；配置默认值集中在 `bundle`，服务内不重复兜底。
+- 服务暴露稳定方法，不暴露内部 Map；面板通过工具层而不是直接 import 服务，保持进程/权限边界。
+- 事件命名用 `域/动作`（`env/changed`、`runtime/source-added`），payload 只带 id 与摘要，不带明文。
+- 测试按“纯函数单测 → 服务集成 → 工具契约 → 面板组件 → 沙箱 e2e → 真机 verify”分层；覆盖率阈值按包设置，core 最高。
+
+## 5. 本轮已落地的改进（v0.9.7）
+
+1. 插值遇未知引用不再中断后续已知引用，且保留环检测与 `$$` 转义。
+2. 命名 `profile:<name>`/`session:<name>` 不再叠加同级 active 选择，消除跨 profile/session 串值。
+3. 诊断按有效层计算：mask、PATH 合成、replace 丢弃层不再产生虚假 `C_shadow`/`C_dup`。
+4. `createPlan` 接受注入时钟，计划 TTL 与提交/剪枝使用同一时间源。
+5. 项目作用域补齐 `remove`：活动/仍被 watcher 引用时拒绝，有变量需 `force`，同一保存点清理关联数据，journal 保留。
+6. 运行时源补 `github`/`html` 两种格式，格式常量单一来源，`source_add` 校验 format/id/priority，面板下拉补全 10 种。
+7. 生态版本文件只读导入：11 个格式 / 13 个文件名（含 `mise.toml`、`.ruby-version`、`package.json` Volta/packageManager/engines）、别名/前缀归一、首文件优先、`shadowed` 告警；`runtime_import` 默认预览，应用阶段只切换已安装版本，不自动安装、不改源文件。
+8. 每源 `checksumPolicy`：`inherit/off/warn/require`，`require` 缺 SHA-256/512 报 `E_CHECKSUM_REQUIRED`；`off` 同时关闭续传，避免无摘要的 Range 拼接。
+9. `docs:check` 扩展为工具数、诊断码、源格式与测试/覆盖率硬数字的单一校验入口。
+10. 打包真机装配脚本化：临时 `DSH_HOME` → web 模板 profile → `plugin add file:github-package` → `dsh --profile … --no-open --port 0` → health/overview。
+11. 项目级可移植 lock：`dsh-env.runtime.lock.json` 记录版本、来源 id、归档 URL 与 SHA-256/SHA-512；安装 provenance 持久化，导出缺来源只告警，不伪造摘要。
+12. `runtime_lockfile` 三动作：`export` 默认预览、`write:true` 原子写入；`verify` 只读；`apply` 默认预览，`strict:true` 在首次写入前拒绝不可验证行。
+13. 面板「锁文件」弹窗接入回环白名单，提供预览导出、写入、校验、应用预览与严格应用；默认不写文件、不切换。
+14. v0.9.9 补 `mise.toml` 的 `[tools]` 只读导入（字符串/数组/inline table/`[tools.<name>]`，跨行数组与坏值告警），并按 mise 语义让其优先于 `.tool-versions`。
+15. `package.json` 补 Corepack `packageManager`、`volta.yarn`、`engines.npm/pnpm`；精确声明顺序 Volta > packageManager > engines，范围仍走 `range-unmatched`，不自动安装。
+16. lock 应用在目标机缺指定源时，按 lock 的 SHA-256/SHA-512 回退到其他源；无校验和拒绝回退，校验和不一致仍拒绝。v0.9.9 的测试为 615 / 50 文件。
+
+### 5.1 DSH 打包装配的可复现命令
+
+```bash
+# 1. 初始化一个带 web 模板的临时 profile
+dsh --profile pkgprobe --from-default-profile web --dump-config
+
+# 2. 从本地组合包安装（github-package 目录含六个包）
+dsh plugin --profile pkgprobe add file:/path/to/github-package
+
+# 3. 启动；已安装 web bundle 时不要再带 `web` 子命令
+dsh --profile pkgprobe --no-open --port 0
+```
+
+启动日志中的 `dsh web: http://127.0.0.1:<port>/?token=...` 可直接用于健康检查。`GET /api/dsh-env/health` 与 `GET /api/dsh-env/overview?mode=summary` 不依赖浏览器 cookie；Node `fetch` 直接请求 `/?token=...` 可能得到 401 的登录壳页，因此自动检查以 health/overview 为准，面板 HTML 由沙箱 E2E 的真实 Chrome 覆盖。
+
+## 6. 后续迭代建议
+
+| 优先级 | 事项 | 理由 | 验收口径 |
+| --- | --- | --- | --- |
+| P1（已完成 v0.9.6） | 生态版本文件只读导入（`.nvmrc`/`.tool-versions`/`global.json`） | 降低迁移成本，不抢写入权 | 预览列出文件/请求/已安装/动作；应用只切换已安装版本，源文件与缺失版本不动 |
+| P1（已完成 v0.9.7） | 项目级运行时 lock | 跨机器/CI 需要固定版本与哈希 | lock 含版本、源 id、sha256/sha512；默认预览，严格应用写入前拒绝不可验证行 |
+| P1（已完成 v0.9.9） | mise/packageManager 版本声明与 lock 源回退 | 社区项目常用 mise 与 Corepack；目标机源集合可能不同 | `mise.toml` 只读预览；`packageManager`/`volta.yarn`/`engines.npm,pnpm` 映射；缺源按校验和回退，无校验和拒绝 |
+| P2（已完成 v0.9.6） | 源签名/哈希策略可配置 | github/html 源目前只校验 digest（若有） | 每源 `inherit/off/warn/require`；`require` 无摘要拒绝 |
+| P2 | 面板虚拟列表与增量刷新 | 大项目/多版本时全量渲染卡顿 | 5000 行下滚动 60fps，刷新只 diff |
+| P2 | 指标与审计导出 | 运维需要安装成功率、源延迟 | 暴露 counters，不记录明文 |
+| P3 | shell 自动激活 | 受宿主 cwd 事件限制 | 宿主提供事件后再做，不自行轮询 |
+
+以上 P1 两项不改变现有数据模型：导入只产生 `Plan`，lock 只是 `Plan` 的序列化视图；P2 的源校验在 `SourceSpec` 上增加可选策略字段，保持向后兼容。
+
+## 7. 结论
+
+本项目已经具备“作用域语义核心 + 运行时管理 + 工具/面板双入口 + 计划/回滚/审计”的完整闭环，宿主适配遵循“探测能力、明确降级、稳定错误码”。v0.9.7 把项目级可移植 lock 落地后，跨机器复现从人工抄版本变成可校验文件；v0.9.8 补 Ruby 与 Volta/engines；v0.9.9 再补 `mise.toml`、Corepack `packageManager` 与 lock 缺源回退。剩余高价值缺口是发布者签名（需要信任根与轮换模型）、面板大数据量下的增量刷新，以及官方 primitives 的视觉/i18n 回归覆盖。

@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { mkdir, readFile, readdir, rm, stat, writeFile, rename, chmod } from "node:fs/promises";
 import { basename, dirname, join, resolve as resolvePath, sep } from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { Service, type Context } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
@@ -36,7 +36,7 @@ import {
   adapterVersionPath,
   isSafeVersion,
 } from "./adapters.js";
-import { fetchIndexMeta, type IndexEntry } from "./sources.js";
+import { fetchIndexMeta, isSourceFormat, type IndexEntry } from "./sources.js";
 import { RuntimeJobs, type RuntimeJobView } from "./jobs.js";
 import {
   PATH_SCOPES,
@@ -55,28 +55,42 @@ import {
   type PathValue,
   type VersionRunner,
 } from "./pathprobe.js";
-import type {
-  AdapterId,
-  InstallResult,
-  PathResolution,
-  PathScanSettings,
-  PathScope,
-  RuntimeDoc,
-  RuntimeEnvVar,
-  RuntimeLauncher,
-  RuntimeScan,
-  RuntimeScanRow,
-  RuntimeSpec,
-  RuntimeView,
-  SourceHealth,
-  SourceProbe,
-  SourceSpec,
-  SourceView,
-  UpdateCheck,
-  UpdateReport,
-  UpdateResult,
-  UseResult,
-  VersionInfo,
+import {
+  SOURCE_FORMATS,
+  SOURCE_SIGNATURE_ALGORITHMS,
+  SOURCE_SIGNATURE_FORMATS,
+  type AdapterId,
+  type InstallResult,
+  type PathResolution,
+  type PathScanSettings,
+  type PathScope,
+  type RuntimeDoc,
+  type RuntimeInstallRecord,
+  type RuntimeLockAction,
+  type RuntimeLockApplyResult,
+  type RuntimeLockChecksum,
+  type RuntimeLockEntry,
+  type RuntimeLockExportResult,
+  type RuntimeLockFile,
+  type RuntimeLockRow,
+  type RuntimeLockVerifyResult,
+  type RuntimeEnvVar,
+  type RuntimeLauncher,
+  type RuntimeScan,
+  type RuntimeScanRow,
+  type RuntimeSpec,
+  type RuntimeView,
+  type SourceHealth,
+  type SourceProbe,
+  type SourceSignatureKey,
+  type SourceSignatureSpec,
+  type SourceSpec,
+  type SourceView,
+  type UpdateCheck,
+  type UpdateReport,
+  type UpdateResult,
+  type UseResult,
+  type VersionInfo,
 } from "./types.js";
 import {
   compareVersions,
@@ -85,6 +99,21 @@ import {
   selectVersion,
   sortVersions,
 } from "./versions.js";
+import { scanVersionFiles, type VersionPin } from "./version-files.js";
+import { RUNTIME_LOCK_FILE, parseRuntimeLock, serializeRuntimeLock } from "./lockfile.js";
+import {
+  MAX_SIGNATURE_KEYS,
+  signatureKeyList,
+  signatureUrlFor,
+  type SourceSignatureMetadata,
+} from "./signature.js";
+import {
+  metricsAuditRows,
+  metricsSnapshot,
+  recordMetric,
+  type MetricAuditRow,
+  type RuntimeMetrics,
+} from "./metrics.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -315,22 +344,42 @@ function defaultRuntimes(dataDir?: string): RuntimeSpec[] {
   ];
 }
 
+const SignatureKeySchema: Schema<SourceSignatureKey> = Schema.object({
+  id: Schema.string(),
+  publicKey: Schema.string().required(),
+  notAfter: Schema.string(),
+  revoked: Schema.boolean(),
+});
+
+/** Shared shape of the archive and index signature configuration. */
+const SignatureSchema: Schema<SourceSignatureSpec> = Schema.object({
+  algorithm: Schema.union([...SOURCE_SIGNATURE_ALGORITHMS]).required(),
+  publicKey: Schema.string(),
+  publicKeys: Schema.array(SignatureKeySchema),
+  url: Schema.string().required(),
+  format: Schema.union([...SOURCE_SIGNATURE_FORMATS]).default("raw"),
+  maxValidityMs: Schema.natural(),
+  revokedKeyIds: Schema.array(Schema.string()),
+  threshold: Schema.natural(),
+  gpgKeyring: Schema.string(),
+  gpgHome: Schema.string(),
+});
+
 const SourceSchema: Schema<SourceSpec> = Schema.object({
   id: Schema.string().required(),
   kind: Schema.union(["official", "custom", "mirror"]).default("custom"),
   url: Schema.string().required(),
   /** Higher values are tried first during install; defaults to 0. */
   priority: Schema.number().default(0),
-  format: Schema.union([
-    "node",
-    "go",
-    "json",
-    "npm",
-    "text",
-    "adoptium",
-    "maven",
-    "gradle",
-  ]).default("json"),
+  format: Schema.union([...SOURCE_FORMATS]).default("json"),
+  /** Per-source override; inherit keeps the service-wide policy. */
+  checksumPolicy: Schema.union(["inherit", "off", "warn", "require"]).default("inherit"),
+  /** Optional detached signature; every archive must verify when present. */
+  signature: SignatureSchema.required(false).default(undefined as unknown as SourceSignatureSpec),
+  /** Optional detached signature over the raw index body. */
+  indexSignature: SignatureSchema.required(false).default(
+    undefined as unknown as SourceSignatureSpec,
+  ),
 });
 
 const RuntimeEnvSchema: Schema<RuntimeEnvVar> = Schema.object({
@@ -391,6 +440,39 @@ export const Config: Schema<Config> = Schema.object({
   indexCacheMs: Schema.natural().default(600_000),
 });
 
+/** What importing one pin would do to a scope. */
+export type VersionFileAction =
+  | "current"
+  | "use"
+  | "install"
+  | "range-unmatched"
+  | "missing-runtime"
+  | "shadowed";
+
+/** One version pin enriched with local install state. */
+export interface VersionFilePreviewRow extends VersionPin {
+  installed: boolean;
+  resolved?: string;
+  current?: string;
+  action: VersionFileAction;
+  note?: string;
+}
+
+/** Read-only result of scanning a project's ecosystem version files. */
+export interface VersionFilePreview {
+  root: string;
+  scope: string;
+  files: Array<{ file: string; format: string }>;
+  pins: VersionFilePreviewRow[];
+  warnings: string[];
+}
+
+/** Result of applying the applicable pins. */
+export interface VersionFileApplyResult extends VersionFilePreview {
+  applied: Array<{ runtimeId: string; version: string; scope: string }>;
+  skipped: Array<{ runtimeId: string; requested: string; reason: string }>;
+}
+
 /** Runtime version manager exposed as `ctx.envRuntime`. */
 export class EnvRuntimeService extends Service {
   readonly config: Config;
@@ -409,8 +491,14 @@ export class EnvRuntimeService extends Service {
   private readonly versionPathCache = new Map<string, string>();
   private readonly indexCache = new Map<
     string,
-    { at: number; rows: IndexEntry[]; etag?: string }
+    { at: number; rows: IndexEntry[]; etag?: string; expiresAt?: string }
   >();
+  /**
+   * Concurrent no-signal reads of one source share a single fetch. Signals are
+   * caller-owned, so a caller that can abort never joins another caller's
+   * request.
+   */
+  private readonly indexInflight = new Map<string, Promise<IndexEntry[]>>();
   private readonly sourceHealth = new Map<string, SourceHealth>();
   private readonly jobs = new RuntimeJobs();
 
@@ -434,11 +522,14 @@ export class EnvRuntimeService extends Service {
     }
   }
 
-  private async saveDoc(): Promise<void> {
-    await mkdir(dirname(this.docPath), { recursive: true });
-    const tmp = `${this.docPath}.tmp-${randomUUID().slice(0, 8)}`;
-    await writeFile(tmp, JSON.stringify(this.doc, null, 2), { mode: 0o600 });
-    await rename(tmp, this.docPath);
+  private saveDoc(): Promise<void> {
+    // Serialize renames so an older snapshot cannot overwrite a newer one.
+    return this.lock("doc-save", async () => {
+      await mkdir(dirname(this.docPath), { recursive: true });
+      const tmp = `${this.docPath}.tmp-${randomUUID().slice(0, 8)}`;
+      await writeFile(tmp, JSON.stringify(this.doc, null, 2), { mode: 0o600 });
+      await rename(tmp, this.docPath);
+    });
   }
 
   private async runCommand(
@@ -734,9 +825,11 @@ export class EnvRuntimeService extends Service {
     }
     this.doc.custom = (this.doc.custom ?? []).filter((item) => item.id !== id);
     if (this.doc.locks) delete this.doc.locks[id];
+    if (this.doc.installs) delete this.doc.installs[id];
     if (this.doc.rootOverrides) delete this.doc.rootOverrides[id];
     if (this.doc.extraRoots) delete this.doc.extraRoots[id];
     delete this.doc.sources[id];
+    this.forgetIndexSequences(id);
     await this.saveDoc();
     this.invalidateRuntime(id);
     this.invalidateIndexes(id);
@@ -749,7 +842,33 @@ export class EnvRuntimeService extends Service {
   }
 
   private sourceKey(runtimeId: string, source: SourceSpec): string {
-    return `${runtimeId}|${source.id}|${source.url}`;
+    const spec = source.indexSignature;
+    // The legacy single-key fingerprint is kept byte-for-byte so an upgrade
+    // does not reset cached indexes or accepted manifest sequences. Keyring
+    // entries extend the fingerprint only by key material and id; `notAfter`,
+    // `revoked` and `maxValidityMs` are local trust/verification policy, not
+    // part of the trust root, so the TTL cache re-verifies them without
+    // resetting sequences.
+    const signature = spec
+      ? createHash("sha256")
+          .update(
+            [
+              `${spec.algorithm}\0${spec.format ?? "raw"}\0${spec.url}\0${spec.publicKey ?? ""}`,
+              ...(spec.publicKeys ?? []).map((key) => `${key.id ?? ""}\0${key.publicKey}`),
+            ].join("\0"),
+          )
+          .digest("hex")
+      : "unsigned";
+    return `${runtimeId}|${source.id}|${source.url}|${source.format}|${signature}`;
+  }
+
+  /** Drop manifest sequence records that can no longer match any source. */
+  private forgetIndexSequences(runtimeId: string, sourceId?: string): void {
+    if (!this.doc.indexSequences) return;
+    const prefix = `${runtimeId}|${sourceId ?? ""}`;
+    for (const key of Object.keys(this.doc.indexSequences)) {
+      if (key.startsWith(prefix)) delete this.doc.indexSequences[key];
+    }
   }
 
   /** Fetch one index through the TTL cache. Errors are not cached. */
@@ -761,31 +880,148 @@ export class EnvRuntimeService extends Service {
   ): Promise<IndexEntry[]> {
     const key = this.sourceKey(runtimeId, source);
     const cached = this.indexCache.get(key);
-    if (!force && cached && Date.now() - cached.at < this.config.indexCacheMs) {
+    if (!force && cached && this.indexCacheFresh(cached)) {
+      recordMetric("indexCacheHits");
       return cached.rows;
     }
+    recordMetric("indexCacheMisses");
+    // A forced probe and an abortable caller keep their own request. Only
+    // cache-miss reads without a signal share an in-flight fetch, so one
+    // caller's abort cannot cancel another caller's result.
+    const pending = !force && signal === undefined ? this.indexInflight.get(key) : undefined;
+    if (pending) return pending;
+    const task = this.loadIndex(key, source, signal, cached);
+    if (!force && signal === undefined) {
+      this.indexInflight.set(key, task);
+      const cleanup = (): void => {
+        if (this.indexInflight.get(key) === task) this.indexInflight.delete(key);
+      };
+      void task.then(cleanup, cleanup);
+    }
+    return task;
+  }
+
+  /** A signed index cache entry is only fresh until its manifest expires. */
+  private indexCacheFresh(entry: { at: number; expiresAt?: string }): boolean {
+    if (Date.now() - entry.at >= this.config.indexCacheMs) return false;
+    return !entry.expiresAt || Date.parse(entry.expiresAt) > Date.now();
+  }
+
+  /** Aggregate trust/index counters; never carries URLs or key material. */
+  metrics(): RuntimeMetrics {
+    return metricsSnapshot();
+  }
+
+  /** Canonical audit export of the counters with a generation timestamp. */
+  metricsAudit(): { generatedAt: string; rows: MetricAuditRow[] } {
+    return metricsAuditRows();
+  }
+
+  /** Run one index request and update the cache and source health. */
+  private async loadIndex(
+    key: string,
+    source: SourceSpec,
+    signal: AbortSignal | undefined,
+    cached: { at: number; rows: IndexEntry[]; etag?: string; expiresAt?: string } | undefined,
+  ): Promise<IndexEntry[]> {
+    const expiredCache =
+      cached?.expiresAt !== undefined && Date.parse(cached.expiresAt) <= Date.now();
+    const conditional = expiredCache ? undefined : cached?.etag;
     try {
-      const result = await fetchIndexMeta(source, this.config.indexTimeoutMs, signal, cached?.etag);
+      const result = await fetchIndexMeta(source, this.config.indexTimeoutMs, signal, conditional);
+      if (result.signature) await this.acceptIndexSequence(key, result.signature);
       const at = Date.now();
-      if (result.notModified && cached) {
-        this.indexCache.set(key, { at, rows: cached.rows, etag: result.etag });
-        this.sourceHealth.set(key, { ok: true, at, etag: result.etag });
+      if (result.notModified && cached && !expiredCache) {
+        this.indexCache.set(key, {
+          at,
+          rows: cached.rows,
+          etag: result.etag,
+          ...(cached.expiresAt ? { expiresAt: cached.expiresAt } : {}),
+        });
+        this.sourceHealth.set(key, {
+          ok: true,
+          at,
+          etag: result.etag,
+          confidence: this.nextConfidence(key, true),
+        });
         return cached.rows;
       }
-      this.indexCache.set(key, { at, rows: result.rows, etag: result.etag });
-      this.sourceHealth.set(key, { ok: true, at, etag: result.etag });
+      if (result.notModified) {
+        throw new EnvError(
+          ErrorCode.signatureInvalid,
+          "signed index cache expired and the server returned 304 without a fresh manifest",
+        );
+      }
+      this.indexCache.set(key, {
+        at,
+        rows: result.rows,
+        etag: result.etag,
+        ...(result.signature?.expiresAt ? { expiresAt: result.signature.expiresAt } : {}),
+      });
+      this.sourceHealth.set(key, {
+        ok: true,
+        at,
+        etag: result.etag,
+        confidence: this.nextConfidence(key, true),
+      });
       return result.rows;
     } catch (error) {
       const at = Date.now();
+      const hardFailure =
+        error instanceof EnvError &&
+        (error.code === ErrorCode.signatureInvalid || error.code === ErrorCode.stateInconsistent);
       this.sourceHealth.set(key, {
         ok: false,
         at,
         error: (error as Error).message,
-        stale: cached !== undefined,
+        stale: cached !== undefined && !hardFailure && !expiredCache,
+        confidence: this.nextConfidence(key, false),
       });
-      if (cached) return cached.rows;
+      if (cached && !hardFailure && !expiredCache) return cached.rows;
       throw error;
     }
+  }
+
+  /**
+   * Accept a signed manifest only when its sequence advances, or repeats the
+   * exact digest already accepted. The record is persisted before the index is
+   * cached, so a restart cannot forget the last seen sequence.
+   */
+  private async acceptIndexSequence(key: string, meta: SourceSignatureMetadata): Promise<void> {
+    // One global lock serializes sequence mutations and their saveDoc write, so
+    // two sources cannot overwrite each other's just-accepted sequence.
+    await this.lock("index-sequences", async () => {
+      const previous = this.doc.indexSequences?.[key];
+      if (previous) {
+        if (meta.sequence < previous.sequence) {
+          recordMetric("indexReplayRejected");
+          throw new EnvError(
+            ErrorCode.signatureInvalid,
+            `index sequence ${meta.sequence} is older than accepted sequence ${previous.sequence}`,
+          );
+        }
+        if (meta.sequence === previous.sequence && meta.digest !== previous.digest) {
+          recordMetric("indexReplayRejected");
+          throw new EnvError(
+            ErrorCode.signatureInvalid,
+            `index sequence ${meta.sequence} was already used by another digest`,
+          );
+        }
+        if (meta.sequence === previous.sequence && meta.digest === previous.digest) return;
+      }
+      this.doc.indexSequences ??= {};
+      this.doc.indexSequences[key] = { ...meta };
+      try {
+        await this.saveDoc();
+      } catch (error) {
+        if (previous) this.doc.indexSequences[key] = previous;
+        else delete this.doc.indexSequences[key];
+        throw new EnvError(
+          ErrorCode.stateInconsistent,
+          `cannot persist index sequence state: ${(error as Error).message}`,
+        );
+      }
+    });
   }
 
   /** Drop cached indexes of one family. */
@@ -821,6 +1057,13 @@ export class EnvRuntimeService extends Service {
     ];
   }
 
+  /** Exponential moving average of successful index fetches. */
+  private nextConfidence(key: string, ok: boolean): number {
+    const previous = this.sourceHealth.get(key)?.confidence ?? 0.5;
+    const next = previous * 0.7 + (ok ? 0.3 : 0);
+    return Math.round(next * 1000) / 1000;
+  }
+
   /**
    * Health-aware source ordering. A failed index drops below an untested one,
    * a stale cache sits between them, and `defaultMirror` breaks ties between
@@ -828,7 +1071,16 @@ export class EnvRuntimeService extends Service {
    * operators can still force a preference.
    */
   private sourceScore(source: SourceSpec, health?: SourceHealth): number {
-    const availability = health ? (health.ok ? 100 : health.stale ? 55 : 20) : 70;
+    const confidence = health?.confidence;
+    const availability = health
+      ? health.stale
+        ? 55
+        : health.ok
+          ? confidence === undefined
+            ? 100
+            : 20 + 80 * confidence
+          : 20
+      : 70;
     const priority = Math.max(0, Math.min(100, source.priority ?? 0)) * 10;
     const preferred =
       (source.kind === "official" && this.config.defaultMirror === "official") ||
@@ -1045,20 +1297,33 @@ export class EnvRuntimeService extends Service {
         if (sources.length === 0) {
           warning = `no source configured for ${id}; showing installed versions only`;
         } else {
+          // Try the highest-scored source first: its download URL and checksum
+          // describe the artifact `install` will actually pick. A lower-ranked
+          // mirror only fills rows the preferred source does not carry.
+          const ranked = sources
+            .map((source) => ({
+              source,
+              score: this.sourceScore(source, this.sourceHealth.get(this.sourceKey(id, source))),
+            }))
+            .sort((left, right) => right.score - left.score);
           const results = await Promise.allSettled(
-            sources.map((source) => this.indexFor(id, source, undefined, options.force === true)),
+            ranked.map(({ source }) =>
+              this.indexFor(id, source, undefined, options.force === true),
+            ),
           );
           for (const [index, result] of results.entries()) {
+            const source = ranked[index]!.source;
             if (result.status === "rejected") {
               warning ??= (result.reason as Error).message;
               continue;
             }
-            const health = this.sourceHealth.get(this.sourceKey(id, sources[index]!));
+            const health = this.sourceHealth.get(this.sourceKey(id, source));
             if (health?.stale) {
-              warning ??= `索引 ${sources[index]!.id} 离线，使用缓存：${health.error ?? "unknown"}`;
+              warning ??= `索引 ${source.id} 离线，使用缓存：${health.error ?? "unknown"}`;
             }
             for (const entry of result.value) {
               const existing = rows.get(entry.version);
+              if (existing?.url) continue;
               rows.set(entry.version, {
                 version: entry.version,
                 display: `v${entry.version}`,
@@ -1070,9 +1335,9 @@ export class EnvRuntimeService extends Service {
                 path: existing?.path,
                 external: existing?.external,
                 active: active === entry.version,
-                sourceId: sources[index]?.id,
-                lts: entry.lts,
-                channel: entry.channel,
+                sourceId: source.id,
+                lts: entry.lts ?? existing?.lts,
+                channel: entry.channel ?? existing?.channel,
               });
             }
           }
@@ -1084,6 +1349,144 @@ export class EnvRuntimeService extends Service {
       (row) => row.installed || !stableOnly || !row.version.includes("-"),
     );
     return { versions: sortVersions(rowsOut), warning };
+  }
+
+  /**
+   * Scan a project's ecosystem version files and resolve each pin against the
+   * versions already installed for this plugin. This is read-only: it does not
+   * install, activate or edit the source files.
+   */
+  async previewVersionFiles(cwd: string, scope = "project"): Promise<VersionFilePreview> {
+    await this.loaded;
+    const root = resolvePath(cwd);
+    let info;
+    try {
+      info = await stat(root);
+    } catch {
+      throw new EnvError(ErrorCode.valueInvalid, `project directory not found: ${cwd}`);
+    }
+    if (!info.isDirectory()) {
+      throw new EnvError(ErrorCode.valueInvalid, `project path is not a directory: ${cwd}`);
+    }
+    const scan = await scanVersionFiles(root);
+    const known = new Set(this.allSpecs().map((item) => item.id));
+    const rows: VersionFilePreviewRow[] = [];
+    for (const pin of scan.pins) {
+      if (!known.has(pin.runtimeId)) {
+        rows.push({
+          ...pin,
+          installed: false,
+          action: "missing-runtime",
+          note: `未配置 ${pin.runtimeId} 运行时族`,
+        });
+        continue;
+      }
+      const spec = this.spec(pin.runtimeId);
+      const installed = await this.installedVersions(spec);
+      const resolved =
+        installed.find((version) => version === pin.requested) ??
+        selectVersion(
+          installed.map((version) => ({ version })),
+          pin.requested,
+        )?.row.version;
+      const current = await this.current(pin.runtimeId, scope).catch(() => undefined);
+      const action: VersionFileAction = pin.shadowed
+        ? "shadowed"
+        : !resolved
+          ? pin.range
+            ? "range-unmatched"
+            : "install"
+          : current === resolved
+            ? "current"
+            : "use";
+      rows.push({
+        ...pin,
+        installed: resolved !== undefined,
+        resolved,
+        current,
+        action,
+        note:
+          action === "install"
+            ? `未安装 ${pin.requested}；先运行 runtime_install`
+            : action === "range-unmatched"
+              ? `兼容范围 ${pin.requested} 未匹配已安装版本；不会自动安装范围`
+              : pin.shadowed
+                ? "被更高优先级的文件覆盖"
+                : undefined,
+      });
+    }
+    return {
+      root,
+      scope,
+      files: scan.files,
+      pins: rows,
+      warnings: scan.warnings,
+    };
+  }
+
+  /**
+   * Apply the installed pins from {@link previewVersionFiles}. `apply:false`
+   * returns the preview unchanged. Missing versions are reported, never
+   * installed implicitly; source files are never edited.
+   */
+  async applyVersionFiles(
+    cwd: string,
+    scope: string,
+    options: { apply?: boolean; runtimes?: string[]; force?: boolean } = {},
+  ): Promise<VersionFileApplyResult> {
+    const preview = await this.previewVersionFiles(cwd, scope);
+    const applied: VersionFileApplyResult["applied"] = [];
+    const skipped: VersionFileApplyResult["skipped"] = [];
+    if (options.apply !== true) return { ...preview, applied, skipped };
+    const wanted = new Set((options.runtimes ?? []).map((id) => id.trim()).filter(Boolean));
+    const done = new Set<string>();
+    for (const row of preview.pins) {
+      if (done.has(row.runtimeId)) {
+        if (row.shadowed) {
+          skipped.push({
+            runtimeId: row.runtimeId,
+            requested: row.requested,
+            reason: "被更高优先级的文件覆盖",
+          });
+        }
+        continue;
+      }
+      done.add(row.runtimeId);
+      if (wanted.size > 0 && !wanted.has(row.runtimeId)) {
+        skipped.push({ runtimeId: row.runtimeId, requested: row.requested, reason: "未选择" });
+        continue;
+      }
+      if (row.action === "current") {
+        skipped.push({
+          runtimeId: row.runtimeId,
+          requested: row.requested,
+          reason: "已是当前版本",
+        });
+        continue;
+      }
+      if (row.action !== "use" || !row.resolved) {
+        skipped.push({
+          runtimeId: row.runtimeId,
+          requested: row.requested,
+          reason: row.note ?? "不可应用",
+        });
+        continue;
+      }
+      try {
+        await this.use(row.runtimeId, row.resolved, scope, {
+          force: options.force,
+          actor: "tool:runtime_import",
+        });
+        applied.push({ runtimeId: row.runtimeId, version: row.resolved, scope });
+      } catch (error) {
+        skipped.push({
+          runtimeId: row.runtimeId,
+          requested: row.requested,
+          reason: (error as Error).message,
+        });
+      }
+    }
+    return { ...preview, applied, skipped };
   }
 
   /**
@@ -1377,9 +1780,17 @@ export class EnvRuntimeService extends Service {
     sourceId?: string,
     signal?: AbortSignal,
     onProgress?: (line: string) => void,
+    expected?: { sourceId?: string; sha256?: string; sha512?: string },
   ): Promise<InstallResult> {
     await this.loaded;
     const spec = this.spec(id);
+    if (sourceId && expected?.sourceId && sourceId !== expected.sourceId) {
+      throw new EnvError(
+        ErrorCode.valueInvalid,
+        `source ${sourceId} does not match lock source ${expected.sourceId}`,
+      );
+    }
+    const wantedSource = sourceId ?? expected?.sourceId;
     const primaryRoot = resolvePath(await this.root(spec));
     const withinPrimary = (target: string): boolean => {
       const normalized = resolvePath(target);
@@ -1465,7 +1876,9 @@ export class EnvRuntimeService extends Service {
         maxAgeMs: this.config.partialMaxAgeMs,
         maxBytes: this.config.partialMaxBytes,
       });
-      const candidates = (sourceId ? sources.filter((item) => item.id === sourceId) : sources)
+      const candidates = (
+        wantedSource ? sources.filter((item) => item.id === wantedSource) : sources
+      )
         .slice()
         .sort(
           (a, b) =>
@@ -1476,6 +1889,7 @@ export class EnvRuntimeService extends Service {
         throw new EnvError(ErrorCode.versionNotFound, `no source configured for ${id}`);
       }
       const matches: Array<{ source: SourceSpec; entry: IndexEntry }> = [];
+      let signatureError: EnvError | undefined;
       onProgress?.("读取远端版本索引");
       for (const candidate of candidates) {
         try {
@@ -1483,10 +1897,14 @@ export class EnvRuntimeService extends Service {
           const hit = rows.find((item) => item.version === requested);
           if (hit) matches.push({ source: candidate, entry: hit });
         } catch (error) {
+          if (error instanceof EnvError && error.code === ErrorCode.signatureInvalid) {
+            signatureError ??= error;
+          }
           onProgress?.(`索引 ${candidate.id} 不可用：${(error as Error).message}`);
         }
       }
       if (matches.length === 0) {
+        if (signatureError) throw signatureError;
         throw new EnvError(
           ErrorCode.versionNotFound,
           `${id} ${requested} is not in ${candidates.map((item) => item.id).join(", ")}`,
@@ -1496,7 +1914,30 @@ export class EnvRuntimeService extends Service {
       let lastError: unknown;
       for (const match of matches) {
         const { source, entry } = match;
-        if (!entry.sha256 && !entry.sha512 && this.config.checksumPolicy === "require") {
+        const checksumPolicy =
+          source.checksumPolicy && source.checksumPolicy !== "inherit"
+            ? source.checksumPolicy
+            : this.config.checksumPolicy;
+        const expectedSha256 = expected?.sha256?.toLowerCase();
+        const expectedSha512 = expected?.sha512?.toLowerCase();
+        if (expectedSha256 && entry.sha256 && expectedSha256 !== entry.sha256.toLowerCase()) {
+          failures.push(`${source.id}: SHA-256 与 lock 不一致`);
+          lastError = new EnvError(
+            ErrorCode.checksumMismatch,
+            `${id} ${entry.version} SHA-256 differs from the lock file in source ${source.id}`,
+          );
+          continue;
+        }
+        if (expectedSha512 && entry.sha512 && expectedSha512 !== entry.sha512.toLowerCase()) {
+          failures.push(`${source.id}: SHA-512 与 lock 不一致`);
+          lastError = new EnvError(
+            ErrorCode.checksumMismatch,
+            `${id} ${entry.version} SHA-512 differs from the lock file in source ${source.id}`,
+          );
+          continue;
+        }
+        const hasExpected = Boolean(expectedSha256 || expectedSha512);
+        if (!entry.sha256 && !entry.sha512 && !hasExpected && checksumPolicy === "require") {
           failures.push(`${source.id}: 缺少 SHA-256/SHA-512`);
           lastError = new EnvError(
             ErrorCode.checksumRequired,
@@ -1504,17 +1945,22 @@ export class EnvRuntimeService extends Service {
           );
           continue;
         }
-        if (!entry.sha256 && !entry.sha512 && this.config.checksumPolicy === "warn") {
+        if (!entry.sha256 && !entry.sha512 && !hasExpected && checksumPolicy === "warn") {
           onProgress?.(`警告：${source.id} 未提供 SHA-256/SHA-512，跳过校验`);
         }
+        const verifiedSha256 =
+          expectedSha256 ?? (checksumPolicy === "off" ? undefined : entry.sha256);
+        const verifiedSha512 =
+          expectedSha512 ?? (checksumPolicy === "off" ? undefined : entry.sha512);
         const archiveName = archiveNameFor(entry.url, `runtime-${requested}`);
         const archive = join(spec.root, ".cache", archiveName);
         try {
           const bytes = await download(entry.url, archive, {
             timeoutMs: this.config.downloadTimeoutMs,
             signal,
-            expectedSha256: entry.sha256,
-            expectedSha512: entry.sha512,
+            expectedSha256: verifiedSha256,
+            expectedSha512: verifiedSha512,
+            ...(source.signature ? { signature: source.signature } : {}),
             partialMaxAgeMs: this.config.partialMaxAgeMs,
             partialMaxBytes: this.config.partialMaxBytes,
             onProgress: (received, total) => {
@@ -1559,6 +2005,19 @@ export class EnvRuntimeService extends Service {
             path: existing,
           });
           this.invalidateRuntime(id);
+          await this.recordInstall(
+            id,
+            requested,
+            {
+              sourceId: source.id,
+              adapter: kind,
+              url: entry.url,
+              sha256: expectedSha256 ?? entry.sha256,
+              sha512: expectedSha512 ?? entry.sha512,
+              installedAt: new Date().toISOString(),
+            },
+            onProgress,
+          );
           return { runtimeId: id, version: requested, path: existing, bytes, source: source.id };
         } catch (error) {
           lastError = error;
@@ -1654,6 +2113,10 @@ export class EnvRuntimeService extends Service {
     this.emit("runtime/removed", { runtimeId: id, version: normalized });
     this.invalidateRuntime(id);
     this.invalidateIndexes(id);
+    if (this.doc.installs?.[id]?.[normalized]) {
+      delete this.doc.installs[id][normalized];
+      await this.saveDoc().catch(() => {});
+    }
   }
 
   /** Point a scope at one installed version. */
@@ -1717,8 +2180,16 @@ export class EnvRuntimeService extends Service {
     id: string,
     dir: string,
     scope: string,
-    options: { force?: boolean; home?: string; verify?: boolean } = {},
-  ): Promise<ApplyResult & { verified: boolean; reported?: string; warnings: string[] }> {
+    options: { force?: boolean; home?: string; verify?: boolean; dryRun?: boolean } = {},
+  ): Promise<
+    ApplyResult & {
+      verified: boolean;
+      reported?: string;
+      warnings: string[];
+      planId?: string;
+      dryRun?: boolean;
+    }
+  > {
     await this.loaded;
     const spec = this.spec(id);
     const kind = await this.adapter(spec);
@@ -1768,20 +2239,23 @@ export class EnvRuntimeService extends Service {
       kind,
       extra: this.runtimeEnv(spec, home, version),
       verifyVersion: options.verify,
+      dryRun: options.dryRun === true,
     });
     if (mismatch) {
       result.warnings.push(
         `目录名给出 ${folder}，但 ${spec.exe} 报告 ${reported}；记录采用目录版本 ${version}`,
       );
     }
-    this.emit("runtime/activated", {
-      runtimeId: id,
-      version,
-      scope,
-      path: target,
-      source: "path",
-      verified: result.verified,
-    });
+    if (result.dryRun !== true) {
+      this.emit("runtime/activated", {
+        runtimeId: id,
+        version,
+        scope,
+        path: target,
+        source: "path",
+        verified: result.verified,
+      });
+    }
     return result;
   }
 
@@ -2917,6 +3391,332 @@ export class EnvRuntimeService extends Service {
     return { ...this.doc.locks };
   }
 
+  /** Resolve the portable lock path for a project directory. */
+  private lockPath(cwd: string, file?: string): string {
+    const root = resolvePath(cwd);
+    return file?.trim() ? resolvePath(root, file.trim()) : join(root, RUNTIME_LOCK_FILE);
+  }
+
+  /** Read and parse a lock file; a missing file is a normal preview state. */
+  private async readRuntimeLock(
+    file: string,
+  ): Promise<{ found: boolean; lock?: RuntimeLockFile; warnings: string[] }> {
+    let text: string;
+    try {
+      text = await readFile(file, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        return { found: false, warnings: [`lock file not found: ${file}`] };
+      }
+      throw error;
+    }
+    try {
+      return { found: true, lock: parseRuntimeLock(text), warnings: [] };
+    } catch (error) {
+      throw new EnvError(ErrorCode.valueInvalid, `${file}: ${(error as Error).message}`);
+    }
+  }
+
+  /** Persist install provenance; failure is a warning, never an install failure. */
+  private async recordInstall(
+    id: string,
+    version: string,
+    record: RuntimeInstallRecord,
+    onProgress?: (line: string) => void,
+  ): Promise<void> {
+    this.doc.installs ??= {};
+    this.doc.installs[id] ??= {};
+    this.doc.installs[id][version] = {
+      ...record,
+      ...(record.sha256 ? { sha256: record.sha256.toLowerCase() } : {}),
+      ...(record.sha512 ? { sha512: record.sha512.toLowerCase() } : {}),
+    };
+    try {
+      await this.saveDoc();
+    } catch (error) {
+      onProgress?.(`警告：安装来源写入失败，lock 导出将缺少校验和：${(error as Error).message}`);
+    }
+  }
+
+  /** Compare a lock entry with the recorded local install. */
+  private lockChecksum(
+    entry: RuntimeLockEntry,
+    record?: RuntimeInstallRecord,
+  ): RuntimeLockChecksum {
+    if (!entry.sha256 && !entry.sha512) return "missing";
+    if (!record || (!record.sha256 && !record.sha512)) return "unknown";
+    const checks: boolean[] = [];
+    if (entry.sha256 && record.sha256) checks.push(entry.sha256 === record.sha256);
+    if (entry.sha512 && record.sha512) checks.push(entry.sha512 === record.sha512);
+    if (checks.length === 0) return "unknown";
+    return checks.every(Boolean) ? "match" : "mismatch";
+  }
+
+  /**
+   * Export a portable lock for the versions currently selected in one scope.
+   * Checksums come from the install provenance, so the result stays usable
+   * offline; missing provenance is reported instead of silently fabricated.
+   */
+  async exportRuntimeLock(options: {
+    cwd: string;
+    file?: string;
+    runtimes?: string[];
+    scope?: string;
+    write?: boolean;
+  }): Promise<RuntimeLockExportResult> {
+    await this.loaded;
+    const file = this.lockPath(options.cwd, options.file);
+    const scope = options.scope?.trim() || "project";
+    const requested = [...new Set((options.runtimes ?? []).map((id) => id.trim()).filter(Boolean))];
+    const ids = requested.length ? requested : await this.chosen();
+    const warnings: string[] = [];
+    const runtimes: RuntimeLockEntry[] = [];
+    for (const id of ids) {
+      let spec: RuntimeSpec;
+      try {
+        spec = this.spec(id);
+      } catch (error) {
+        warnings.push(`${id}: ${(error as Error).message}`);
+        continue;
+      }
+      const current = await this.current(id, scope).catch(() => undefined);
+      if (!current) {
+        warnings.push(`${id}: ${scope} 没有当前版本，已跳过`);
+        continue;
+      }
+      const installed = await this.installedVersions(spec);
+      if (!installed.includes(current)) {
+        warnings.push(`${id} ${current}: 当前版本不在安装目录，已跳过`);
+        continue;
+      }
+      const record = this.doc.installs?.[id]?.[current];
+      const adapter = await this.adapter(spec).catch(
+        () => record?.adapter ?? (spec.adapter === "auto" ? "native" : spec.adapter) ?? "native",
+      );
+      runtimes.push({
+        id,
+        adapter,
+        version: current,
+        ...(record?.sourceId ? { sourceId: record.sourceId } : {}),
+        ...(record?.url ? { url: record.url } : {}),
+        ...(record?.sha256 ? { sha256: record.sha256 } : {}),
+        ...(record?.sha512 ? { sha512: record.sha512 } : {}),
+        ...(record?.installedAt ? { installedAt: record.installedAt } : {}),
+      });
+      if (!record?.sourceId) warnings.push(`${id} ${current}: 缺少安装来源`);
+      if (!record?.sha256 && !record?.sha512) {
+        warnings.push(`${id} ${current}: 缺少校验和，lock 无法证明归档完整性`);
+      }
+    }
+    const lock: RuntimeLockFile = {
+      schema: "dsh-env-runtime-lock",
+      version: 1,
+      generatedAt: new Date().toISOString(),
+      runtimes,
+    };
+    let written = false;
+    if (options.write === true) {
+      let same = false;
+      let existing: RuntimeLockFile | undefined;
+      try {
+        existing = parseRuntimeLock(await readFile(file, "utf8"));
+      } catch {
+        // Missing or invalid files are replaced.
+      }
+      if (existing && JSON.stringify(existing.runtimes) === JSON.stringify(lock.runtimes)) {
+        lock.generatedAt = existing.generatedAt;
+      }
+      const text = serializeRuntimeLock(lock);
+      if (existing) {
+        same = serializeRuntimeLock(existing) === text;
+      }
+      if (!same) {
+        await mkdir(dirname(file), { recursive: true });
+        const tmp = `${file}.tmp-${randomUUID().slice(0, 8)}`;
+        await writeFile(tmp, text, { mode: 0o600 });
+        await rename(tmp, file);
+        written = true;
+      }
+    }
+    return { file, lock, written, warnings };
+  }
+
+  /** Resolve one lock entry against installed versions and the install ledger. */
+  private async lockRow(entry: RuntimeLockEntry, scope: string): Promise<RuntimeLockRow> {
+    let spec: RuntimeSpec;
+    try {
+      spec = this.spec(entry.id);
+    } catch (error) {
+      return {
+        ...entry,
+        installed: false,
+        checksum: "unknown",
+        action: "missing-runtime",
+        note: (error as Error).message,
+      };
+    }
+    const installed = await this.installedVersions(spec);
+    const isInstalled = installed.includes(entry.version);
+    const current = await this.current(entry.id, scope).catch(() => undefined);
+    const record = this.doc.installs?.[entry.id]?.[entry.version];
+    const checksum = this.lockChecksum(entry, record);
+    let action: RuntimeLockAction;
+    if (checksum === "mismatch") action = "checksum-mismatch";
+    else if (!isInstalled) action = "install";
+    else if (current !== entry.version) action = "switch";
+    else action = "ok";
+    return {
+      ...entry,
+      installed: isInstalled,
+      ...(current ? { current } : {}),
+      checksum,
+      action,
+      ...(action === "checksum-mismatch" ? { note: "本地安装记录与 lock 校验和不一致" } : {}),
+      ...(action === "install" ? { note: `未安装 ${entry.version}` } : {}),
+      ...(action === "switch" ? { note: `当前为 ${current ?? "未设置"}` } : {}),
+    };
+  }
+
+  /** Verify a lock file without changing any runtime or scope. */
+  async verifyRuntimeLock(options: {
+    cwd: string;
+    file?: string;
+    scope?: string;
+  }): Promise<RuntimeLockVerifyResult> {
+    await this.loaded;
+    const file = this.lockPath(options.cwd, options.file);
+    const read = await this.readRuntimeLock(file);
+    if (!read.found || !read.lock) {
+      return { file, found: false, runtimes: [], warnings: read.warnings };
+    }
+    const scope = options.scope?.trim() || "project";
+    const runtimes: RuntimeLockRow[] = [];
+    const warnings = [...read.warnings];
+    for (const entry of read.lock.runtimes) {
+      const row = await this.lockRow(entry, scope);
+      runtimes.push(row);
+      if (row.checksum === "missing") warnings.push(`${entry.id}: lock 未包含校验和`);
+      if (row.checksum === "unknown")
+        warnings.push(`${entry.id}: 本地没有校验和记录，无法验证归档`);
+      if (row.action === "missing-runtime") warnings.push(`${entry.id}: 未配置该运行时族`);
+      if (row.action === "checksum-mismatch") {
+        warnings.push(`${entry.id}: 本地安装记录与 lock 校验和不一致`);
+      }
+    }
+    return { file, found: true, lock: read.lock, runtimes, warnings };
+  }
+
+  /**
+   * Apply a lock file. `apply:false` is a preview. Exact installs use the
+   * recorded source and checksum; `strict` refuses any row that cannot be
+   * verified before the first write.
+   */
+  async applyRuntimeLock(options: {
+    cwd: string;
+    file?: string;
+    scope?: string;
+    apply?: boolean;
+    force?: boolean;
+    strict?: boolean;
+  }): Promise<RuntimeLockApplyResult> {
+    const verification = await this.verifyRuntimeLock(options);
+    const applied: RuntimeLockApplyResult["applied"] = [];
+    const skipped: RuntimeLockApplyResult["skipped"] = [];
+    if (options.apply !== true) return { ...verification, applied, skipped };
+    const scope = options.scope?.trim() || "project";
+    if (options.strict === true) {
+      const blocked = verification.runtimes.filter(
+        (row) =>
+          row.action === "missing-runtime" ||
+          row.action === "checksum-mismatch" ||
+          row.checksum === "unknown" ||
+          row.checksum === "missing",
+      );
+      if (blocked.length > 0) {
+        const mismatch = blocked.some((row) => row.action === "checksum-mismatch");
+        const detail = blocked
+          .map((row) => `${row.id} ${row.version} (${row.action}/${row.checksum})`)
+          .join(", ");
+        throw new EnvError(
+          mismatch ? ErrorCode.checksumMismatch : ErrorCode.verifyFailed,
+          `strict lock verification refused: ${detail}`,
+        );
+      }
+    }
+    for (const row of verification.runtimes) {
+      if (row.action === "checksum-mismatch" || row.action === "missing-runtime") {
+        skipped.push({
+          runtimeId: row.id,
+          version: row.version,
+          reason: row.note ?? row.action,
+        });
+        continue;
+      }
+      if (row.action === "ok") {
+        skipped.push({ runtimeId: row.id, version: row.version, reason: "已是目标版本" });
+        continue;
+      }
+      let installedNow = row.installed;
+      if (row.action === "install") {
+        let installSource = row.sourceId;
+        if (installSource) {
+          let configured = false;
+          try {
+            configured = this.sourcesFor(this.spec(row.id)).some(
+              (source) => source.id === installSource,
+            );
+          } catch {
+            // The missing-runtime branch above already handles an unknown id.
+          }
+          if (!configured) {
+            if (!row.sha256 && !row.sha512) {
+              skipped.push({
+                runtimeId: row.id,
+                version: row.version,
+                reason: `目标机没有源 ${installSource}，且 lock 没有校验和，无法安全回退`,
+              });
+              continue;
+            }
+            verification.warnings.push(
+              `${row.id} ${row.version}: 目标机没有源 ${installSource}，` +
+                "改按 lock 校验和尝试其他源",
+            );
+            installSource = undefined;
+          }
+        }
+        try {
+          await this.install(row.id, row.version, installSource, undefined, undefined, {
+            ...(installSource ? { sourceId: installSource } : {}),
+            ...(row.sha256 ? { sha256: row.sha256 } : {}),
+            ...(row.sha512 ? { sha512: row.sha512 } : {}),
+          });
+          installedNow = true;
+        } catch (error) {
+          skipped.push({
+            runtimeId: row.id,
+            version: row.version,
+            reason: (error as Error).message,
+          });
+          continue;
+        }
+      }
+      try {
+        await this.use(row.id, row.version, scope, {
+          force: options.force === true,
+          actor: "tool:runtime_lockfile",
+        });
+        applied.push({ runtimeId: row.id, version: row.version, scope, installed: installedNow });
+      } catch (error) {
+        skipped.push({
+          runtimeId: row.id,
+          version: row.version,
+          reason: (error as Error).message,
+        });
+      }
+    }
+    return { ...verification, applied, skipped };
+  }
+
   /** Add a custom source and persist it. */
   async addSource(runtimeId: string, source: SourceSpec): Promise<SourceSpec> {
     await this.loaded;
@@ -2924,13 +3724,138 @@ export class EnvRuntimeService extends Service {
     if (!/^https?:\/\//i.test(source.url)) {
       throw new EnvError(ErrorCode.valueInvalid, "source URL must use http or https");
     }
+    if (!isSourceFormat(source.format)) {
+      throw new EnvError(
+        ErrorCode.valueInvalid,
+        `unsupported source format: ${String(source.format)}; expected ${SOURCE_FORMATS.join(", ")}`,
+      );
+    }
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(source.id)) {
+      throw new EnvError(
+        ErrorCode.valueInvalid,
+        "source id must be 1-64 letters, digits, dots, underscores or dashes",
+      );
+    }
+    const priority = source.priority ?? 0;
+    if (!Number.isFinite(priority)) {
+      throw new EnvError(ErrorCode.valueInvalid, "source priority must be a finite number");
+    }
+    const checksumPolicy = source.checksumPolicy ?? "inherit";
+    if (!["inherit", "off", "warn", "require"].includes(checksumPolicy)) {
+      throw new EnvError(
+        ErrorCode.valueInvalid,
+        `unsupported checksum policy: ${String(checksumPolicy)}; expected inherit, off, warn or require`,
+      );
+    }
     if (spec.sources.some((item) => item.id === source.id)) {
       throw new EnvError(
         ErrorCode.valueInvalid,
         `source ${source.id} is built into ${runtimeId}; override it in Config`,
       );
     }
-    const next = { ...source };
+    if (source.signature || source.indexSignature) {
+      if ((source.signature?.format ?? "raw") === "manifest") {
+        throw new EnvError(
+          ErrorCode.valueInvalid,
+          "manifest signature format is only supported for indexSignature",
+        );
+      }
+      for (const signature of [source.signature, source.indexSignature]) {
+        if (!signature) continue;
+        if (!SOURCE_SIGNATURE_ALGORITHMS.includes(signature.algorithm)) {
+          throw new EnvError(
+            ErrorCode.valueInvalid,
+            `unsupported signature algorithm: ${String(signature.algorithm)}`,
+          );
+        }
+        const format = signature.format ?? "raw";
+        if (!(SOURCE_SIGNATURE_FORMATS as readonly string[]).includes(format)) {
+          throw new EnvError(
+            ErrorCode.valueInvalid,
+            `unsupported signature format: ${String(format)}`,
+          );
+        }
+        if (signature.algorithm === "gpg") {
+          if (signature !== source.signature) {
+            throw new EnvError(
+              ErrorCode.valueInvalid,
+              "gpg signatures are only supported for archive signatures, not indexSignature",
+            );
+          }
+          if (format !== "raw") {
+            throw new EnvError(ErrorCode.valueInvalid, "gpg signatures must use the raw format");
+          }
+          if (signature.threshold !== undefined && signature.threshold > 1) {
+            throw new EnvError(
+              ErrorCode.valueInvalid,
+              "gpg signatures do not support a threshold above 1",
+            );
+          }
+          if (!signature.gpgKeyring?.trim()) {
+            throw new EnvError(ErrorCode.signatureInvalid, "gpg signature requires a gpgKeyring");
+          }
+          signatureUrlFor(signature, "https://example.test/archive");
+          continue;
+        }
+        if (signature.maxValidityMs !== undefined) {
+          if (signature !== source.indexSignature || format !== "manifest") {
+            throw new EnvError(
+              ErrorCode.valueInvalid,
+              "maxValidityMs is only valid for a manifest index signature",
+            );
+          }
+          if (!Number.isSafeInteger(signature.maxValidityMs) || signature.maxValidityMs < 0) {
+            throw new EnvError(
+              ErrorCode.valueInvalid,
+              "maxValidityMs must be a non-negative safe integer",
+            );
+          }
+        }
+        const threshold = signature.threshold ?? 1;
+        if (!Number.isInteger(threshold) || threshold < 1 || threshold > MAX_SIGNATURE_KEYS) {
+          throw new EnvError(
+            ErrorCode.signatureInvalid,
+            `threshold must be an integer between 1 and ${MAX_SIGNATURE_KEYS}`,
+          );
+        }
+        if (threshold > 1 && format !== "raw") {
+          throw new EnvError(
+            ErrorCode.signatureInvalid,
+            "threshold above 1 is only valid for raw Ed25519 signatures",
+          );
+        }
+        // Key material and keyring structure keep the established
+        // E_SIGNATURE_INVALID contract: a bad trust root is a signature
+        // configuration error, not a generic value error.
+        const parsedKeys = signatureKeyList(signature);
+        if (parsedKeys.every((key) => key.revoked)) {
+          throw new EnvError(ErrorCode.signatureInvalid, "all signature keys are revoked");
+        }
+        if (threshold > parsedKeys.length) {
+          throw new EnvError(
+            ErrorCode.signatureInvalid,
+            `threshold ${threshold} exceeds the ${parsedKeys.length} configured keys`,
+          );
+        }
+        signatureUrlFor(signature, "https://example.test/archive");
+      }
+    }
+    const next = {
+      ...source,
+      priority,
+      checksumPolicy,
+      ...(source.signature
+        ? { signature: { ...source.signature, format: source.signature.format ?? "raw" } }
+        : {}),
+      ...(source.indexSignature
+        ? {
+            indexSignature: {
+              ...source.indexSignature,
+              format: source.indexSignature.format ?? "raw",
+            },
+          }
+        : {}),
+    };
     const userSources = this.doc.sources[runtimeId] ?? [];
     // Re-adding the same id updates the user source instead of duplicating it.
     this.doc.sources[runtimeId] = [...userSources.filter((item) => item.id !== source.id), next];
@@ -2960,6 +3885,7 @@ export class EnvRuntimeService extends Service {
     }
     if (next.length > 0) this.doc.sources[runtimeId] = next;
     else delete this.doc.sources[runtimeId];
+    this.forgetIndexSequences(runtimeId, sourceId);
     await this.saveDoc();
     this.invalidateIndexes(runtimeId);
     this.emit("runtime/source-removed", { runtimeId, sourceId });

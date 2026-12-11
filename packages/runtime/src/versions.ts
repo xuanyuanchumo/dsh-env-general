@@ -98,7 +98,104 @@ export interface VersionCandidate {
 }
 
 /** How a version request was interpreted. */
-export type VersionMatch = "exact" | "prefix" | "lts" | "latest" | "stable" | "channel";
+export type VersionMatch = "exact" | "prefix" | "range" | "lts" | "latest" | "stable" | "channel";
+
+type RangeOp = ">=" | ">" | "<=" | "<" | "=";
+type Comparator = { op: RangeOp; version: string };
+
+function padVersion(value: string): string | undefined {
+  const parts = value.replace(/^v/iu, "").split(".");
+  if (parts.length > 3 || parts.some((part) => !/^\d+$/u.test(part))) return undefined;
+  while (parts.length < 3) parts.push("0");
+  return parts.join(".");
+}
+
+/** Parse one npm-style range token; `undefined` means the token is not a range. */
+function rangeToken(token: string): Comparator[] | undefined {
+  const wildcard = /^(\d+)(?:\.(\d+))?\.[x*]$/iu.exec(token);
+  if (wildcard) {
+    const major = Number(wildcard[1]);
+    const minor = wildcard[2];
+    const low = `${major}.${minor ?? "0"}.0`;
+    const high = minor === undefined ? `${major + 1}.0.0` : `${major}.${Number(minor) + 1}.0`;
+    return [
+      { op: ">=", version: low },
+      { op: "<", version: high },
+    ];
+  }
+  if (token === "*" || token === "x") return [];
+  const caret = /^(\^|~)(\d+(?:\.\d+){0,2})$/u.exec(token);
+  if (caret) {
+    const low = padVersion(caret[2]!);
+    if (!low) return undefined;
+    const parts = low.split(".").map(Number);
+    const [major, minor, patch] = parts as [number, number, number];
+    // How many components the request actually pinned. npm caret semantics
+    // bump the left-most non-zero component; when every component is zero the
+    // left-most *specified* one decides: ^0.0.3 -> <0.0.4, ^0.0 -> <0.1.0,
+    // ^0 -> <1.0.0. Tilde always bumps the minor when it is pinned.
+    const specified = caret[2]!.split(".").length;
+    let high: string;
+    if (caret[1] === "~") {
+      high = specified >= 2 ? `${major}.${minor + 1}.0` : `${major + 1}.0.0`;
+    } else if (major > 0) {
+      high = `${major + 1}.0.0`;
+    } else if (minor > 0) {
+      high = `0.${minor + 1}.0`;
+    } else if (specified >= 3) {
+      high = `0.0.${patch + 1}`;
+    } else if (specified === 2) {
+      high = "0.1.0";
+    } else {
+      high = "1.0.0";
+    }
+    return [
+      { op: ">=", version: low },
+      { op: "<", version: high },
+    ];
+  }
+  const comparator = /^(>=|<=|>|<|=)?v?(\d+(?:\.\d+){0,2})$/u.exec(token);
+  if (!comparator) return undefined;
+  const version = padVersion(comparator[2]!);
+  if (!version) return undefined;
+  return [{ op: (comparator[1] as RangeOp | undefined) ?? "=", version }];
+}
+
+/** compile a whitespace/comma separated range, or `undefined` when malformed. */
+function compileRange(request: string): ((version: string) => boolean) | undefined {
+  const hyphen = /^(\d+(?:\.\d+){0,2})\s+-\s+(\d+(?:\.\d+){0,2})$/u.exec(request);
+  let tokens: string[];
+  if (hyphen) {
+    const upper = hyphen[2]!.split(".").map(Number);
+    const major = upper[0]!;
+    const minor = upper[1];
+    const upperComparator =
+      upper.length === 3
+        ? `<=${hyphen[2]}`
+        : upper.length === 2
+          ? `<${major}.${(minor ?? 0) + 1}.0`
+          : `<${major + 1}.0.0`;
+    tokens = [`>=${hyphen[1]}`, upperComparator];
+  } else {
+    tokens = request.split(/[\s,]+/u).filter(Boolean);
+  }
+  if (tokens.length === 0) return undefined;
+  const comparators: Comparator[] = [];
+  for (const token of tokens) {
+    const parsed = rangeToken(token);
+    if (!parsed) return undefined;
+    comparators.push(...parsed);
+  }
+  return (version: string) =>
+    comparators.every(({ op, version: target }) => {
+      const diff = compareVersions(version, target);
+      if (op === ">=") return diff >= 0;
+      if (op === ">") return diff > 0;
+      if (op === "<=") return diff <= 0;
+      if (op === "<") return diff < 0;
+      return diff === 0;
+    });
+}
 
 /** Resolve `20.11.0`, `20.x`, `lts`, `latest` or a channel against candidate rows. */
 export function selectVersion<T extends VersionCandidate>(
@@ -120,7 +217,7 @@ export function selectVersion<T extends VersionCandidate>(
     const row = sorted.find((item) => stable(item) && (!item.channel || item.channel === "latest"));
     return row ? { row, matchedBy: "latest" } : undefined;
   }
-  if (wanted === "lts") {
+  if (wanted === "lts" || wanted === "lts/*") {
     const row = sorted.find((item) => stable(item) && item.lts !== undefined && item.lts !== false);
     return row ? { row, matchedBy: "lts" } : undefined;
   }
@@ -128,7 +225,7 @@ export function selectVersion<T extends VersionCandidate>(
     const row = sorted.find((item) => stable(item));
     return row ? { row, matchedBy: "stable" } : undefined;
   }
-  if (/^[a-z][a-z0-9-]*$/.test(wanted)) {
+  if (/^[a-z][a-z0-9-]*$/.test(wanted) && wanted !== "x") {
     const row = sorted.find((item) => (item.channel ?? "").toLowerCase() === wanted);
     return row ? { row, matchedBy: "channel" } : undefined;
   }
@@ -136,7 +233,15 @@ export function selectVersion<T extends VersionCandidate>(
     .replace(/^v/, "")
     .replace(/[.*x]$/, "")
     .replace(/\.$/, "");
-  if (!/^\d+(?:\.\d+)?$/.test(prefix)) return undefined;
-  const row = sorted.find((item) => stable(item) && item.version.startsWith(`${prefix}.`));
-  return row ? { row, matchedBy: "prefix" } : undefined;
+  if (/^\d+(?:\.\d+)?$/.test(prefix)) {
+    const row = sorted.find((item) => stable(item) && item.version.startsWith(`${prefix}.`));
+    if (row) return { row, matchedBy: "prefix" };
+    return undefined;
+  }
+  const range = compileRange(wanted);
+  if (range) {
+    const row = sorted.find((item) => stable(item) && range(item.version));
+    if (row) return { row, matchedBy: "range" };
+  }
+  return undefined;
 }

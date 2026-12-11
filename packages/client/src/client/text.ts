@@ -103,6 +103,12 @@ export const TEXT_EN: Record<string, string> = {
   覆盖: "Override",
   覆盖并切换: "Override and switch",
   "覆盖链（从低到高）": "Override chain (low to high)",
+  被覆盖: "Shadowed",
+  合成: "Composed",
+  层: "Layer",
+  优先级: "Priority",
+  逐层值: "Value by layer",
+  该键已被上层屏蔽: "This key is masked by an upper layer",
   该变量的值为空: "This variable is empty",
   "该键来自上层作用域；保存会在当前作用域建立覆盖值，不会改动上层。":
     "This key comes from an upper scope; saving creates an override in the current scope without changing the upper scope.",
@@ -409,6 +415,45 @@ const TEXT_EN_3: Record<string, string> = {
     "After disabling, the sys scope becomes read-only immediately; values already written to HKLM are not reverted automatically. Roll them back in the sys scope before disabling. Continue?",
   "机器级写入已开启（本次会话）": "Machine-wide writes enabled (this session)",
   机器级写入已关闭: "Machine-wide writes disabled",
+  校验策略: "Checksum policy",
+  索引签名格式: "Index signature format",
+  "归档签名公钥（可选）": "Archive signature public key (optional)",
+  "索引签名公钥（可选）": "Index signature public key (optional)",
+  "归档签名地址模板（可选）": "Archive signature URL template (optional)",
+  "索引签名地址模板（可选）": "Index signature URL template (optional)",
+  "归档签名附加公钥（轮换，可选）": "Archive signature additional keys (rotation, optional)",
+  "索引签名附加公钥（轮换，可选）": "Index signature additional keys (rotation, optional)",
+  "PEM SPKI 或 base64 原始 32 字节公钥": "PEM SPKI or base64 raw 32-byte public key",
+  "配置后每个归档都必须验签；{url} 会替换为归档完整地址，例如 {url}.sig。":
+    "When set, every archive must verify; {url} expands to the full archive URL, e.g. {url}.sig.",
+  "配置后每个索引响应都必须验签；manifest 还校验有效期与单调序号，拒绝旧清单重放。":
+    "When set, every index response must verify; manifest also checks validity and a monotonic sequence to reject stale replays.",
+  添加公钥: "Add public key",
+  移除: "Remove",
+  "密钥 id（可选，如 2026-a）": "Key id (optional, e.g. 2026-a)",
+  已吊销: "Revoked",
+  "失效时间 ISO（可选，如 2027-01-01T00:00:00.000Z）":
+    "Expiry ISO (optional, e.g. 2027-01-01T00:00:00.000Z)",
+  "任一未吊销且未过期的公钥验签通过即可；含主公钥最多 8 把。":
+    "Any one unrevoked, unexpired key may verify; at most 8 keys including the primary key.",
+  "清单最长有效期（天，默认 30，0 为不限）":
+    "Manifest max validity (days, default 30, 0 = unlimited)",
+  "限制签发窗口 expiresAt - issuedAt；超过上限的清单会被拒绝。":
+    "Caps the signed expiresAt - issuedAt window; manifests above the cap are rejected.",
+  "归档签名阈值（M-of-N，1-8，默认 1）": "Archive signature threshold (M-of-N, 1-8, default 1)",
+  "索引签名阈值（M-of-N，1-8，默认 1）": "Index signature threshold (M-of-N, 1-8, default 1)",
+  "大于 1 时需多把不同活跃钥共同验签（仅 raw Ed25519）；清单与 GPG 保持单签。":
+    "Above 1, several distinct active keys must co-verify (raw Ed25519 only); manifests and GPG stay single-signature.",
+  "归档签名吊销列表（密钥 id，逗号分隔）":
+    "Archive signature revocation list (key ids, comma-separated)",
+  "索引签名吊销列表（密钥 id，逗号分隔）":
+    "Index signature revocation list (key ids, comma-separated)",
+  "离线吊销列表：列出的密钥 id 永不验签，无需逐把标记 revoked。":
+    "Offline revocation list: listed key ids never verify, without marking each key revoked.",
+  归档签名算法: "Archive signature algorithm",
+  "GPG keyring 路径（受信公钥环文件）": "GPG keyring path (trusted public-key ring file)",
+  "GPG 仅用于归档分离签名；缺少 gpg 或 keyring 时失败关闭。":
+    "GPG is for archive detached signatures only; it fails closed without gpg or a keyring.",
 };
 Object.assign(TEXT_EN, TEXT_EN_3);
 Object.assign(TEXT_EN, TEXT_EXTRA);

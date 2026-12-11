@@ -26,6 +26,6 @@ export interface ActiveScopes {
  * nearest `.dshenv.toml`. A named scope stays addressable as `project:<name>`;
  * without an active project the bare scope remains the generic fallback.
  */
-export declare function resolveScopeId(state: EnvState, id: string): ScopeId;
+export declare function resolveScopeId(state: EnvState, id: string, activeProject?: EnvState["activeProject"] | null): ScopeId;
 /** Ordered ancestry from the weakest existing root to the scope itself. */
 export declare function scopeChain(state: EnvState, id: string, active?: ActiveScopes): ScopeNode[];

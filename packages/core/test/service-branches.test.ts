@@ -57,6 +57,8 @@ describe("engine initialization", () => {
   });
 
   it("uses the host KV unit when ctx.storage opens one", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-kv-"));
+    temporary.push(dataDir);
     const unit = {
       loadAll: vi.fn(async () => ({ tables: { state: { main: createState() } } })),
       putRecord: vi.fn(async () => undefined),
@@ -66,7 +68,7 @@ describe("engine initialization", () => {
     const ctx = new Context();
     (ctx as unknown as { get: (name: string) => unknown }).get = (name) =>
       name === "storage" ? { backend: { get: () => ({ kv: { open } }) } } : undefined;
-    const core = new EnvService(ctx, config);
+    const core = new EnvService(ctx, { ...config, dataDir });
     await core.ready();
     await core.apply((await core.planSet("user", "A", "1")).id);
     expect(open).toHaveBeenCalledWith(
@@ -91,13 +93,15 @@ describe("engine initialization", () => {
     await core.dispose();
   });
 
-  it("drops session plans and snapshots together with their scope", async () => {
+  it("never persists session plans or snapshots", async () => {
     const store = new MemoryStateStore();
     const first = new EnvService(new Context(), config, { store });
     await first.planSet("session:s1", "PENDING", "1");
     await first.apply((await first.planSet("session:s1", "APPLIED", "2")).id);
-    expect(Object.keys((await store.load()).plans).length).toBe(1);
-    expect(Object.keys((await store.load()).snapshots).length).toBe(1);
+    const persisted = await store.load();
+    expect(Object.keys(persisted.plans).length).toBe(0);
+    expect(Object.keys(persisted.snapshots).length).toBe(0);
+    expect(Object.keys(persisted.entries)).not.toContain("session:s1");
 
     const second = new EnvService(new Context(), config, { store });
     await second.ready();
@@ -106,6 +110,102 @@ describe("engine initialization", () => {
     expect(state.plans).toEqual({});
     expect(state.snapshots).toEqual({});
     await second.dispose();
+  });
+
+  it("purges session scopes written by older releases", async () => {
+    const legacy = createState();
+    legacy.scopes["session:old"] = {
+      id: "session:old",
+      kind: "session",
+      label: "old",
+      parent: "profile:desktop",
+    };
+    legacy.entries["session:old"] = {
+      OLD: {
+        key: "OLD",
+        value: "1",
+        kind: "string",
+        strategy: "replace",
+        priority: 0,
+        updatedAt: new Date().toISOString(),
+      },
+    };
+    legacy.revisions["session:old"] = 1;
+    legacy.plans["plan-old"] = {
+      id: "plan-old",
+      scope: "session:old",
+      baseRevision: 0,
+      createdAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      author: "tool:env_set",
+      ops: [],
+      diff: [],
+      warnings: [],
+    };
+    legacy.snapshots["snap-old"] = {
+      ref: "snap-old",
+      scope: "session:old",
+      createdAt: new Date().toISOString(),
+      reason: "apply",
+      kind: "string",
+      count: 1,
+      digest: "x",
+      size: 1,
+      entries: legacy.entries["session:old"],
+    };
+    legacy.plans["plan-user"] = {
+      ...legacy.plans["plan-old"]!,
+      id: "plan-user",
+      scope: "user",
+    };
+    legacy.snapshots["snap-user"] = {
+      ...legacy.snapshots["snap-old"]!,
+      ref: "snap-user",
+      scope: "user",
+    };
+    legacy.seq = 2;
+    legacy.journal.push({
+      seq: 1,
+      ts: new Date().toISOString(),
+      op: "apply",
+      scope: "session:old",
+      actor: "tool:env_apply",
+      result: "ok",
+      warnings: [],
+      keys: ["OLD"],
+      diff: [],
+    });
+    legacy.journalSegments = {
+      old: {
+        id: "old",
+        from: 1,
+        to: 1,
+        count: 1,
+        records: [
+          {
+            seq: 1,
+            ts: new Date().toISOString(),
+            op: "apply",
+            scope: "session:old",
+            actor: "tool:env_apply",
+            result: "ok",
+            warnings: [],
+            keys: ["OLD"],
+            diff: [],
+          },
+        ],
+      },
+    };
+    const store = new MemoryStateStore(legacy);
+    const core = new EnvService(new Context(), config, { store });
+    await core.ready();
+    const state = await store.load();
+    expect(Object.keys(state.scopes)).not.toContain("session:old");
+    expect(state.entries["session:old"]).toBeUndefined();
+    expect(Object.keys(state.plans)).toEqual(["plan-user"]);
+    expect(Object.keys(state.snapshots)).toEqual(["snap-user"]);
+    expect(state.journal).toEqual([]);
+    expect(state.journalSegments).toEqual({});
   });
 });
 

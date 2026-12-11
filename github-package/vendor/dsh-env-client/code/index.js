@@ -80,9 +80,11 @@ const TOOL_NAMES = /* @__PURE__ */ new Set([
 	"runtime_use_path",
 	"runtime_detect",
 	"runtime_scan",
+	"runtime_import",
 	"runtime_path_probe",
 	"runtime_path_config",
 	"runtime_lock",
+	"runtime_lockfile",
 	"runtime_job",
 	"runtime_add",
 	"runtime_unregister",
@@ -90,7 +92,8 @@ const TOOL_NAMES = /* @__PURE__ */ new Set([
 	"source_list",
 	"source_add",
 	"source_remove",
-	"source_test"
+	"source_test",
+	"runtime_metrics"
 ]);
 function toolsOf(ctx) {
 	return ctx.tools ?? ctx.get?.("tools", false) ?? {};
@@ -317,11 +320,19 @@ async function buildOverview(tools, requestedScope, core, options = {}) {
 	if (!summary || namedProject) [projectData, currentProject] = await Promise.all([safeInvoke(tools, "env_project", { action: "list" }, warnings), safeInvoke(tools, "env_project", { action: "current" }, warnings)]);
 	const knownProjects = Array.isArray(projectData.projects) ? projectData.projects : [];
 	if (namedProject && !knownProjects.some((row) => typeof row.id === "string" && row.id === selectedScope)) selectedScope = "project";
-	const lists = await Promise.all(SCOPE_DEFS.map(async (scope) => {
-		const data = await safeInvoke(tools, "env_list", {
-			scope: scope.id,
+	const readScope = async (id) => {
+		if (summary && core?.count) try {
+			return await core.count(id);
+		} catch (error) {
+			warnings.push(`envCore.count: ${errorBody(error).message}`);
+		}
+		return safeInvoke(tools, "env_list", {
+			scope: id,
 			limit: summary ? 0 : 2e3
 		}, warnings);
+	};
+	const lists = await Promise.all(SCOPE_DEFS.map(async (scope) => {
+		const data = await readScope(scope.id);
 		const entries = Array.isArray(data.entries) ? data.entries : [];
 		return {
 			id: scope.id,
@@ -334,10 +345,7 @@ async function buildOverview(tools, requestedScope, core, options = {}) {
 		};
 	}));
 	if (isNamedProjectScope(selectedScope)) {
-		const data = await safeInvoke(tools, "env_list", {
-			scope: selectedScope,
-			limit: summary ? 0 : 2e3
-		}, warnings);
+		const data = await readScope(selectedScope);
 		const entries = Array.isArray(data.entries) ? data.entries : [];
 		const row = knownProjects.find((item) => item.id === selectedScope);
 		lists.push({
@@ -351,7 +359,7 @@ async function buildOverview(tools, requestedScope, core, options = {}) {
 		});
 	}
 	const selected = lists.find((row) => row.id === selectedScope) ?? lists[lists.length - 1];
-	const cacheKey = `${summary ? "summary" : "full"}:${selectedScope}`;
+	const cacheKey = `${summary ? "summary" : "full"}:${selectedScope}:${options.session ?? ""}`;
 	const signature = lists.map((row) => `${row.id}:${row.revision}:${row.count}`).join("|") + `|projects:${knownProjects.map((row) => String(row.id ?? "")).join(",")}`;
 	const cached = options.cache?.get(cacheKey);
 	if (cached && cached.signature === signature) return cached.data;
@@ -474,7 +482,24 @@ async function buildMachineStatus(ctx) {
 /** Create the exact routes this panel owns. Exported for contract tests. */
 function createRoutes(ctx, config) {
 	const tools = toolsOf(ctx);
+	const core = coreOf(ctx);
 	const overviewCache = /* @__PURE__ */ new Map();
+	/**
+	* Read the panel's session marker. It is only a lookup key into core's
+	* session table, so a forged or stale value yields an empty session rather
+	* than another session's project.
+	*/
+	const requestSession = (req) => {
+		const raw = req.headers["x-dsh-env-session"];
+		if (typeof raw !== "string") return void 0;
+		const id = raw.trim();
+		return /^[A-Za-z0-9._:-]{1,128}$/u.test(id) ? id : void 0;
+	};
+	const inSession = (req, run) => {
+		const id = requestSession(req);
+		if (id && core?.runInSession) return core.runInSession(id, run);
+		return Promise.resolve().then(run);
+	};
 	return [
 		{
 			kind: "exact",
@@ -582,10 +607,12 @@ function createRoutes(ctx, config) {
 				if (!guard(req, res, "GET", config)) return;
 				try {
 					const url = new URL(req.url ?? "/", "http://localhost");
-					conditionalJson(req, res, await buildOverview(tools, url.searchParams.get("scope") ?? "project", coreOf(ctx), {
+					const session = requestSession(req);
+					conditionalJson(req, res, await inSession(req, () => buildOverview(tools, url.searchParams.get("scope") ?? "project", core, {
 						mode: url.searchParams.get("mode") === "summary" ? "summary" : "full",
-						cache: overviewCache
-					}));
+						cache: overviewCache,
+						session
+					})));
 				} catch (error) {
 					json(res, 500, {
 						ok: false,
@@ -604,12 +631,12 @@ function createRoutes(ctx, config) {
 					const url = new URL(req.url ?? "/", "http://localhost");
 					const sources = (url.searchParams.get("sources") ?? "").split(",").map((item) => item.trim()).filter(Boolean);
 					const rawVerify = url.searchParams.get("verify");
-					conditionalJson(req, res, await buildPaths(tools, {
+					conditionalJson(req, res, await inSession(req, () => buildPaths(tools, {
 						scope: url.searchParams.get("scope") ?? void 0,
 						sources: sources.length > 0 ? sources : void 0,
 						verify: rawVerify === null ? void 0 : rawVerify !== "0" && rawVerify !== "false",
 						runtimeId: url.searchParams.get("runtimeId") ?? void 0
-					}));
+					})));
 				} catch (error) {
 					json(res, 500, {
 						ok: false,
@@ -629,7 +656,7 @@ function createRoutes(ctx, config) {
 					if (typeof body.name !== "string") throw new Error("name is required");
 					const args = body.args === void 0 ? {} : body.args;
 					if (args === null || typeof args !== "object" || Array.isArray(args)) throw new Error("args must be an object");
-					const data = await invokeTool(tools, body.name, args, AbortSignal.timeout(config.timeoutMs));
+					const data = await inSession(req, () => invokeTool(tools, body.name, args, AbortSignal.timeout(config.timeoutMs)));
 					overviewCache.clear();
 					json(res, 200, {
 						ok: true,

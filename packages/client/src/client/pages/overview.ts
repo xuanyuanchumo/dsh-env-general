@@ -26,6 +26,24 @@ export function createOverviewPage(ui: Ui) {
       load,
     } = props;
     const [projectBusy, setProjectBusy] = useState("");
+    const [pendingDelete, setPendingDelete] = useState("");
+    const removeProject = async (row: ProjectView) => {
+      setProjectBusy(row.id);
+      try {
+        await callTool("env_project", {
+          action: "remove",
+          name: row.id.replace(/^project:/u, ""),
+          force: true,
+        });
+        setPendingDelete("");
+        notify(`已删除项目 ${row.id.replace(/^project:/u, "")} 及其变量`);
+        await load();
+      } catch (reason) {
+        notify(errorText(reason), "error");
+      } finally {
+        setProjectBusy("");
+      }
+    };
     const runProject = async (row: ProjectView, deactivate: boolean) => {
       if (!deactivate && !row.origin) {
         notify("项目根目录为空，无法激活", "error");
@@ -271,7 +289,40 @@ export function createOverviewPage(ui: Ui) {
                         },
                         "取消激活",
                       )
-                    : null,
+                    : pendingDelete === row.id
+                      ? [
+                          h(
+                            "button",
+                            {
+                              className: "dsh-env-link",
+                              key: "confirm",
+                              disabled: Boolean(projectBusy),
+                              title: "同时删除该项目作用域下的全部变量与快照",
+                              onClick: () => removeProject(row),
+                            },
+                            "确认删除（含变量）",
+                          ),
+                          h(
+                            "button",
+                            {
+                              className: "dsh-env-link",
+                              key: "cancel",
+                              disabled: Boolean(projectBusy),
+                              onClick: () => setPendingDelete(""),
+                            },
+                            "取消",
+                          ),
+                        ]
+                      : h(
+                          "button",
+                          {
+                            className: "dsh-env-link",
+                            disabled: Boolean(projectBusy),
+                            title: "删除该项目作用域，不影响磁盘文件",
+                            onClick: () => setPendingDelete(row.id),
+                          },
+                          "删除",
+                        ),
                 ),
               );
             }),

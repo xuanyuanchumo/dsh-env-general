@@ -6,7 +6,7 @@
 
 DeepSeek Harness（DSH）的统一环境与运行时管理器。用一个插件管理六层作用域的环境变量，以及 Node、npm、pnpm、Python、Java、Maven、Go、Rust 等运行时的版本安装与切换。
 
-> 当前状态：**v0.9.4 反馈与行尾规范版**。在 v0.9.3 的 DSH Desktop 写操作修复之上，仓库加入 `.gitattributes` 与 `eol:check` 固化 LF（Windows 批处理例外 CRLF）；面板新增「反馈」入口，可复制版本/平台/作用域诊断并直达预填 GitHub Issue；错误横幅支持复制与重试，页签与工具栏支持窄屏滚动/换行，运行时搜索支持一键清除。六个包通过 `pnpm gate`（465 个测试 + 五包覆盖率阈值）。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §15–§44](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
+> 当前状态：**v0.9.16 保留边界推进版**。在 v0.9.15 密钥吊销/过期与 caret 修正之上，本轮一次性推进审计 §70.3 列出的五项保留边界的可落地子集：①版本文件改 256 KiB 流式有界预览（行格式截断保留前导完整行、结构化格式截断跳过）；②离线吊销列表 `revokedKeyIds`（按密钥 id 永不验签，属信任策略不改指纹）；③M-of-N 阈值签名（`threshold` 1–8，仅 raw Ed25519，JSON 多签 bundle 需多把不同活跃钥）；④进程内可观测性 counters 与审计导出（`runtime_metrics` 工具，仅整数增量、无 URL/钥材料/明文）；⑤可选 GPG 分离签名后端（系统 `gpg` + 受信 keyring，缺工具/keyring 失败关闭）。完整 TUF 角色/委派、Sigstore/Rekor 透明日志与在线 CRL 分发仍属独立子系统（见审计 §71）。六个包通过 `pnpm gate`（678 个测试 + 五包覆盖率阈值，42 个工具）。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §15–§71](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
 
 ## 解决什么问题
 
@@ -30,7 +30,7 @@ DSH 的 profile、项目与会话各自有环境需求，但环境变量和运�
 | 运行时   | 适配器模式：native / nvm / sdkman / pyenv / gvm / rustup，统一 `list / install / remove / use / detect`；一个主安装根加多个只读附加根、每版本安装路径可见，切换写 home + 辅助变量 + PATH，PATH 分段探测、版本识别与冲突标记、读回校验与自动回滚 |
 | 密钥     | `ref` 值只存 vault refId，明文由 `ctx.credentials` 在写入/导出/显示时短暂解析                                                                                                               |
 | 前端     | 左侧边栏「环境与运行时」入口；同源回环 API，只转发已注册工具；PATH 页签可勾选探测来源                                                                                                               |
-| 测试     | 465 个单元/集成测试 + 五包覆盖率阈值；真实 Chrome 首屏基准 + 沙箱 E2E + 真机只读校验                                                                                                                        |
+| 测试     | 649 个单元/集成测试 + 五包覆盖率阈值；真实 Chrome 首屏基准 + 沙箱 E2E + 真机只读校验 + 打包产物装配                                                                                                                        |
 | 版本     | 根目录 `VERSION` 单一来源，`pnpm version:check` 校验全部包                                                                                                                                  |
 | 技术栈   | Vite+ 单链 + Node 24 + TypeScript 7 + Vitest 5                                                                                                                                              |
 
@@ -45,7 +45,7 @@ DSH 的 profile、项目与会话各自有环境需求，但环境变量和运�
 - [数据与存储设计](./docs/design/05-数据与存储设计.md)
 - [接口契约](./docs/design/06-接口契约.md)
 - [测试与验收](./docs/design/07-测试与验收.md) ｜ [实施计划](./docs/design/08-实施计划.md)
-- [实现说明（v0.9.4）](./docs/implementation/00-实现说明.md)
+- [实现说明（v0.9.14）](./docs/implementation/00-实现说明.md)
 - [一致性审计与优化建议](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)
 - 参考项目研究：[XuanSysEnv 研究](./docs/research/00-项目研究总览.md)
 
@@ -55,8 +55,8 @@ DSH 的 profile、项目与会话各自有环境需求，但环境变量和运�
 packages/
 ├── core/      dsh-env-core     纯引擎：作用域、合并、计划、诊断、存储
 ├── system/    dsh-env-system   系统读写：注册表、shell rc、环境清洗
-├── runtime/   dsh-env-runtime  运行时：适配器、版本源、下载校验、解包、激活
-├── tools/     dsh-env-tools    39 个工具（环境 17 / 运行时 18 / 版本源 4）
+├── runtime/   dsh-env-runtime  运行时：适配器、版本源、下载校验与可选 Ed25519 签名、解包、激活
+├── tools/     dsh-env-tools    42 个工具（环境 17 / 运行时 21 / 版本源 4）
 ├── client/    dsh-env-client   Web 面板、左侧边栏入口与回环 HTTP 桥
 └── bundle/    dsh-env-general  组合包与 cordis.patch.yml
 ```
@@ -77,13 +77,14 @@ packages/
 pnpm install
 pnpm engine:check     # Node >=24.11.0；gate 首步也会执行
 pnpm -r run check     # 每个包格式 + Lint + 类型
-pnpm -r run test      # 465 个测试
-pnpm test:coverage    # 465 个测试 + 分包含覆盖率阈值
+pnpm -r run test      # 678 个测试
+pnpm test:coverage    # 678 个测试 + 分包含覆盖率阈值
 pnpm eol:check        # 校验 LF；.bat/.cmd 允许 CRLF
 pnpm docs:check       # 对照覆盖率和测试数，校验文档硬数字
 pnpm -r run build     # vp pack + tsc 声明
 pnpm package:github   # 生成可直装的 github-package/（需先 build）
 pnpm e2e:sandbox      # 临时 DSH_HOME/profile + 真实 Chrome 冒烟
+pnpm e2e:package      # 临时 DSH_HOME 装配 github-package 并启动 Web
 pnpm e2e:first-screen # 真实 Chrome 首屏基准（4 作用域×2000 条）
 pnpm verify:real      # 真机只读：注册表、shell profile、运行时探测
 pnpm verify           # gate + 沙箱 E2E + 首屏基准 + 真机校验
@@ -102,7 +103,7 @@ pnpm --filter dsh-env-general pack --pack-destination dist
 
 ## 安装
 
-桌面端与网页端共用 profile 机制。组合包已发布到 npm（当前 `0.9.4`），推荐直接安装：
+桌面端与网页端共用 profile 机制。组合包版本为 `0.9.14`，推荐直接安装：
 
 ```bash
 # 桌面端
@@ -150,12 +151,12 @@ dsh plugin --profile desktop add file:D:/Projects/TraeProjects/dsh-env-general/g
 
 - 总览：六层作用域计数、运行时与已安装版本、后台安装任务、项目绑定（项目列表可直接查看变量、激活、重新应用或取消激活；`project:<name>` 可单独寻址）、诊断、快照摘要与最近变更。
 - 变量：切换「本作用域 / 生效值」，按类型筛选（含 Vault 引用），查看跨层覆盖来源、复制/显示值、新增/编辑/删除、mask 屏蔽、明文密钥一键转入 Vault；支持 `.env` 导入与 `.env`/JSON/YAML 导出（明文需二次确认）。写操作先生成 diff 计划，再确认应用。
-- 运行时：查看 adapter、根目录与已安装版本，后台安装并实时显示进度/取消，预发布开关、切换、锁定、探测；新增/编辑/注销自定义族（含 `pathSegments`、`probeHidden`），运行时族与版本可搜索过滤，支持批量检查更新，按族维护版本源（新增、覆盖、编辑、探测、删除、JSON 导入/导出）；锁定版本不可静默切换或删除，user/sys 作用域会同步 OS。
+- 运行时：查看 adapter、根目录与已安装版本，后台安装并实时显示进度/取消，预发布开关、切换、锁定、探测；新增/编辑/注销自定义族（含 `pathSegments`、`probeHidden`），运行时族与版本可搜索过滤，支持批量检查更新，按族维护版本源（新增、覆盖、编辑、探测、删除、JSON 导入/导出，可为单源配置 Ed25519 归档签名；索引签名可选 `raw` 或带有效期/序号的 `manifest` 清单）；锁定版本不可静默切换或删除，user/sys 作用域会同步 OS。
 - PATH：一键复制当前探测 PATH，勾选探测来源（进程 / 用户 / 系统），手动加入额外目录，逐段显示存在性、重复段、运行时命中版本与被遮蔽段；多版本冲突单独提示；点「设为当前」即把该目录切换为生效版本，写入后自动读回校验，失败回滚。
 - 快照与体检：回滚历史 revision，一键修复大小写重复与悬空 PATH。
 - 审计：按作用域查看操作人、时间、revision、键与掩码 diff，并可下载 JSON 或 CSV。
 
-面板请求只走同源 `/api/dsh-env/*`，宿主拒绝非回环来源，并且 `/tool` 只转发本插件 39 个已注册工具。右上角 GitHub 入口直接打开项目仓库；「反馈」弹窗展示项目版本/许可与项目仓库、Issues、Releases、插件市场链接，并可复制诊断信息或打开预填 Issue；诊断不包含变量值或密钥。
+面板请求只走同源 `/api/dsh-env/*`，宿主拒绝非回环来源，并且 `/tool` 只转发本插件 41 个已注册工具。右上角 GitHub 入口直接打开项目仓库；「反馈」弹窗展示项目版本/许可与项目仓库、Issues、Releases、插件市场链接，并可复制诊断信息或打开预填 Issue；诊断不包含变量值或密钥。
 
 ## 非目标
 

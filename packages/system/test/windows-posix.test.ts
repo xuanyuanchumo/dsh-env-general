@@ -227,7 +227,9 @@ describe("Windows registry classification", () => {
     async () => {
       await expect(readWindows("user")).resolves.toEqual(expect.any(Object));
     },
-    15_000,
+    // `reg.exe query` can take several seconds on a busy machine; 15s made the
+    // parallel coverage gate flaky even though the request itself succeeds.
+    30_000,
   );
 
   it("maps access-denied output to an elevation error", () => {

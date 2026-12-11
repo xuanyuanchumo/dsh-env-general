@@ -10,7 +10,9 @@ export function createVariablesModals(ui: Ui) {
     useState,
     callTool,
     icon,
+    badge,
     scopeLabelOf,
+    t,
     Modal,
     downloadText,
   } = ui;
@@ -24,22 +26,36 @@ export function createVariablesModals(ui: Ui) {
         .then(setData)
         .catch((reason) => setError(errorText(reason)));
     }, [scope, keyName]);
+    const stateText: Record<string, string> = {
+      winner: t("生效"),
+      shadowed: t("被覆盖"),
+      masked: t("屏蔽"),
+      composed: t("合成"),
+      absent: "—",
+    };
     return h(
       Modal,
       {
         title: `来源 · ${keyName}`,
         onClose,
-        footer: h("button", { className: "dsh-env-btn", onClick: onClose }, "关闭"),
+        footer: h("button", { className: "dsh-env-btn", onClick: onClose }, t("关闭")),
       },
       error ? h("div", { className: "dsh-env-banner" }, error) : null,
       data
         ? h(
             React.Fragment,
             null,
+            data.hidden
+              ? h(
+                  "div",
+                  { className: "dsh-env-banner" },
+                  `${t("该键已被上层屏蔽")}：${(data.maskedBy || []).map(scopeLabelOf).join("、")}`,
+                )
+              : null,
             h(
               "div",
               { className: "dsh-env-field" },
-              h("label", null, "生效值"),
+              h("label", null, t("生效值")),
               h(
                 "div",
                 {
@@ -52,13 +68,13 @@ export function createVariablesModals(ui: Ui) {
             h(
               "div",
               { className: "dsh-env-field" },
-              h("label", null, "类型"),
+              h("label", null, t("类型")),
               h("div", null, data.kind),
             ),
             h(
               "div",
               { className: "dsh-env-field" },
-              h("label", null, "覆盖链（从低到高）"),
+              h("label", null, t("覆盖链（从低到高）")),
               h(
                 "div",
                 { className: "dsh-env-chips" },
@@ -71,8 +87,69 @@ export function createVariablesModals(ui: Ui) {
                 ),
               ),
             ),
+            h(
+              "div",
+              { className: "dsh-env-field" },
+              h("label", null, t("逐层值")),
+              h(
+                "table",
+                { className: "dsh-env-table" },
+                h(
+                  "thead",
+                  null,
+                  h(
+                    "tr",
+                    null,
+                    h("th", null, t("层")),
+                    h("th", null, t("状态")),
+                    h("th", null, t("策略")),
+                    h("th", null, t("值")),
+                    h("th", null, t("优先级")),
+                  ),
+                ),
+                h(
+                  "tbody",
+                  null,
+                  (data.layers || []).map((layer: any) =>
+                    h(
+                      "tr",
+                      { key: layer.scope },
+                      h("td", { className: "dsh-env-key" }, scopeLabelOf(layer.scope)),
+                      h(
+                        "td",
+                        null,
+                        layer.state === "winner" || layer.state === "composed"
+                          ? badge(stateText[layer.state] ?? layer.state, "path")
+                          : layer.state === "masked"
+                            ? badge(stateText.masked ?? "masked", "secret")
+                            : layer.state === "shadowed"
+                              ? badge(stateText.shadowed ?? "shadowed", "warn")
+                              : h("span", { className: "dsh-env-muted" }, "—"),
+                      ),
+                      h(
+                        "td",
+                        null,
+                        layer.strategy
+                          ? h("code", { className: "dsh-env-code" }, layer.strategy)
+                          : "—",
+                      ),
+                      h(
+                        "td",
+                        {
+                          className: "dsh-env-value",
+                          title: layer.masked ? "密钥已掩码" : layer.value,
+                          style: { maxWidth: "320px" },
+                        },
+                        layer.present ? String(layer.value ?? "") : "—",
+                      ),
+                      h("td", null, layer.priority ?? "—"),
+                    ),
+                  ),
+                ),
+              ),
+            ),
           )
-        : h("div", { className: "dsh-env-muted" }, "正在解析来源…"),
+        : h("div", { className: "dsh-env-muted" }, t("正在解析来源…")),
     );
   }
 

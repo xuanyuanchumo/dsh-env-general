@@ -1,23 +1,31 @@
 import { existsSync } from "node:fs";
 import { keyId, normalizeSegment, splitPath } from "./path.js";
 import { scopeChain, type ActiveScopes } from "./scopes.js";
-import type { Diagnostic, EnvState, ScopeId } from "./types.js";
+import type { Diagnostic, EnvState, ScopeId, Strategy } from "./types.js";
+
+interface SeenEntry {
+  key: string;
+  scope: ScopeId;
+  value: string;
+  strategy: Strategy;
+}
 
 /** Inspect one scope for the four supported conflict classes. */
 export function diagnoseScope(
   state: EnvState,
   scope: ScopeId,
   active: ActiveScopes = {},
+  windows = process.platform === "win32",
 ): Diagnostic[] {
   const diagnostics: Diagnostic[] = [];
   const chain = scopeChain(state, scope, active);
-  const seen = new Map<string, { key: string; scope: ScopeId; value: string }[]>();
+  const seen = new Map<string, SeenEntry[]>();
 
   for (const node of chain) {
     const entries = state.entries[node.id] ?? {};
     const local = new Map<string, string>();
     for (const entry of Object.values(entries)) {
-      const id = keyId(entry.key);
+      const id = keyId(entry.key, windows);
       if (local.has(id)) {
         diagnostics.push({
           code: "C_amb",
@@ -31,34 +39,63 @@ export function diagnoseScope(
       }
       local.set(id, entry.key);
       const list = seen.get(id) ?? [];
-      list.push({ key: entry.key, scope: node.id, value: entry.value });
+      list.push({
+        key: entry.key,
+        scope: node.id,
+        value: entry.value,
+        strategy: entry.strategy,
+      });
       seen.set(id, list);
     }
   }
 
-  for (const list of seen.values()) {
-    if (list.length < 2) continue;
-    const distinct = new Set(list.map((item) => item.value));
-    if (distinct.size > 1) {
-      const last = list[list.length - 1];
-      diagnostics.push({
-        code: "C_shadow",
-        severity: "info",
-        scope,
-        key: last?.key,
-        message: `${last?.key} is defined in ${list.length} scopes; ${last?.scope} wins`,
-        fix: "remove the weaker definition when it is no longer needed",
-      });
+  const pathKey = keyId("PATH", windows);
+  for (const [id, list] of seen) {
+    // PATH is compositional: layers intentionally contribute segments and a
+    // replace resets the lower half. Reporting it as scalar shadowing would
+    // flag every ordinary runtime activation.
+    if (id === pathKey) continue;
+    let lastMask = -1;
+    for (const [index, item] of list.entries()) {
+      if (item.strategy === "mask") lastMask = index;
     }
+    const contributing = list.slice(lastMask + 1).filter((item) => item.strategy !== "mask");
+    const scopes = new Set(contributing.map((item) => item.scope));
+    // A single scope with two case spellings is C_amb, not cross-layer
+    // shadowing, and a fully masked key has no winner to report.
+    if (scopes.size < 2) continue;
+    const distinct = new Set(contributing.map((item) => item.value));
+    if (distinct.size <= 1) continue;
+    const last = contributing[contributing.length - 1]!;
+    diagnostics.push({
+      code: "C_shadow",
+      severity: "info",
+      scope,
+      key: last.key,
+      message: `${last.key} is defined in ${scopes.size} scopes; ${last.scope} wins`,
+      fix: "remove the weaker definition when it is no longer needed",
+    });
   }
 
-  const pathList = seen.get("PATH") ?? [];
+  const pathList = seen.get(pathKey) ?? [];
   if (pathList.length > 0) {
-    const segments = pathList.flatMap((item) => splitPath(item.value));
+    // Only layers that still contribute to the effective PATH participate in
+    // duplicate detection. A higher replace discards every lower segment, so
+    // inherited duplicates must not be attributed to this view.
+    const contributing: SeenEntry[] = [];
+    for (const item of pathList) {
+      if (item.strategy === "mask") contributing.length = 0;
+      else {
+        if (item.strategy === "replace") contributing.length = 0;
+        contributing.push(item);
+      }
+    }
     const counts = new Map<string, number>();
-    for (const segment of segments) {
-      const key = normalizeSegment(segment);
-      counts.set(key, (counts.get(key) ?? 0) + 1);
+    for (const item of contributing) {
+      for (const segment of splitPath(item.value, windows)) {
+        const key = normalizeSegment(segment, windows);
+        if (key) counts.set(key, (counts.get(key) ?? 0) + 1);
+      }
     }
     for (const [segment, count] of counts) {
       if (count > 1) {
@@ -97,11 +134,15 @@ export function diagnoseScope(
 }
 
 /** Inspect every known scope. */
-export function diagnoseAll(state: EnvState, active: ActiveScopes = {}): Diagnostic[] {
+export function diagnoseAll(
+  state: EnvState,
+  active: ActiveScopes = {},
+  windows = process.platform === "win32",
+): Diagnostic[] {
   const out: Diagnostic[] = [];
   const seen = new Set<string>();
   for (const scope of Object.keys(state.scopes)) {
-    for (const diagnostic of diagnoseScope(state, scope, active)) {
+    for (const diagnostic of diagnoseScope(state, scope, active, windows)) {
       const id = `${diagnostic.code}|${diagnostic.scope}|${diagnostic.key ?? ""}|${diagnostic.message}`;
       if (seen.has(id)) continue;
       seen.add(id);

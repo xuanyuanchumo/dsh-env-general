@@ -263,6 +263,8 @@
         RuntimeAddModal,
         RuntimeRootModal,
         RuntimeSourcesModal,
+        RuntimeImportModal,
+        RuntimeLockfileModal,
         ProjectModal,
         ProjectActivateModal,
         FeedbackModal,
@@ -1069,6 +1071,24 @@
             ? h(RuntimeSourcesModal, {
                 runtimeId: modal.runtimeId,
                 onClose: () => setModal(null),
+              })
+            : null,
+          modal?.kind === "runtime-import"
+            ? h(RuntimeImportModal, {
+                cwd: modal.cwd,
+                onClose: () => {
+                  setModal(null);
+                  reload();
+                },
+              })
+            : null,
+          modal?.kind === "runtime-lockfile"
+            ? h(RuntimeLockfileModal, {
+                cwd: modal.cwd,
+                onClose: () => {
+                  setModal(null);
+                  reload();
+                },
               })
             : null,
           modal?.kind === "runtime-select"
@@ -2521,6 +2541,23 @@
       }
       return { ProjectActivateModal };
     }
+    // src/client/runtime-use.ts
+    /**
+     * Payload for a user-confirmed runtime switch.
+     *
+     * `runtime_use` defaults to a dry run for agent callers. A click on a confirmed
+     * version button is an explicit write, so the panel must opt out of that
+     * default; keeping the arguments here prevents the two call sites drifting.
+     */
+    function runtimeUseArgs(runtimeId, version, scope, force = false) {
+      return {
+        runtimeId,
+        version,
+        scope,
+        force: force === true,
+        dryRun: false,
+      };
+    }
     // src/client/components/runtime-actions.ts
     function createRuntimeActions(ui) {
       const { React, h, useEffect, useState, callTool, Modal } = ui;
@@ -2651,12 +2688,7 @@
           setBusy(true);
           setError("");
           try {
-            await callTool("runtime_use", {
-              runtimeId,
-              version,
-              scope,
-              force: needsForce,
-            });
+            await callTool("runtime_use", runtimeUseArgs(runtimeId, version, scope, needsForce));
             onDone(`已将 ${scope} 切换到 ${runtimeId} ${version}`);
           } catch (reason) {
             setError(errorText(reason));
@@ -3457,9 +3489,433 @@
       };
     }
     // src/client/components/runtime-sources.ts
+    var SOURCE_FORMATS = [
+      "json",
+      "node",
+      "go",
+      "npm",
+      "maven",
+      "gradle",
+      "adoptium",
+      "text",
+      "github",
+      "html",
+    ];
+    /** Human labels for the server-side SourceFormat union. */
+    var SOURCE_FORMAT_LABELS = {
+      json: "json · 通用数组",
+      node: "node · Node 官方",
+      go: "go · Go 官方",
+      npm: "npm · registry",
+      maven: "maven · metadata",
+      gradle: "gradle · services",
+      adoptium: "adoptium · API",
+      text: "text · 文本清单",
+      github: "github · Releases",
+      html: "html · 页面链接",
+    };
+    /** Normalize keyring rows for the flat tool parameters; drop empty keys. */
+    function cleanSignatureKeys(value) {
+      return (Array.isArray(value) ? value : [])
+        .map((key) => ({
+          ...(String(key?.id ?? "").trim() ? { id: String(key.id).trim() } : {}),
+          publicKey: String(key?.publicKey ?? "").trim(),
+          ...(String(key?.notAfter ?? "").trim() ? { notAfter: String(key.notAfter).trim() } : {}),
+          ...(key?.revoked === true ? { revoked: true } : {}),
+        }))
+        .filter((key) => key.publicKey);
+    }
+    /** Active trusted keys of one signature spec: the primary plus unrevoked rows. */
+    function signatureKeyCount(spec) {
+      if (!spec) return 0;
+      const rows = Array.isArray(spec.publicKeys) ? spec.publicKeys : [];
+      return (
+        (String(spec.publicKey ?? "").trim() ? 1 : 0) +
+        rows.filter((key) => key?.revoked !== true).length
+      );
+    }
     function createRuntimeSources(ui) {
       const { h, useCallback, useEffect, useState, callTool, icon, badge, Modal, downloadText } =
         ui;
+      function renderSignatureFields(form, setForm, field, title, hint, allowManifest = false) {
+        const update = (patch) => {
+          setForm((current) => {
+            const existing = current[field] ?? {};
+            const signature = {
+              algorithm: existing.algorithm ?? "ed25519-sha256",
+              publicKey: existing.publicKey ?? "",
+              url: existing.url ?? "",
+              format: existing.format ?? "raw",
+              ...(existing.publicKeys ? { publicKeys: existing.publicKeys } : {}),
+              ...(existing.maxValidityMs !== void 0
+                ? { maxValidityMs: existing.maxValidityMs }
+                : {}),
+              ...(existing.revokedKeyIds ? { revokedKeyIds: existing.revokedKeyIds } : {}),
+              ...(existing.threshold !== void 0 ? { threshold: existing.threshold } : {}),
+              ...(existing.gpgKeyring ? { gpgKeyring: existing.gpgKeyring } : {}),
+              ...(existing.gpgHome ? { gpgHome: existing.gpgHome } : {}),
+              ...patch,
+            };
+            const hasKeyRows =
+              Array.isArray(signature.publicKeys) && signature.publicKeys.length > 0;
+            const meaningful =
+              String(signature.publicKey).trim() ||
+              String(signature.url).trim() ||
+              hasKeyRows ||
+              signature.format === "manifest" ||
+              signature.maxValidityMs !== void 0 ||
+              signature.threshold !== void 0 ||
+              (Array.isArray(signature.revokedKeyIds) && signature.revokedKeyIds.length > 0) ||
+              String(signature.gpgKeyring ?? "").trim() !== "";
+            return {
+              ...current,
+              [field]: meaningful ? signature : void 0,
+            };
+          });
+        };
+        const keys = Array.isArray(form[field]?.publicKeys) ? form[field].publicKeys : [];
+        const setKeys = (next) => update({ publicKeys: next });
+        return h(
+          "div",
+          {
+            style: {
+              display: "grid",
+              gap: "8px",
+            },
+          },
+          h(
+            "div",
+            { className: "dsh-env-field" },
+            h("label", null, `${title}公钥（可选）`),
+            h("textarea", {
+              className: "dsh-env-input",
+              rows: 2,
+              value: form[field]?.publicKey ?? "",
+              placeholder: "PEM SPKI 或 base64 原始 32 字节公钥",
+              onChange: (event) => update({ publicKey: event.target.value }),
+            }),
+          ),
+          h(
+            "div",
+            { className: "dsh-env-field" },
+            h("label", null, `${title}附加公钥（轮换，可选）`),
+            keys.map((key, index) =>
+              h(
+                "div",
+                {
+                  key: index,
+                  style: {
+                    display: "grid",
+                    gap: "4px",
+                    marginBottom: "6px",
+                  },
+                },
+                h(
+                  "div",
+                  {
+                    style: {
+                      display: "flex",
+                      gap: "4px",
+                    },
+                  },
+                  h("input", {
+                    className: "dsh-env-input",
+                    value: key.id ?? "",
+                    placeholder: "密钥 id（可选，如 2026-a）",
+                    onChange: (event) =>
+                      setKeys(
+                        keys.map((row, i) =>
+                          i === index
+                            ? {
+                                ...row,
+                                id: event.target.value,
+                              }
+                            : row,
+                        ),
+                      ),
+                  }),
+                  h(
+                    "button",
+                    {
+                      className: "dsh-env-btn ghost danger",
+                      onClick: () => setKeys(keys.filter((_, i) => i !== index)),
+                    },
+                    "移除",
+                  ),
+                ),
+                h("textarea", {
+                  className: "dsh-env-input",
+                  rows: 2,
+                  value: key.publicKey ?? "",
+                  placeholder: "PEM SPKI 或 base64 原始 32 字节公钥",
+                  onChange: (event) =>
+                    setKeys(
+                      keys.map((row, i) =>
+                        i === index
+                          ? {
+                              ...row,
+                              publicKey: event.target.value,
+                            }
+                          : row,
+                      ),
+                    ),
+                }),
+                h(
+                  "div",
+                  {
+                    style: {
+                      display: "flex",
+                      gap: "8px",
+                      alignItems: "center",
+                    },
+                  },
+                  h(
+                    "label",
+                    {
+                      style: {
+                        display: "flex",
+                        gap: "4px",
+                        alignItems: "center",
+                        whiteSpace: "nowrap",
+                      },
+                    },
+                    h("input", {
+                      type: "checkbox",
+                      checked: key.revoked === true,
+                      onChange: (event) =>
+                        setKeys(
+                          keys.map((row, i) =>
+                            i === index
+                              ? {
+                                  ...row,
+                                  revoked: event.target.checked,
+                                }
+                              : row,
+                          ),
+                        ),
+                    }),
+                    "已吊销",
+                  ),
+                  h("input", {
+                    className: "dsh-env-input",
+                    value: key.notAfter ?? "",
+                    placeholder: "失效时间 ISO（可选，如 2027-01-01T00:00:00.000Z）",
+                    onChange: (event) =>
+                      setKeys(
+                        keys.map((row, i) =>
+                          i === index
+                            ? {
+                                ...row,
+                                notAfter: event.target.value,
+                              }
+                            : row,
+                        ),
+                      ),
+                  }),
+                ),
+              ),
+            ),
+            h(
+              "button",
+              {
+                className: "dsh-env-btn ghost",
+                onClick: () =>
+                  setKeys([
+                    ...keys,
+                    {
+                      id: "",
+                      publicKey: "",
+                    },
+                  ]),
+              },
+              "添加公钥",
+            ),
+            h(
+              "span",
+              { className: "dsh-env-muted" },
+              "任一未吊销且未过期的公钥验签通过即可；含主公钥最多 8 把。",
+            ),
+          ),
+          h(
+            "div",
+            { className: "dsh-env-field" },
+            h("label", null, `${title}地址模板（可选）`),
+            h("input", {
+              className: "dsh-env-input",
+              value: form[field]?.url ?? "",
+              placeholder: "{url}.sig",
+              onChange: (event) => update({ url: event.target.value }),
+            }),
+            h("span", { className: "dsh-env-muted" }, hint),
+          ),
+          allowManifest
+            ? h(
+                "div",
+                { className: "dsh-env-field" },
+                h("label", null, "索引签名格式"),
+                h(
+                  "select",
+                  {
+                    className: "dsh-env-input",
+                    value: form[field]?.format ?? "raw",
+                    onChange: (event) => {
+                      const format = event.target.value;
+                      update(
+                        format === "manifest"
+                          ? { format }
+                          : {
+                              format,
+                              maxValidityMs: void 0,
+                            },
+                      );
+                    },
+                  },
+                  [
+                    ["raw", "raw · 64 字节签名（默认）"],
+                    ["manifest", "manifest · JSON 清单（时效 + 单调序号）"],
+                  ].map(([value, label]) =>
+                    h(
+                      "option",
+                      {
+                        key: value,
+                        value,
+                      },
+                      label,
+                    ),
+                  ),
+                ),
+              )
+            : null,
+          allowManifest && (form[field]?.format ?? "raw") === "manifest"
+            ? h(
+                "div",
+                { className: "dsh-env-field" },
+                h("label", null, "清单最长有效期（天，默认 30，0 为不限）"),
+                h("input", {
+                  className: "dsh-env-input",
+                  type: "number",
+                  min: 0,
+                  step: 1,
+                  value:
+                    form[field]?.maxValidityMs !== void 0
+                      ? String(form[field].maxValidityMs / 864e5)
+                      : "",
+                  placeholder: "30",
+                  onChange: (event) => {
+                    const text = String(event.target.value ?? "").trim();
+                    if (!text) {
+                      update({ maxValidityMs: void 0 });
+                      return;
+                    }
+                    const days = Number(text);
+                    update({
+                      maxValidityMs:
+                        Number.isFinite(days) && days >= 0 ? Math.round(days * 864e5) : void 0,
+                    });
+                  },
+                }),
+                h(
+                  "span",
+                  { className: "dsh-env-muted" },
+                  "限制签发窗口 expiresAt - issuedAt；超过上限的清单会被拒绝。",
+                ),
+              )
+            : null,
+          h(
+            "div",
+            { className: "dsh-env-field" },
+            h("label", null, `${title}阈值（M-of-N，1-8，默认 1）`),
+            h("input", {
+              className: "dsh-env-input",
+              type: "number",
+              min: 1,
+              max: 8,
+              step: 1,
+              value: form[field]?.threshold !== void 0 ? String(form[field].threshold) : "",
+              placeholder: "1",
+              onChange: (event) => {
+                const text = String(event.target.value ?? "").trim();
+                if (!text) {
+                  update({ threshold: void 0 });
+                  return;
+                }
+                const count = Number(text);
+                update({
+                  threshold: Number.isInteger(count) && count >= 1 && count <= 8 ? count : void 0,
+                });
+              },
+            }),
+            h(
+              "span",
+              { className: "dsh-env-muted" },
+              "大于 1 时需多把不同活跃钥共同验签（仅 raw Ed25519）；清单与 GPG 保持单签。",
+            ),
+          ),
+          h(
+            "div",
+            { className: "dsh-env-field" },
+            h("label", null, `${title}吊销列表（密钥 id，逗号分隔）`),
+            h("input", {
+              className: "dsh-env-input",
+              value: (form[field]?.revokedKeyIds ?? []).join(", "),
+              placeholder: "2025-a, 2025-b",
+              onChange: (event) => {
+                const rows = String(event.target.value ?? "")
+                  .split(",")
+                  .map((item) => item.trim())
+                  .filter(Boolean);
+                update({ revokedKeyIds: rows.length ? rows : void 0 });
+              },
+            }),
+            h(
+              "span",
+              { className: "dsh-env-muted" },
+              "离线吊销列表：列出的密钥 id 永不验签，无需逐把标记 revoked。",
+            ),
+          ),
+          field === "signature"
+            ? h(
+                "div",
+                { className: "dsh-env-field" },
+                h("label", null, "归档签名算法"),
+                h(
+                  "select",
+                  {
+                    className: "dsh-env-input",
+                    value: form[field]?.algorithm ?? "ed25519-sha256",
+                    onChange: (event) => update({ algorithm: event.target.value }),
+                  },
+                  [
+                    ["ed25519-sha256", "ed25519-sha256 · 内置验签"],
+                    ["gpg", "gpg · 系统 gpg + 受信 keyring"],
+                  ].map(([value, label]) =>
+                    h(
+                      "option",
+                      {
+                        key: value,
+                        value,
+                      },
+                      label,
+                    ),
+                  ),
+                ),
+                (form[field]?.algorithm ?? "ed25519-sha256") === "gpg"
+                  ? h("input", {
+                      className: "dsh-env-input",
+                      value: form[field]?.gpgKeyring ?? "",
+                      placeholder: "GPG keyring 路径（受信公钥环文件）",
+                      onChange: (event) => update({ gpgKeyring: event.target.value }),
+                    })
+                  : null,
+                h(
+                  "span",
+                  { className: "dsh-env-muted" },
+                  "GPG 仅用于归档分离签名；缺少 gpg 或 keyring 时失败关闭。",
+                ),
+              )
+            : null,
+        );
+      }
       function RuntimeSourcesModal(props) {
         const { runtimeId, onClose } = props;
         const [rows, setRows] = useState([]);
@@ -3468,6 +3924,9 @@
           url: "",
           format: "json",
           kind: "custom",
+          checksumPolicy: "inherit",
+          signature: void 0,
+          indexSignature: void 0,
         });
         const [probes, setProbes] = useState({});
         const [busy, setBusy] = useState(false);
@@ -3489,11 +3948,29 @@
           load();
         }, [load]);
         const edit = (row) => {
+          const withKeys = (spec) =>
+            spec
+              ? {
+                  ...spec,
+                  format: spec.format ?? "raw",
+                  publicKeys: (Array.isArray(spec.publicKeys) ? spec.publicKeys : []).map(
+                    (key) => ({
+                      id: key?.id ?? "",
+                      publicKey: key?.publicKey ?? "",
+                      ...(key?.notAfter ? { notAfter: key.notAfter } : {}),
+                      ...(key?.revoked === true ? { revoked: true } : {}),
+                    }),
+                  ),
+                }
+              : void 0;
           setForm({
             id: row.id,
             url: row.url,
             format: row.format || "json",
             kind: row.kind || "custom",
+            checksumPolicy: row.checksumPolicy || "inherit",
+            signature: withKeys(row.signature),
+            indexSignature: withKeys(row.indexSignature),
           });
           setEditing(row.id);
           setPendingRemove("");
@@ -3507,12 +3984,51 @@
           setBusy(true);
           setError("");
           try {
+            const signatureKeys = cleanSignatureKeys(form.signature?.publicKeys);
+            const indexKeys = cleanSignatureKeys(form.indexSignature?.publicKeys);
             await callTool("source_add", {
               runtimeId,
               id: form.id.trim(),
               url: form.url.trim(),
               format: form.format,
               kind: form.kind,
+              checksumPolicy: form.checksumPolicy,
+              ...(form.signature
+                ? {
+                    signatureAlgorithm: form.signature.algorithm,
+                    signaturePublicKey: form.signature.publicKey,
+                    signatureUrl: form.signature.url,
+                    ...(signatureKeys.length ? { signaturePublicKeys: signatureKeys } : {}),
+                    ...(form.signature.threshold !== void 0
+                      ? { signatureThreshold: form.signature.threshold }
+                      : {}),
+                    ...(form.signature.revokedKeyIds?.length
+                      ? { signatureRevokedKeyIds: form.signature.revokedKeyIds }
+                      : {}),
+                    ...(form.signature.gpgKeyring
+                      ? { signatureGpgKeyring: form.signature.gpgKeyring }
+                      : {}),
+                    ...(form.signature.gpgHome ? { signatureGpgHome: form.signature.gpgHome } : {}),
+                  }
+                : {}),
+              ...(form.indexSignature
+                ? {
+                    indexSignatureAlgorithm: form.indexSignature.algorithm,
+                    indexSignaturePublicKey: form.indexSignature.publicKey,
+                    indexSignatureUrl: form.indexSignature.url,
+                    indexSignatureFormat: form.indexSignature.format ?? "raw",
+                    ...(indexKeys.length ? { indexSignaturePublicKeys: indexKeys } : {}),
+                    ...(form.indexSignature.maxValidityMs !== void 0
+                      ? { indexSignatureMaxValidityMs: form.indexSignature.maxValidityMs }
+                      : {}),
+                    ...(form.indexSignature.threshold !== void 0
+                      ? { indexSignatureThreshold: form.indexSignature.threshold }
+                      : {}),
+                    ...(form.indexSignature.revokedKeyIds?.length
+                      ? { indexSignatureRevokedKeyIds: form.indexSignature.revokedKeyIds }
+                      : {}),
+                  }
+                : {}),
             });
             setNotice(`${editing ? "已更新" : "已保存"}版本源 ${form.id.trim()}`);
             setEditing("");
@@ -3561,6 +4077,9 @@
                 url: "",
                 format: "json",
                 kind: "custom",
+                checksumPolicy: "inherit",
+                signature: void 0,
+                indexSignature: void 0,
               });
             }
             await load();
@@ -3579,12 +4098,17 @@
           downloadText(
             `${runtimeId}-sources.json`,
             `${JSON.stringify(
-              userRows.map(({ id, url, format, kind }) => ({
-                id,
-                url,
-                format,
-                kind,
-              })),
+              userRows.map(
+                ({ id, url, format, kind, checksumPolicy, signature, indexSignature }) => ({
+                  id,
+                  url,
+                  format,
+                  kind,
+                  checksumPolicy,
+                  ...(signature ? { signature } : {}),
+                  ...(indexSignature ? { indexSignature } : {}),
+                }),
+              ),
               null,
               2,
             )}\n`,
@@ -3612,8 +4136,13 @@
           for (const raw of list) {
             const id = String(raw?.id ?? "").trim();
             const url = String(raw?.url ?? "").trim();
+            const format = String(raw?.format ?? "json").trim() || "json";
             if (!id || !url) {
               failed.push("缺少 id 或 url");
+              continue;
+            }
+            if (!SOURCE_FORMATS.includes(format)) {
+              failed.push(`${id}: 不支持的格式 ${format}`);
               continue;
             }
             if (rows.some((row) => row.builtin && row.id === id)) {
@@ -3625,8 +4154,54 @@
                 runtimeId,
                 id,
                 url,
-                format: String(raw?.format ?? "json"),
+                format,
                 kind: String(raw?.kind ?? "custom"),
+                checksumPolicy: String(raw?.checksumPolicy ?? "inherit"),
+                ...(raw?.signature && typeof raw.signature === "object"
+                  ? {
+                      signatureAlgorithm: String(raw.signature.algorithm ?? ""),
+                      signaturePublicKey: String(raw.signature.publicKey ?? ""),
+                      signatureUrl: String(raw.signature.url ?? ""),
+                      ...(Array.isArray(raw.signature.publicKeys) && raw.signature.publicKeys.length
+                        ? { signaturePublicKeys: raw.signature.publicKeys }
+                        : {}),
+                      ...(typeof raw.signature.threshold === "number"
+                        ? { signatureThreshold: raw.signature.threshold }
+                        : {}),
+                      ...(Array.isArray(raw.signature.revokedKeyIds) &&
+                      raw.signature.revokedKeyIds.length
+                        ? { signatureRevokedKeyIds: raw.signature.revokedKeyIds }
+                        : {}),
+                      ...(raw.signature.gpgKeyring
+                        ? { signatureGpgKeyring: String(raw.signature.gpgKeyring) }
+                        : {}),
+                      ...(raw.signature.gpgHome
+                        ? { signatureGpgHome: String(raw.signature.gpgHome) }
+                        : {}),
+                    }
+                  : {}),
+                ...(raw?.indexSignature && typeof raw.indexSignature === "object"
+                  ? {
+                      indexSignatureAlgorithm: String(raw.indexSignature.algorithm ?? ""),
+                      indexSignaturePublicKey: String(raw.indexSignature.publicKey ?? ""),
+                      indexSignatureUrl: String(raw.indexSignature.url ?? ""),
+                      indexSignatureFormat: String(raw.indexSignature.format ?? "raw"),
+                      ...(Array.isArray(raw.indexSignature.publicKeys) &&
+                      raw.indexSignature.publicKeys.length
+                        ? { indexSignaturePublicKeys: raw.indexSignature.publicKeys }
+                        : {}),
+                      ...(typeof raw.indexSignature.maxValidityMs === "number"
+                        ? { indexSignatureMaxValidityMs: raw.indexSignature.maxValidityMs }
+                        : {}),
+                      ...(typeof raw.indexSignature.threshold === "number"
+                        ? { indexSignatureThreshold: raw.indexSignature.threshold }
+                        : {}),
+                      ...(Array.isArray(raw.indexSignature.revokedKeyIds) &&
+                      raw.indexSignature.revokedKeyIds.length
+                        ? { indexSignatureRevokedKeyIds: raw.indexSignature.revokedKeyIds }
+                        : {}),
+                    }
+                  : {}),
               });
               saved += 1;
             } catch (reason) {
@@ -3673,6 +4248,8 @@
                     null,
                     h("th", null, "id"),
                     h("th", null, "格式"),
+                    h("th", null, "校验"),
+                    h("th", null, "签名"),
                     h("th", null, "URL"),
                     h("th", null, "探测"),
                     h("th", null, ""),
@@ -3687,6 +4264,45 @@
                       { key: row.id },
                       h("td", null, row.id, row.builtin ? badge("内置", "path") : null),
                       h("td", null, row.format || "json"),
+                      h("td", null, row.checksumPolicy || "inherit"),
+                      h(
+                        "td",
+                        null,
+                        row.signature || row.indexSignature
+                          ? h(
+                              "div",
+                              {
+                                style: {
+                                  display: "flex",
+                                  gap: "4px",
+                                  flexWrap: "wrap",
+                                },
+                              },
+                              row.signature
+                                ? h(
+                                    "span",
+                                    {
+                                      key: "archive",
+                                      className: "dsh-env-badge path",
+                                      title: row.signature.url,
+                                    },
+                                    `归档 ${row.signature.algorithm || "signed"}${signatureKeyCount(row.signature) > 1 ? ` ×${signatureKeyCount(row.signature)}` : ""}`,
+                                  )
+                                : null,
+                              row.indexSignature
+                                ? h(
+                                    "span",
+                                    {
+                                      key: "index",
+                                      className: "dsh-env-badge path",
+                                      title: row.indexSignature.url,
+                                    },
+                                    `索引${row.indexSignature.format === "manifest" ? "清单" : ""} ${row.indexSignature.algorithm || "signed"}${signatureKeyCount(row.indexSignature) > 1 ? ` ×${signatureKeyCount(row.indexSignature)}` : ""}`,
+                                  )
+                                : null,
+                            )
+                          : h("span", { className: "dsh-env-muted" }, "—"),
+                      ),
                       h("td", { style: { wordBreak: "break-all" } }, row.url),
                       h(
                         "td",
@@ -3835,14 +4451,14 @@
                     format: event.target.value,
                   })),
               },
-              ["json", "node", "go", "text"].map((value) =>
+              SOURCE_FORMATS.map((value) =>
                 h(
                   "option",
                   {
                     key: value,
                     value,
                   },
-                  value,
+                  SOURCE_FORMAT_LABELS[value] ?? value,
                 ),
               ),
             ),
@@ -3876,6 +4492,53 @@
           ),
           h(
             "div",
+            { className: "dsh-env-field" },
+            h("label", null, "校验策略"),
+            h(
+              "select",
+              {
+                className: "dsh-env-input",
+                value: form.checksumPolicy,
+                onChange: (event) =>
+                  setForm((current) => ({
+                    ...current,
+                    checksumPolicy: event.target.value,
+                  })),
+              },
+              [
+                ["inherit", "inherit · 跟随服务配置"],
+                ["warn", "warn · 缺失哈希只告警"],
+                ["require", "require · 缺失哈希拒绝安装"],
+                ["off", "off · 不校验"],
+              ].map(([value, label]) =>
+                h(
+                  "option",
+                  {
+                    key: value,
+                    value,
+                  },
+                  label,
+                ),
+              ),
+            ),
+          ),
+          renderSignatureFields(
+            form,
+            setForm,
+            "signature",
+            "归档签名",
+            "配置后每个归档都必须验签；{url} 会替换为归档完整地址，例如 {url}.sig。",
+          ),
+          renderSignatureFields(
+            form,
+            setForm,
+            "indexSignature",
+            "索引签名",
+            "配置后每个索引响应都必须验签；manifest 还校验有效期与单调序号，拒绝旧清单重放。",
+            true,
+          ),
+          h(
+            "div",
             { className: "dsh-env-toolbar" },
             h(
               "button",
@@ -3898,6 +4561,9 @@
                         url: "",
                         format: "json",
                         kind: "custom",
+                        checksumPolicy: "inherit",
+                        signature: void 0,
+                        indexSignature: void 0,
                       });
                     },
                     disabled: busy,
@@ -3964,6 +4630,480 @@
       }
       return { RuntimeSourcesModal };
     }
+    // src/client/components/runtime-import.ts
+    /** Preview and apply ecosystem version pins without editing the source files. */
+    function createRuntimeImport(ui) {
+      const { h, Modal, callTool, badge, useState, useCallback, useEffect } = ui;
+      function RuntimeImportModal(props) {
+        const { cwd: initialCwd, onClose } = props;
+        const [cwd, setCwd] = useState(String(initialCwd || ""));
+        const [data, setData] = useState(null);
+        const [selected, setSelected] = useState([]);
+        const [busy, setBusy] = useState(false);
+        const [error, setError] = useState("");
+        const [notice, setNotice] = useState("");
+        const load = useCallback(async () => {
+          setBusy(true);
+          setError("");
+          try {
+            const result = await callTool("runtime_import", { cwd: cwd.trim() || void 0 });
+            setData(result);
+            setSelected(
+              (result?.pins || [])
+                .filter((row) => row.action === "use")
+                .map((row) => row.runtimeId),
+            );
+          } catch (reason) {
+            setError(errorText(reason));
+          } finally {
+            setBusy(false);
+          }
+        }, [cwd]);
+        useEffect(() => {
+          if (cwd.trim()) load();
+        }, [load]);
+        const apply = async () => {
+          if (selected.length === 0) {
+            setError("没有可应用的已安装版本。");
+            return;
+          }
+          setBusy(true);
+          setError("");
+          try {
+            const result = await callTool("runtime_import", {
+              cwd: cwd.trim() || void 0,
+              apply: true,
+              runtimes: selected,
+            });
+            setData(result);
+            const applied = (result?.applied || []).length;
+            const skipped = (result?.skipped || []).length;
+            setNotice(`已应用 ${applied} 个，跳过 ${skipped} 个。`);
+            setSelected([]);
+          } catch (reason) {
+            setError(errorText(reason));
+          } finally {
+            setBusy(false);
+          }
+        };
+        const toggle = (runtimeId) => {
+          setSelected((current) =>
+            current.includes(runtimeId)
+              ? current.filter((id) => id !== runtimeId)
+              : [...current, runtimeId],
+          );
+        };
+        const rows = data?.pins || [];
+        return h(
+          Modal,
+          {
+            title: "从项目版本文件导入",
+            onClose,
+            wide: true,
+            footer: h(
+              "div",
+              {
+                style: {
+                  display: "flex",
+                  gap: "8px",
+                },
+              },
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn primary",
+                  onClick: apply,
+                  disabled: busy || !rows.length,
+                },
+                "应用已安装版本",
+              ),
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn",
+                  onClick: onClose,
+                },
+                "关闭",
+              ),
+            ),
+          },
+          h(
+            "div",
+            { className: "dsh-env-muted" },
+            "只读扫描 .nvmrc、.node-version、.python-version、.ruby-version、mise.toml、.tool-versions、rust-toolchain.toml、global.json、.sdkmanrc、.java-version、package.json 的 Volta/packageManager/engines 字段；不会修改这些文件，也不会自动安装缺失版本。",
+          ),
+          h(
+            "div",
+            {
+              className: "dsh-env-toolbar",
+              style: { marginTop: "8px" },
+            },
+            h("input", {
+              className: "dsh-env-input",
+              style: { flex: 1 },
+              value: cwd,
+              placeholder: "项目目录；留空使用宿主当前目录",
+              onChange: (event) => setCwd(event.target.value),
+            }),
+            h(
+              "button",
+              {
+                className: "dsh-env-btn",
+                onClick: load,
+                disabled: busy,
+              },
+              busy ? h("span", { className: "dsh-env-spin" }) : null,
+              "扫描",
+            ),
+          ),
+          rows.length
+            ? h(
+                "table",
+                { className: "dsh-env-table" },
+                h(
+                  "thead",
+                  null,
+                  h(
+                    "tr",
+                    null,
+                    h("th", null, ""),
+                    h("th", null, "文件"),
+                    h("th", null, "运行时"),
+                    h("th", null, "请求"),
+                    h("th", null, "已安装"),
+                    h("th", null, "动作"),
+                  ),
+                ),
+                h(
+                  "tbody",
+                  null,
+                  rows.map((row) =>
+                    h(
+                      "tr",
+                      { key: `${row.file}:${row.runtimeId}:${row.line || 0}` },
+                      h(
+                        "td",
+                        null,
+                        h("input", {
+                          type: "checkbox",
+                          checked: selected.includes(row.runtimeId),
+                          disabled: row.action !== "use",
+                          onChange: () => toggle(row.runtimeId),
+                          "aria-label": `选择 ${row.runtimeId}`,
+                        }),
+                      ),
+                      h("td", null, row.file, row.line ? `:${row.line}` : ""),
+                      h("td", null, row.runtimeId),
+                      h("td", null, row.requested),
+                      h(
+                        "td",
+                        null,
+                        row.resolved
+                          ? row.resolved
+                          : h("span", { className: "dsh-env-muted" }, "未安装"),
+                      ),
+                      h(
+                        "td",
+                        null,
+                        badge(
+                          row.action === "use"
+                            ? "可切换"
+                            : row.action === "current"
+                              ? "已是当前"
+                              : row.action === "install"
+                                ? "需安装"
+                                : row.action === "range-unmatched"
+                                  ? "范围未匹配"
+                                  : row.action === "missing-runtime"
+                                    ? "无此族"
+                                    : "被覆盖",
+                          row.action === "use"
+                            ? "path"
+                            : row.action === "current"
+                              ? "success"
+                              : "warn",
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              )
+            : h(
+                "div",
+                { className: "dsh-env-empty" },
+                busy ? "扫描中…" : "未发现可导入的版本文件。",
+              ),
+          data?.warnings?.length
+            ? h("div", { className: "dsh-env-banner" }, data.warnings.join("；"))
+            : null,
+          notice ? h("div", { className: "dsh-env-muted" }, notice) : null,
+          error ? h("div", { className: "dsh-env-banner" }, error) : null,
+        );
+      }
+      return { RuntimeImportModal };
+    }
+    // src/client/components/runtime-lockfile.ts
+    /**
+     * Preview, write, verify and apply the project-level portable runtime lock.
+     * Export is a preview until the user explicitly clicks the write button; apply
+     * only switches or installs the exact rows named in the file.
+     */
+    function createRuntimeLockfile(ui) {
+      const { h, Modal, callTool, badge, useState, useCallback } = ui;
+      function RuntimeLockfileModal(props) {
+        const { cwd: initialCwd, onClose } = props;
+        const [cwd, setCwd] = useState(String(initialCwd || ""));
+        const [data, setData] = useState(null);
+        const [strict, setStrict] = useState(false);
+        const [busy, setBusy] = useState(false);
+        const [error, setError] = useState("");
+        const [notice, setNotice] = useState("");
+        const run = useCallback(
+          async (action, extra = {}) => {
+            setBusy(true);
+            setError("");
+            setNotice("");
+            try {
+              const result = await callTool("runtime_lockfile", {
+                action,
+                ...(cwd.trim() ? { cwd: cwd.trim() } : {}),
+                ...extra,
+              });
+              setData(result);
+              if (action === "export")
+                setNotice(
+                  result?.written
+                    ? `已写入 ${result.file}`
+                    : `预览完成：${result?.lock?.runtimes?.length || 0} 个运行时；尚未写入文件。`,
+                );
+              else if (action === "verify")
+                setNotice(result?.found ? "校验完成，未修改任何运行时。" : "未找到锁文件。");
+              else if (action === "apply") {
+                const applied = (result?.applied || []).length;
+                const skipped = (result?.skipped || []).length;
+                setNotice(
+                  extra.apply
+                    ? `已应用 ${applied} 个，跳过 ${skipped} 个。`
+                    : `预览完成：可应用 ${(result?.runtimes || []).filter((row) => row.action !== "ok").length} 个，尚未执行。`,
+                );
+              }
+            } catch (reason) {
+              setError(errorText(reason));
+            } finally {
+              setBusy(false);
+            }
+          },
+          [cwd],
+        );
+        const rows = data?.runtimes || data?.lock?.runtimes || [];
+        const actionLabel = (row) => {
+          const action = row.action;
+          if (!action) return "导出项";
+          if (action === "ok") return "已是当前";
+          if (action === "switch") return "可切换";
+          if (action === "install") return "需安装";
+          if (action === "checksum-mismatch") return "校验和不一致";
+          if (action === "missing-runtime") return "无此运行时族";
+          return action;
+        };
+        const actionKind = (row) =>
+          row.action === "ok"
+            ? "success"
+            : row.action === "checksum-mismatch" || row.action === "missing-runtime"
+              ? "error"
+              : "warn";
+        const checksumLabel = (row) => {
+          if (row.checksum === "match") return "匹配";
+          if (row.checksum === "mismatch") return "不一致";
+          if (row.checksum === "unknown") return "未知";
+          if (row.checksum === "missing") return "缺失";
+          return row.sha256 || row.sha512 ? "已记录" : "—";
+        };
+        const checksumText = (row) => {
+          const digest = row.sha256 || row.sha512;
+          return digest ? `${digest.slice(0, 12)}…` : "";
+        };
+        return h(
+          Modal,
+          {
+            title: "运行时锁文件",
+            onClose,
+            wide: true,
+            footer: h(
+              "div",
+              {
+                style: {
+                  display: "flex",
+                  gap: "8px",
+                  flexWrap: "wrap",
+                },
+              },
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn",
+                  onClick: () => run("export"),
+                  disabled: busy,
+                },
+                "预览导出",
+              ),
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn primary",
+                  onClick: () => run("export", { write: true }),
+                  disabled: busy,
+                },
+                "写入锁文件",
+              ),
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn",
+                  onClick: () => run("verify"),
+                  disabled: busy,
+                },
+                "校验",
+              ),
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn",
+                  onClick: () => run("apply"),
+                  disabled: busy,
+                },
+                "应用预览",
+              ),
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn primary",
+                  onClick: () =>
+                    run("apply", {
+                      apply: true,
+                      strict,
+                    }),
+                  disabled: busy,
+                },
+                "应用并切换",
+              ),
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn",
+                  onClick: onClose,
+                },
+                "关闭",
+              ),
+            ),
+          },
+          h(
+            "div",
+            { className: "dsh-env-muted" },
+            "锁文件记录精确版本、来源和高危校验和（SHA-256/SHA-512）。导出默认只预览，写入与切换需要显式操作；应用不会修改锁文件。",
+          ),
+          h(
+            "div",
+            {
+              className: "dsh-env-toolbar",
+              style: { marginTop: "8px" },
+            },
+            h("input", {
+              className: "dsh-env-input",
+              style: { flex: 1 },
+              value: cwd,
+              placeholder: "项目目录；留空使用宿主当前目录",
+              onChange: (event) => setCwd(event.target.value),
+            }),
+            h(
+              "label",
+              {
+                className: "dsh-env-muted",
+                style: {
+                  display: "flex",
+                  gap: "4px",
+                },
+              },
+              h("input", {
+                type: "checkbox",
+                checked: strict,
+                onChange: (event) => setStrict(event.target.checked),
+              }),
+              "严格校验",
+            ),
+          ),
+          rows.length
+            ? h(
+                "table",
+                { className: "dsh-env-table" },
+                h(
+                  "thead",
+                  null,
+                  h(
+                    "tr",
+                    null,
+                    h("th", null, "运行时"),
+                    h("th", null, "版本"),
+                    h("th", null, "动作"),
+                    h("th", null, "校验和"),
+                    h("th", null, "来源"),
+                  ),
+                ),
+                h(
+                  "tbody",
+                  null,
+                  rows.map((row, index) =>
+                    h(
+                      "tr",
+                      { key: `${row.id}:${row.version}:${index}` },
+                      h("td", null, row.id),
+                      h("td", null, row.version),
+                      h("td", null, badge(actionLabel(row), actionKind(row))),
+                      h(
+                        "td",
+                        null,
+                        checksumLabel(row),
+                        checksumText(row)
+                          ? h("span", { className: "dsh-env-muted" }, ` ${checksumText(row)}`)
+                          : null,
+                      ),
+                      h(
+                        "td",
+                        null,
+                        row.sourceId || h("span", { className: "dsh-env-muted" }, "未记录"),
+                      ),
+                    ),
+                  ),
+                ),
+              )
+            : h(
+                "div",
+                { className: "dsh-env-empty" },
+                busy ? "读取中…" : "点击“预览导出”或“校验”读取锁文件。",
+              ),
+          data?.warnings?.length
+            ? h("div", { className: "dsh-env-banner" }, data.warnings.join("；"))
+            : null,
+          data?.applied?.length
+            ? h(
+                "div",
+                { className: "dsh-env-muted" },
+                `已应用：${data.applied.map((row) => `${row.runtimeId} ${row.version}`).join("、")}`,
+              )
+            : null,
+          data?.skipped?.length
+            ? h(
+                "div",
+                { className: "dsh-env-muted" },
+                `跳过：${data.skipped.map((row) => `${row.runtimeId} ${row.version}`).join("、")}`,
+              )
+            : null,
+          notice ? h("div", { className: "dsh-env-muted" }, notice) : null,
+          error ? h("div", { className: "dsh-env-banner" }, error) : null,
+        );
+      }
+      return { RuntimeLockfileModal };
+    }
     // src/client/components/variables-modals.ts
     function createVariablesModals(ui) {
       const {
@@ -3974,7 +5114,9 @@
         useState,
         callTool,
         icon,
+        badge,
         scopeLabelOf,
+        t,
         Modal,
         downloadText,
       } = ui;
@@ -3990,6 +5132,13 @@
             .then(setData)
             .catch((reason) => setError(errorText(reason)));
         }, [scope, keyName]);
+        const stateText = {
+          winner: t("生效"),
+          shadowed: t("被覆盖"),
+          masked: t("屏蔽"),
+          composed: t("合成"),
+          absent: "—",
+        };
         return h(
           Modal,
           {
@@ -4001,7 +5150,7 @@
                 className: "dsh-env-btn",
                 onClick: onClose,
               },
-              "关闭",
+              t("关闭"),
             ),
           },
           error ? h("div", { className: "dsh-env-banner" }, error) : null,
@@ -4009,10 +5158,17 @@
             ? h(
                 React.Fragment,
                 null,
+                data.hidden
+                  ? h(
+                      "div",
+                      { className: "dsh-env-banner" },
+                      `${t("该键已被上层屏蔽")}：${(data.maskedBy || []).map(scopeLabelOf).join("、")}`,
+                    )
+                  : null,
                 h(
                   "div",
                   { className: "dsh-env-field" },
-                  h("label", null, "生效值"),
+                  h("label", null, t("生效值")),
                   h(
                     "div",
                     {
@@ -4028,13 +5184,13 @@
                 h(
                   "div",
                   { className: "dsh-env-field" },
-                  h("label", null, "类型"),
+                  h("label", null, t("类型")),
                   h("div", null, data.kind),
                 ),
                 h(
                   "div",
                   { className: "dsh-env-field" },
-                  h("label", null, "覆盖链（从低到高）"),
+                  h("label", null, t("覆盖链（从低到高）")),
                   h(
                     "div",
                     { className: "dsh-env-chips" },
@@ -4051,8 +5207,69 @@
                     ),
                   ),
                 ),
+                h(
+                  "div",
+                  { className: "dsh-env-field" },
+                  h("label", null, t("逐层值")),
+                  h(
+                    "table",
+                    { className: "dsh-env-table" },
+                    h(
+                      "thead",
+                      null,
+                      h(
+                        "tr",
+                        null,
+                        h("th", null, t("层")),
+                        h("th", null, t("状态")),
+                        h("th", null, t("策略")),
+                        h("th", null, t("值")),
+                        h("th", null, t("优先级")),
+                      ),
+                    ),
+                    h(
+                      "tbody",
+                      null,
+                      (data.layers || []).map((layer) =>
+                        h(
+                          "tr",
+                          { key: layer.scope },
+                          h("td", { className: "dsh-env-key" }, scopeLabelOf(layer.scope)),
+                          h(
+                            "td",
+                            null,
+                            layer.state === "winner" || layer.state === "composed"
+                              ? badge(stateText[layer.state] ?? layer.state, "path")
+                              : layer.state === "masked"
+                                ? badge(stateText.masked ?? "masked", "secret")
+                                : layer.state === "shadowed"
+                                  ? badge(stateText.shadowed ?? "shadowed", "warn")
+                                  : h("span", { className: "dsh-env-muted" }, "—"),
+                          ),
+                          h(
+                            "td",
+                            null,
+                            layer.strategy
+                              ? h("code", { className: "dsh-env-code" }, layer.strategy)
+                              : "—",
+                          ),
+                          h(
+                            "td",
+                            {
+                              className: "dsh-env-value",
+                              title: layer.masked ? "密钥已掩码" : layer.value,
+                              style: { maxWidth: "320px" },
+                            },
+                            layer.present ? String(layer.value ?? "") : "—",
+                          ),
+                          h("td", null, layer.priority ?? "—"),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
               )
-            : h("div", { className: "dsh-env-muted" }, "正在解析来源…"),
+            : h("div", { className: "dsh-env-muted" }, t("正在解析来源…")),
         );
       }
       function ImportModal(props) {
@@ -4783,7 +6000,7 @@
         "common.retry": "重试",
         "feedback.title": "反馈与支持",
         "feedback.projectDesc":
-          "DeepSeek Harness 的统一环境与运行时管理器：六层作用域、9 族运行时、39 个工具。",
+          "DeepSeek Harness 的统一环境与运行时管理器：六层作用域、9 族运行时、41 个工具。",
         "feedback.repo": "项目仓库",
         "feedback.issues": "问题列表",
         "feedback.releases": "版本发布",
@@ -4829,7 +6046,7 @@
         "common.retry": "Retry",
         "feedback.title": "Feedback & support",
         "feedback.projectDesc":
-          "Unified environment and runtime manager for DeepSeek Harness with six scopes, nine runtime families, and 39 tools.",
+          "Unified environment and runtime manager for DeepSeek Harness with six scopes, nine runtime families, and 41 tools.",
         "feedback.repo": "Repository",
         "feedback.issues": "Issues",
         "feedback.releases": "Releases",
@@ -5154,6 +6371,24 @@
           load,
         } = props;
         const [projectBusy, setProjectBusy] = useState("");
+        const [pendingDelete, setPendingDelete] = useState("");
+        const removeProject = async (row) => {
+          setProjectBusy(row.id);
+          try {
+            await callTool("env_project", {
+              action: "remove",
+              name: row.id.replace(/^project:/u, ""),
+              force: true,
+            });
+            setPendingDelete("");
+            notify(`已删除项目 ${row.id.replace(/^project:/u, "")} 及其变量`);
+            await load();
+          } catch (reason) {
+            notify(errorText(reason), "error");
+          } finally {
+            setProjectBusy("");
+          }
+        };
         const runProject = async (row, deactivate) => {
           if (!deactivate && !row.origin) {
             notify("项目根目录为空，无法激活", "error");
@@ -5445,7 +6680,40 @@
                             },
                             "取消激活",
                           )
-                        : null,
+                        : pendingDelete === row.id
+                          ? [
+                              h(
+                                "button",
+                                {
+                                  className: "dsh-env-link",
+                                  key: "confirm",
+                                  disabled: Boolean(projectBusy),
+                                  title: "同时删除该项目作用域下的全部变量与快照",
+                                  onClick: () => removeProject(row),
+                                },
+                                "确认删除（含变量）",
+                              ),
+                              h(
+                                "button",
+                                {
+                                  className: "dsh-env-link",
+                                  key: "cancel",
+                                  disabled: Boolean(projectBusy),
+                                  onClick: () => setPendingDelete(""),
+                                },
+                                "取消",
+                              ),
+                            ]
+                          : h(
+                              "button",
+                              {
+                                className: "dsh-env-link",
+                                disabled: Boolean(projectBusy),
+                                title: "删除该项目作用域，不影响磁盘文件",
+                                onClick: () => setPendingDelete(row.id),
+                              },
+                              "删除",
+                            ),
                     ),
                   );
                 }),
@@ -5673,6 +6941,32 @@
               },
               "新增自定义",
             ),
+            h(
+              "button",
+              {
+                className: "dsh-env-link",
+                onClick: () =>
+                  setModal({
+                    kind: "runtime-import",
+                    cwd: data?.activeProject?.cwd || data?.projects?.[0]?.origin || "",
+                  }),
+                title: "只读扫描项目版本文件，预览后应用已安装版本",
+              },
+              "导入项目版本",
+            ),
+            h(
+              "button",
+              {
+                className: "dsh-env-link",
+                onClick: () =>
+                  setModal({
+                    kind: "runtime-lockfile",
+                    cwd: data?.activeProject?.cwd || data?.projects?.[0]?.origin || "",
+                  }),
+                title: "导出、校验或应用跨机器可复现的运行时锁文件",
+              },
+              "锁文件",
+            ),
           ),
           updateReport
             ? h(
@@ -5880,12 +7174,15 @@
                                             : "切换",
                                         danger: Boolean(row.locked && row.locked !== version),
                                         onConfirm: async () => {
-                                          await callTool("runtime_use", {
-                                            runtimeId: row.id,
-                                            version,
-                                            scope,
-                                            force: Boolean(row.locked && row.locked !== version),
-                                          });
+                                          await callTool(
+                                            "runtime_use",
+                                            runtimeUseArgs(
+                                              row.id,
+                                              version,
+                                              scope,
+                                              Boolean(row.locked && row.locked !== version),
+                                            ),
+                                          );
                                           planDone(`已切换到 ${row.id} ${version}`);
                                         },
                                       }),
@@ -6774,6 +8071,11 @@
       [/^编辑自定义运行时 (.+)$/u, "Edit custom runtime $1"],
       [/^编辑用户源 (.+)$/u, "Edit user source $1"],
       [/^已删除版本源 (.+)$/u, "Deleted version source $1"],
+      [/^已保存版本源 (.+)$/u, "Saved version source $1"],
+      [/^已更新版本源 (.+)$/u, "Updated version source $1"],
+      [/^归档 (.+)$/u, "Archive $1"],
+      [/^索引清单 (.+)$/u, "Index manifest $1"],
+      [/^索引 (.+)$/u, "Index $1"],
       [/^命中 (\d+) 个运行时$/u, "$1 runtime matches"],
       [/^切换到 (.+) (.+)$/u, "Switch to $1 $2"],
       [/^缺失 (.+)$/u, "Missing $1"],
@@ -7008,6 +8310,12 @@
       覆盖: "Override",
       覆盖并切换: "Override and switch",
       "覆盖链（从低到高）": "Override chain (low to high)",
+      被覆盖: "Shadowed",
+      合成: "Composed",
+      层: "Layer",
+      优先级: "Priority",
+      逐层值: "Value by layer",
+      该键已被上层屏蔽: "This key is masked by an upper layer",
       该变量的值为空: "This variable is empty",
       "该键来自上层作用域；保存会在当前作用域建立覆盖值，不会改动上层。":
         "This key comes from an upper scope; saving creates an override in the current scope without changing the upper scope.",
@@ -7314,6 +8622,45 @@
         "After disabling, the sys scope becomes read-only immediately; values already written to HKLM are not reverted automatically. Roll them back in the sys scope before disabling. Continue?",
       "机器级写入已开启（本次会话）": "Machine-wide writes enabled (this session)",
       机器级写入已关闭: "Machine-wide writes disabled",
+      校验策略: "Checksum policy",
+      索引签名格式: "Index signature format",
+      "归档签名公钥（可选）": "Archive signature public key (optional)",
+      "索引签名公钥（可选）": "Index signature public key (optional)",
+      "归档签名地址模板（可选）": "Archive signature URL template (optional)",
+      "索引签名地址模板（可选）": "Index signature URL template (optional)",
+      "归档签名附加公钥（轮换，可选）": "Archive signature additional keys (rotation, optional)",
+      "索引签名附加公钥（轮换，可选）": "Index signature additional keys (rotation, optional)",
+      "PEM SPKI 或 base64 原始 32 字节公钥": "PEM SPKI or base64 raw 32-byte public key",
+      "配置后每个归档都必须验签；{url} 会替换为归档完整地址，例如 {url}.sig。":
+        "When set, every archive must verify; {url} expands to the full archive URL, e.g. {url}.sig.",
+      "配置后每个索引响应都必须验签；manifest 还校验有效期与单调序号，拒绝旧清单重放。":
+        "When set, every index response must verify; manifest also checks validity and a monotonic sequence to reject stale replays.",
+      添加公钥: "Add public key",
+      移除: "Remove",
+      "密钥 id（可选，如 2026-a）": "Key id (optional, e.g. 2026-a)",
+      已吊销: "Revoked",
+      "失效时间 ISO（可选，如 2027-01-01T00:00:00.000Z）":
+        "Expiry ISO (optional, e.g. 2027-01-01T00:00:00.000Z)",
+      "任一未吊销且未过期的公钥验签通过即可；含主公钥最多 8 把。":
+        "Any one unrevoked, unexpired key may verify; at most 8 keys including the primary key.",
+      "清单最长有效期（天，默认 30，0 为不限）":
+        "Manifest max validity (days, default 30, 0 = unlimited)",
+      "限制签发窗口 expiresAt - issuedAt；超过上限的清单会被拒绝。":
+        "Caps the signed expiresAt - issuedAt window; manifests above the cap are rejected.",
+      "归档签名阈值（M-of-N，1-8，默认 1）": "Archive signature threshold (M-of-N, 1-8, default 1)",
+      "索引签名阈值（M-of-N，1-8，默认 1）": "Index signature threshold (M-of-N, 1-8, default 1)",
+      "大于 1 时需多把不同活跃钥共同验签（仅 raw Ed25519）；清单与 GPG 保持单签。":
+        "Above 1, several distinct active keys must co-verify (raw Ed25519 only); manifests and GPG stay single-signature.",
+      "归档签名吊销列表（密钥 id，逗号分隔）":
+        "Archive signature revocation list (key ids, comma-separated)",
+      "索引签名吊销列表（密钥 id，逗号分隔）":
+        "Index signature revocation list (key ids, comma-separated)",
+      "离线吊销列表：列出的密钥 id 永不验签，无需逐把标记 revoked。":
+        "Offline revocation list: listed key ids never verify, without marking each key revoked.",
+      归档签名算法: "Archive signature algorithm",
+      "GPG keyring 路径（受信公钥环文件）": "GPG keyring path (trusted public-key ring file)",
+      "GPG 仅用于归档分离签名；缺少 gpg 或 keyring 时失败关闭。":
+        "GPG is for archive detached signatures only; it fails closed without gpg or a keyring.",
     });
     Object.assign(TEXT_EN, TEXT_EXTRA);
     var TEXT_PATTERNS = [
@@ -7362,6 +8709,21 @@
     /** Resolve an API path against the app origin, never the current route. */
     function apiUrl(path, base) {
       return new URL(path.startsWith("/") ? path : `/${path}`, base).toString();
+    }
+    /**
+     * Read the DSH session id from a `/session/<id>` page. The API itself stays
+     * origin-relative; this id travels in a custom header so the server can pick
+     * the matching session instead of the panel-wide last activation.
+     */
+    function sessionIdFromBase(base) {
+      try {
+        const match = /\/session\/([^/?#]+)/u.exec(new URL(base).pathname);
+        if (!match) return void 0;
+        const id = decodeURIComponent(match[1]);
+        return id.length > 0 && id.length <= 128 ? id : void 0;
+      } catch {
+        return;
+      }
     }
     function createUi(React, locale) {
       const baseH = React.createElement;
@@ -7412,9 +8774,12 @@
       async function request(path, init) {
         const url = apiUrl(path, document.baseURI);
         const method = (init?.method ?? "GET").toUpperCase();
-        const cached = method === "GET" ? responseCache.get(url) : void 0;
+        const session = sessionIdFromBase(document.baseURI);
+        const cacheKey = session ? `${url}#${session}` : url;
+        const cached = method === "GET" ? responseCache.get(cacheKey) : void 0;
         const headers = new Headers(init?.headers);
         if (!headers.has("x-dsh-env-desktop")) headers.set("x-dsh-env-desktop", "1");
+        if (session && !headers.has("x-dsh-env-session")) headers.set("x-dsh-env-session", session);
         if (cached && !headers.has("if-none-match")) headers.set("if-none-match", cached.etag);
         const response = await fetch(url, {
           cache: "no-store",
@@ -7437,7 +8802,7 @@
           throw new Error(body?.error?.message || `请求失败（HTTP ${response.status}）`);
         const etag = response.headers.get("etag");
         if (method === "GET" && etag)
-          responseCache.set(url, {
+          responseCache.set(cacheKey, {
             etag,
             data: body.data,
           });
@@ -7857,6 +9222,8 @@
           ...createVersionsModal(ui),
           ...createRuntimeEditor(ui),
           ...createRuntimeSources(ui),
+          ...createRuntimeImport(ui),
+          ...createRuntimeLockfile(ui),
           ...createRuntimeActions(ui),
           ...createMachineModeBar(ui),
           ...createFeedbackModal(ui),

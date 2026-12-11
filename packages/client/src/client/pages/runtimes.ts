@@ -1,5 +1,6 @@
 import type { RuntimePageProps, Ui } from "../types.js";
 import { errorText } from "../types.js";
+import { runtimeUseArgs } from "../runtime-use.js";
 
 export function createRuntimePage(ui: Ui) {
   const { React, h, icon, badge } = ui;
@@ -82,6 +83,32 @@ export function createRuntimePage(ui: Ui) {
           "button",
           { className: "dsh-env-link", onClick: () => setModal({ kind: "runtime-add" }) },
           "新增自定义",
+        ),
+        h(
+          "button",
+          {
+            className: "dsh-env-link",
+            onClick: () =>
+              setModal({
+                kind: "runtime-import",
+                cwd: data?.activeProject?.cwd || data?.projects?.[0]?.origin || "",
+              }),
+            title: "只读扫描项目版本文件，预览后应用已安装版本",
+          },
+          "导入项目版本",
+        ),
+        h(
+          "button",
+          {
+            className: "dsh-env-link",
+            onClick: () =>
+              setModal({
+                kind: "runtime-lockfile",
+                cwd: data?.activeProject?.cwd || data?.projects?.[0]?.origin || "",
+              }),
+            title: "导出、校验或应用跨机器可复现的运行时锁文件",
+          },
+          "锁文件",
         ),
       ),
       updateReport
@@ -252,12 +279,15 @@ export function createRuntimePage(ui: Ui) {
                                       row.locked && row.locked !== version ? "覆盖并切换" : "切换",
                                     danger: Boolean(row.locked && row.locked !== version),
                                     onConfirm: async () => {
-                                      await callTool("runtime_use", {
-                                        runtimeId: row.id,
-                                        version,
-                                        scope,
-                                        force: Boolean(row.locked && row.locked !== version),
-                                      });
+                                      await callTool(
+                                        "runtime_use",
+                                        runtimeUseArgs(
+                                          row.id,
+                                          version,
+                                          scope,
+                                          Boolean(row.locked && row.locked !== version),
+                                        ),
+                                      );
                                       planDone(`已切换到 ${row.id} ${version}`);
                                     },
                                   }),

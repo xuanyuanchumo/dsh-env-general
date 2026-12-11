@@ -1,6 +1,6 @@
 import { EnvError, ErrorCode } from "./errors.js";
 import { interpolateValues } from "./interpolate.js";
-import { isPathKey, joinPath, keyId, splitPath } from "./path.js";
+import { isPathKey, joinPath, keyId, normalizeSegment, splitPath } from "./path.js";
 import type { EnvEntry, ResolvedValue, ScopeId } from "./types.js";
 
 /** One scope's contribution to resolution, weakest first. */
@@ -13,6 +13,19 @@ export interface MergeLayer {
 export interface MergeResult {
   values: Map<string, ResolvedValue>;
   contributors: Map<string, ScopeId[]>;
+}
+
+/** Keep the first spelling of each canonical segment; order stays meaningful. */
+function dedupePath(segments: readonly string[], windows: boolean): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const segment of segments) {
+    const key = normalizeSegment(segment, windows);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(segment);
+  }
+  return out;
 }
 
 /**
@@ -44,16 +57,20 @@ export function resolveLayers(
         let next: string[];
         if (entry.strategy === "replace" || pathSegments.length === 0) {
           next = incoming;
+          // A replace discards every lower segment, so those layers no longer
+          // contribute to the effective value or its provenance chain.
+          pathSources = [layer.scope];
         } else if (entry.strategy === "prepend") {
           next = [...incoming, ...pathSegments];
+          if (!pathSources.includes(layer.scope)) pathSources.push(layer.scope);
         } else {
           next = [...pathSegments, ...incoming];
+          if (!pathSources.includes(layer.scope)) pathSources.push(layer.scope);
         }
         pathSegments.length = 0;
         pathSegments.push(...next);
         pathKind = entry.kind;
         pathSecret = entry.kind === "secret";
-        pathSources = [...pathSources, layer.scope];
         continue;
       }
 
@@ -84,9 +101,10 @@ export function resolveLayers(
   }
 
   if (pathSegments.length > 0 || pathSources.length > 0) {
+    const effective = dedupePath(pathSegments, windows);
     values.set(keyId("PATH", windows), {
       key: "PATH",
-      value: joinPath(pathSegments, windows),
+      value: joinPath(effective, windows),
       kind: pathKind,
       secret: pathSecret,
       sources: pathSources,

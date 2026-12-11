@@ -15,6 +15,7 @@ export const ErrorCode = {
   verifyFailed: "E_VERIFY_FAILED",
   checksumMismatch: "E_CHECKSUM_MISMATCH",
   checksumRequired: "E_CHECKSUM_REQUIRED",
+  signatureInvalid: "E_SIGNATURE_INVALID",
   archiveUnsafe: "E_ARCHIVE_UNSAFE",
   network: "E_NETWORK",
   versionNotFound: "E_VERSION_NOT_FOUND",
@@ -22,6 +23,7 @@ export const ErrorCode = {
   diskFull: "E_DISK_FULL",
   journalGap: "E_JOURNAL_GAP",
   stateInconsistent: "E_STATE_INCONSISTENT",
+  stateLocked: "E_STATE_LOCKED",
   snapshotMissing: "E_SNAPSHOT_MISSING",
   aborted: "E_ABORTED",
 } as const;

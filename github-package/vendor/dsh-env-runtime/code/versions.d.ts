@@ -22,7 +22,7 @@ export interface VersionCandidate {
     channel?: string;
 }
 /** How a version request was interpreted. */
-export type VersionMatch = "exact" | "prefix" | "lts" | "latest" | "stable" | "channel";
+export type VersionMatch = "exact" | "prefix" | "range" | "lts" | "latest" | "stable" | "channel";
 /** Resolve `20.11.0`, `20.x`, `lts`, `latest` or a channel against candidate rows. */
 export declare function selectVersion<T extends VersionCandidate>(rows: readonly T[], request: string, options?: {
     prerelease?: boolean;

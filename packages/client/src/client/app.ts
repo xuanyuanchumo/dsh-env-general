@@ -42,6 +42,8 @@ export function createApp(ui: Ui, parts: ClientParts) {
     RuntimeAddModal,
     RuntimeRootModal,
     RuntimeSourcesModal,
+    RuntimeImportModal,
+    RuntimeLockfileModal,
     ProjectModal,
     ProjectActivateModal,
     FeedbackModal,
@@ -781,6 +783,24 @@ export function createApp(ui: Ui, parts: ClientParts) {
         ? h(RuntimeSourcesModal, {
             runtimeId: modal.runtimeId,
             onClose: () => setModal(null),
+          })
+        : null,
+      modal?.kind === "runtime-import"
+        ? h(RuntimeImportModal, {
+            cwd: modal.cwd,
+            onClose: () => {
+              setModal(null);
+              reload();
+            },
+          })
+        : null,
+      modal?.kind === "runtime-lockfile"
+        ? h(RuntimeLockfileModal, {
+            cwd: modal.cwd,
+            onClose: () => {
+              setModal(null);
+              reload();
+            },
           })
         : null,
       modal?.kind === "runtime-select"

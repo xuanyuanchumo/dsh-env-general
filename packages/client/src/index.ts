@@ -76,9 +76,11 @@ const TOOL_NAMES = new Set([
   "runtime_use_path",
   "runtime_detect",
   "runtime_scan",
+  "runtime_import",
   "runtime_path_probe",
   "runtime_path_config",
   "runtime_lock",
+  "runtime_lockfile",
   "runtime_job",
   "runtime_add",
   "runtime_unregister",
@@ -87,6 +89,7 @@ const TOOL_NAMES = new Set([
   "source_add",
   "source_remove",
   "source_test",
+  "runtime_metrics",
 ]);
 
 /** Minimal structural face of one registered tool. */
@@ -110,9 +113,16 @@ export interface CoreFace {
   listScopes?: () => Promise<
     Array<{ id: string; kind: string; readOnly?: boolean; origin?: string }>
   >;
+  /** Cheap first-paint count; avoids materialising every entry in summary mode. */
+  count?: (scope: string) => Promise<{ scope: string; revision: number; total: number }>;
   machineWriteEnabled?: () => boolean;
   machineWriteAllowed?: () => boolean;
   setMachineWriteEnabled?: (enabled: boolean) => Promise<{ enabled: boolean }>;
+  /**
+   * Optional panel bridge: run one request under the host session named by
+   * `X-DSH-Env-Session`. Older cores omit it and keep the global behavior.
+   */
+  runInSession?: <T>(id: string | undefined, run: () => T | Promise<T>) => Promise<T>;
 }
 
 /** Optional face of the system provider used for capability checks. */
@@ -434,6 +444,8 @@ export async function buildOverview(
     mode?: "full" | "summary";
     /** Optional per-route cache; reuses the body when scope revisions are unchanged. */
     cache?: Map<string, OverviewCacheEntry>;
+    /** Panel session id; keeps two sessions from sharing one cached body. */
+    session?: string;
   } = {},
 ): Promise<Record<string, unknown>> {
   const summary = options.mode === "summary";
@@ -457,6 +469,18 @@ export async function buildOverview(
   ) {
     selectedScope = "project";
   }
+  const readScope = async (id: string): Promise<Record<string, unknown>> => {
+    if (summary && core?.count) {
+      try {
+        return (await core.count(id)) as unknown as Record<string, unknown>;
+      } catch (error) {
+        // Older or partially registered cores keep the tool fallback; the
+        // warning is surfaced in the panel instead of failing first paint.
+        warnings.push(`envCore.count: ${errorBody(error).message}`);
+      }
+    }
+    return safeInvoke(tools, "env_list", { scope: id, limit: summary ? 0 : 2_000 }, warnings);
+  };
   const lists: Array<{
     id: string;
     label: string;
@@ -467,12 +491,7 @@ export async function buildOverview(
     truncated: boolean;
   }> = await Promise.all(
     SCOPE_DEFS.map(async (scope) => {
-      const data = await safeInvoke(
-        tools,
-        "env_list",
-        { scope: scope.id, limit: summary ? 0 : 2_000 },
-        warnings,
-      );
+      const data = await readScope(scope.id);
       const entries = (Array.isArray(data.entries) ? data.entries : []) as ScopeEntries["entries"];
       return {
         id: scope.id,
@@ -486,12 +505,7 @@ export async function buildOverview(
     }),
   );
   if (isNamedProjectScope(selectedScope)) {
-    const data = await safeInvoke(
-      tools,
-      "env_list",
-      { scope: selectedScope, limit: summary ? 0 : 2_000 },
-      warnings,
-    );
+    const data = await readScope(selectedScope);
     const entries = (Array.isArray(data.entries) ? data.entries : []) as ScopeEntries["entries"];
     const row = knownProjects.find((item) => item.id === selectedScope);
     lists.push({
@@ -505,7 +519,7 @@ export async function buildOverview(
     });
   }
   const selected = lists.find((row) => row.id === selectedScope) ?? lists[lists.length - 1]!;
-  const cacheKey = `${summary ? "summary" : "full"}:${selectedScope}`;
+  const cacheKey = `${summary ? "summary" : "full"}:${selectedScope}:${options.session ?? ""}`;
   const signature =
     lists.map((row) => `${row.id}:${row.revision}:${row.count}`).join("|") +
     `|projects:${knownProjects.map((row) => String(row.id ?? "")).join(",")}`;
@@ -648,7 +662,24 @@ async function buildMachineStatus(ctx: Context): Promise<Record<string, unknown>
 /** Create the exact routes this panel owns. Exported for contract tests. */
 export function createRoutes(ctx: Context, config: Config): Route[] {
   const tools = toolsOf(ctx);
+  const core = coreOf(ctx);
   const overviewCache = new Map<string, OverviewCacheEntry>();
+  /**
+   * Read the panel's session marker. It is only a lookup key into core's
+   * session table, so a forged or stale value yields an empty session rather
+   * than another session's project.
+   */
+  const requestSession = (req: IncomingMessage): string | undefined => {
+    const raw = req.headers["x-dsh-env-session"];
+    if (typeof raw !== "string") return undefined;
+    const id = raw.trim();
+    return /^[A-Za-z0-9._:-]{1,128}$/u.test(id) ? id : undefined;
+  };
+  const inSession = <T>(req: IncomingMessage, run: () => T | Promise<T>): Promise<T> => {
+    const id = requestSession(req);
+    if (id && core?.runInSession) return core.runInSession(id, run);
+    return Promise.resolve().then(run);
+  };
   return [
     {
       kind: "exact",
@@ -744,14 +775,13 @@ export function createRoutes(ctx: Context, config: Config): Route[] {
         if (!guard(req, res, "GET", config)) return;
         try {
           const url = new URL(req.url ?? "/", "http://localhost");
-          const data = await buildOverview(
-            tools,
-            url.searchParams.get("scope") ?? "project",
-            coreOf(ctx),
-            {
+          const session = requestSession(req);
+          const data = await inSession(req, () =>
+            buildOverview(tools, url.searchParams.get("scope") ?? "project", core, {
               mode: url.searchParams.get("mode") === "summary" ? "summary" : "full",
               cache: overviewCache,
-            },
+              session,
+            }),
           );
           conditionalJson(req, res, data);
         } catch (error) {
@@ -773,12 +803,14 @@ export function createRoutes(ctx: Context, config: Config): Route[] {
             .map((item) => item.trim())
             .filter(Boolean);
           const rawVerify = url.searchParams.get("verify");
-          const data = await buildPaths(tools, {
-            scope: url.searchParams.get("scope") ?? undefined,
-            sources: sources.length > 0 ? sources : undefined,
-            verify: rawVerify === null ? undefined : rawVerify !== "0" && rawVerify !== "false",
-            runtimeId: url.searchParams.get("runtimeId") ?? undefined,
-          });
+          const data = await inSession(req, () =>
+            buildPaths(tools, {
+              scope: url.searchParams.get("scope") ?? undefined,
+              sources: sources.length > 0 ? sources : undefined,
+              verify: rawVerify === null ? undefined : rawVerify !== "0" && rawVerify !== "false",
+              runtimeId: url.searchParams.get("runtimeId") ?? undefined,
+            }),
+          );
           conditionalJson(req, res, data);
         } catch (error) {
           json(res, 500, { ok: false, error: errorBody(error) });
@@ -801,11 +833,8 @@ export function createRoutes(ctx: Context, config: Config): Route[] {
           if (args === null || typeof args !== "object" || Array.isArray(args)) {
             throw new Error("args must be an object");
           }
-          const data = await invokeTool(
-            tools,
-            body.name,
-            args,
-            AbortSignal.timeout(config.timeoutMs),
+          const data = await inSession(req, () =>
+            invokeTool(tools, body.name as string, args, AbortSignal.timeout(config.timeoutMs)),
           );
           // A tool may change runtime.json, projects or machine mode without
           // touching an env scope revision; never serve the previous overview.

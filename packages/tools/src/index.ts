@@ -1,5 +1,7 @@
 import type { Context } from "@deepseek-ai/cordis";
+import type { ToolDefinition, ToolRunContext } from "@deepseek-ai/dsh-tools";
 import Schema from "@deepseek-ai/schemastery";
+import { runWithSession } from "dsh-env-core";
 import { envTools } from "./env-tools.js";
 import { runtimeTools } from "./runtime-tools.js";
 
@@ -28,8 +30,20 @@ export const name = "dsh-env-tools";
 /** Wait for the tool registry and the services the tools call. */
 export const inject = ["tools", "envCore", "envRuntime"];
 
-/** Register the 34 model-facing tools. */
+/** Register the 41 model-facing tools. */
 export function apply(ctx: Context, config: Config): void {
+  const bindSession = (definition: ToolDefinition): ToolDefinition => {
+    const execute = definition.execute.bind(definition);
+    return {
+      ...definition,
+      execute(args: unknown, exec: ToolRunContext) {
+        const session = (exec as { agent?: { session?: unknown } }).agent?.session;
+        return runWithSession(session && typeof session === "object" ? session : undefined, () =>
+          execute(args, exec),
+        );
+      },
+    };
+  };
   const definitions = [
     ...envTools(ctx, {
       dryRunByDefault: config.dryRunByDefault,
@@ -39,7 +53,7 @@ export function apply(ctx: Context, config: Config): void {
       allowSystemWrite: config.allowSystemWrite,
     }),
     ...runtimeTools(ctx),
-  ];
+  ].map(bindSession);
   ctx.effect(() => {
     const disposers = definitions.map((definition) => ctx.tools.register(definition));
     return () => {

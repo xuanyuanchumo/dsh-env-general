@@ -10,7 +10,13 @@ export interface StateStore {
 }
 /** Flat file storage for large, immutable artefacts (snapshots, journal segments). */
 export interface BlobStore {
-    put(name: string, data: string): Promise<void>;
+    /**
+     * Write one blob. `durable` asks the backend to flush the file and its
+     * directory before resolving; backends without a disk journal may ignore it.
+     */
+    put(name: string, data: string, options?: {
+        durable?: boolean;
+    }): Promise<void>;
     get(name: string): Promise<string | undefined>;
     delete(name: string): Promise<void>;
     /** One-level listing under a prefix such as `snapshots` or `journal`. */
@@ -29,7 +35,9 @@ export declare class FileBlobStore implements BlobStore {
     private readonly root;
     constructor(root: string);
     private pathFor;
-    put(name: string, data: string): Promise<void>;
+    put(name: string, data: string, options?: {
+        durable?: boolean;
+    }): Promise<void>;
     get(name: string): Promise<string | undefined>;
     delete(name: string): Promise<void>;
     list(prefix: string): Promise<string[]>;
@@ -49,8 +57,12 @@ export declare class MemoryStateStore implements StateStore {
 /** Single-document JSON store with atomic replace. */
 export declare class FileStateStore implements StateStore {
     private readonly file;
+    private readonly fsync;
+    private writes;
     readonly blobs: FileBlobStore;
-    constructor(dataDir?: string);
+    constructor(dataDir?: string, options?: {
+        fsync?: boolean;
+    });
     get path(): string;
     load(): Promise<EnvState>;
     save(state: EnvState): Promise<void>;

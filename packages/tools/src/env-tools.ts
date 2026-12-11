@@ -9,10 +9,13 @@ import {
   defaultDataDir,
   formatEnvExport,
   keyId,
+  type Diagnostic,
   type EnvEntry,
   type EnvFileFormat,
+  type ScopeId,
   type SetOptions,
 } from "dsh-env-core";
+import type { EnvRuntimeService } from "dsh-env-runtime";
 import { syncSystemScope, type ScopeChange, type SystemTarget } from "dsh-env-system";
 import { OUT, asJson, coreOf, renderJson } from "./helpers.js";
 import {
@@ -317,7 +320,9 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
 
     defineTool({
       name: "env_get",
-      description: "Read one resolved environment value with its provenance chain.",
+      description:
+        "Read one resolved environment value with its provenance chain and one row per layer " +
+        "showing value, strategy, priority and whether it wins, is shadowed, composes PATH or is masked.",
       parameters: {
         key: { type: "string", description: "Variable name.", required: true },
         scope: scopeParam,
@@ -581,22 +586,58 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
     defineTool({
       name: "env_diagnose",
       description:
-        "Report shadowed keys, case collisions, PATH duplicates and missing paths. " +
-        "With fix=true, stage a plan that removes case duplicates and dangling PATH segments.",
+        "Report shadowed keys, case collisions, PATH duplicates, missing paths and runtime PATH " +
+        "version conflicts (C_ver). With fix=true, stage a plan that removes case duplicates and " +
+        "dangling PATH segments.",
       parameters: {
         scope: { type: "string", description: "Scope to inspect. Omit to check every scope." },
         fix: {
           type: "boolean",
           description: "Stage a reversible repair plan for the given scope.",
         },
+        runtime: {
+          type: "boolean",
+          description:
+            "Include runtime PATH conflicts from the runtime probe. Defaults to true; set false " +
+            "to keep diagnostics purely scope-local.",
+        },
       },
       output: { schema: OUT, render: renderJson },
       async execute(args) {
         const core = coreOf(ctx);
         const diagnostics = await core.diagnose(args.scope);
+        let runtimeView: { conflicts: unknown[]; warnings: string[] } | undefined;
+        if (args.runtime !== false) {
+          const runtime = (ctx as { envRuntime?: EnvRuntimeService }).envRuntime;
+          if (runtime) {
+            try {
+              const probe = await runtime.pathProbe({
+                scope: args.scope ?? "user",
+                verify: false,
+              });
+              const conflicts = probe.conflicts.filter((row) => row.code === "C_ver");
+              const scope = (args.scope ?? "user") as ScopeId;
+              const extra: Diagnostic[] = conflicts.map((row) => ({
+                code: "C_ver",
+                severity: "warning",
+                scope,
+                key: "PATH",
+                message: `${row.runtimeId}: ${row.message}`,
+                fix: row.autoFixable
+                  ? `runtime_use_path ${row.runtimeId} to put the newest copy first`
+                  : `review the ${row.runtimeId} segments in runtime_path`,
+              }));
+              diagnostics.push(...extra);
+              runtimeView = { conflicts: probe.conflicts, warnings: probe.warnings };
+            } catch (error) {
+              runtimeView = { conflicts: [], warnings: [(error as Error).message] };
+            }
+          }
+        }
         const repair = args.fix && args.scope ? await core.fixIssues(args.scope) : undefined;
         return asJson({
           diagnostics,
+          runtime: runtimeView,
           plan: repair?.plan
             ? { planId: repair.plan.id, diff: repair.plan.diff, actions: repair.actions }
             : repair
@@ -721,7 +762,7 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
           redacted: data.redacted,
           keys: Object.keys(data.values).length,
           ...(warnings.length > 0 ? { warnings } : {}),
-          content: text,
+          ...(inline ? { content: text } : {}),
         });
       },
     }),
@@ -794,12 +835,14 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
         "`discover` reads the nearest .dshenv.toml; `preview` reports the bind target and " +
         "the [env] diff without changing state; `activate` binds it, copies `[env]` entries " +
         "and starts watching the marker; `deactivate` clears the active binding without deleting " +
-        "the project scope; `watch`/`unwatch` manage that watcher explicitly.",
+        "the project scope; `remove` deletes a project scope and its entries (requires force when " +
+        "entries exist, and refuses while the project is active); `watch`/`unwatch` manage that " +
+        "watcher explicitly.",
       parameters: {
         action: {
           type: "string",
           description:
-            "bind, list, match, discover, preview, activate, deactivate, watch, unwatch or current.",
+            "bind, list, match, discover, preview, activate, deactivate, remove, watch, unwatch or current.",
           required: true,
         },
         name: { type: "string", description: "Project scope name (without the project: prefix)." },
@@ -818,6 +861,11 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
           type: "boolean",
           description:
             "For activate/watch, commit the parsed [env] entries and re-apply on marker changes. Defaults to true.",
+        },
+        force: {
+          type: "boolean",
+          description:
+            "For remove, also delete the project's variables. Without it a non-empty project is refused.",
         },
       },
       output: { schema: OUT, render: renderJson },
@@ -860,6 +908,12 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
         if (args.action === "unwatch") {
           const cwd = args.cwd || process.cwd();
           return asJson(await core.unwatchProject(cwd));
+        }
+        if (args.action === "remove") {
+          if (!args.name) {
+            throw new EnvError(ErrorCode.valueInvalid, "name is required for remove");
+          }
+          return asJson(await core.removeProject(args.name, { force: args.force === true }));
         }
         if (args.action === "bind") {
           if (!args.name || !args.origin) {

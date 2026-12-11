@@ -9,6 +9,26 @@ declare module "@deepseek-ai/cordis" {
 
 export { Config, EnvRuntimeService } from "./service.js";
 export type { Config as RuntimeConfig } from "./service.js";
+export type {
+  VersionFileAction,
+  VersionFileApplyResult,
+  VersionFilePreview,
+  VersionFilePreviewRow,
+} from "./service.js";
+export {
+  VERSION_FILE_FORMATS,
+  VERSION_FILE_PREVIEW_BYTES,
+  parseVersionFile,
+  scanVersionFiles,
+} from "./version-files.js";
+export type { VersionFileFormat, VersionFileScan, VersionPin } from "./version-files.js";
+export {
+  RUNTIME_LOCK_FILE,
+  RUNTIME_LOCK_SCHEMA,
+  RUNTIME_LOCK_VERSION,
+  parseRuntimeLock,
+  serializeRuntimeLock,
+} from "./lockfile.js";
 export {
   assertSafeEntryName,
   download,
@@ -17,7 +37,43 @@ export {
   sha256File,
   sweepPartials,
 } from "./download.js";
-export { fetchIndex, parseIndex } from "./sources.js";
+export {
+  INDEX_MANIFEST_SCHEMA,
+  INDEX_MANIFEST_VERSION,
+  indexManifestMessage,
+  activeSignatureKeys,
+  MANIFEST_MAX_VALIDITY_MS,
+  MAX_SIGNATURE_KEYS,
+  MAX_SOURCE_SIGNATURE_BYTES,
+  parseSignaturePublicKey,
+  signatureKeyList,
+  signatureUrlFor,
+  verifySourceSignature,
+  verifySourceSignatureBytes,
+} from "./signature.js";
+export type {
+  IndexManifestFields,
+  ParsedSignatureKey,
+  SourceSignatureMetadata,
+  GpgRunner,
+} from "./signature.js";
+export {
+  METRIC_NAMES,
+  metricsAuditRows,
+  metricsSnapshot,
+  recordMetric,
+  resetMetrics,
+  type MetricAuditRow,
+  type RuntimeMetrics,
+} from "./metrics.js";
+export {
+  fetchIndex,
+  isSourceFormat,
+  MAX_HTML_INDEX_ANCHORS,
+  MAX_SOURCE_INDEX_BYTES,
+  MAX_SOURCE_INDEX_ROWS,
+  parseIndex,
+} from "./sources.js";
 export type { IndexEntry } from "./sources.js";
 export { RuntimeJobs } from "./jobs.js";
 export type { RuntimeJobContext, RuntimeJobStatus, RuntimeJobView } from "./jobs.js";
@@ -62,6 +118,15 @@ export type {
   PathScanSettings,
   PathScope,
   RuntimeDoc,
+  RuntimeInstallRecord,
+  RuntimeLockAction,
+  RuntimeLockApplyResult,
+  RuntimeLockChecksum,
+  RuntimeLockEntry,
+  RuntimeLockExportResult,
+  RuntimeLockFile,
+  RuntimeLockRow,
+  RuntimeLockVerifyResult,
   RuntimeEnvVar,
   RuntimeScan,
   RuntimeScanRow,
@@ -69,9 +134,15 @@ export type {
   RuntimeView,
   ScanOrigin,
   SourceFormat,
+  SourceChecksumPolicy,
   SourceKind,
   SourceProbe,
   SourceHealth,
+  SourceSignatureAlgorithm,
+  SourceSignatureFormat,
+  SourceSignatureKey,
+  SourceSignatureSpec,
+  SourceIndexSequence,
   SourceSpec,
   SourceView,
   UpdateCheck,
@@ -81,6 +152,7 @@ export type {
   UseResult,
   VersionInfo,
 } from "./types.js";
+export { SOURCE_FORMATS, SOURCE_SIGNATURE_ALGORITHMS, SOURCE_SIGNATURE_FORMATS } from "./types.js";
 
 /** Plugin name used in logs. */
 export const name = "dsh-env-runtime";

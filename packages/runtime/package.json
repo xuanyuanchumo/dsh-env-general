@@ -1,6 +1,6 @@
 {
   "name": "dsh-env-runtime",
-  "version": "0.9.4",
+  "version": "0.9.16",
   "description": "Runtime version manager for dsh-env-general.",
   "homepage": "https://github.com/xuanyuanchumo/dsh-env-general#readme",
   "bugs": {

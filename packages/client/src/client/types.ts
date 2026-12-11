@@ -28,6 +28,8 @@ export type ModalKind =
   | "runtime-add"
   | "runtime-root"
   | "version-sources"
+  | "runtime-import"
+  | "runtime-lockfile"
   | "runtime-select"
   | "project"
   | "project-activate"
@@ -228,6 +230,8 @@ export interface ClientParts {
   RuntimeAddModal: ReactNS.ComponentType<AnyProps>;
   RuntimeRootModal: ReactNS.ComponentType<AnyProps>;
   RuntimeSourcesModal: ReactNS.ComponentType<AnyProps>;
+  RuntimeImportModal: ReactNS.ComponentType<AnyProps>;
+  RuntimeLockfileModal: ReactNS.ComponentType<AnyProps>;
   ProjectModal: ReactNS.ComponentType<AnyProps>;
   ProjectActivateModal: ReactNS.ComponentType<AnyProps>;
   FeedbackModal: ReactNS.ComponentType<AnyProps>;

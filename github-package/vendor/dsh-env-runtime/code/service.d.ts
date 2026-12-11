@@ -3,7 +3,9 @@ import Schema from "@deepseek-ai/schemastery";
 import { type ApplyResult } from "dsh-env-core";
 import { type RuntimeJobView } from "./jobs.js";
 import { type PathProbeResult, type VersionRunner } from "./pathprobe.js";
-import type { AdapterId, InstallResult, PathResolution, PathScanSettings, RuntimeScan, RuntimeSpec, RuntimeView, SourceProbe, SourceSpec, SourceView, UpdateReport, UpdateResult, UseResult, VersionInfo } from "./types.js";
+import { type AdapterId, type InstallResult, type PathResolution, type PathScanSettings, type RuntimeLockApplyResult, type RuntimeLockExportResult, type RuntimeLockVerifyResult, type RuntimeScan, type RuntimeSpec, type RuntimeView, type SourceProbe, type SourceSpec, type SourceView, type UpdateReport, type UpdateResult, type UseResult, type VersionInfo } from "./types.js";
+import { type VersionPin } from "./version-files.js";
+import { type MetricAuditRow, type RuntimeMetrics } from "./metrics.js";
 /** Plugin configuration. */
 export interface Config {
     runtimes: RuntimeSpec[];
@@ -29,6 +31,40 @@ export interface Config {
 }
 /** Schemastery schema of {@link Config}. */
 export declare const Config: Schema<Config>;
+/** What importing one pin would do to a scope. */
+export type VersionFileAction = "current" | "use" | "install" | "range-unmatched" | "missing-runtime" | "shadowed";
+/** One version pin enriched with local install state. */
+export interface VersionFilePreviewRow extends VersionPin {
+    installed: boolean;
+    resolved?: string;
+    current?: string;
+    action: VersionFileAction;
+    note?: string;
+}
+/** Read-only result of scanning a project's ecosystem version files. */
+export interface VersionFilePreview {
+    root: string;
+    scope: string;
+    files: Array<{
+        file: string;
+        format: string;
+    }>;
+    pins: VersionFilePreviewRow[];
+    warnings: string[];
+}
+/** Result of applying the applicable pins. */
+export interface VersionFileApplyResult extends VersionFilePreview {
+    applied: Array<{
+        runtimeId: string;
+        version: string;
+        scope: string;
+    }>;
+    skipped: Array<{
+        runtimeId: string;
+        requested: string;
+        reason: string;
+    }>;
+}
 /** Runtime version manager exposed as `ctx.envRuntime`. */
 export declare class EnvRuntimeService extends Service {
     readonly config: Config;
@@ -43,6 +79,12 @@ export declare class EnvRuntimeService extends Service {
     private readonly locationCache;
     private readonly versionPathCache;
     private readonly indexCache;
+    /**
+     * Concurrent no-signal reads of one source share a single fetch. Signals are
+     * caller-owned, so a caller that can abort never joins another caller's
+     * request.
+     */
+    private readonly indexInflight;
     private readonly sourceHealth;
     private readonly jobs;
     constructor(ctx: Context, config: Config);
@@ -89,11 +131,32 @@ export declare class EnvRuntimeService extends Service {
     }>;
     private sourcesFor;
     private sourceKey;
+    /** Drop manifest sequence records that can no longer match any source. */
+    private forgetIndexSequences;
     /** Fetch one index through the TTL cache. Errors are not cached. */
     private indexFor;
+    /** A signed index cache entry is only fresh until its manifest expires. */
+    private indexCacheFresh;
+    /** Aggregate trust/index counters; never carries URLs or key material. */
+    metrics(): RuntimeMetrics;
+    /** Canonical audit export of the counters with a generation timestamp. */
+    metricsAudit(): {
+        generatedAt: string;
+        rows: MetricAuditRow[];
+    };
+    /** Run one index request and update the cache and source health. */
+    private loadIndex;
+    /**
+     * Accept a signed manifest only when its sequence advances, or repeats the
+     * exact digest already accepted. The record is persisted before the index is
+     * cached, so a restart cannot forget the last seen sequence.
+     */
+    private acceptIndexSequence;
     /** Drop cached indexes of one family. */
     private invalidateIndexes;
     private sourceViews;
+    /** Exponential moving average of successful index fetches. */
+    private nextConfidence;
     /**
      * Health-aware source ordering. A failed index drops below an untested one,
      * a stale cache sits between them, and `defaultMirror` breaks ties between
@@ -133,6 +196,22 @@ export declare class EnvRuntimeService extends Service {
         warning?: string;
     }>;
     /**
+     * Scan a project's ecosystem version files and resolve each pin against the
+     * versions already installed for this plugin. This is read-only: it does not
+     * install, activate or edit the source files.
+     */
+    previewVersionFiles(cwd: string, scope?: string): Promise<VersionFilePreview>;
+    /**
+     * Apply the installed pins from {@link previewVersionFiles}. `apply:false`
+     * returns the preview unchanged. Missing versions are reported, never
+     * installed implicitly; source files are never edited.
+     */
+    applyVersionFiles(cwd: string, scope: string, options?: {
+        apply?: boolean;
+        runtimes?: string[];
+        force?: boolean;
+    }): Promise<VersionFileApplyResult>;
+    /**
      * Check several runtime families for newer remote versions. Checks run with a
      * small concurrency limit so a panel action does not fan out every index at
      * once, and one failing family never hides the other results.
@@ -170,7 +249,11 @@ export declare class EnvRuntimeService extends Service {
     /** Create command shims that call the package's JavaScript entry points. */
     private materializeLaunchers;
     /** Install one version through its adapter. */
-    install(id: string, version: string, sourceId?: string, signal?: AbortSignal, onProgress?: (line: string) => void): Promise<InstallResult>;
+    install(id: string, version: string, sourceId?: string, signal?: AbortSignal, onProgress?: (line: string) => void, expected?: {
+        sourceId?: string;
+        sha256?: string;
+        sha512?: string;
+    }): Promise<InstallResult>;
     /** Start an install in the background and return a pollable job id. */
     installBackground(id: string, version: string, sourceId?: string): string;
     /** Background jobs, newest first. */
@@ -200,10 +283,13 @@ export declare class EnvRuntimeService extends Service {
         force?: boolean;
         home?: string;
         verify?: boolean;
+        dryRun?: boolean;
     }): Promise<ApplyResult & {
         verified: boolean;
         reported?: string;
         warnings: string[];
+        planId?: string;
+        dryRun?: boolean;
     }>;
     /** Render auxiliary variables declared by the runtime spec. */
     private runtimeEnv;
@@ -327,6 +413,47 @@ export declare class EnvRuntimeService extends Service {
     }>;
     /** Current locks of every runtime. */
     listLocks(): Promise<Record<string, string>>;
+    /** Resolve the portable lock path for a project directory. */
+    private lockPath;
+    /** Read and parse a lock file; a missing file is a normal preview state. */
+    private readRuntimeLock;
+    /** Persist install provenance; failure is a warning, never an install failure. */
+    private recordInstall;
+    /** Compare a lock entry with the recorded local install. */
+    private lockChecksum;
+    /**
+     * Export a portable lock for the versions currently selected in one scope.
+     * Checksums come from the install provenance, so the result stays usable
+     * offline; missing provenance is reported instead of silently fabricated.
+     */
+    exportRuntimeLock(options: {
+        cwd: string;
+        file?: string;
+        runtimes?: string[];
+        scope?: string;
+        write?: boolean;
+    }): Promise<RuntimeLockExportResult>;
+    /** Resolve one lock entry against installed versions and the install ledger. */
+    private lockRow;
+    /** Verify a lock file without changing any runtime or scope. */
+    verifyRuntimeLock(options: {
+        cwd: string;
+        file?: string;
+        scope?: string;
+    }): Promise<RuntimeLockVerifyResult>;
+    /**
+     * Apply a lock file. `apply:false` is a preview. Exact installs use the
+     * recorded source and checksum; `strict` refuses any row that cannot be
+     * verified before the first write.
+     */
+    applyRuntimeLock(options: {
+        cwd: string;
+        file?: string;
+        scope?: string;
+        apply?: boolean;
+        force?: boolean;
+        strict?: boolean;
+    }): Promise<RuntimeLockApplyResult>;
     /** Add a custom source and persist it. */
     addSource(runtimeId: string, source: SourceSpec): Promise<SourceSpec>;
     /** Remove one user-added source; built-in sources must be changed in Config. */

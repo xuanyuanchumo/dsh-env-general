@@ -19,6 +19,22 @@ export function apiUrl(path: string, base: string): string {
   return new URL(path.startsWith("/") ? path : `/${path}`, base).toString();
 }
 
+/**
+ * Read the DSH session id from a `/session/<id>` page. The API itself stays
+ * origin-relative; this id travels in a custom header so the server can pick
+ * the matching session instead of the panel-wide last activation.
+ */
+export function sessionIdFromBase(base: string): string | undefined {
+  try {
+    const match = /\/session\/([^/?#]+)/u.exec(new URL(base).pathname);
+    if (!match) return undefined;
+    const id = decodeURIComponent(match[1]!);
+    return id.length > 0 && id.length <= 128 ? id : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function createUi(React: typeof ReactNS, locale?: UiLocale): Ui {
   const baseH = React.createElement;
   const { useCallback, useEffect, useMemo, useState } = React;
@@ -74,12 +90,20 @@ export function createUi(React: typeof ReactNS, locale?: UiLocale): Ui {
   async function request<T = any>(path: string, init?: RequestInit): Promise<T> {
     const url = apiUrl(path, document.baseURI);
     const method = (init?.method ?? "GET").toUpperCase();
-    const cached = method === "GET" ? responseCache.get(url) : undefined;
+    const session = sessionIdFromBase(document.baseURI);
+    // A panel page lives under `/session/<id>`; the API stays at the origin,
+    // so the session marker must travel as a header to keep the cache and
+    // project resolution scoped to this session.
+    const cacheKey = session ? `${url}#${session}` : url;
+    const cached = method === "GET" ? responseCache.get(cacheKey) : undefined;
     const headers = new Headers(init?.headers);
     // DSH Desktop's dsh-app:// protocol drops Origin and Sec-Fetch-* headers
     // while forwarding. This marker is a custom header, so a cross-site form
     // or no-cors fetch cannot set it; the server still requires loopback.
     if (!headers.has("x-dsh-env-desktop")) headers.set("x-dsh-env-desktop", "1");
+    if (session && !headers.has("x-dsh-env-session")) {
+      headers.set("x-dsh-env-session", session);
+    }
     if (cached && !headers.has("if-none-match")) headers.set("if-none-match", cached.etag);
     const response = await fetch(url, {
       cache: "no-store",
@@ -103,7 +127,7 @@ export function createUi(React: typeof ReactNS, locale?: UiLocale): Ui {
       throw new Error(body?.error?.message || `请求失败（HTTP ${response.status}）`);
     }
     const etag = response.headers.get("etag");
-    if (method === "GET" && etag) responseCache.set(url, { etag, data: body.data });
+    if (method === "GET" && etag) responseCache.set(cacheKey, { etag, data: body.data });
     return body.data as T;
   }
 

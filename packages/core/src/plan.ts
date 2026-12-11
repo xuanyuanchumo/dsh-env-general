@@ -131,7 +131,7 @@ export function diffValues(
   return items;
 }
 
-/** Create an immutable plan for a scope. */
+/** Create an immutable plan for a scope. `now` lets callers share one clock. */
 export function createPlan(
   state: EnvState,
   scope: ScopeId,
@@ -140,8 +140,8 @@ export function createPlan(
   actor: string,
   ttlMs = 10 * 60 * 1000,
   ledger?: PathLedger,
+  now: Date = new Date(),
 ): ChangePlan {
-  const now = new Date();
   const plan: ChangePlan = {
     id: randomUUID().replace(/-/g, "").slice(0, 22),
     scope,

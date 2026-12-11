@@ -21,6 +21,7 @@
     "build": "pnpm -r run build",
     "package:github": "node scripts/build-github-package.mjs",
     "e2e:sandbox": "pnpm -r run build && node scripts/e2e-sandbox.mjs",
+    "e2e:package": "pnpm run package:github && node scripts/e2e-package.mjs",
     "e2e:first-screen": "pnpm -r run build && node scripts/first-screen.mjs",
     "verify:real": "pnpm -r run build && node scripts/real-machine.mjs",
     "verify": "pnpm run gate && pnpm run e2e:sandbox && pnpm run e2e:first-screen && pnpm run verify:real",

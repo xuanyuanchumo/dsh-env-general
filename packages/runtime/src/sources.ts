@@ -1,6 +1,34 @@
 import { EnvError, ErrorCode } from "dsh-env-core";
-import type { SourceFormat, SourceSpec } from "./types.js";
+import { verifySourceSignatureBytes, type SourceSignatureMetadata } from "./signature.js";
+import { SOURCE_FORMATS, type SourceFormat, type SourceSpec } from "./types.js";
 import { parseVersion } from "./versions.js";
+
+/** Hard cap for one index response body; protects memory from runaway indexes. */
+export const MAX_SOURCE_INDEX_BYTES = 16 * 1024 * 1024;
+
+/**
+ * Hard cap for parsed index rows. The byte cap bounds the wire payload; this
+ * bounds the row objects kept in memory and cached. Legitimate runtime indexes
+ * list hundreds to a few thousand versions, far below this limit.
+ */
+export const MAX_SOURCE_INDEX_ROWS = 50_000;
+
+/**
+ * Hard cap for HTML anchors examined by the link parser, and the window each
+ * anchor's tag and inner text may span. Together they bound the parser to
+ * linear work: without them, dense unclosed anchors make the lazy inner-text
+ * scan quadratic over the payload.
+ */
+export const MAX_HTML_INDEX_ANCHORS = 50_000;
+const HTML_ANCHOR_WINDOW = 4096;
+
+/** Append one parsed row, failing fast once the row cap is reached. */
+function pushRow(rows: IndexEntry[], entry: IndexEntry): void {
+  if (rows.length >= MAX_SOURCE_INDEX_ROWS) {
+    throw new EnvError(ErrorCode.network, `version index exceeds ${MAX_SOURCE_INDEX_ROWS} rows`);
+  }
+  rows.push(entry);
+}
 
 /** One row of a version index. */
 export interface IndexEntry {
@@ -28,6 +56,202 @@ const NODE_OS: Record<string, string> = { win32: "win", darwin: "darwin", linux:
 const NODE_ARCH: Record<string, string> = { x64: "x64", arm64: "arm64", ia32: "x86" };
 const GO_OS: Record<string, string> = { win32: "windows", darwin: "darwin", linux: "linux" };
 const GO_ARCH: Record<string, string> = { x64: "amd64", arm64: "arm64", ia32: "386" };
+
+const ARCHIVE_PATH = /\.(?:zip|tar\.gz|tgz|tar\.xz|tar\.bz2|7z|msi|exe|pkg)$/iu;
+const ARCHIVE_TEXT = /\.(?:zip|tar\.gz|tgz|tar\.xz|tar\.bz2|7z|msi|exe|pkg)(?:$|[\s"'<>])/iu;
+const GITHUB_PLATFORM_TOKENS: Record<string, readonly string[]> = {
+  win32: ["windows", "win32", "win64", "win"],
+  darwin: ["macos", "darwin", "osx", "mac"],
+  linux: ["linux"],
+  freebsd: ["freebsd"],
+};
+const GITHUB_ARCH_TOKENS: Record<string, readonly string[]> = {
+  x64: ["x86_64", "amd64", "x64"],
+  arm64: ["aarch64", "arm64"],
+  ia32: ["i686", "i386", "x86"],
+  arm: ["armv7", "armhf", "arm"],
+};
+
+/** True when `value` names one of the supported index formats. */
+export function isSourceFormat(value: string): value is SourceFormat {
+  return (SOURCE_FORMATS as readonly string[]).includes(value);
+}
+
+/** Match a separator-delimited token without letting `darwin` match `win`. */
+function hasToken(name: string, tokens: readonly string[]): boolean {
+  for (const token of tokens) {
+    const escaped = token.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+    if (new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, "iu").test(name)) return true;
+  }
+  return false;
+}
+
+/** Pick the GitHub asset for this platform without accepting another OS build. */
+function githubAsset(
+  assets: Record<string, unknown>[],
+  platform: NodeJS.Platform,
+  arch: string,
+): Record<string, unknown> | undefined {
+  const named = assets.filter(
+    (asset) =>
+      typeof asset.name === "string" &&
+      typeof asset.browser_download_url === "string" &&
+      ARCHIVE_PATH.test((asset.browser_download_url as string).split(/[?#]/u)[0] ?? ""),
+  );
+  if (named.length === 0) return undefined;
+  const platformOf = (name: string): string | undefined => {
+    for (const [id, tokens] of Object.entries(GITHUB_PLATFORM_TOKENS)) {
+      if (hasToken(name, tokens)) return id;
+    }
+    return undefined;
+  };
+  const names = new Map(named.map((asset) => [asset, String(asset.name ?? "").toLowerCase()]));
+  const current = named.filter((asset) => platformOf(names.get(asset) ?? "") === platform);
+  // A platform-neutral package (no OS token at all) is still eligible; a build
+  // explicitly labelled for another OS never is.
+  const neutral = named.filter((asset) => platformOf(names.get(asset) ?? "") === undefined);
+  const pool = current.length > 0 ? current : neutral;
+  if (pool.length === 0) return undefined;
+  const archTokens = GITHUB_ARCH_TOKENS[arch];
+  const archMatch = archTokens
+    ? pool.filter((asset) => hasToken(names.get(asset) ?? "", archTokens))
+    : [];
+  if (archMatch.length > 0) return archMatch[0];
+  const otherArch = Object.entries(GITHUB_ARCH_TOKENS)
+    .filter(([id]) => id !== arch)
+    .flatMap(([, tokens]) => tokens);
+  if (pool.some((asset) => hasToken(names.get(asset) ?? "", otherArch))) return undefined;
+  return pool[0];
+}
+
+/** Parse the GitHub Releases API array into the common index shape. */
+function githubEntries(payload: string, platform: NodeJS.Platform, arch: string): IndexEntry[] {
+  let data: unknown;
+  try {
+    data = JSON.parse(payload);
+  } catch {
+    throw new EnvError(ErrorCode.providerFailed, "GitHub releases index is not valid JSON");
+  }
+  if (!Array.isArray(data)) {
+    throw new EnvError(ErrorCode.providerFailed, "GitHub releases index must be an array");
+  }
+  const rows: IndexEntry[] = [];
+  const seen = new Set<string>();
+  for (const item of data) {
+    if (!item || typeof item !== "object") continue;
+    const release = item as Record<string, unknown>;
+    if (release.draft === true) continue;
+    const tag =
+      typeof release.tag_name === "string"
+        ? release.tag_name
+        : typeof release.name === "string"
+          ? release.name
+          : "";
+    const version = parseVersion(tag);
+    // A pre-release flag on a clean semver tag would otherwise be selected as
+    // stable; only tags that carry their own semver pre-release suffix pass.
+    if (!version || seen.has(version)) continue;
+    if (release.prerelease === true && !version.includes("-")) continue;
+    const assets = Array.isArray(release.assets)
+      ? release.assets.filter(
+          (asset): asset is Record<string, unknown> =>
+            Boolean(asset) && typeof asset === "object" && !Array.isArray(asset),
+        )
+      : [];
+    const chosen = githubAsset(assets, platform, arch);
+    if (!chosen || typeof chosen.browser_download_url !== "string") continue;
+    const digest =
+      typeof chosen.digest === "string" ? /^sha256:([0-9a-f]{64})$/iu.exec(chosen.digest) : null;
+    seen.add(version);
+    pushRow(rows, {
+      version,
+      url: chosen.browser_download_url,
+      sha256: digest?.[1]?.toLowerCase(),
+      size: typeof chosen.size === "number" ? chosen.size : undefined,
+      ...(release.prerelease === true ? { channel: "next" } : {}),
+    });
+  }
+  return rows;
+}
+
+function decodeHtml(value: string): string {
+  const entities: Record<string, string> = {
+    "&amp;": "&",
+    "&quot;": '"',
+    "&#39;": "'",
+    "&lt;": "<",
+    "&gt;": ">",
+    "&nbsp;": " ",
+  };
+  return value.replace(/&(?:amp|quot|#39|lt|gt|nbsp);/gu, (match) => entities[match] ?? match);
+}
+
+/**
+ * Extract a version from an archive path or link text. A full semver parser
+ * would swallow filename suffixes such as `-linux-x64`, so only the numeric
+ * core plus a recognised pre-release marker is kept.
+ */
+function versionFromLink(value: string): string | undefined {
+  const core = /\d+\.\d+\.\d+/u.exec(value);
+  if (!core) return undefined;
+  const rest = value.slice(core.index + core[0].length);
+  const pre = /^[.-](rc|alpha|beta|pre|ea|snapshot|m)(?:[.-]?(\d+))?/iu.exec(rest);
+  return pre ? `${core[0]}-${pre[1]!.toLowerCase()}${pre[2] ? `.${pre[2]}` : ""}` : core[0];
+}
+
+/** Extract archive links and their versions from an official HTML index page. */
+function htmlEntries(payload: string, sourceUrl?: string): IndexEntry[] {
+  if (!sourceUrl) {
+    throw new EnvError(ErrorCode.providerFailed, "HTML index requires a source URL");
+  }
+  // Count anchor starts with a literal scan before running the full anchor
+  // regex. Each anchor can cost up to one bounded window of backtracking, so
+  // capping the count keeps the total work linear in the payload size.
+  const probe = /<a\b/giu;
+  let anchors = 0;
+  while (probe.exec(payload) !== null) {
+    anchors += 1;
+    if (anchors > MAX_HTML_INDEX_ANCHORS) {
+      throw new EnvError(ErrorCode.network, `HTML index exceeds ${MAX_HTML_INDEX_ANCHORS} anchors`);
+    }
+  }
+  const rows: IndexEntry[] = [];
+  const seen = new Set<string>();
+  const anchor = new RegExp(
+    `<a\\b[^>]{0,${HTML_ANCHOR_WINDOW}}\\bhref\\s*=\\s*` +
+      `(?:"([^"]{0,${HTML_ANCHOR_WINDOW}})"|'([^']{0,${HTML_ANCHOR_WINDOW}})'|([^\\s>]{1,${HTML_ANCHOR_WINDOW}}))` +
+      `[^>]{0,${HTML_ANCHOR_WINDOW}}>([\\s\\S]{0,${HTML_ANCHOR_WINDOW}}?)<\\/a>`,
+    "giu",
+  );
+  for (const match of payload.matchAll(anchor)) {
+    const href = decodeHtml((match[1] ?? match[2] ?? match[3] ?? "").trim());
+    if (!href || href.startsWith("#")) continue;
+    let url: URL;
+    try {
+      url = new URL(href, sourceUrl);
+    } catch {
+      continue;
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") continue;
+    let path = url.pathname;
+    try {
+      path = decodeURIComponent(path);
+    } catch {
+      // Keep the raw path; a malformed escape only affects version extraction.
+    }
+    const text = decodeHtml((match[4] ?? "").replace(/<[^>]*>/gu, " ")).trim();
+    if (!ARCHIVE_PATH.test(path) && !ARCHIVE_TEXT.test(text)) continue;
+    const version = versionFromLink(path) ?? versionFromLink(text);
+    if (!version || seen.has(version)) continue;
+    seen.add(version);
+    url.hash = "";
+    pushRow(rows, { version, url: url.href });
+  }
+  if (rows.length === 0) {
+    throw new EnvError(ErrorCode.providerFailed, "HTML index has no archive links with versions");
+  }
+  return rows;
+}
 
 /** Pick the archive that matches this platform. */
 function nodeEntry(
@@ -129,10 +353,12 @@ function mavenBase(sourceUrl?: string): string {
 function mavenEntries(payload: string, sourceUrl?: string): IndexEntry[] {
   const base = mavenBase(sourceUrl);
   const rows: IndexEntry[] = [];
-  for (const match of payload.matchAll(/<version>\s*([^<\s]+)\s*<\/version>/g)) {
+  // Bounded whitespace and version length keep a hostile payload of unclosed
+  // `<version>` tags from backtracking over the whole body per occurrence.
+  for (const match of payload.matchAll(/<version>\s{0,64}([^<\s]{1,128})\s{0,64}<\/version>/g)) {
     const raw = match[1];
     if (!raw || !/^\d+\.\d+\.\d+$/.test(raw)) continue;
-    rows.push({
+    pushRow(rows, {
       version: raw,
       url: `${base}/org/apache/maven/apache-maven/${raw}/apache-maven-${raw}-bin.zip`,
     });
@@ -177,7 +403,7 @@ function gradleEntries(payload: string): IndexEntry[] {
     // keeping the published archive URL untouched.
     const version = parseVersion(raw) ?? (/^\d+\.\d+$/u.test(raw) ? `${raw}.0` : undefined);
     if (!version) continue;
-    rows.push({
+    pushRow(rows, {
       version,
       url: record.downloadUrl,
       sha256: typeof record.checksum === "string" ? record.checksum : undefined,
@@ -224,7 +450,7 @@ function npmEntries(payload: string): IndexEntry[] {
     if (!dist || typeof dist !== "object") continue;
     const distRecord = dist as { tarball?: unknown; integrity?: unknown; unpackedSize?: unknown };
     if (typeof distRecord.tarball !== "string") continue;
-    rows.push({
+    pushRow(rows, {
       version,
       url: distRecord.tarball,
       sha512: integrityToSha512(distRecord.integrity),
@@ -275,12 +501,18 @@ export function parseIndex(
 ): IndexEntry[] {
   if (format === "text") {
     const rows: IndexEntry[] = [];
-    for (const line of payload.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (trimmed.length === 0 || trimmed.startsWith("#")) continue;
-      const [rawVersion, url, sha256] = trimmed.split(/\s+/);
+    // Scan lines without materializing a full split array: a 16 MiB payload of
+    // newlines would otherwise allocate millions of string slots before any
+    // row cap could apply.
+    let start = 0;
+    while (start <= payload.length) {
+      const end = payload.indexOf("\n", start);
+      const line = (end < 0 ? payload.slice(start) : payload.slice(start, end)).trim();
+      start = end < 0 ? payload.length + 1 : end + 1;
+      if (line.length === 0 || line.startsWith("#")) continue;
+      const [rawVersion, url, sha256] = line.split(/\s+/);
       const version = rawVersion ? parseVersion(rawVersion) : undefined;
-      if (version && url) rows.push({ version, url, sha256 });
+      if (version && url) pushRow(rows, { version, url, sha256 });
     }
     return rows;
   }
@@ -288,6 +520,8 @@ export function parseIndex(
   if (format === "maven") return mavenEntries(payload, sourceUrl);
   if (format === "npm") return npmEntries(payload);
   if (format === "gradle") return gradleEntries(payload);
+  if (format === "github") return githubEntries(payload, platform, arch);
+  if (format === "html") return htmlEntries(payload, sourceUrl);
 
   let data: unknown;
   try {
@@ -309,7 +543,7 @@ export function parseIndex(
           : format === "adoptium"
             ? adoptiumEntry(record)
             : genericEntry(record);
-    if (entry) rows.push(entry);
+    if (entry) pushRow(rows, entry);
   }
   return rows;
 }
@@ -320,6 +554,46 @@ export interface IndexFetch {
   etag?: string;
   /** Server accepted If-None-Match; `rows` is empty and callers reuse their cache. */
   notModified: boolean;
+  /** Freshness metadata when a manifest signature verified the body. */
+  signature?: SourceSignatureMetadata;
+}
+
+/** Read an index body with a hard cap, cancelling the stream once it is exceeded. */
+async function readIndexBody(response: Response, url: string): Promise<Buffer> {
+  const length = Number(response.headers.get("content-length") ?? "0") || undefined;
+  if (length !== undefined && length > MAX_SOURCE_INDEX_BYTES) {
+    throw new EnvError(
+      ErrorCode.network,
+      `index ${url} is larger than ${MAX_SOURCE_INDEX_BYTES} bytes`,
+    );
+  }
+  const body = response.body;
+  if (!body) return Buffer.alloc(0);
+  const reader = body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > MAX_SOURCE_INDEX_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        throw new EnvError(
+          ErrorCode.network,
+          `index ${url} is larger than ${MAX_SOURCE_INDEX_BYTES} bytes`,
+        );
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } catch (error) {
+    if (error instanceof EnvError) throw error;
+    throw new EnvError(ErrorCode.network, `cannot read ${url}: ${(error as Error).message}`);
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total);
 }
 
 /** Fetch and parse one source index with optional ETag revalidation. */
@@ -354,16 +628,25 @@ export async function fetchIndexMeta(
   if (!response.ok) {
     throw new EnvError(ErrorCode.network, `${source.url} returned HTTP ${response.status}`);
   }
+  const content = await readIndexBody(response, source.url);
+  let signature: SourceSignatureMetadata | undefined;
+  if (source.indexSignature) {
+    signature = await verifySourceSignatureBytes(content, source.indexSignature, source.url, {
+      timeoutMs,
+      signal,
+    });
+  }
   return {
     rows: parseIndex(
       source.format,
-      await response.text(),
+      content.toString("utf8"),
       process.platform,
       process.arch,
       source.url,
     ),
     etag: response.headers.get("etag") ?? undefined,
     notModified: false,
+    ...(signature ? { signature } : {}),
   };
 }
 

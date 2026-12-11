@@ -7,6 +7,9 @@
  * the marker is edited or added while the panel is open.
  * @module dsh-env-core/project-watch
  */
+import { type FSWatcher } from "node:fs";
+/** Optional watcher factory; tests use it to drive callbacks without filesystem timing. */
+export type WatchFactory = (dir: string, listener: (event: string, fileName: string | Buffer | null) => void) => FSWatcher;
 /** Options accepted by {@link watchProjectDirs}. */
 export interface ProjectWatchOptions {
     /** Marker name, default `.dshenv.toml`. */
@@ -15,6 +18,8 @@ export interface ProjectWatchOptions {
     debounceMs?: number;
     /** Maximum ancestor directories to watch; default 32. */
     maxDepth?: number;
+    /** Testing seam; production uses `node:fs.watch`. */
+    watchFactory?: WatchFactory;
     /** Called after a marker event settles. */
     onChange: (cwd: string) => void;
 }

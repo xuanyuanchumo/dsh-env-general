@@ -156,6 +156,7 @@ describe("env tool workflows", () => {
       includeSecrets: true,
     });
     expect(exported.path).toBeTruthy();
+    expect(exported.content).toBeUndefined();
     const text = await readFile(String(exported.path), "utf8");
     expect(text).toContain("TOKEN=abc");
     expect(exported.keys).toBe(2);
@@ -410,6 +411,12 @@ describe("env tool workflows", () => {
     await expect(run("env_project", { action: "wat" })).rejects.toMatchObject({
       code: "E_VALUE_INVALID",
     });
+    await expect(run("env_project", { action: "remove" })).rejects.toMatchObject({
+      code: "E_VALUE_INVALID",
+    });
+    const removed = await run("env_project", { action: "remove", name: "demo", force: true });
+    expect(removed).toMatchObject({ removed: true, scope: "project:demo" });
+    expect((await run("env_project", { action: "list" })).projects).toEqual([]);
   });
 
   it("discovers and activates a .dshenv.toml through the project tool", async () => {
@@ -592,6 +599,82 @@ describe("env tool export and audit branches", () => {
     expect((fixed.plan as { actions: string[] }).actions.length).toBeGreaterThan(0);
   });
 
+  it("adds runtime PATH conflicts to diagnostics and respects runtime=false", async () => {
+    const { ctx, run } = await setup();
+    ctx.provide("envRuntime", {
+      pathProbe: async () => ({
+        conflicts: [
+          {
+            runtimeId: "node",
+            code: "C_ver",
+            segments: [0, 2],
+            versions: ["18.20.0", "20.11.0"],
+            message: "node resolves to two versions",
+            autoFixable: true,
+          },
+        ],
+        warnings: [],
+      }),
+    } as never);
+    const withRuntime = await run("env_diagnose", { scope: "user" });
+    expect(withRuntime.diagnostics).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ code: "C_ver", key: "PATH", scope: "user" }),
+      ]),
+    );
+    expect(withRuntime.runtime).toMatchObject({
+      conflicts: [expect.objectContaining({ runtimeId: "node" })],
+    });
+    const localOnly = await run("env_diagnose", { scope: "user", runtime: false });
+    expect(localOnly.diagnostics.some((row: { code: string }) => row.code === "C_ver")).toBe(false);
+    expect(localOnly.runtime).toBeUndefined();
+  });
+
+  it("does not stage a repair plan without a scope", async () => {
+    const { run } = await setup();
+    const result = await run("env_diagnose", { fix: true });
+    expect(result.plan).toBeUndefined();
+  });
+
+  it("marks non-auto-fixable runtime conflicts for manual review", async () => {
+    const { ctx, run } = await setup();
+    ctx.provide("envRuntime", {
+      pathProbe: async () => ({
+        conflicts: [
+          {
+            runtimeId: "python",
+            code: "C_ver",
+            segments: [1, 3],
+            versions: ["3.11.0", "3.12.0"],
+            message: "python resolves to two versions",
+            autoFixable: false,
+          },
+        ],
+        warnings: [],
+      }),
+    } as never);
+    const manual = await run("env_diagnose", { scope: "project" });
+    expect(manual.diagnostics).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: "C_ver",
+          fix: expect.stringContaining("review the python segments"),
+        }),
+      ]),
+    );
+  });
+
+  it("degrades to a warning when the runtime probe fails", async () => {
+    const { ctx, run } = await setup();
+    ctx.provide("envRuntime", {
+      pathProbe: async () => {
+        throw new Error("probe unavailable");
+      },
+    } as never);
+    const degraded = await run("env_diagnose", { scope: "user" });
+    expect(degraded.runtime).toEqual({ conflicts: [], warnings: ["probe unavailable"] });
+  });
+
   it("exports dotenv, yaml and clear-text secrets with vault fallbacks", async () => {
     const { run, core, dataDir } = await setup();
     await run("env_set", { scope: "project", key: "PLAIN", value: "1", dryRun: false });
@@ -602,14 +685,26 @@ describe("env tool export and audit branches", () => {
       secret: true,
       dryRun: false,
     });
-    const dotenv = await run("env_export", { scope: "project", format: "dotenv" });
+    const dotenv = await run("env_export", {
+      scope: "project",
+      format: "dotenv",
+      inline: true,
+    });
     expect(dotenv.content).toContain("PLAIN=1");
     const yaml = await run("env_export", {
       scope: "project",
       format: "yaml",
       includeSecrets: true,
+      inline: true,
     });
     expect(yaml.content).toContain('TOKEN: "s"');
+    const fileOnly = await run("env_export", {
+      scope: "project",
+      format: "dotenv",
+      includeSecrets: true,
+    });
+    expect(fileOnly.path).toBeTruthy();
+    expect(fileOnly.content).toBeUndefined();
     await expect(run("env_export", { scope: "project", format: "toml" })).rejects.toMatchObject({
       code: "E_VALUE_INVALID",
     });

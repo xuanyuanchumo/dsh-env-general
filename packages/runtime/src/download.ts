@@ -8,6 +8,8 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { EnvError, ErrorCode } from "dsh-env-core";
 import { sanitizeEnv } from "dsh-env-system";
+import { verifySourceSignature } from "./signature.js";
+import type { SourceSignatureSpec } from "./types.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -91,6 +93,8 @@ export async function download(
     signal?: AbortSignal;
     expectedSha256?: string;
     expectedSha512?: string;
+    /** Optional detached signature over the archive's SHA-256 digest. */
+    signature?: SourceSignatureSpec;
     resume?: boolean;
     /** Delete a `.part` older than this before resuming; 0 disables the age check. */
     partialMaxAgeMs?: number;
@@ -205,6 +209,17 @@ export async function download(
         ErrorCode.checksumMismatch,
         `checksum mismatch for ${basename(url)}: expected ${options.expectedSha512}, got ${actual}`,
       );
+    }
+  }
+  if (options.signature) {
+    try {
+      await verifySourceSignature(part, options.signature, url, {
+        timeoutMs: options.timeoutMs,
+        signal,
+      });
+    } catch (error) {
+      await rm(part, { force: true });
+      throw error;
     }
   }
   if (part !== target) {

@@ -545,6 +545,57 @@ describe("panel HTTP routes", () => {
     expect(jsonBody(allowed)).toEqual({ ok: true, data: { echo: { key: "FOO" } } });
   });
 
+  it("runs overview and tool requests under the panel session header", async () => {
+    const seen: Array<string | undefined> = [];
+    const core = {
+      runInSession: async <T>(id: string | undefined, run: () => T | Promise<T>): Promise<T> => {
+        seen.push(id);
+        return run();
+      },
+    };
+    const context = {
+      tools,
+      get: (name: string) => (name === "envCore" ? core : undefined),
+    } as unknown as Context;
+    const sessionRoutes = createRoutes(context, config);
+    const sessionOverview = sessionRoutes.find((route) => route.path === "/api/dsh-env/overview")!;
+    const sessionTool = sessionRoutes.find((route) => route.path === "/api/dsh-env/tool")!;
+
+    const overviewResult = await call(
+      sessionOverview,
+      request({
+        url: "/api/dsh-env/overview?scope=user&mode=summary",
+        headers: { host: "127.0.0.1", "x-dsh-env-session": "ses-1" },
+      }),
+    );
+    expect(overviewResult.statusCode).toBe(200);
+
+    const toolResult = await call(
+      sessionTool,
+      request({
+        method: "POST",
+        body: JSON.stringify({ name: "env_list", args: { scope: "user" } }),
+        headers: {
+          host: "127.0.0.1",
+          "content-type": "application/json",
+          "x-dsh-env-session": "ses-1",
+        },
+      }),
+    );
+    expect(toolResult.statusCode).toBe(200);
+    expect(seen).toEqual(["ses-1", "ses-1"]);
+
+    // A malformed marker is ignored instead of being forwarded to core.
+    await call(
+      sessionOverview,
+      request({
+        url: "/api/dsh-env/overview?scope=user&mode=summary",
+        headers: { host: "127.0.0.1", "x-dsh-env-session": "../other" },
+      }),
+    );
+    expect(seen).toEqual(["ses-1", "ses-1"]);
+  });
+
   it("returns the selected scope and jobs/projects arrays from overview", async () => {
     const res = await call(
       overview,
@@ -800,6 +851,21 @@ describe("overview robustness", () => {
     const second = await buildOverview(tools, "user", core, { cache });
     expect(second).toBe(first);
     expect(resolves).toBe(1);
+  });
+
+  it("does not share one cached overview between panel sessions", async () => {
+    let resolves = 0;
+    const core = {
+      resolve: async () => {
+        resolves += 1;
+        return { values: { FOO: { value: "1", sources: ["user"] } } };
+      },
+    };
+    const cache = new Map<string, { signature: string; data: Record<string, unknown> }>();
+    const first = await buildOverview(tools, "user", core, { cache, session: "session-a" });
+    const second = await buildOverview(tools, "user", core, { cache, session: "session-b" });
+    expect(second).not.toBe(first);
+    expect(resolves).toBe(2);
   });
 
   it("builds paths with defaults and tolerates malformed tool payloads", async () => {

@@ -1,5 +1,6 @@
 import type { AnyProps, AnyRecord, Ui } from "../types.js";
 import { errorText } from "../types.js";
+import { runtimeUseArgs } from "../runtime-use.js";
 
 export function createRuntimeActions(ui: Ui) {
   const { React, h, useEffect, useState, callTool, Modal } = ui;
@@ -106,7 +107,7 @@ export function createRuntimeActions(ui: Ui) {
       setBusy(true);
       setError("");
       try {
-        await callTool("runtime_use", { runtimeId, version, scope, force: needsForce });
+        await callTool("runtime_use", runtimeUseArgs(runtimeId, version, scope, needsForce));
         onDone(`已将 ${scope} 切换到 ${runtimeId} ${version}`);
       } catch (reason) {
         setError(errorText(reason));

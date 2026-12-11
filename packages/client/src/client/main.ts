@@ -11,6 +11,8 @@ import { createProjectActivateModal } from "./components/project-activate-modal.
 import { createRuntimeActions } from "./components/runtime-actions.js";
 import { createRuntimeEditor } from "./components/runtime-editor.js";
 import { createRuntimeSources } from "./components/runtime-sources.js";
+import { createRuntimeImport } from "./components/runtime-import.js";
+import { createRuntimeLockfile } from "./components/runtime-lockfile.js";
 import { createVariablesModals } from "./components/variables-modals.js";
 import { createVersionsModal } from "./components/versions-modal.js";
 import { MESSAGES, normalizeLocale } from "./i18n.js";
@@ -92,6 +94,8 @@ export function createClient(React: typeof ReactNS) {
       ...createVersionsModal(ui),
       ...createRuntimeEditor(ui),
       ...createRuntimeSources(ui),
+      ...createRuntimeImport(ui),
+      ...createRuntimeLockfile(ui),
       ...createRuntimeActions(ui),
       ...createMachineModeBar(ui),
       ...createFeedbackModal(ui),

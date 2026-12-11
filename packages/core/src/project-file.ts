@@ -102,7 +102,9 @@ function parseString(raw: string, file: string, line: number): string {
   if (text.startsWith("'")) {
     if (!text.endsWith("'") || text.length < 2)
       fail(file, line, "unterminated single-quoted string");
-    return text.slice(1, -1);
+    const body = text.slice(1, -1);
+    if (body.includes("'")) fail(file, line, "unexpected characters after single-quoted string");
+    return body;
   }
   fail(file, line, "value must be a string or a single-line string array");
 }
