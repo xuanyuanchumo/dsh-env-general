@@ -1,0 +1,123 @@
+name: publish
+
+# 通过 npm Trusted Publishing（OIDC）发布六个包，流程中不出现任何长期 npm 令牌。
+#
+# 前置条件（npmjs.com 上逐个包配置，且与本文件严格一致）：
+#   Publisher: GitHub Actions
+#   Organization or user: xuanyuanchumo
+#   Repository: dsh-env-general
+#   Workflow filename: publish.yml
+#   Environment: 留空
+#
+# 触发方式：
+#   1. 推送 v* 标签
+#   2. Actions 页面手动 Run workflow，填入标签名（如 v0.9.16）
+#
+# 注意：发布步骤不得注入 NODE_AUTH_TOKEN / NPM_TOKEN，否则 npm 会优先使用令牌而放弃 OIDC。
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 要发布的标签名（例如 v0.9.16）
+        required: true
+        type: string
+      dry_run:
+        description: 只打包不发布
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: npm-publish-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
+  NPM_CONFIG_PROVENANCE: 'true'
+  NPM_CONFIG_FUND: 'false'
+  NPM_CONFIG_AUDIT: 'false'
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Ensure npm CLI supports trusted publishing
+        run: |
+          npm install -g npm@^11.5.1
+          npm --version
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify tag matches VERSION
+        run: |
+          set -euo pipefail
+          tag="${{ github.event.inputs.tag || github.ref_name }}"
+          version="$(tr -d '[:space:]' < VERSION)"
+          if [ "v$version" != "$tag" ]; then
+            echo "::error::tag $tag does not match VERSION $version"
+            exit 1
+          fi
+          echo "PACKAGE_VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: pnpm -r build
+
+      - name: Pack
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/tarballs"
+          for pkg in core system runtime tools client bundle; do
+            ( cd "packages/$pkg" && pnpm pack --pack-destination "$RUNNER_TEMP/tarballs" )
+          done
+          ls -l "$RUNNER_TEMP/tarballs"
+
+      - name: Publish
+        if: ${{ github.event.inputs.dry_run != 'true' }}
+        run: |
+          set -euo pipefail
+          order="dsh-env-core dsh-env-system dsh-env-runtime dsh-env-tools dsh-env-client dsh-env-general"
+          for name in $order; do
+            tarball="$RUNNER_TEMP/tarballs/${name}-${PACKAGE_VERSION}.tgz"
+            if [ ! -f "$tarball" ]; then
+              echo "::error::missing $tarball"
+              exit 1
+            fi
+            if npm view "${name}@${PACKAGE_VERSION}" version >/dev/null 2>&1; then
+              echo "skip ${name}@${PACKAGE_VERSION}: already published"
+              continue
+            fi
+            echo "publishing ${name}@${PACKAGE_VERSION}"
+            npm publish "$tarball" --access public --tag latest
+          done
+
+      - name: Verify registry state
+        if: ${{ github.event.inputs.dry_run != 'true' }}
+        run: |
+          set -euo pipefail
+          for name in dsh-env-core dsh-env-system dsh-env-runtime dsh-env-tools dsh-env-client dsh-env-general; do
+            printf '%-18s %s\n' "$name" "$(npm view "$name" version)"
+          done
