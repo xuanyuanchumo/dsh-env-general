@@ -49,10 +49,11 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
+      # 构建使用触发本次运行的提交（dispatch 时默认分支的最新提交），
+      # 由下一步的版本断言保证它与标签版本严格一致。
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
           fetch-depth: 0
 
       - name: Setup pnpm
@@ -75,13 +76,17 @@ jobs:
       - name: Verify tag matches VERSION
         run: |
           set -euo pipefail
-          tag="${{ github.event.inputs.tag || github.ref_name }}"
+          tag="${{ github.event.inputs.tag }}"
+          if [ -z "$tag" ]; then
+            tag="${GITHUB_REF_NAME}"
+          fi
           version="$(tr -d '[:space:]' < VERSION)"
           if [ "v$version" != "$tag" ]; then
             echo "::error::tag $tag does not match VERSION $version"
             exit 1
           fi
           echo "PACKAGE_VERSION=$version" >> "$GITHUB_ENV"
+          echo "building version $version from commit $(git rev-parse HEAD)"
 
       - name: Build
         run: pnpm -r build
