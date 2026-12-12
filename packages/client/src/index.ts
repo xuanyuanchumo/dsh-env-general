@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Context } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
+import { createChangeFeed, type ChangeFeed } from "./change-feed.js";
 
 /** Plugin name used in logs. */
 export const name = "dsh-env-client";
@@ -15,6 +16,10 @@ export interface Config {
   enabled: boolean;
   maxBodyBytes: number;
   timeoutMs: number;
+  /** Cross-process metadata poll interval for the SSE feed. */
+  eventPollMs?: number;
+  /** Idle SSE keep-alive interval. */
+  eventHeartbeatMs?: number;
 }
 
 /** Schemastery schema of {@link Config}. */
@@ -22,6 +27,8 @@ export const Config: Schema<Config> = Schema.object({
   enabled: Schema.boolean().default(true),
   maxBodyBytes: Schema.number().default(262_144),
   timeoutMs: Schema.number().default(60_000),
+  eventPollMs: Schema.natural().default(750),
+  eventHeartbeatMs: Schema.natural().default(15_000),
 });
 
 const VERSION = (() => {
@@ -105,6 +112,8 @@ export interface ToolRegistry {
 
 /** Optional face of the core service used for a merged, read-only view. */
 export interface CoreFace {
+  /** Public core config; only the data directory is needed for file watching. */
+  config?: { dataDir?: string };
   resolve?: (
     scope: string,
     windows?: boolean,
@@ -130,6 +139,15 @@ export interface CoreFace {
 interface SystemFace {
   isElevated?: () => Promise<boolean>;
   capabilities?: () => { platform?: string; writes?: string[] };
+}
+
+/** Optional runtime control face used by the conflict resolver. */
+interface RuntimeFace {
+  config?: { dataDir?: string };
+  resolveConfigConflict?: (
+    choices: Record<string, "mine" | "disk">,
+  ) => Promise<{ resolved: string[] }>;
+  discardConfigChanges?: () => Promise<void>;
 }
 
 /** One exact HTTP route accepted by the host web server. */
@@ -163,6 +181,10 @@ function coreOf(ctx: Context): CoreFace | undefined {
 
 function systemOf(ctx: Context): SystemFace | undefined {
   return (ctx.get?.("envSystem", false) as SystemFace | undefined) ?? undefined;
+}
+
+function runtimeOf(ctx: Context): RuntimeFace | undefined {
+  return (ctx.get?.("envRuntime", false) as RuntimeFace | undefined) ?? undefined;
 }
 
 function canonicalKey(key: string): string {
@@ -216,11 +238,12 @@ function conditionalJson(req: IncomingMessage, res: ServerResponse, data: unknow
   json(res, 200, body, { etag: tag });
 }
 
-function errorBody(error: unknown): { code: string; message: string } {
-  const value = error as { code?: unknown; message?: unknown };
+function errorBody(error: unknown): { code: string; message: string; details?: unknown } {
+  const value = error as { code?: unknown; message?: unknown; details?: unknown };
   return {
     code: typeof value?.code === "string" ? value.code : "E_CLIENT_FAILED",
     message: typeof value?.message === "string" ? value.message : String(error),
+    ...(value?.details === undefined ? {} : { details: value.details }),
   };
 }
 
@@ -711,10 +734,20 @@ async function buildMachineStatus(ctx: Context): Promise<Record<string, unknown>
 }
 
 /** Create the exact routes this panel owns. Exported for contract tests. */
-export function createRoutes(ctx: Context, config: Config): Route[] {
+export function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSignal): Route[] {
   const tools = toolsOf(ctx);
   const core = coreOf(ctx);
+  const runtime = runtimeOf(ctx);
   const overviewCache = new Map<string, OverviewCacheEntry>();
+  const changeFeed: ChangeFeed = createChangeFeed({
+    dataDir: runtime?.config?.dataDir ?? core?.config?.dataDir,
+    pollMs: config.eventPollMs,
+    heartbeatMs: config.eventHeartbeatMs,
+  });
+  if (lifecycle) {
+    if (lifecycle.aborted) changeFeed.close();
+    else lifecycle.addEventListener("abort", () => changeFeed.close(), { once: true });
+  }
   /**
    * Read the panel's session marker. It is only a lookup key into core's
    * session table, so a forged or stale value yields an empty session rather
@@ -923,6 +956,74 @@ export function createRoutes(ctx: Context, config: Config): Route[] {
         }
       },
     },
+    {
+      kind: "exact",
+      path: "/api/dsh-env/events",
+      auth: "anonymous",
+      handler: (req, res) => {
+        if (!guard(req, res, "GET", config)) return;
+        res.statusCode = 200;
+        applySecurityHeaders(res);
+        res.setHeader("content-type", "text/event-stream; charset=utf-8");
+        res.setHeader("cache-control", "no-cache, no-transform");
+        res.setHeader("connection", "keep-alive");
+        res.setHeader("x-accel-buffering", "no");
+        res.flushHeaders?.();
+        const unsubscribe = changeFeed.subscribe(res);
+        req.once("close", unsubscribe);
+        res.once("close", unsubscribe);
+      },
+    },
+    {
+      kind: "exact",
+      path: "/api/dsh-env/conflict",
+      auth: "anonymous",
+      handler: async (req, res) => {
+        if (!guard(req, res, "POST", config)) return;
+        const abort = requestAbortSignal(req, res, config.timeoutMs);
+        try {
+          const body = JSON.parse(await readBody(req, config.maxBodyBytes)) as {
+            action?: unknown;
+            choices?: unknown;
+          };
+          if (!runtime?.resolveConfigConflict || !runtime.discardConfigChanges) {
+            json(res, 501, {
+              ok: false,
+              error: {
+                code: "E_SCOPE_NOT_WRITABLE",
+                message: "the host did not expose a runtime conflict controller",
+              },
+            });
+            return;
+          }
+          let data: unknown;
+          if (body.action === "discard") {
+            await runtime.discardConfigChanges();
+            data = { discarded: true };
+          } else if (body.action === "resolve") {
+            if (!body.choices || typeof body.choices !== "object" || Array.isArray(body.choices)) {
+              throw new Error("choices must be an object");
+            }
+            const choices: Record<string, "mine" | "disk"> = Object.create(null);
+            for (const [path, value] of Object.entries(body.choices as Record<string, unknown>)) {
+              if (value !== "mine" && value !== "disk") {
+                throw new Error(`invalid conflict choice for ${path}`);
+              }
+              choices[path] = value;
+            }
+            data = await runtime.resolveConfigConflict(choices);
+          } else {
+            throw new Error("action must be resolve or discard");
+          }
+          overviewCache.clear();
+          if (!res.destroyed) json(res, 200, { ok: true, data });
+        } catch (error) {
+          if (!res.destroyed) json(res, 400, { ok: false, error: errorBody(error) });
+        } finally {
+          abort.dispose();
+        }
+      },
+    },
   ];
 }
 
@@ -932,8 +1033,12 @@ export function apply(ctx: Context, config: Config): void {
   const webServer = webServerOf(ctx);
   if (!webServer?.register) return;
   ctx.effect(() => {
-    const disposers = createRoutes(ctx, config).map((route) => webServer.register!(route));
+    const lifecycle = new AbortController();
+    const disposers = createRoutes(ctx, config, lifecycle.signal).map((route) =>
+      webServer.register!(route),
+    );
     return () => {
+      lifecycle.abort();
       for (const dispose of disposers) dispose();
     };
   }, "dsh-env-client: routes");

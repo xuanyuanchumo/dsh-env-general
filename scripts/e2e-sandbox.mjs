@@ -211,6 +211,30 @@ async function main() {
   });
   check("health endpoint", health.status === 200 && health.body.ok === true);
 
+  const events = await page.evaluate(async () => {
+    const controller = new AbortController();
+    const response = await fetch("/api/dsh-env/events", {
+      credentials: "include",
+      signal: controller.signal,
+    });
+    const reader = response.body.getReader();
+    const first = await reader.read();
+    await reader.cancel();
+    controller.abort();
+    return {
+      status: response.status,
+      contentType: response.headers.get("content-type") || "",
+      first: new TextDecoder().decode(first.value),
+    };
+  });
+  check(
+    "SSE change stream opens",
+    events.status === 200 &&
+      events.contentType.includes("text/event-stream") &&
+      /event: ready|retry:/u.test(events.first),
+    events.contentType,
+  );
+
   const overview = await page.evaluate(async () => {
     const response = await fetch("/api/dsh-env/overview?scope=project", { credentials: "include" });
     return { status: response.status, body: await response.json() };

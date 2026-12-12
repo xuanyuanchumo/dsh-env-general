@@ -1,6 +1,129 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import Schema from "@deepseek-ai/schemastery";
+import { stat } from "node:fs/promises";
+import { join } from "node:path";
+// src/change-feed.ts
+/**
+* Cross-process change feed for the panel.
+*
+* DSH can run more than one host process against the same `dataDir`. A browser
+* `BroadcastChannel` cannot cross that process boundary, so the HTTP server
+* watches the two durable documents and emits a generic SSE event when either
+* changes. Only file metadata is inspected; document contents never cross the
+* boundary.
+* @module dsh-env-client/change-feed
+*/
+const WATCHED_FILES = ["state.json", "runtime.json"];
+function writable(res) {
+	return !res.writableEnded && !res.destroyed;
+}
+function frame(event, data) {
+	return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+}
+function createChangeFeed(options = {}) {
+	const pollMs = Math.max(100, options.pollMs ?? 750);
+	const heartbeatMs = Math.max(1e3, options.heartbeatMs ?? 15e3);
+	const now = options.now ?? (() => Date.now());
+	const statFile = options.statFile ?? (async (file) => {
+		const info = await stat(file);
+		return {
+			mtimeMs: info.mtimeMs,
+			size: info.size
+		};
+	});
+	const files = options.dataDir ? WATCHED_FILES.map((name) => join(options.dataDir, name)) : [];
+	const clients = /* @__PURE__ */ new Map();
+	let timer;
+	let baseline;
+	let closed = false;
+	function clearTimer() {
+		if (timer) clearInterval(timer);
+		timer = void 0;
+	}
+	function remove(res) {
+		clients.delete(res);
+		if (clients.size === 0) clearTimer();
+	}
+	function write(res, text) {
+		if (!writable(res)) {
+			remove(res);
+			return;
+		}
+		try {
+			res.write(text);
+			const client = clients.get(res);
+			if (client) client.lastWrite = now();
+		} catch {
+			remove(res);
+		}
+	}
+	function broadcast() {
+		for (const res of clients.keys()) write(res, frame("changed", { at: new Date(now()).toISOString() }));
+	}
+	async function snapshot() {
+		if (files.length === 0) return "unwatched";
+		return (await Promise.all(files.map(async (file) => {
+			try {
+				const info = await statFile(file);
+				return `${file}:${info.mtimeMs}:${info.size}`;
+			} catch (error) {
+				if (error.code === "ENOENT") return `${file}:-`;
+				return `${file}:error`;
+			}
+		}))).join("|");
+	}
+	async function pollNow() {
+		if (closed) return;
+		const next = await snapshot();
+		if (baseline === void 0) {
+			baseline = next;
+			return;
+		}
+		if (next !== baseline) {
+			baseline = next;
+			broadcast();
+			return;
+		}
+		if (clients.size === 0) return;
+		for (const client of clients.values()) if (now() - client.lastWrite >= heartbeatMs) write(client.res, ": ping\n\n");
+	}
+	function ensureTimer() {
+		if (timer || closed) return;
+		timer = setInterval(() => {
+			pollNow().catch(() => void 0);
+		}, pollMs);
+		timer.unref?.();
+	}
+	function subscribe(res) {
+		if (closed || !writable(res)) return () => void 0;
+		clients.set(res, {
+			res,
+			lastWrite: now()
+		});
+		ensureTimer();
+		write(res, "retry: 5000\n\n");
+		write(res, frame("ready", { intervalMs: pollMs }));
+		if (baseline === void 0) pollNow().catch(() => void 0);
+		return () => remove(res);
+	}
+	function close() {
+		closed = true;
+		clearTimer();
+		for (const res of clients.keys()) if (writable(res)) try {
+			res.end();
+		} catch {}
+		clients.clear();
+	}
+	return {
+		subscribe,
+		pollNow,
+		close,
+		get clients() {
+			return clients.size;
+		}
+	};
+}
 // src/index.ts
 /** Plugin name used in logs. */
 const name = "dsh-env-client";
@@ -10,7 +133,9 @@ const inject = ["tools"];
 const Config = Schema.object({
 	enabled: Schema.boolean().default(true),
 	maxBodyBytes: Schema.number().default(262144),
-	timeoutMs: Schema.number().default(6e4)
+	timeoutMs: Schema.number().default(6e4),
+	eventPollMs: Schema.natural().default(750),
+	eventHeartbeatMs: Schema.natural().default(15e3)
 });
 const VERSION = (() => {
 	try {
@@ -108,6 +233,9 @@ function coreOf(ctx) {
 function systemOf(ctx) {
 	return ctx.get?.("envSystem", false) ?? void 0;
 }
+function runtimeOf(ctx) {
+	return ctx.get?.("envRuntime", false) ?? void 0;
+}
 function canonicalKey(key) {
 	return process.platform === "win32" ? key.toUpperCase() : key;
 }
@@ -151,7 +279,8 @@ function errorBody(error) {
 	const value = error;
 	return {
 		code: typeof value?.code === "string" ? value.code : "E_CLIENT_FAILED",
-		message: typeof value?.message === "string" ? value.message : String(error)
+		message: typeof value?.message === "string" ? value.message : String(error),
+		...value?.details === void 0 ? {} : { details: value.details }
 	};
 }
 /**
@@ -520,10 +649,20 @@ async function buildMachineStatus(ctx) {
 	};
 }
 /** Create the exact routes this panel owns. Exported for contract tests. */
-function createRoutes(ctx, config) {
+function createRoutes(ctx, config, lifecycle) {
 	const tools = toolsOf(ctx);
 	const core = coreOf(ctx);
+	const runtime = runtimeOf(ctx);
 	const overviewCache = /* @__PURE__ */ new Map();
+	const changeFeed = createChangeFeed({
+		dataDir: runtime?.config?.dataDir ?? core?.config?.dataDir,
+		pollMs: config.eventPollMs,
+		heartbeatMs: config.eventHeartbeatMs
+	});
+	if (lifecycle) {
+		if (lifecycle.aborted) changeFeed.close();
+		else lifecycle.addEventListener("abort", () => changeFeed.close(), { once: true });
+	}
 	/**
 	* Read the panel's session marker. It is only a lookup key into core's
 	* session table, so a forged or stale value yields an empty session rather
@@ -733,6 +872,71 @@ function createRoutes(ctx, config) {
 					abort.dispose();
 				}
 			}
+		},
+		{
+			kind: "exact",
+			path: "/api/dsh-env/events",
+			auth: "anonymous",
+			handler: (req, res) => {
+				if (!guard(req, res, "GET", config)) return;
+				res.statusCode = 200;
+				applySecurityHeaders(res);
+				res.setHeader("content-type", "text/event-stream; charset=utf-8");
+				res.setHeader("cache-control", "no-cache, no-transform");
+				res.setHeader("connection", "keep-alive");
+				res.setHeader("x-accel-buffering", "no");
+				res.flushHeaders?.();
+				const unsubscribe = changeFeed.subscribe(res);
+				req.once("close", unsubscribe);
+				res.once("close", unsubscribe);
+			}
+		},
+		{
+			kind: "exact",
+			path: "/api/dsh-env/conflict",
+			auth: "anonymous",
+			handler: async (req, res) => {
+				if (!guard(req, res, "POST", config)) return;
+				const abort = requestAbortSignal(req, res, config.timeoutMs);
+				try {
+					const body = JSON.parse(await readBody(req, config.maxBodyBytes));
+					if (!runtime?.resolveConfigConflict || !runtime.discardConfigChanges) {
+						json(res, 501, {
+							ok: false,
+							error: {
+								code: "E_SCOPE_NOT_WRITABLE",
+								message: "the host did not expose a runtime conflict controller"
+							}
+						});
+						return;
+					}
+					let data;
+					if (body.action === "discard") {
+						await runtime.discardConfigChanges();
+						data = { discarded: true };
+					} else if (body.action === "resolve") {
+						if (!body.choices || typeof body.choices !== "object" || Array.isArray(body.choices)) throw new Error("choices must be an object");
+						const choices = Object.create(null);
+						for (const [path, value] of Object.entries(body.choices)) {
+							if (value !== "mine" && value !== "disk") throw new Error(`invalid conflict choice for ${path}`);
+							choices[path] = value;
+						}
+						data = await runtime.resolveConfigConflict(choices);
+					} else throw new Error("action must be resolve or discard");
+					overviewCache.clear();
+					if (!res.destroyed) json(res, 200, {
+						ok: true,
+						data
+					});
+				} catch (error) {
+					if (!res.destroyed) json(res, 400, {
+						ok: false,
+						error: errorBody(error)
+					});
+				} finally {
+					abort.dispose();
+				}
+			}
 		}
 	];
 }
@@ -742,8 +946,10 @@ function apply(ctx, config) {
 	const webServer = webServerOf(ctx);
 	if (!webServer?.register) return;
 	ctx.effect(() => {
-		const disposers = createRoutes(ctx, config).map((route) => webServer.register(route));
+		const lifecycle = new AbortController();
+		const disposers = createRoutes(ctx, config, lifecycle.signal).map((route) => webServer.register(route));
 		return () => {
+			lifecycle.abort();
 			for (const dispose of disposers) dispose();
 		};
 	}, "dsh-env-client: routes");

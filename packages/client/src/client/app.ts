@@ -9,8 +9,15 @@ import type {
   SnapshotView,
   UpdateCheckView,
 } from "./contracts.js";
-import type { AnyRecord, ClientParts, ModalState, PanelModel, Ui } from "./types.js";
-import { errorText, isConfigConflict } from "./types.js";
+import type {
+  AnyRecord,
+  ClientParts,
+  ConfigConflictFieldView,
+  ModalState,
+  PanelModel,
+  Ui,
+} from "./types.js";
+import { conflictFields, errorText, isConfigConflict } from "./types.js";
 import { REPO_URL } from "./feedback.js";
 import { useAudit, useOverview, useToast, useUpdateReport, useVariableFilters } from "./hooks.js";
 
@@ -81,6 +88,21 @@ export function createApp(ui: Ui, parts: ClientParts) {
       notify,
       setError,
     );
+    const [conflict, setConflict] = useState<ConfigConflictFieldView[] | null>(null);
+    const [conflictChoices, setConflictChoices] = useState<Record<string, "mine" | "disk">>({});
+    const [conflictBusy, setConflictBusy] = useState(false);
+
+    useEffect(() => {
+      if (!ui.subscribeConfigConflict) return;
+      return ui.subscribeConfigConflict((fields, reason) => {
+        setConflict(fields);
+        setConflictChoices(Object.fromEntries(fields.map((field) => [field.path, "mine"])));
+        setError(errorText(reason));
+        // The resolver is global; close the triggering modal so the field
+        // choices are reachable without hunting behind an overlay.
+        setModal(null);
+      });
+    }, []);
 
     const scopes: ScopeView[] = data?.scopes || [];
     const entries: EnvEntryView[] = data?.entries || [];
@@ -131,6 +153,46 @@ export function createApp(ui: Ui, parts: ClientParts) {
       void reload();
       setRefreshToken((value) => value + 1);
     };
+
+    const clearConflict = () => {
+      setConflict(null);
+      setConflictChoices({});
+    };
+
+    /** POST one resolver decision; both actions persist/discard under the doc lock. */
+    const applyConflictAction = async (body: Record<string, unknown>, message: string) => {
+      setConflictBusy(true);
+      try {
+        await ui.request("/api/dsh-env/conflict", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        clearConflict();
+        setError("");
+        notify(message);
+        refreshAll();
+      } catch (reason) {
+        const fields = conflictFields(reason);
+        if (fields.length > 0) {
+          setConflict(fields);
+          setConflictChoices((current) =>
+            Object.fromEntries(fields.map((field) => [field.path, current[field.path] ?? "mine"])),
+          );
+        }
+        setError(errorText(reason));
+      } finally {
+        setConflictBusy(false);
+      }
+    };
+
+    const resolveConflict = () =>
+      applyConflictAction(
+        { action: "resolve", choices: conflictChoices },
+        t("app.conflictResolved"),
+      );
+    const discardConflict = () =>
+      applyConflictAction({ action: "discard" }, t("app.conflictDiscarded"));
 
     const copyText = async (text: string, message: string) => {
       try {
@@ -679,16 +741,15 @@ export function createApp(ui: Ui, parts: ClientParts) {
               h(
                 "div",
                 { className: "dsh-env-banner-actions" },
-                isConfigConflict(error)
+                isConfigConflict(error) && !(conflict && conflict.length > 0)
                   ? h(
                       "button",
                       {
                         className: "dsh-env-btn",
                         onClick: () => {
-                          setError("");
-                          reload();
+                          void discardConflict();
                         },
-                        disabled: busy,
+                        disabled: busy || conflictBusy,
                       },
                       t("app.conflictReload"),
                     )
@@ -708,6 +769,86 @@ export function createApp(ui: Ui, parts: ClientParts) {
                       { className: "dsh-env-link", onClick: reload, disabled: busy },
                       t("common.retry"),
                     ),
+              ),
+            )
+          : null,
+        conflict && conflict.length > 0
+          ? h(
+              "div",
+              { className: "dsh-env-conflict" },
+              h("div", { className: "dsh-env-conflict-title" }, t("app.conflictTitle")),
+              h("div", { className: "dsh-env-conflict-hint" }, t("app.conflictChoose")),
+              ...conflict.map((field) =>
+                h(
+                  "div",
+                  { className: "dsh-env-conflict-row", key: field.path },
+                  h("code", { className: "dsh-env-conflict-path" }, field.path),
+                  h(
+                    "div",
+                    { className: "dsh-env-conflict-base" },
+                    h("span", { className: "dsh-env-conflict-label" }, t("app.conflictBase")),
+                    h("code", null, field.base || "—"),
+                  ),
+                  h(
+                    "div",
+                    { className: "dsh-env-conflict-choices" },
+                    h(
+                      "button",
+                      {
+                        className:
+                          "dsh-env-conflict-choice" +
+                          (conflictChoices[field.path] === "mine" ? " active" : ""),
+                        onClick: () =>
+                          setConflictChoices((current) => ({
+                            ...current,
+                            [field.path]: "mine",
+                          })),
+                        disabled: conflictBusy,
+                      },
+                      h("span", { className: "dsh-env-conflict-label" }, t("app.conflictMine")),
+                      h("code", null, field.mine),
+                    ),
+                    h(
+                      "button",
+                      {
+                        className:
+                          "dsh-env-conflict-choice" +
+                          (conflictChoices[field.path] === "disk" ? " active" : ""),
+                        onClick: () =>
+                          setConflictChoices((current) => ({
+                            ...current,
+                            [field.path]: "disk",
+                          })),
+                        disabled: conflictBusy,
+                      },
+                      h("span", { className: "dsh-env-conflict-label" }, t("app.conflictDisk")),
+                      h("code", null, field.disk),
+                    ),
+                  ),
+                ),
+              ),
+              h(
+                "div",
+                { className: "dsh-env-conflict-actions" },
+                h(
+                  "button",
+                  {
+                    className: "dsh-env-btn primary",
+                    onClick: () => void resolveConflict(),
+                    disabled: conflictBusy || busy,
+                  },
+                  conflictBusy ? h("span", { className: "dsh-env-spin" }) : null,
+                  t("app.conflictApply"),
+                ),
+                h(
+                  "button",
+                  {
+                    className: "dsh-env-btn",
+                    onClick: () => void discardConflict(),
+                    disabled: conflictBusy || busy,
+                  },
+                  t("app.conflictDiscard"),
+                ),
               ),
             )
           : null,

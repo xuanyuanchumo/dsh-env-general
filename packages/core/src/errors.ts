@@ -30,11 +30,20 @@ export const ErrorCode = {
 
 export type ErrorCodeValue = (typeof ErrorCode)[keyof typeof ErrorCode];
 
+/** Optional machine-readable details carried by {@link EnvError}. */
+export interface EnvErrorOptions extends ErrorOptions {
+  details?: unknown;
+}
+
 /** Error type shared by every dsh-env-general package. */
 export class EnvError extends HarnessError {
-  constructor(code: ErrorCodeValue | string, message: string, options?: ErrorOptions) {
+  /** Structured, non-secret context for UI or callers that must decide. */
+  readonly details?: unknown;
+
+  constructor(code: ErrorCodeValue | string, message: string, options?: EnvErrorOptions) {
     super(message, code, options);
     this.name = "EnvError";
+    if (options?.details !== undefined) this.details = options.details;
   }
 }
 

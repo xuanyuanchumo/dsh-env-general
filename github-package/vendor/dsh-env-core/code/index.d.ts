@@ -9,6 +9,7 @@ export { Config, EnvService } from "./service.js";
 export { currentSession, runWithSession } from "./session.js";
 export type { Config as EnvConfig, EnvServiceDeps, ProjectWatchView, ResolveView, } from "./service.js";
 export { EnvError, ErrorCode, isEnvError } from "./errors.js";
+export type { EnvErrorOptions } from "./errors.js";
 export { DIAGNOSTIC_CODES } from "./types.js";
 export { SCOPE_ORDER, createState, ensureScope, normalizeScopeId, parseScopeId, resolveScopeId, scopeChain, scopeRank, } from "./scopes.js";
 export { resolveLayers, mergeLayers } from "./merge.js";

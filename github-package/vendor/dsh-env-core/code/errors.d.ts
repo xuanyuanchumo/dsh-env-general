@@ -27,9 +27,15 @@ export declare const ErrorCode: {
     readonly aborted: "E_ABORTED";
 };
 export type ErrorCodeValue = (typeof ErrorCode)[keyof typeof ErrorCode];
+/** Optional machine-readable details carried by {@link EnvError}. */
+export interface EnvErrorOptions extends ErrorOptions {
+    details?: unknown;
+}
 /** Error type shared by every dsh-env-general package. */
 export declare class EnvError extends HarnessError {
-    constructor(code: ErrorCodeValue | string, message: string, options?: ErrorOptions);
+    /** Structured, non-secret context for UI or callers that must decide. */
+    readonly details?: unknown;
+    constructor(code: ErrorCodeValue | string, message: string, options?: EnvErrorOptions);
 }
 /** True when the value is an EnvError carrying a stable code. */
 export declare function isEnvError(value: unknown): value is EnvError;

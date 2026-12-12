@@ -8,6 +8,7 @@ import {
   createState,
   ensureScope,
   formatEnvExport,
+  isEnvError,
   joinPath,
   keyId,
   mergeLayers,
@@ -47,6 +48,18 @@ function entry(key: string, value: string, strategy: "replace" | "prepend" | "ap
     updatedAt: new Date().toISOString(),
   };
 }
+
+describe("error contract", () => {
+  it("carries optional details and exposes a stable type guard", () => {
+    const details = { conflicts: [{ path: "sources.node[mirror].url" }] };
+    const error = new EnvError(ErrorCode.stateInconsistent, "conflict", { details });
+    expect(error.details).toBe(details);
+    expect(error.code).toBe(ErrorCode.stateInconsistent);
+    expect(isEnvError(error)).toBe(true);
+    expect(isEnvError(new Error("plain"))).toBe(false);
+    expect(new EnvError(ErrorCode.valueInvalid, "no details").details).toBeUndefined();
+  });
+});
 
 describe("scope hierarchy", () => {
   it("orders sys below project", () => {

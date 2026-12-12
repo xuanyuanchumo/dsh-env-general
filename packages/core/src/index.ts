@@ -17,6 +17,7 @@ export type {
   ResolveView,
 } from "./service.js";
 export { EnvError, ErrorCode, isEnvError } from "./errors.js";
+export type { EnvErrorOptions } from "./errors.js";
 export { DIAGNOSTIC_CODES } from "./types.js";
 export {
   SCOPE_ORDER,

@@ -6,7 +6,7 @@
 
 DeepSeek Harness（DSH）的统一环境与运行时管理器。用一个插件管理六层作用域的环境变量，以及 Node、npm、pnpm、Python、Java、Maven、Go、Rust 等运行时的版本安装与切换。
 
-> 当前状态：**v0.9.29 端到端取消与边界收口**。在 v0.9.28 的配置三方合并之上，本轮补三条剩余边界：①面板请求从 `fetch AbortSignal`、HTTP 断开到工具 `exec.signal` 全链路可取消，审计、更新检查、PATH、版本弹窗与安装轮询在切换/卸载/重开时中止旧请求；②配置冲突在顶栏本地化提示并提供“重新加载配置”，同源面板写成功后通过 `BroadcastChannel` 200 ms 防抖刷新，轮询读不会触发刷新风暴；③`runtime.json` 锁超时/陈旧/重试参数配置化，shell 采样新增 `clean` 默认（不执行 rc）与 zsh/fish 参数，Vault 列表按审计日志报告轮换年龄和到期提示。新增 5 例，六个包通过 `pnpm gate`（777 个测试 + 五包覆盖率阈值，43 个工具）。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §15–§84](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
+> 当前状态：**v0.9.30 跨进程实时与字段级冲突闭环**。在 v0.9.29 的端到端取消与边界收口之上，本轮补两条剩余边界：①面板通过 `GET /api/dsh-env/events` 订阅 SSE，宿主轮询同一 `dataDir` 下 `state.json` / `runtime.json` 的元数据，跨 DSH 进程广播 `changed` 事件；同浏览器上下文继续用 `BroadcastChannel`，本地写有 1.5 s 抑制窗口，连接随最后一个订阅者和插件卸载回收。②配置冲突从整份拒绝升级为字段级选择：冲突错误携带 `details.conflicts`，`POST /api/dsh-env/conflict` 支持逐字段选择 `mine` / `disk` 后原子保存，或放弃内存修改重载磁盘；面板按字段显示基线与两侧预览。新增 SSE、冲突选择、生命周期和错误详情测试，六个包通过 `pnpm gate`（792 个测试 + 五包覆盖率阈值，43 个工具）。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §15–§85](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
 
 ## 解决什么问题
 
@@ -30,7 +30,7 @@ DSH 的 profile、项目与会话各自有环境需求，但环境变量和运�
 | 运行时   | 适配器模式：native / nvm / sdkman / pyenv / gvm / rustup，统一 `list / install / remove / use / detect`；一个主安装根加多个只读附加根、每版本安装路径可见，切换写 home + 辅助变量 + PATH，PATH 分段探测、版本识别与冲突标记、读回校验与自动回滚 |
 | 密钥     | `ref` 值只存 vault refId，明文由 `ctx.credentials` 在写入/导出/显示时短暂解析                                                                                                               |
 | 前端     | 左侧边栏「环境与运行时」入口；同源回环 API，只转发已注册工具；PATH 页签可勾选探测来源                                                                                                               |
-| 测试     | 777 个单元/集成测试 + 五包覆盖率阈值；真实 Chrome 首屏基准 + 沙箱 E2E + 真机只读校验 + 打包产物装配                                                                                                                        |
+| 测试     | 792 个单元/集成测试 + 五包覆盖率阈值；真实 Chrome 首屏基准 + 沙箱 E2E + 真机只读校验 + 打包产物装配                                                                                                                        |
 | 版本     | 根目录 `VERSION` 单一来源，`pnpm version:check` 校验全部包                                                                                                                                  |
 | 技术栈   | Vite+ 单链 + Node 24 + TypeScript 7 + Vitest 5                                                                                                                                              |
 
@@ -45,7 +45,7 @@ DSH 的 profile、项目与会话各自有环境需求，但环境变量和运�
 - [数据与存储设计](./docs/design/05-数据与存储设计.md)
 - [接口契约](./docs/design/06-接口契约.md)
 - [测试与验收](./docs/design/07-测试与验收.md) ｜ [实施计划](./docs/design/08-实施计划.md)
-- [实现说明（v0.9.29）](./docs/implementation/00-实现说明.md)
+- [实现说明（v0.9.30）](./docs/implementation/00-实现说明.md)
 - [一致性审计与优化建议](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)
 - 参考项目研究：[XuanSysEnv 研究](./docs/research/00-项目研究总览.md)
 
@@ -77,8 +77,8 @@ packages/
 pnpm install
 pnpm engine:check     # Node >=24.11.0；gate 首步也会执行
 pnpm -r run check     # 每个包格式 + Lint + 类型
-pnpm -r run test      # 777 个测试
-pnpm test:coverage    # 777 个测试 + 分包含覆盖率阈值
+pnpm -r run test      # 792 个测试
+pnpm test:coverage    # 792 个测试 + 分包含覆盖率阈值
 pnpm eol:check        # 校验 LF；.bat/.cmd 允许 CRLF
 pnpm docs:check       # 对照覆盖率和测试数，校验文档硬数字
 pnpm -r run build     # vp pack + tsc 声明

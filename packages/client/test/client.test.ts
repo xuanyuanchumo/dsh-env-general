@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { Context } from "@deepseek-ai/cordis";
 import { buildOverview, createRoutes, invokeTool, type ToolFace } from "../src/index.js";
 import { apiUrl, createApiClient, sessionIdFromBase } from "../src/client/api.js";
@@ -120,6 +120,8 @@ describe("client host bridge", () => {
       "/api/dsh-env/paths",
       "/api/dsh-env/os",
       "/api/dsh-env/tool",
+      "/api/dsh-env/events",
+      "/api/dsh-env/conflict",
     ]);
   });
 
@@ -392,6 +394,29 @@ describe("api client", () => {
     unsubscribe();
   });
 
+  it("wakes subscribers from a cross-process SSE event and closes the stream", async () => {
+    const listeners = new Map<string, () => void>();
+    const source = {
+      addEventListener(name: string, listener: () => void) {
+        listeners.set(name, listener);
+      },
+      close: vi.fn(),
+    };
+    const api = createApiClient({
+      base: () => "https://host.example/",
+      fetch: async () => new Response(JSON.stringify({ ok: true, data: {} }), { status: 200 }),
+      eventSource: () => source as unknown as EventSource,
+    });
+    let changes = 0;
+    const unsubscribe = api.subscribeChanges(() => {
+      changes += 1;
+    });
+    listeners.get("changed")?.();
+    expect(changes).toBe(1);
+    unsubscribe();
+    expect(source.close).toHaveBeenCalled();
+  });
+
   it("surfaces the server error message and non-object payloads", async () => {
     const errorApi = createApiClient({
       base: () => "https://host.example/",
@@ -401,6 +426,26 @@ describe("api client", () => {
         }),
     });
     await expect(errorApi.request("/api/x")).rejects.toThrow("拒绝访问");
+
+    const detailApi = createApiClient({
+      base: () => "https://host.example/",
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            ok: false,
+            error: {
+              code: "E_STATE_INCONSISTENT",
+              message: "configuration conflict",
+              details: { conflicts: [{ path: "sources.node[mirror].url" }] },
+            },
+          }),
+          { status: 409 },
+        ),
+    });
+    await expect(detailApi.request("/api/x")).rejects.toMatchObject({
+      code: "E_STATE_INCONSISTENT",
+      details: { conflicts: [{ path: "sources.node[mirror].url" }] },
+    });
 
     const arrayApi = createApiClient({
       base: () => "https://host.example/",

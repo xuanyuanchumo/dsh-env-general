@@ -14,7 +14,9 @@ export default {
   test: {
     include: ["test/**/*.test.ts"],
     environment: "node",
-    testTimeout: 20_000,
+    // The archive/install tests are CPU and disk heavy; a full gate runs five
+    // coverage suites in parallel, so a 20 s per-test ceiling is too tight.
+    testTimeout: 60_000,
     coverage: {
       provider: "v8",
       reporter: ["text", "json-summary"],

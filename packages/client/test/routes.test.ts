@@ -1,4 +1,7 @@
 import { EventEmitter } from "node:events";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Readable } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import { Context } from "@deepseek-ai/cordis";
@@ -20,7 +23,10 @@ interface FakeResponse {
   headers: Record<string, string | number>;
   body: string;
   destroyed: boolean;
+  writableEnded: boolean;
   setHeader(name: string, value: string | number): void;
+  write(chunk: unknown): void;
+  flushHeaders(): void;
   end(chunk?: unknown): void;
   once(event: string, listener: (...args: unknown[]) => void): FakeResponse;
   off(event: string, listener: (...args: unknown[]) => void): FakeResponse;
@@ -32,11 +38,17 @@ function response(): FakeResponse {
     headers: {},
     body: "",
     destroyed: false,
+    writableEnded: false,
     setHeader(name, value) {
       this.headers[name.toLowerCase()] = value;
     },
+    write(chunk) {
+      this.body += String(chunk);
+    },
+    flushHeaders() {},
     end(chunk) {
-      this.body = chunk === undefined ? "" : String(chunk);
+      this.writableEnded = true;
+      this.body = chunk === undefined ? this.body : String(chunk);
     },
     once() {
       return this;
@@ -1029,7 +1041,7 @@ describe("overview robustness", () => {
 });
 
 describe("panel mounting", () => {
-  it("registers six exact routes and disposes them", () => {
+  it("registers eight exact routes and disposes them", () => {
     const register = vi.fn((route: { path: string }) => () => route);
     const disposed: unknown[] = [];
     const fake = {
@@ -1050,9 +1062,140 @@ describe("panel mounting", () => {
       "/api/dsh-env/paths",
       "/api/dsh-env/os",
       "/api/dsh-env/tool",
+      "/api/dsh-env/events",
+      "/api/dsh-env/conflict",
     ]);
     expect(disposed).toHaveLength(1);
     (disposed[0] as () => void)();
+  });
+
+  it("opens an SSE change stream with security and no-cache headers", async () => {
+    const routes = createRoutes({ tools } as unknown as Context, config);
+    const events = routes.find((route) => route.path === "/api/dsh-env/events")!;
+    const res = await call(
+      events,
+      request({ url: "/api/dsh-env/events", headers: { host: "127.0.0.1" } }),
+    );
+    expect(res.statusCode).toBe(200);
+    expect(res.headers["content-type"]).toContain("text/event-stream");
+    expect(res.headers["cache-control"]).toContain("no-cache");
+    expect(res.body).toContain("event: ready");
+  });
+
+  it("streams a changed event when a watched document changes", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-sse-"));
+    const lifecycle = new AbortController();
+    const context = {
+      tools,
+      get: (name: string) => (name === "envRuntime" ? { config: { dataDir } } : undefined),
+    } as unknown as Context;
+    const routes = createRoutes(
+      context,
+      { ...config, eventPollMs: 100, eventHeartbeatMs: 1_000 },
+      lifecycle.signal,
+    );
+    const events = routes.find((route) => route.path === "/api/dsh-env/events")!;
+    const res = await call(
+      events,
+      request({ url: "/api/dsh-env/events", headers: { host: "127.0.0.1" } }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await writeFile(join(dataDir, "state.json"), '{"revision":2}\n');
+    await new Promise((resolve) => setTimeout(resolve, 260));
+    expect(res.body).toContain("event: changed");
+    lifecycle.abort();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  it("resolves field-level conflicts through the runtime controller", async () => {
+    const resolve = vi.fn(async () => ({ resolved: ["sources.node[mirror].url"] }));
+    const discard = vi.fn(async () => undefined);
+    const fake = {
+      tools,
+      get: (name: string) =>
+        name === "envRuntime"
+          ? { resolveConfigConflict: resolve, discardConfigChanges: discard }
+          : undefined,
+    };
+    const routes = createRoutes(fake as unknown as Context, config);
+    const conflict = routes.find((route) => route.path === "/api/dsh-env/conflict")!;
+    const resolved = await call(
+      conflict,
+      request({
+        method: "POST",
+        url: "/api/dsh-env/conflict",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          action: "resolve",
+          choices: { "sources.node[mirror].url": "disk" },
+        }),
+      }),
+    );
+    expect(jsonBody(resolved)).toMatchObject({
+      ok: true,
+      data: { resolved: ["sources.node[mirror].url"] },
+    });
+    expect(resolve).toHaveBeenCalledWith({ "sources.node[mirror].url": "disk" });
+
+    const discarded = await call(
+      conflict,
+      request({
+        method: "POST",
+        url: "/api/dsh-env/conflict",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action: "discard" }),
+      }),
+    );
+    expect(jsonBody(discarded)).toMatchObject({ ok: true, data: { discarded: true } });
+    expect(discard).toHaveBeenCalled();
+
+    const invalid = await call(
+      conflict,
+      request({
+        method: "POST",
+        url: "/api/dsh-env/conflict",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action: "resolve", choices: { x: "other" } }),
+      }),
+    );
+    expect(invalid.statusCode).toBe(400);
+    expect(jsonBody(invalid).ok).toBe(false);
+
+    const badAction = await call(
+      conflict,
+      request({
+        method: "POST",
+        url: "/api/dsh-env/conflict",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action: "unknown" }),
+      }),
+    );
+    expect(badAction.statusCode).toBe(400);
+
+    const missingChoices = await call(
+      conflict,
+      request({
+        method: "POST",
+        url: "/api/dsh-env/conflict",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action: "resolve", choices: null }),
+      }),
+    );
+    expect(missingChoices.statusCode).toBe(400);
+
+    const unavailable = createRoutes({ tools } as unknown as Context, config).find(
+      (route) => route.path === "/api/dsh-env/conflict",
+    )!;
+    const missing = await call(
+      unavailable,
+      request({
+        method: "POST",
+        url: "/api/dsh-env/conflict",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action: "discard" }),
+      }),
+    );
+    expect(missing.statusCode).toBe(501);
   });
 
   it("aborts a tool when the client closes the request", () => {

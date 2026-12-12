@@ -16,6 +16,8 @@ export interface ApiClientOptions {
   base?: () => string;
   /** Fetch implementation. Defaults to `globalThis.fetch`. */
   fetch?: FetchLike;
+  /** EventSource factory; defaults to the browser constructor outside tests/SSR. */
+  eventSource?: (url: string) => EventSource;
 }
 
 export interface ApiClient {
@@ -31,8 +33,21 @@ export interface ApiClient {
 
 interface ApiEnvelope {
   ok?: boolean;
-  error?: { message?: string };
+  error?: { code?: string; message?: string; details?: unknown };
   data?: unknown;
+}
+
+/** Browser API failure that preserves the server's stable code and details. */
+export class ApiError extends Error {
+  readonly code?: string;
+  readonly details?: unknown;
+
+  constructor(message: string, code?: string, details?: unknown) {
+    super(message);
+    this.name = "ApiError";
+    this.code = code;
+    this.details = details;
+  }
 }
 
 /** Resolve an API path against the app origin, never the current route. */
@@ -103,7 +118,14 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
   const fetchImpl: FetchLike = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
   const listeners = new Set<() => void>();
   let channel: BroadcastChannel | undefined;
+  let events: EventSource | undefined;
+  let eventsOpened = false;
+  let lastLocalWriteAt = 0;
   const channelName = "dsh-env-panel-changes";
+
+  function emitChange(): void {
+    for (const listener of listeners) listener();
+  }
 
   function ensureChannel(): BroadcastChannel | undefined {
     if (channel) return channel;
@@ -114,7 +136,7 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
       (channel as BroadcastChannel & { unref?: () => void }).unref?.();
       channel.onmessage = (event: MessageEvent) => {
         if ((event.data as { type?: unknown } | null)?.type !== "changed") return;
-        for (const listener of listeners) listener();
+        emitChange();
       };
       return channel;
     } catch {
@@ -123,10 +145,50 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
     }
   }
 
+  /**
+   * Cross-process signal. EventSource sends no custom headers, so the stream is
+   * intentionally session-free: it only says "something changed" and every
+   * panel re-reads through its normal session-scoped requests.
+   */
+  function ensureEvents(): EventSource | undefined {
+    if (events) return events;
+    if (!options.eventSource && typeof document === "undefined") return undefined;
+    if (!options.eventSource && typeof EventSource !== "function") return undefined;
+    try {
+      const source = options.eventSource
+        ? options.eventSource(apiUrl("api/dsh-env/events", base()))
+        : new EventSource(apiUrl("api/dsh-env/events", base()));
+      source.addEventListener("changed", () => {
+        // A local write already woke panels immediately; avoid a second reload
+        // when the file watcher notices the same save.
+        if (Date.now() - lastLocalWriteAt < 1_500) return;
+        emitChange();
+      });
+      source.addEventListener("open", () => {
+        // Reconnected after a dropped stream: a change may have been missed.
+        if (eventsOpened) emitChange();
+        eventsOpened = true;
+      });
+      events = source;
+      return source;
+    } catch {
+      // `dsh-app://` or a restricted WebView may reject EventSource; local
+      // BroadcastChannel notifications still work.
+      return undefined;
+    }
+  }
+
+  function closeEvents(): void {
+    events?.close();
+    events = undefined;
+    eventsOpened = false;
+  }
+
   /** Wake this panel and sibling panels after a successful write. */
   function notifyChanged(): void {
-    for (const listener of listeners) listener();
-    ensureChannel()?.postMessage({ type: "changed" });
+    lastLocalWriteAt = Date.now();
+    emitChange();
+    if (listeners.size > 0) ensureChannel()?.postMessage({ type: "changed" });
   }
 
   async function request<T = unknown>(path: string, init?: RequestInit): Promise<T> {
@@ -168,7 +230,11 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
       throw new Error(`接口返回了非 JSON 内容（HTTP ${response.status}）`);
     }
     if (!response.ok || body?.ok === false) {
-      throw new Error(body?.error?.message || `请求失败（HTTP ${response.status}）`);
+      throw new ApiError(
+        body?.error?.message || `请求失败（HTTP ${response.status}）`,
+        body?.error?.code,
+        body?.error?.details,
+      );
     }
     const etag = response.headers.get("etag");
     if (method === "GET" && etag) cache.set(cacheKey, { etag, data: body.data });
@@ -199,8 +265,14 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
   function subscribeChanges(listener: () => void): () => void {
     listeners.add(listener);
     ensureChannel();
+    ensureEvents();
     return () => {
       listeners.delete(listener);
+      if (listeners.size === 0) {
+        closeEvents();
+        channel?.close();
+        channel = undefined;
+      }
     };
   }
 

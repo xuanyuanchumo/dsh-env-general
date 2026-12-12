@@ -1,6 +1,6 @@
 # DSH 宿主与社区插件实践
 
-> 状态：v0.9.29 调研稿。宿主基线 `@deepseek-ai/dsh-* 0.2.3-alpha.4`、`@deepseek-ai/cordis 4.1.0`；本项目为 pnpm workspace 六包插件。本文只记录可核对的宿主契约、本项目现状和可落地差距，不把宿主内部实现当作稳定 API。
+> 状态：v0.9.30 调研稿。宿主基线 `@deepseek-ai/dsh-* 0.2.3-alpha.4`、`@deepseek-ai/cordis 4.1.0`；本项目为 pnpm workspace 六包插件。本文只记录可核对的宿主契约、本项目现状和可落地差距，不把宿主内部实现当作稳定 API。
 
 ## 1. 宿主能力基线
 
@@ -122,6 +122,7 @@ bundle (宿主装配/配置 schema)
 17. v0.9.27 客户端分层：传输抽到 `client/api.ts`，`createApiClient` 支持注入 base/fetch；概览请求可中止；变量筛选用 `useDeferredValue`；错误边界本地化并支持重试。测试 768 / 62 文件。
 18. v0.9.28 配置三方合并：`runtime.json` 配置按加载/保存基线比较内存与磁盘，非重叠字段保留双方，源数组按 `id` 合并；重叠字段报 `E_STATE_INCONSISTENT` 并带路径；保存失败告警区分配置与作业。测试 772 / 62 文件。
 19. v0.9.29 端到端取消与边界收口：`callTool` 透传 `AbortSignal`，HTTP `aborted/close` 桥接工具 `exec.signal`；写工具成功才广播面板刷新，配置冲突有本地化提示与重载；锁超时/陈旧/重试配置化，shell 采样默认 `clean` 并支持 zsh/fish，Vault 列表报告轮换年龄与到期。测试 777 / 62 文件。
+20. v0.9.30 跨进程实时与字段级冲突：新增 `change-feed` 与 `GET /events` SSE，按共享 `dataDir` 的 `state.json`/`runtime.json` 元数据广播 `changed`；`EventSource` 与同上下文 `BroadcastChannel` 并存，本地写抑制 1.5 s，插件卸载 abort；`EnvError.details` 携带字段冲突，`POST /conflict` 支持逐字段 `mine`/`disk` 与放弃重载，面板逐字段预览。测试 791 / 63 文件。
 
 ### 5.1 DSH 打包装配的可复现命令
 
@@ -154,4 +155,4 @@ dsh --profile pkgprobe --no-open --port 0
 
 ## 7. 结论
 
-本项目已经具备“作用域语义核心 + 运行时管理 + 工具/面板双入口 + 计划/回滚/审计”的完整闭环，宿主适配遵循“探测能力、明确降级、稳定错误码”。v0.9.7 把项目级可移植 lock 落地后，跨机器复现从人工抄版本变成可校验文件；v0.9.8 补 Ruby 与 Volta/engines；v0.9.9 再补 `mise.toml`、Corepack `packageManager` 与 lock 缺源回退；v0.9.21–v0.9.29 依次补齐多宿主写协调、锁忙语义、配置并发保护、shell 采样、保存退避、跨宿主作业同步、客户端传输分层、配置三方合并与端到端取消。剩余高价值缺口是发布者签名的信任根轮换、配置冲突的跨进程实时订阅/可视化选择，以及更大数据量下的增量刷新。
+本项目已经具备“作用域语义核心 + 运行时管理 + 工具/面板双入口 + 计划/回滚/审计”的完整闭环，宿主适配遵循“探测能力、明确降级、稳定错误码”。v0.9.7 把项目级可移植 lock 落地后，跨机器复现从人工抄版本变成可校验文件；v0.9.8 补 Ruby 与 Volta/engines；v0.9.9 再补 `mise.toml`、Corepack `packageManager` 与 lock 缺源回退；v0.9.21–v0.9.30 依次补齐多宿主写协调、锁忙语义、配置并发保护、shell 采样、保存退避、跨宿主作业同步、客户端传输分层、配置三方合并与端到端取消。剩余高价值缺口是发布者签名的信任根轮换、shell 自动激活的宿主边界，以及更大数据量下的增量刷新；跨进程变更订阅与字段级冲突选择已在 v0.9.30 落地。

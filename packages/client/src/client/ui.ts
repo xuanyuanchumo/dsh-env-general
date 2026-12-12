@@ -1,6 +1,6 @@
 import type * as ReactNS from "react";
-import type { AnyProps, Locale, Ui } from "./types.js";
-import { errorText } from "./types.js";
+import type { AnyProps, ConfigConflictFieldView, Locale, Ui } from "./types.js";
+import { conflictFields, errorText } from "./types.js";
 import { ACCENT, CSS, PANEL_ID } from "./constants.js";
 import { createApiClient } from "./api.js";
 import { createI18n } from "./i18n.js";
@@ -67,7 +67,38 @@ export function createUi(React: typeof ReactNS, locale?: UiLocale): Ui {
     return () => style.remove();
   }
 
-  const { request, callTool, subscribeChanges } = createApiClient();
+  const api = createApiClient();
+  const { request, subscribeChanges } = api;
+  const conflictListeners = new Set<(fields: ConfigConflictFieldView[], reason: unknown) => void>();
+
+  /**
+   * Every component calls through this seam, so a conflict raised by a modal
+   * reaches the same global resolver as one raised by a page action.
+   */
+  async function callTool<T = any>(
+    name: string,
+    args?: Record<string, unknown>,
+    options?: { signal?: AbortSignal },
+  ): Promise<T> {
+    try {
+      return await api.callTool<T>(name, args, options);
+    } catch (reason) {
+      const fields = conflictFields(reason);
+      if (fields.length > 0) {
+        for (const listener of conflictListeners) listener(fields, reason);
+      }
+      throw reason;
+    }
+  }
+
+  function subscribeConfigConflict(
+    listener: (fields: ConfigConflictFieldView[], reason: unknown) => void,
+  ): () => void {
+    conflictListeners.add(listener);
+    return () => {
+      conflictListeners.delete(listener);
+    };
+  }
 
   function icon(name: string, size?: number): ReactNS.ReactNode {
     const common = {
@@ -364,6 +395,7 @@ export function createUi(React: typeof ReactNS, locale?: UiLocale): Ui {
     request,
     callTool,
     subscribeChanges,
+    subscribeConfigConflict,
     ensureStyles,
     icon,
     badge,

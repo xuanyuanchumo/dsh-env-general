@@ -71,6 +71,21 @@ export interface VersionFileApplyResult extends VersionFilePreview {
         reason: string;
     }>;
 }
+/** One overlapping field that needs a human decision after a concurrent save. */
+export interface ConfigConflictField {
+    /** Dot/bracket path, e.g. `sources.node[mirror].url`. */
+    path: string;
+    /** JSON preview of the loaded baseline, the in-memory value and disk value. */
+    base: string;
+    mine: string;
+    disk: string;
+}
+/** Error details returned with `E_STATE_INCONSISTENT` for a config conflict. */
+export interface ConfigConflictDetails {
+    conflicts: ConfigConflictField[];
+}
+/** Per-field resolution supplied by the panel. */
+export type ConfigConflictChoices = Record<string, "mine" | "disk">;
 /** Runtime version manager exposed as `ctx.envRuntime`. */
 export declare class EnvRuntimeService extends Service {
     readonly config: Config;
@@ -103,6 +118,25 @@ export declare class EnvRuntimeService extends Service {
     constructor(ctx: Context, config: Config);
     private loadDoc;
     private saveDoc;
+    /**
+     * Persist one already-merged configuration plus the freshest job projection.
+     * The caller holds both the in-process `doc-save` lock and the file lock.
+     */
+    private persistRuntimeConfig;
+    /**
+     * Resolve a concurrent `runtime.json` edit field by field. The in-memory
+     * document still holds the rejected write, so choosing `mine` keeps it while
+     * `disk` adopts the other window's value. Missing choices are reported again
+     * instead of silently choosing one side.
+     */
+    resolveConfigConflict(choices: ConfigConflictChoices): Promise<{
+        resolved: string[];
+    }>;
+    /**
+     * Drop the rejected in-memory configuration and adopt the disk document.
+     * Used by the panel's "reload configuration" action; job history stays live.
+     */
+    discardConfigChanges(): Promise<void>;
     /** Last persistence failure, surfaced through `runtime_job list`. */
     persistenceWarning(): string | undefined;
     /** Retry a transient save failure with bounded exponential backoff. */

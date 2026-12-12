@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -70,6 +70,146 @@ describe("runtime document configuration conflicts", () => {
     // would conflict forever, so only a reload can resolve it.
     await new Promise((resolve) => setTimeout(resolve, 1_500));
     expect(await readSources(dataDir)).not.toContain("a.json");
+  });
+
+  it("reports field-level values and adopts the disk side on request", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-conflict-fields-"));
+    temporary.push(dataDir);
+    const first = new EnvRuntimeService(
+      new Context(),
+      Config({ dataDir, offline: true, runtimes: [] }),
+    );
+    await first.chosen();
+    const second = new EnvRuntimeService(
+      new Context(),
+      Config({ dataDir, offline: true, runtimes: [] }),
+    );
+    await second.chosen();
+
+    await second.addSource("node", source("mirror", "https://example.test/b.json"));
+    let conflict: unknown;
+    try {
+      await first.addSource("node", source("mirror", "https://example.test/a.json"));
+    } catch (error) {
+      conflict = error;
+    }
+    const details = (conflict as { details?: { conflicts?: Array<Record<string, string>> } })
+      .details;
+    expect(details?.conflicts).toHaveLength(1);
+    expect(details?.conflicts?.[0]?.path).toContain("sources.node[mirror]");
+    expect(details?.conflicts?.[0]?.mine).toContain("a.json");
+    expect(details?.conflicts?.[0]?.disk).toContain("b.json");
+
+    const path = details!.conflicts![0]!.path!;
+    await expect(first.resolveConfigConflict({})).rejects.toMatchObject({
+      code: ErrorCode.stateInconsistent,
+      details: { conflicts: [expect.objectContaining({ path })] },
+    });
+    await first.resolveConfigConflict({ [path]: "disk" });
+    const saved = await readSources(dataDir);
+    expect(saved).toContain("b.json");
+    expect(saved).not.toContain("a.json");
+  });
+
+  it("can keep the in-memory side of a field-level conflict", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-conflict-mine-"));
+    temporary.push(dataDir);
+    const first = new EnvRuntimeService(
+      new Context(),
+      Config({ dataDir, offline: true, runtimes: [] }),
+    );
+    await first.chosen();
+    const second = new EnvRuntimeService(
+      new Context(),
+      Config({ dataDir, offline: true, runtimes: [] }),
+    );
+    await second.chosen();
+
+    await second.addSource("node", source("mirror", "https://example.test/b.json"));
+    let conflict: unknown;
+    try {
+      await first.addSource("node", source("mirror", "https://example.test/a.json"));
+    } catch (error) {
+      conflict = error;
+    }
+    const path = (conflict as { details?: { conflicts?: Array<{ path: string }> } }).details
+      ?.conflicts?.[0]?.path;
+    expect(path).toBeTruthy();
+
+    await first.resolveConfigConflict({ [path!]: "mine" });
+    const saved = await readSources(dataDir);
+    expect(saved).toContain("a.json");
+    expect(saved).not.toContain("b.json");
+  });
+
+  it("reports an unavailable disk document for both conflict actions", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-conflict-missing-"));
+    temporary.push(dataDir);
+    const service = new EnvRuntimeService(
+      new Context(),
+      Config({ dataDir, offline: true, runtimes: [] }),
+    );
+    await service.chosen();
+    await expect(service.resolveConfigConflict({})).rejects.toMatchObject({
+      code: ErrorCode.stateInconsistent,
+    });
+    await expect(service.discardConfigChanges()).rejects.toMatchObject({
+      code: ErrorCode.stateInconsistent,
+    });
+  });
+
+  it("cancels pending save retries before either conflict action", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-conflict-retry-"));
+    temporary.push(dataDir);
+    const service = new EnvRuntimeService(
+      new Context(),
+      Config({ dataDir, offline: true, runtimes: [] }),
+    );
+    await service.chosen();
+
+    // Block the data directory so installs keep a retry timer alive.
+    await rm(dataDir, { recursive: true, force: true });
+    await writeFile(dataDir, "blocked");
+    service.installBackground("node", "0.0.0-offline");
+    await waitFor(async () => Boolean(service.persistenceWarning()));
+    await expect(service.resolveConfigConflict({})).rejects.toBeInstanceOf(Error);
+
+    await rm(dataDir, { force: true });
+    await mkdir(dataDir, { recursive: true });
+    await rm(dataDir, { recursive: true, force: true });
+    await writeFile(dataDir, "blocked");
+    service.installBackground("node", "0.0.0-offline");
+    await waitFor(async () => Boolean(service.persistenceWarning()));
+    await expect(service.discardConfigChanges()).rejects.toBeInstanceOf(Error);
+  }, 60_000);
+
+  it("discards rejected in-memory changes and keeps later writes mergeable", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-conflict-discard-"));
+    temporary.push(dataDir);
+    const first = new EnvRuntimeService(
+      new Context(),
+      Config({ dataDir, offline: true, runtimes: [] }),
+    );
+    await first.chosen();
+    const second = new EnvRuntimeService(
+      new Context(),
+      Config({ dataDir, offline: true, runtimes: [] }),
+    );
+    await second.chosen();
+
+    await second.addSource("node", source("mirror", "https://example.test/b.json"));
+    await expect(
+      first.addSource("node", source("mirror", "https://example.test/a.json")),
+    ).rejects.toMatchObject({
+      code: ErrorCode.stateInconsistent,
+    });
+    await first.discardConfigChanges();
+    await first.addSource("node", source("mirror-c"));
+
+    const saved = await readSources(dataDir);
+    expect(saved).toContain("b.json");
+    expect(saved).toContain("mirror-c");
+    expect(saved).not.toContain("a.json");
   });
 
   it("merges different sources added to the same runtime", async () => {

@@ -282,6 +282,10 @@ export interface Ui {
     options?: { signal?: AbortSignal },
   ) => Promise<T>;
   subscribeChanges?: (listener: () => void) => () => void;
+  /** Observe field-level configuration conflicts from any component's tool call. */
+  subscribeConfigConflict?: (
+    listener: (fields: ConfigConflictFieldView[], reason: unknown) => void,
+  ) => () => void;
   ensureStyles: () => () => void;
   icon: (name: string, size?: number) => ReactNS.ReactNode;
   badge: (text: string, className?: string) => ReactNS.ReactNode;
@@ -304,7 +308,39 @@ export function errorText(reason: unknown): string {
   return reason instanceof Error ? reason.message : String(reason);
 }
 
+export interface ConfigConflictFieldView {
+  path: string;
+  base: string;
+  mine: string;
+  disk: string;
+}
+
 /** True when the server rejected a save because another window changed the same fields. */
 export function isConfigConflict(message: string): boolean {
   return /configuration changed by another DSH window/u.test(message);
+}
+
+/** Extract field-level conflict details from an API error without trusting its shape. */
+export function conflictFields(reason: unknown): ConfigConflictFieldView[] {
+  const details = (reason as { details?: { conflicts?: unknown } } | null)?.details;
+  if (!details || !Array.isArray(details.conflicts)) return [];
+  const fields: ConfigConflictFieldView[] = [];
+  for (const value of details.conflicts) {
+    if (!value || typeof value !== "object") continue;
+    const row = value as Record<string, unknown>;
+    if (
+      typeof row.path !== "string" ||
+      typeof row.mine !== "string" ||
+      typeof row.disk !== "string"
+    ) {
+      continue;
+    }
+    fields.push({
+      path: row.path,
+      base: typeof row.base === "string" ? row.base : "",
+      mine: row.mine,
+      disk: row.disk,
+    });
+  }
+  return fields;
 }

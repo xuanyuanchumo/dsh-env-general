@@ -3558,6 +3558,40 @@ function canonicalJson(value) {
 	if (value && typeof value === "object") return `{${Object.entries(value).sort(([left], [right]) => left.localeCompare(right)).map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(",")}}`;
 	return JSON.stringify(value) ?? "null";
 }
+function conflictPreview(value) {
+	let text;
+	try {
+		text = JSON.stringify(value) ?? "null";
+	} catch {
+		text = String(value);
+	}
+	return text.length > 2e3 ? `${text.slice(0, 1997)}...` : text;
+}
+function configConflictField(path, base, mine, disk) {
+	return {
+		path: path || "<root>",
+		base: conflictPreview(base),
+		mine: conflictPreview(mine),
+		disk: conflictPreview(disk)
+	};
+}
+/** Apply a panel choice or record the field for a later decision. */
+function resolveConflict(path, base, mine, disk, conflicts, choices) {
+	const key = path || "<root>";
+	if (choices?.[key] === "disk") return {
+		resolved: true,
+		value: disk
+	};
+	if (choices?.[key] === "mine") return {
+		resolved: true,
+		value: mine
+	};
+	conflicts.push(configConflictField(key, base, mine, disk));
+	return {
+		resolved: false,
+		value: mine
+	};
+}
 function isRecord(value) {
 	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
@@ -3576,16 +3610,13 @@ function configFingerprint(doc) {
 * id is the identity, so two windows adding different sources do not conflict.
 * Arrays without ids, or with duplicate ids, stay conservative and conflict.
 */
-function mergeConfigArray(base, memory, disk, path, conflicts) {
+function mergeConfigArray(base, memory, disk, path, conflicts, choices) {
 	const keyed = (value) => isRecord(value) && typeof value.id === "string";
 	if (![
 		...base,
 		...memory,
 		...disk
-	].every(keyed)) {
-		conflicts.push(path || "<root>");
-		return memory;
-	}
+	].every(keyed)) return resolveConflict(path, base, memory, disk, conflicts, choices).value;
 	const index = (items) => {
 		const map = /* @__PURE__ */ new Map();
 		for (const item of items) {
@@ -3597,10 +3628,7 @@ function mergeConfigArray(base, memory, disk, path, conflicts) {
 	const baseItems = index(base);
 	const memoryItems = index(memory);
 	const diskItems = index(disk);
-	if (baseItems.size !== base.length || memoryItems.size !== memory.length || diskItems.size !== disk.length) {
-		conflicts.push(path || "<root>");
-		return memory;
-	}
+	if (baseItems.size !== base.length || memoryItems.size !== memory.length || diskItems.size !== disk.length) return resolveConflict(path, base, memory, disk, conflicts, choices).value;
 	const ids = /* @__PURE__ */ new Set([
 		...baseItems.keys(),
 		...memoryItems.keys(),
@@ -3608,7 +3636,7 @@ function mergeConfigArray(base, memory, disk, path, conflicts) {
 	]);
 	const merged = [];
 	for (const id of ids) {
-		const value = mergeConfigValue(baseItems.get(id), memoryItems.get(id), diskItems.get(id), `${path}[${id}]`, conflicts);
+		const value = mergeConfigValue(baseItems.get(id), memoryItems.get(id), diskItems.get(id), `${path}[${id}]`, conflicts, choices);
 		if (value !== void 0) merged.push(value);
 	}
 	return merged;
@@ -3620,14 +3648,14 @@ function mergeConfigArray(base, memory, disk, path, conflicts) {
 * windows editing different runtimes, fields or sources do not discard each
 * other; arrays and scalars that both moved differently are genuine conflicts.
 */
-function mergeConfigValue(base, memory, disk, path, conflicts) {
+function mergeConfigValue(base, memory, disk, path, conflicts, choices) {
 	const memoryJson = canonicalJson(memory);
 	const diskJson = canonicalJson(disk);
 	const baseJson = canonicalJson(base);
 	if (memoryJson === diskJson) return memory;
 	if (memoryJson === baseJson) return disk;
 	if (diskJson === baseJson) return memory;
-	if (Array.isArray(memory) && Array.isArray(disk) && (base === void 0 || Array.isArray(base))) return mergeConfigArray(Array.isArray(base) ? base : [], memory, disk, path, conflicts);
+	if (Array.isArray(memory) && Array.isArray(disk) && (base === void 0 || Array.isArray(base))) return mergeConfigArray(Array.isArray(base) ? base : [], memory, disk, path, conflicts, choices);
 	if (isRecord(memory) && isRecord(disk) && (base === void 0 || isRecord(base))) {
 		const baseRecord = isRecord(base) ? base : {};
 		const merged = {};
@@ -3637,19 +3665,18 @@ function mergeConfigValue(base, memory, disk, path, conflicts) {
 			...Object.keys(disk)
 		]);
 		for (const key of keys) {
-			const value = mergeConfigValue(baseRecord[key], memory[key], disk[key], path ? `${path}.${key}` : key, conflicts);
+			const value = mergeConfigValue(baseRecord[key], memory[key], disk[key], path ? `${path}.${key}` : key, conflicts, choices);
 			if (value !== void 0) merged[key] = value;
 		}
 		return merged;
 	}
-	conflicts.push(path || "<root>");
-	return memory;
+	return resolveConflict(path, base, memory, disk, conflicts, choices).value;
 }
 /** Merge the configuration halves; conflicts list overlapping field paths. */
-function mergeConfig(base, memory, disk) {
+function mergeConfig(base, memory, disk, choices) {
 	const conflicts = [];
 	return {
-		value: mergeConfigValue(base, memory, disk, "", conflicts),
+		value: mergeConfigValue(base, memory, disk, "", conflicts, choices),
 		conflicts
 	};
 }
@@ -3740,27 +3767,16 @@ var EnvRuntimeService = class extends Service {
 					retryMs: this.config.lockRetryMs
 				});
 				const disk = await this.readDiskDoc();
+				let nextConfig = configOf(this.doc);
 				if (disk) {
 					const base = this.configBaseline;
 					if (base) {
 						const merged = mergeConfig(base, configOf(this.doc), configOf(disk));
-						if (merged.conflicts.length > 0) throw new EnvError(ErrorCode.stateInconsistent, `runtime.json configuration changed by another DSH window in overlapping fields (${merged.conflicts.join(", ")}); reopen the panel before saving`);
-						this.doc = {
-							...merged.value,
-							jobs: this.doc.jobs
-						};
-					} else this.doc = {
-						...disk,
-						jobs: this.doc.jobs
-					};
+						if (merged.conflicts.length > 0) throw new EnvError(ErrorCode.stateInconsistent, `runtime.json configuration changed by another DSH window in overlapping fields (${merged.conflicts.map((field) => field.path).join(", ")}); reopen the panel before saving`, { details: { conflicts: merged.conflicts } });
+						nextConfig = merged.value;
+					} else nextConfig = configOf(disk);
 				}
-				this.doc.jobs = await this.mergeJobsWithDisk(this.doc.jobs ?? []);
-				const tmp = `${this.docPath}.tmp-${randomUUID().slice(0, 8)}`;
-				await writeFile(tmp, JSON.stringify(this.doc, null, 2), { mode: 384 });
-				await rename(tmp, this.docPath);
-				this.configBaseline = configOf(this.doc);
-				this.persistenceFailure = void 0;
-				this.saveRetryAttempts = 0;
+				await this.persistRuntimeConfig(nextConfig);
 			} catch (error) {
 				const message = error.message ?? String(error);
 				const conflict = error instanceof EnvError && error.code === ErrorCode.stateInconsistent && message.includes("configuration changed");
@@ -3771,6 +3787,78 @@ var EnvRuntimeService = class extends Service {
 			} finally {
 				await fileLock?.release();
 			}
+		});
+	}
+	/**
+	* Persist one already-merged configuration plus the freshest job projection.
+	* The caller holds both the in-process `doc-save` lock and the file lock.
+	*/
+	async persistRuntimeConfig(value) {
+		this.doc = {
+			...value,
+			jobs: this.doc.jobs
+		};
+		this.doc.jobs = await this.mergeJobsWithDisk(this.doc.jobs ?? []);
+		const tmp = `${this.docPath}.tmp-${randomUUID().slice(0, 8)}`;
+		await writeFile(tmp, JSON.stringify(this.doc, null, 2), { mode: 384 });
+		await rename(tmp, this.docPath);
+		this.configBaseline = configOf(this.doc);
+		this.persistenceFailure = void 0;
+		this.saveRetryAttempts = 0;
+	}
+	/**
+	* Resolve a concurrent `runtime.json` edit field by field. The in-memory
+	* document still holds the rejected write, so choosing `mine` keeps it while
+	* `disk` adopts the other window's value. Missing choices are reported again
+	* instead of silently choosing one side.
+	*/
+	async resolveConfigConflict(choices) {
+		await this.loaded;
+		if (this.saveRetryTimer) {
+			clearTimeout(this.saveRetryTimer);
+			this.saveRetryTimer = void 0;
+		}
+		return this.lock("doc-save", async () => {
+			let fileLock;
+			try {
+				await mkdir(dirname(this.docPath), { recursive: true });
+				fileLock = await acquireFileLock(`${this.docPath}.lock`, {
+					timeoutMs: this.config.lockTimeoutMs,
+					staleMs: this.config.lockStaleMs,
+					retryMs: this.config.lockRetryMs
+				});
+				const disk = await this.readDiskDoc();
+				const base = this.configBaseline;
+				if (!disk || !base) throw new EnvError(ErrorCode.stateInconsistent, "runtime.json is unavailable; reload the panel before resolving conflicts");
+				const merged = mergeConfig(base, configOf(this.doc), configOf(disk), choices);
+				if (merged.conflicts.length > 0) throw new EnvError(ErrorCode.stateInconsistent, `runtime.json still has overlapping fields (${merged.conflicts.map((field) => field.path).join(", ")}); choose mine or disk for every field`, { details: { conflicts: merged.conflicts } });
+				await this.persistRuntimeConfig(merged.value);
+				return { resolved: Object.keys(choices) };
+			} finally {
+				await fileLock?.release();
+			}
+		});
+	}
+	/**
+	* Drop the rejected in-memory configuration and adopt the disk document.
+	* Used by the panel's "reload configuration" action; job history stays live.
+	*/
+	async discardConfigChanges() {
+		await this.loaded;
+		if (this.saveRetryTimer) {
+			clearTimeout(this.saveRetryTimer);
+			this.saveRetryTimer = void 0;
+		}
+		await this.lock("doc-save", async () => {
+			const disk = await this.readDiskDoc();
+			if (!disk) throw new EnvError(ErrorCode.stateInconsistent, "runtime.json is unavailable; there is nothing to reload");
+			this.doc = {
+				...disk,
+				jobs: this.doc.jobs
+			};
+			this.configBaseline = configOf(this.doc);
+			this.persistenceFailure = void 0;
+			this.saveRetryAttempts = 0;
 		});
 	}
 	/** Last persistence failure, surfaced through `runtime_job list`. */

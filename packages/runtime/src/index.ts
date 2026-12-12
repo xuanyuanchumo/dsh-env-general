@@ -8,6 +8,11 @@ declare module "@deepseek-ai/cordis" {
 }
 
 export { Config, EnvRuntimeService } from "./service.js";
+export type {
+  ConfigConflictChoices,
+  ConfigConflictDetails,
+  ConfigConflictField,
+} from "./service.js";
 export type { Config as RuntimeConfig } from "./service.js";
 export type {
   VersionFileAction,

@@ -10,6 +10,29 @@
     function isConfigConflict(message) {
       return /configuration changed by another DSH window/u.test(message);
     }
+    /** Extract field-level conflict details from an API error without trusting its shape. */
+    function conflictFields(reason) {
+      const details = reason?.details;
+      if (!details || !Array.isArray(details.conflicts)) return [];
+      const fields = [];
+      for (const value of details.conflicts) {
+        if (!value || typeof value !== "object") continue;
+        const row = value;
+        if (
+          typeof row.path !== "string" ||
+          typeof row.mine !== "string" ||
+          typeof row.disk !== "string"
+        )
+          continue;
+        fields.push({
+          path: row.path,
+          base: typeof row.base === "string" ? row.base : "",
+          mine: row.mine,
+          disk: row.disk,
+        });
+      }
+      return fields;
+    }
     var REPO_URL = "https://github.com/xuanyuanchumo/dsh-env-general";
     var ISSUES_URL = `${REPO_URL}/issues`;
     var RELEASES_URL = `${REPO_URL}/releases`;
@@ -346,6 +369,18 @@
           notify,
           setError,
         );
+        const [conflict, setConflict] = useState(null);
+        const [conflictChoices, setConflictChoices] = useState({});
+        const [conflictBusy, setConflictBusy] = useState(false);
+        useEffect(() => {
+          if (!ui.subscribeConfigConflict) return;
+          return ui.subscribeConfigConflict((fields, reason) => {
+            setConflict(fields);
+            setConflictChoices(Object.fromEntries(fields.map((field) => [field.path, "mine"])));
+            setError(errorText(reason));
+            setModal(null);
+          });
+        }, []);
         const scopes = data?.scopes || [];
         const entries = data?.entries || [];
         const busy = loading || detailLoading;
@@ -386,6 +421,48 @@
           reload();
           setRefreshToken((value) => value + 1);
         };
+        const clearConflict = () => {
+          setConflict(null);
+          setConflictChoices({});
+        };
+        /** POST one resolver decision; both actions persist/discard under the doc lock. */
+        const applyConflictAction = async (body, message) => {
+          setConflictBusy(true);
+          try {
+            await ui.request("/api/dsh-env/conflict", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify(body),
+            });
+            clearConflict();
+            setError("");
+            notify(message);
+            refreshAll();
+          } catch (reason) {
+            const fields = conflictFields(reason);
+            if (fields.length > 0) {
+              setConflict(fields);
+              setConflictChoices((current) =>
+                Object.fromEntries(
+                  fields.map((field) => [field.path, current[field.path] ?? "mine"]),
+                ),
+              );
+            }
+            setError(errorText(reason));
+          } finally {
+            setConflictBusy(false);
+          }
+        };
+        const resolveConflict = () =>
+          applyConflictAction(
+            {
+              action: "resolve",
+              choices: conflictChoices,
+            },
+            t("app.conflictResolved"),
+          );
+        const discardConflict = () =>
+          applyConflictAction({ action: "discard" }, t("app.conflictDiscarded"));
         const copyText = async (text, message) => {
           try {
             await navigator.clipboard.writeText(text);
@@ -995,16 +1072,15 @@
                   h(
                     "div",
                     { className: "dsh-env-banner-actions" },
-                    isConfigConflict(error)
+                    isConfigConflict(error) && !(conflict && conflict.length > 0)
                       ? h(
                           "button",
                           {
                             className: "dsh-env-btn",
                             onClick: () => {
-                              setError("");
-                              reload();
+                              discardConflict();
                             },
-                            disabled: busy,
+                            disabled: busy || conflictBusy,
                           },
                           t("app.conflictReload"),
                         )
@@ -1028,6 +1104,89 @@
                           },
                           t("common.retry"),
                         ),
+                  ),
+                )
+              : null,
+            conflict && conflict.length > 0
+              ? h(
+                  "div",
+                  { className: "dsh-env-conflict" },
+                  h("div", { className: "dsh-env-conflict-title" }, t("app.conflictTitle")),
+                  h("div", { className: "dsh-env-conflict-hint" }, t("app.conflictChoose")),
+                  ...conflict.map((field) =>
+                    h(
+                      "div",
+                      {
+                        className: "dsh-env-conflict-row",
+                        key: field.path,
+                      },
+                      h("code", { className: "dsh-env-conflict-path" }, field.path),
+                      h(
+                        "div",
+                        { className: "dsh-env-conflict-base" },
+                        h("span", { className: "dsh-env-conflict-label" }, t("app.conflictBase")),
+                        h("code", null, field.base || "—"),
+                      ),
+                      h(
+                        "div",
+                        { className: "dsh-env-conflict-choices" },
+                        h(
+                          "button",
+                          {
+                            className:
+                              "dsh-env-conflict-choice" +
+                              (conflictChoices[field.path] === "mine" ? " active" : ""),
+                            onClick: () =>
+                              setConflictChoices((current) => ({
+                                ...current,
+                                [field.path]: "mine",
+                              })),
+                            disabled: conflictBusy,
+                          },
+                          h("span", { className: "dsh-env-conflict-label" }, t("app.conflictMine")),
+                          h("code", null, field.mine),
+                        ),
+                        h(
+                          "button",
+                          {
+                            className:
+                              "dsh-env-conflict-choice" +
+                              (conflictChoices[field.path] === "disk" ? " active" : ""),
+                            onClick: () =>
+                              setConflictChoices((current) => ({
+                                ...current,
+                                [field.path]: "disk",
+                              })),
+                            disabled: conflictBusy,
+                          },
+                          h("span", { className: "dsh-env-conflict-label" }, t("app.conflictDisk")),
+                          h("code", null, field.disk),
+                        ),
+                      ),
+                    ),
+                  ),
+                  h(
+                    "div",
+                    { className: "dsh-env-conflict-actions" },
+                    h(
+                      "button",
+                      {
+                        className: "dsh-env-btn primary",
+                        onClick: () => void resolveConflict(),
+                        disabled: conflictBusy || busy,
+                      },
+                      conflictBusy ? h("span", { className: "dsh-env-spin" }) : null,
+                      t("app.conflictApply"),
+                    ),
+                    h(
+                      "button",
+                      {
+                        className: "dsh-env-btn",
+                        onClick: () => void discardConflict(),
+                        disabled: conflictBusy || busy,
+                      },
+                      t("app.conflictDiscard"),
+                    ),
                   ),
                 )
               : null,
@@ -6130,6 +6289,15 @@
         "app.renderFailed": "环境面板渲染失败：{message}",
         "app.conflictHint": "另一个 DSH 窗口修改了相同配置，磁盘内容未被覆盖。",
         "app.conflictReload": "重新加载配置",
+        "app.conflictTitle": "字段级冲突",
+        "app.conflictChoose": "逐项选择保留本窗口的值，或采用磁盘上另一个窗口的值。",
+        "app.conflictBase": "基线",
+        "app.conflictMine": "我的值",
+        "app.conflictDisk": "磁盘值",
+        "app.conflictApply": "应用选择并保存",
+        "app.conflictDiscard": "放弃我的修改",
+        "app.conflictResolved": "冲突已解决并保存",
+        "app.conflictDiscarded": "已放弃本窗口的配置修改",
         "common.copy": "复制",
         "common.retry": "重试",
         "feedback.title": "反馈与支持",
@@ -6204,6 +6372,16 @@
         "app.conflictHint":
           "Another DSH window changed overlapping configuration; the disk copy was not overwritten.",
         "app.conflictReload": "Reload configuration",
+        "app.conflictTitle": "Field-level conflicts",
+        "app.conflictChoose":
+          "Choose this window's value or the disk value from the other window for each field.",
+        "app.conflictBase": "Base",
+        "app.conflictMine": "Mine",
+        "app.conflictDisk": "Disk",
+        "app.conflictApply": "Apply choices and save",
+        "app.conflictDiscard": "Discard my changes",
+        "app.conflictResolved": "Conflicts resolved and saved",
+        "app.conflictDiscarded": "Discarded this window's configuration changes",
         "common.copy": "Copy",
         "common.retry": "Retry",
         "feedback.title": "Feedback & support",
@@ -8549,6 +8727,19 @@
 .dsh-env-banner.info{border-color:rgba(47,107,255,.25);background:rgba(47,107,255,.055);color:var(--dsh-env-accent-ink)}
 .dsh-env-banner-row{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
 .dsh-env-banner-actions{display:flex;align-items:center;gap:10px;flex:0 0 auto}
+.dsh-env-conflict{border:1px solid rgba(214,158,46,.42);background:rgba(214,158,46,.06);border-radius:10px;padding:11px 12px;margin:0 0 12px}
+.dsh-env-conflict-title{font-size:13px;font-weight:650;margin-bottom:3px}
+.dsh-env-conflict-hint{font-size:11px;color:var(--dsw-alias-label-tertiary,var(--dsh-env-faint));margin-bottom:9px;line-height:1.55}
+.dsh-env-conflict-row{padding:8px 0;border-top:1px solid rgba(214,158,46,.18)}
+.dsh-env-conflict-path{display:block;font-size:11px;margin-bottom:6px;word-break:break-all}
+.dsh-env-conflict-base{display:flex;gap:6px;align-items:flex-start;margin-bottom:6px;font-size:10px;color:var(--dsw-alias-label-tertiary,var(--dsh-env-faint))}
+.dsh-env-conflict-base code{font-size:10px;line-height:1.45;max-height:48px;overflow:auto;white-space:pre-wrap;word-break:break-all;color:inherit}
+.dsh-env-conflict-choices{display:grid;grid-template-columns:1fr 1fr;gap:7px}
+.dsh-env-conflict-choice{display:flex;flex-direction:column;align-items:flex-start;gap:4px;text-align:left;border:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line));border-radius:8px;background:var(--dsw-alias-bg-base,#fff);color:inherit;padding:7px 8px;cursor:pointer;min-width:0}
+.dsh-env-conflict-choice.active{border-color:var(--dsh-env-accent);background:rgba(79,124,255,.09)}
+.dsh-env-conflict-choice code{font-size:10px;line-height:1.45;max-height:70px;overflow:auto;white-space:pre-wrap;word-break:break-all}
+.dsh-env-conflict-label{font-size:11px;font-weight:650}
+.dsh-env-conflict-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
 .dsh-env-feedback-intro{line-height:1.65;margin-bottom:10px}
 .dsh-env-repo-card{border:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line));border-radius:10px;padding:10px 12px;margin-bottom:14px;background:var(--dsw-alias-bg-base,#fff)}
 .dsh-env-repo-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:5px}
@@ -8638,6 +8829,17 @@
 @media (max-width:560px){.dsh-env-grid{grid-template-columns:1fr 1fr}.dsh-env-value{max-width:160px}.dsh-env-head{padding:14px 14px 10px}.dsh-env-scroll{padding:0 14px 20px}.dsh-env-tabs{padding-left:14px}.dsh-env-feedback-label,.dsh-env-github-label{display:none}}
 `;
     // src/client/api.ts
+    /** Browser API failure that preserves the server's stable code and details. */
+    var ApiError = class extends Error {
+      code;
+      details;
+      constructor(message, code, details) {
+        super(message);
+        this.name = "ApiError";
+        this.code = code;
+        this.details = details;
+      }
+    };
     /** Resolve an API path against the app origin, never the current route. */
     function apiUrl(path, base) {
       return new URL(path.startsWith("/") ? path : `/${path}`, base).toString();
@@ -8701,7 +8903,13 @@
       const fetchImpl = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
       const listeners = /* @__PURE__ */ new Set();
       let channel;
+      let events;
+      let eventsOpened = false;
+      let lastLocalWriteAt = 0;
       const channelName = "dsh-env-panel-changes";
+      function emitChange() {
+        for (const listener of listeners) listener();
+      }
       function ensureChannel() {
         if (channel) return channel;
         if (typeof BroadcastChannel !== "function") return void 0;
@@ -8710,17 +8918,50 @@
           channel.unref?.();
           channel.onmessage = (event) => {
             if (event.data?.type !== "changed") return;
-            for (const listener of listeners) listener();
+            emitChange();
           };
           return channel;
         } catch {
           return;
         }
       }
+      /**
+       * Cross-process signal. EventSource sends no custom headers, so the stream is
+       * intentionally session-free: it only says "something changed" and every
+       * panel re-reads through its normal session-scoped requests.
+       */
+      function ensureEvents() {
+        if (events) return events;
+        if (!options.eventSource && typeof document === "undefined") return void 0;
+        if (!options.eventSource && typeof EventSource !== "function") return void 0;
+        try {
+          const source = options.eventSource
+            ? options.eventSource(apiUrl("api/dsh-env/events", base()))
+            : new EventSource(apiUrl("api/dsh-env/events", base()));
+          source.addEventListener("changed", () => {
+            if (Date.now() - lastLocalWriteAt < 1500) return;
+            emitChange();
+          });
+          source.addEventListener("open", () => {
+            if (eventsOpened) emitChange();
+            eventsOpened = true;
+          });
+          events = source;
+          return source;
+        } catch {
+          return;
+        }
+      }
+      function closeEvents() {
+        events?.close();
+        events = void 0;
+        eventsOpened = false;
+      }
       /** Wake this panel and sibling panels after a successful write. */
       function notifyChanged() {
-        for (const listener of listeners) listener();
-        ensureChannel()?.postMessage({ type: "changed" });
+        lastLocalWriteAt = Date.now();
+        emitChange();
+        if (listeners.size > 0) ensureChannel()?.postMessage({ type: "changed" });
       }
       async function request(path, init) {
         const baseUrl = base();
@@ -8751,7 +8992,11 @@
           throw new Error(`接口返回了非 JSON 内容（HTTP ${response.status}）`);
         }
         if (!response.ok || body?.ok === false)
-          throw new Error(body?.error?.message || `请求失败（HTTP ${response.status}）`);
+          throw new ApiError(
+            body?.error?.message || `请求失败（HTTP ${response.status}）`,
+            body?.error?.code,
+            body?.error?.details,
+          );
         const etag = response.headers.get("etag");
         if (method === "GET" && etag)
           cache.set(cacheKey, {
@@ -8780,8 +9025,14 @@
       function subscribeChanges(listener) {
         listeners.add(listener);
         ensureChannel();
+        ensureEvents();
         return () => {
           listeners.delete(listener);
+          if (listeners.size === 0) {
+            closeEvents();
+            channel?.close();
+            channel = void 0;
+          }
         };
       }
       return {
@@ -9490,7 +9741,28 @@
         document.head.appendChild(style);
         return () => style.remove();
       }
-      const { request, callTool, subscribeChanges } = createApiClient();
+      const api = createApiClient();
+      const { request, subscribeChanges } = api;
+      const conflictListeners = /* @__PURE__ */ new Set();
+      /**
+       * Every component calls through this seam, so a conflict raised by a modal
+       * reaches the same global resolver as one raised by a page action.
+       */
+      async function callTool(name, args, options) {
+        try {
+          return await api.callTool(name, args, options);
+        } catch (reason) {
+          const fields = conflictFields(reason);
+          if (fields.length > 0) for (const listener of conflictListeners) listener(fields, reason);
+          throw reason;
+        }
+      }
+      function subscribeConfigConflict(listener) {
+        conflictListeners.add(listener);
+        return () => {
+          conflictListeners.delete(listener);
+        };
+      }
       function icon(name, size) {
         const common = {
           className: "dsh-env-icon",
@@ -9832,6 +10104,7 @@
         request,
         callTool,
         subscribeChanges,
+        subscribeConfigConflict,
         ensureStyles,
         icon,
         badge,

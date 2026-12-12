@@ -10,6 +10,10 @@ export interface Config {
     enabled: boolean;
     maxBodyBytes: number;
     timeoutMs: number;
+    /** Cross-process metadata poll interval for the SSE feed. */
+    eventPollMs?: number;
+    /** Idle SSE keep-alive interval. */
+    eventHeartbeatMs?: number;
 }
 /** Schemastery schema of {@link Config}. */
 export declare const Config: Schema<Config>;
@@ -23,6 +27,10 @@ export interface ToolRegistry {
 }
 /** Optional face of the core service used for a merged, read-only view. */
 export interface CoreFace {
+    /** Public core config; only the data directory is needed for file watching. */
+    config?: {
+        dataDir?: string;
+    };
     resolve?: (scope: string, windows?: boolean) => Promise<{
         values: Record<string, {
             value: string;
@@ -121,7 +129,7 @@ export declare function buildOsView(tools: ToolRegistry, options?: {
     domains?: string[];
 }): Promise<Record<string, unknown>>;
 /** Create the exact routes this panel owns. Exported for contract tests. */
-export declare function createRoutes(ctx: Context, config: Config): Route[];
+export declare function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSignal): Route[];
 /** Mount the browser bridge when a web server is part of this host. */
 export declare function apply(ctx: Context, config: Config): void;
 export {};

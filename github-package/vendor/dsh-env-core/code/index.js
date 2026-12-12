@@ -53,9 +53,12 @@ const ErrorCode = {
 };
 /** Error type shared by every dsh-env-general package. */
 var EnvError = class extends HarnessError {
+	/** Structured, non-secret context for UI or callers that must decide. */
+	details;
 	constructor(code, message, options) {
 		super(message, code, options);
 		this.name = "EnvError";
+		if (options?.details !== void 0) this.details = options.details;
 	}
 };
 /** True when the value is an EnvError carrying a stable code. */

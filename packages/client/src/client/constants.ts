@@ -41,6 +41,19 @@ export const CSS = `
 .dsh-env-banner.info{border-color:rgba(47,107,255,.25);background:rgba(47,107,255,.055);color:var(--dsh-env-accent-ink)}
 .dsh-env-banner-row{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
 .dsh-env-banner-actions{display:flex;align-items:center;gap:10px;flex:0 0 auto}
+.dsh-env-conflict{border:1px solid rgba(214,158,46,.42);background:rgba(214,158,46,.06);border-radius:10px;padding:11px 12px;margin:0 0 12px}
+.dsh-env-conflict-title{font-size:13px;font-weight:650;margin-bottom:3px}
+.dsh-env-conflict-hint{font-size:11px;color:var(--dsw-alias-label-tertiary,var(--dsh-env-faint));margin-bottom:9px;line-height:1.55}
+.dsh-env-conflict-row{padding:8px 0;border-top:1px solid rgba(214,158,46,.18)}
+.dsh-env-conflict-path{display:block;font-size:11px;margin-bottom:6px;word-break:break-all}
+.dsh-env-conflict-base{display:flex;gap:6px;align-items:flex-start;margin-bottom:6px;font-size:10px;color:var(--dsw-alias-label-tertiary,var(--dsh-env-faint))}
+.dsh-env-conflict-base code{font-size:10px;line-height:1.45;max-height:48px;overflow:auto;white-space:pre-wrap;word-break:break-all;color:inherit}
+.dsh-env-conflict-choices{display:grid;grid-template-columns:1fr 1fr;gap:7px}
+.dsh-env-conflict-choice{display:flex;flex-direction:column;align-items:flex-start;gap:4px;text-align:left;border:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line));border-radius:8px;background:var(--dsw-alias-bg-base,#fff);color:inherit;padding:7px 8px;cursor:pointer;min-width:0}
+.dsh-env-conflict-choice.active{border-color:var(--dsh-env-accent);background:rgba(79,124,255,.09)}
+.dsh-env-conflict-choice code{font-size:10px;line-height:1.45;max-height:70px;overflow:auto;white-space:pre-wrap;word-break:break-all}
+.dsh-env-conflict-label{font-size:11px;font-weight:650}
+.dsh-env-conflict-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
 .dsh-env-feedback-intro{line-height:1.65;margin-bottom:10px}
 .dsh-env-repo-card{border:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line));border-radius:10px;padding:10px 12px;margin-bottom:14px;background:var(--dsw-alias-bg-base,#fff)}
 .dsh-env-repo-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:5px}
