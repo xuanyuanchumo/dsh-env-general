@@ -30,7 +30,7 @@ export const name = "dsh-env-tools";
 /** Wait for the tool registry and the services the tools call. */
 export const inject = ["tools", "envCore", "envRuntime"];
 
-/** Register the 41 model-facing tools. */
+/** Register the 43 model-facing tools. */
 export function apply(ctx: Context, config: Config): void {
   const bindSession = (definition: ToolDefinition): ToolDefinition => {
     const execute = definition.execute.bind(definition);

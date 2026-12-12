@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { EnvError, ErrorCode } from "dsh-env-core";
 import {
+  broadcastWindowsEnvironment,
   classifyRegistryError,
   parseRegQuery,
   readWindows,
@@ -113,6 +114,40 @@ describe("Windows registry parsing", () => {
       writeWindows("user", { set: {}, unset: ["FOO", "MISSING"] }, registry.run),
     ).resolves.toBe(undefined);
     expect(registry.state).toEqual({});
+  });
+
+  it("broadcasts WM_SETTINGCHANGE only after a verified write", async () => {
+    const registry = fakeRegistry({});
+    const channels: string[] = [];
+    await writeWindows("user", { set: { FOO: "1" }, unset: [] }, registry.run, async (channel) => {
+      channels.push(channel);
+    });
+    expect(channels).toEqual(["Environment"]);
+
+    const failing = fakeRegistry({}, true);
+    const skipped: string[] = [];
+    await expect(
+      writeWindows("user", { set: { FOO: "1" }, unset: [] }, failing.run, async (channel) => {
+        skipped.push(channel);
+      }),
+    ).rejects.toMatchObject({ code: ErrorCode.verifyFailed });
+    expect(skipped).toEqual([]);
+  });
+
+  it("keeps a verified write successful when the broadcast fails", async () => {
+    const registry = fakeRegistry({});
+    await expect(
+      writeWindows("user", { set: { FOO: "1" }, unset: [] }, registry.run, async () => {
+        throw new Error("powershell unavailable");
+      }),
+    ).resolves.toBeUndefined();
+    expect(registry.state).toEqual({ FOO: "1" });
+  });
+
+  it("broadcasts through PowerShell on Windows and is a no-op elsewhere", async () => {
+    // Sends WM_SETTINGCHANGE without touching any environment value; harmless
+    // and the only way to exercise the real Win32 bridge end to end.
+    await expect(broadcastWindowsEnvironment()).resolves.toBeUndefined();
   });
 
   it("fails verification when the registry does not reflect the write", async () => {

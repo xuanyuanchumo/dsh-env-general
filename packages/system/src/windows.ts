@@ -8,9 +8,53 @@ const execFileAsync = promisify(execFile);
 export const REGISTRY_PATHS = {
   user: "HKCU\\Environment",
   sys: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment",
+  /**
+   * Session-scoped values Windows writes at logon (USERDOMAIN, LOGONSERVER,
+   * APPDATA…). Read-only: changing them is the logon session's business.
+   */
+  volatile: "HKCU\\Volatile Environment",
 } as const;
 
 export type WindowsScope = keyof typeof REGISTRY_PATHS;
+
+/** Scopes this plugin may write; the volatile session store stays read-only. */
+export type WindowsWriteScope = Exclude<WindowsScope, "volatile">;
+
+/** Channel name Windows uses to announce environment changes. */
+export const ENVIRONMENT_BROADCAST_CHANNEL = "Environment";
+
+/** Best-effort notifier for Explorer and already-running shells. */
+export type BroadcastRunner = (channel: string) => Promise<void>;
+
+const BROADCAST_SCRIPT = [
+  "$sig='[DllImport(\"user32.dll\", SetLastError=true, CharSet=CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);'",
+  "Add-Type -Namespace DshEnvBroadcast -Name Native -MemberDefinition $sig",
+  "$channel=$env:DSH_ENV_BROADCAST_CHANNEL; if(-not $channel){$channel='Environment'}",
+  "$result=[UIntPtr]::Zero",
+  "[void][DshEnvBroadcast.Native]::SendMessageTimeout([IntPtr]0xffff,0x001A,[UIntPtr]::Zero,$channel,2,5000,[ref]$result)",
+].join("; ");
+
+/**
+ * Broadcast `WM_SETTINGCHANGE` with the `Environment` channel. Without it,
+ * Explorer and terminals started before the write keep the old environment
+ * until the user logs out; the registry itself is already correct. Runs
+ * PowerShell because Node has no Win32 message API; callers treat failures as
+ * best-effort.
+ */
+export async function broadcastWindowsEnvironment(
+  channel = ENVIRONMENT_BROADCAST_CHANNEL,
+): Promise<void> {
+  if (process.platform !== "win32") return;
+  await execFileAsync(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-Command", BROADCAST_SCRIPT],
+    {
+      env: { ...cleanEnv(), DSH_ENV_BROADCAST_CHANNEL: channel },
+      timeout: 8_000,
+      windowsHide: true,
+    },
+  );
+}
 
 function cleanEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
@@ -106,9 +150,10 @@ export async function readWindows(
 
 /** Apply set/unset operations to one registry scope and verify the result. */
 export async function writeWindows(
-  scope: WindowsScope,
+  scope: WindowsWriteScope,
   changes: { set: Record<string, string>; unset: readonly string[] },
   run: RegistryRunner = reg,
+  broadcast?: BroadcastRunner,
 ): Promise<void> {
   const root = REGISTRY_PATHS[scope];
   for (const [key, value] of Object.entries(changes.set)) {
@@ -142,6 +187,16 @@ export async function writeWindows(
   for (const key of changes.unset) {
     if (afterNames.has(key.toLowerCase())) {
       throw new EnvError(ErrorCode.verifyFailed, `registry still contains ${key} after removal`);
+    }
+  }
+  // The registry is authoritative; the broadcast only nudges already-running
+  // processes, so a missing PowerShell must not turn a verified write into an
+  // error the user would retry.
+  if (broadcast && (Object.keys(changes.set).length > 0 || changes.unset.length > 0)) {
+    try {
+      await broadcast(ENVIRONMENT_BROADCAST_CHANNEL);
+    } catch {
+      // best-effort
     }
   }
 }

@@ -106,6 +106,11 @@ export declare function buildPaths(tools: ToolRegistry, options?: {
     verify?: boolean;
     runtimeId?: string;
 }): Promise<Record<string, unknown>>;
+/** Build the OS-domain inventory payload: domains, drift rows and warnings. */
+export declare function buildOsView(tools: ToolRegistry, options?: {
+    scope?: string;
+    domains?: string[];
+}): Promise<Record<string, unknown>>;
 /** Create the exact routes this panel owns. Exported for contract tests. */
 export declare function createRoutes(ctx: Context, config: Config): Route[];
 /** Mount the browser bridge when a web server is part of this host. */

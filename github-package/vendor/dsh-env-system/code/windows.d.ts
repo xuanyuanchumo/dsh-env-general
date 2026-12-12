@@ -3,8 +3,27 @@ import { EnvError } from "dsh-env-core";
 export declare const REGISTRY_PATHS: {
     readonly user: "HKCU\\Environment";
     readonly sys: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment";
+    /**
+     * Session-scoped values Windows writes at logon (USERDOMAIN, LOGONSERVER,
+     * APPDATA…). Read-only: changing them is the logon session's business.
+     */
+    readonly volatile: "HKCU\\Volatile Environment";
 };
 export type WindowsScope = keyof typeof REGISTRY_PATHS;
+/** Scopes this plugin may write; the volatile session store stays read-only. */
+export type WindowsWriteScope = Exclude<WindowsScope, "volatile">;
+/** Channel name Windows uses to announce environment changes. */
+export declare const ENVIRONMENT_BROADCAST_CHANNEL = "Environment";
+/** Best-effort notifier for Explorer and already-running shells. */
+export type BroadcastRunner = (channel: string) => Promise<void>;
+/**
+ * Broadcast `WM_SETTINGCHANGE` with the `Environment` channel. Without it,
+ * Explorer and terminals started before the write keep the old environment
+ * until the user logs out; the registry itself is already correct. Runs
+ * PowerShell because Node has no Win32 message API; callers treat failures as
+ * best-effort.
+ */
+export declare function broadcastWindowsEnvironment(channel?: string): Promise<void>;
 /** Injectable `reg.exe` runner used by tests and the real provider. */
 export type RegistryRunner = (args: readonly string[]) => Promise<string>;
 /** Map `reg.exe` failures to stable plugin error codes. */
@@ -22,7 +41,7 @@ export declare function parseRegQuery(stdout: string): Record<string, string>;
 /** Read one registry scope as a plain map. */
 export declare function readWindows(scope: WindowsScope, run?: RegistryRunner): Promise<Record<string, string>>;
 /** Apply set/unset operations to one registry scope and verify the result. */
-export declare function writeWindows(scope: WindowsScope, changes: {
+export declare function writeWindows(scope: WindowsWriteScope, changes: {
     set: Record<string, string>;
     unset: readonly string[];
-}, run?: RegistryRunner): Promise<void>;
+}, run?: RegistryRunner, broadcast?: BroadcastRunner): Promise<void>;

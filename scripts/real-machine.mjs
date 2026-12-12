@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { Context } from "@deepseek-ai/cordis";
 import { EnvService, MemoryStateStore } from "../packages/core/lib/index.js";
 import { EnvRuntimeService, Config as RuntimeConfig } from "../packages/runtime/lib/index.js";
-import { readPosix, readWindows } from "../packages/system/lib/index.js";
+import { readPosix, readWindows, readOsDomains, mergeDomains } from "../packages/system/lib/index.js";
+import { diffScopeWithOs } from "../packages/core/lib/index.js";
 
 const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-real-"));
 const checks = [];
@@ -42,6 +43,29 @@ try {
     );
     const after = await readWindows("user");
     check("read-only probe left HKCU unchanged", digest(after) === beforeDigest);
+
+    const domains = await readOsDomains(["process", "user", "sys", "volatile"]);
+    const byId = new Map(domains.map((row) => [row.id, row]));
+    check(
+      "volatile environment readable",
+      byId.get("volatile")?.available === true &&
+        Object.keys(byId.get("volatile")?.values ?? {}).length > 0,
+      `${Object.keys(byId.get("volatile")?.values ?? {}).length} values`,
+    );
+    check("volatile domain stays read-only", byId.get("volatile")?.writable === false);
+    check(
+      "sys domain exposes writability without writing",
+      byId.get("sys")?.available === true && typeof byId.get("sys")?.writable === "boolean",
+      `writable=${byId.get("sys")?.writable}`,
+    );
+    const merged = mergeDomains([byId.get("sys"), byId.get("user"), byId.get("volatile")].filter(Boolean));
+    const drift = diffScopeWithOs({}, merged, { windows: true });
+    check(
+      "drift view sees OS-only keys",
+      drift.summary["os-only"] > 0,
+      `${drift.summary["os-only"]} os-only`,
+    );
+    check("drift report leaves HKCU unchanged", digest(await readWindows("user")) === beforeDigest);
   } else {
     const profile = await readPosix();
     check(
@@ -49,6 +73,10 @@ try {
       Object.keys(profile).length > 0,
       `${Object.keys(profile).length} values`,
     );
+    const domains = await readOsDomains(["user", "shell"]);
+    const byId = new Map(domains.map((row) => [row.id, row]));
+    check("shell rc domain readable", byId.get("shell")?.available === true);
+    check("shell domain stays read-only", byId.get("shell")?.writable === false);
   }
 
   const ctx = new Context();

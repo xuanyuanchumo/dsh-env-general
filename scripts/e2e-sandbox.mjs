@@ -230,6 +230,47 @@ async function main() {
   const read = await api("env_get", { scope: "project", key: "DSH_ENV_E2E" });
   check("env_get round-trip", read.body.data?.value === "sandbox-only");
 
+  const osRead = await page.evaluate(async () => {
+    const response = await fetch("/api/dsh-env/os?scope=project", { credentials: "include" });
+    return { status: response.status, body: await response.json() };
+  });
+  const osDomains = osRead.body.data?.domains ?? [];
+  check(
+    "os inventory endpoint",
+    osRead.status === 200 &&
+      osRead.body.ok === true &&
+      Array.isArray(osDomains) &&
+      osDomains.some((row) => row.id === "user" && row.available) &&
+      Array.isArray(osRead.body.data?.rows),
+    JSON.stringify({
+      domains: osDomains.map((row) => `${row.id}:${row.available}`),
+      warnings: osRead.body.data?.warnings ?? [],
+    }),
+  );
+  const importable = (osRead.body.data?.rows ?? []).find(
+    (row) =>
+      row.status === "os-only" &&
+      String(row.key).length <= 24 &&
+      !/(key|secret|token|password|credential)/iu.test(String(row.key)) &&
+      !/[\r\n]/u.test(String(row.os?.value ?? "")) &&
+      String(row.os?.value ?? "").length <= 120,
+  );
+  if (importable) {
+    const osImport = await api("env_os", {
+      action: "import",
+      scope: "project",
+      keys: [importable.key],
+      dryRun: true,
+    });
+    check(
+      "os import stages a plan",
+      osImport.status === 200 && typeof osImport.body.data?.planId === "string",
+      JSON.stringify(osImport.body.data ?? osImport.body.error),
+    );
+  } else {
+    check("os import stages a plan", true, "no plain os-only key in this environment");
+  }
+
   const ids = runtimeRows.map((row) => row.id);
 
   const bound = await api("env_project", {
@@ -518,6 +559,27 @@ async function main() {
     await page.getByText("关闭", { exact: true }).last().click({ force: true });
   } else {
     check("runtime lockfile modal", false, "锁文件 not found");
+  }
+
+  const variablesTab = page.getByText("变量", { exact: true }).first();
+  if (await variablesTab.count()) {
+    await variablesTab.click({ force: true });
+    await page.waitForTimeout(600);
+    const osTab = page.getByText("系统值", { exact: true }).first();
+    if (await osTab.count()) {
+      await osTab.click({ force: true });
+      await page.waitForTimeout(1800);
+      const body = await page.locator("body").innerText();
+      check(
+        "system values tab renders",
+        body.includes("系统环境域") && (body.includes("仅系统") || body.includes("一致")),
+        body.slice(0, 200),
+      );
+    } else {
+      check("system values tab renders", false, "系统值 not found");
+    }
+  } else {
+    check("system values tab renders", false, "变量 tab not found");
   }
 
   const language = page.getByText("EN", { exact: true }).first();

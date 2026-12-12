@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type { Context } from "@deepseek-ai/cordis";
 import { buildOverview, createRoutes, invokeTool, type ToolFace } from "../src/index.js";
-import { apiUrl, sessionIdFromBase } from "../src/client/ui.js";
+import { apiUrl, createApiClient, sessionIdFromBase } from "../src/client/api.js";
 import { runtimeUseArgs } from "../src/client/runtime-use.js";
 
 const calls: Array<{ name: string; args: unknown }> = [];
+let jobWarning: string | undefined;
 
 const tools = {
   get(name: string): ToolFace | undefined {
@@ -52,7 +53,7 @@ const tools = {
       };
     }
     if (name === "runtime_job") {
-      return { execute: async () => ({ jobs: [] }) };
+      return { execute: async () => ({ jobs: [], warning: jobWarning }) };
     }
     if (name === "env_project") {
       return {
@@ -117,6 +118,7 @@ describe("client host bridge", () => {
       "/api/dsh-env/machine",
       "/api/dsh-env/overview",
       "/api/dsh-env/paths",
+      "/api/dsh-env/os",
       "/api/dsh-env/tool",
     ]);
   });
@@ -178,6 +180,16 @@ describe("client host bridge", () => {
       name: "runtime_import",
       args: { cwd: "D:/work/demo" },
     });
+  });
+
+  it("surfaces a job-history persistence warning in overview warnings", async () => {
+    jobWarning = "job history not saved: disk full";
+    try {
+      const overview = await buildOverview(tools, "project");
+      expect(overview.warnings).toContain("job history not saved: disk full");
+    } finally {
+      jobWarning = undefined;
+    }
   });
 
   it("builds a six-scope overview from registered tools", async () => {
@@ -279,5 +291,95 @@ describe("client host bridge", () => {
         ref: false,
       },
     ]);
+  });
+});
+
+describe("api client", () => {
+  type Call = { url: string; init?: RequestInit };
+
+  function jsonResponse(data: unknown, etag?: string): Response {
+    return new Response(JSON.stringify({ ok: true, data }), {
+      status: 200,
+      headers: etag ? { etag } : undefined,
+    });
+  }
+
+  it("resolves the origin, scopes by session and revalidates ETag", async () => {
+    const calls: Call[] = [];
+    let status = 200;
+    const api = createApiClient({
+      base: () => "https://host.example/session/s-1/",
+      fetch: async (input, init) => {
+        calls.push({ url: String(input), init });
+        return status === 304
+          ? new Response(null, { status: 304 })
+          : jsonResponse({ count: 2 }, '"v1"');
+      },
+    });
+    await expect(api.request("/api/dsh-env/overview")).resolves.toEqual({ count: 2 });
+    status = 304;
+    await expect(api.request("/api/dsh-env/overview")).resolves.toEqual({ count: 2 });
+
+    expect(calls[0]?.url).toBe("https://host.example/api/dsh-env/overview");
+    const first = new Headers(calls[0]?.init?.headers);
+    expect(first.get("x-dsh-env-session")).toBe("s-1");
+    expect(first.get("x-dsh-env-desktop")).toBe("1");
+    expect(new Headers(calls[1]?.init?.headers).get("if-none-match")).toBe('"v1"');
+  });
+
+  it("posts tool calls and clears the read cache after a write", async () => {
+    const calls: Call[] = [];
+    const api = createApiClient({
+      base: () => "https://host.example/",
+      fetch: async (input, init) => {
+        calls.push({ url: String(input), init });
+        return jsonResponse({ ok: true }, '"v1"');
+      },
+    });
+    await api.request("/api/dsh-env/overview");
+    await expect(api.callTool("env_list", { scope: "user" })).resolves.toEqual({ ok: true });
+    await api.request("/api/dsh-env/overview");
+
+    const post = calls[1]!;
+    expect(post.url).toBe("https://host.example/api/dsh-env/tool");
+    expect(post.init?.method).toBe("POST");
+    expect(new Headers(post.init?.headers).get("content-type")).toBe("application/json");
+    expect(JSON.parse(String(post.init?.body))).toEqual({
+      name: "env_list",
+      args: { scope: "user" },
+    });
+    // The next GET must not revalidate a cache entry invalidated by the POST.
+    expect(new Headers(calls[2]?.init?.headers).has("if-none-match")).toBe(false);
+  });
+
+  it("forwards an abort signal and normalizes malformed responses", async () => {
+    const calls: Call[] = [];
+    const api = createApiClient({
+      base: () => "https://host.example/",
+      fetch: async (input, init) => {
+        calls.push({ url: String(input), init });
+        return new Response("not json", { status: 200 });
+      },
+    });
+    const controller = new AbortController();
+    await expect(api.request("/api/x", { signal: controller.signal })).rejects.toThrow("非 JSON");
+    expect(calls[0]?.init?.signal).toBe(controller.signal);
+  });
+
+  it("surfaces the server error message and non-object payloads", async () => {
+    const errorApi = createApiClient({
+      base: () => "https://host.example/",
+      fetch: async () =>
+        new Response(JSON.stringify({ ok: false, error: { message: "拒绝访问" } }), {
+          status: 200,
+        }),
+    });
+    await expect(errorApi.request("/api/x")).rejects.toThrow("拒绝访问");
+
+    const arrayApi = createApiClient({
+      base: () => "https://host.example/",
+      fetch: async () => new Response(JSON.stringify([1, 2]), { status: 200 }),
+    });
+    await expect(arrayApi.request("/api/x")).rejects.toThrow("非对象");
   });
 });

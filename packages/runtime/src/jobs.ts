@@ -6,14 +6,22 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { isProcessAlive } from "./file-lock.js";
 
 /** Lifecycle of one background runtime job. */
-export type RuntimeJobStatus = "running" | "completed" | "failed" | "killed";
+export type RuntimeJobStatus = "running" | "completed" | "failed" | "killed" | "interrupted";
 
 /** Producer feedback for one running job. */
 export interface RuntimeJobContext {
   progress(line: string): void;
   signal: AbortSignal;
+}
+
+/** Original request of a background install, kept so it can be retried. */
+export interface RuntimeJobRequest {
+  runtimeId: string;
+  version: string;
+  sourceId?: string;
 }
 
 /** Read-only projection returned to tools and the panel. */
@@ -27,24 +35,103 @@ export interface RuntimeJobView {
   error?: { code: string; message: string };
   startedAt: number;
   finishedAt?: number;
+  /** Process that owns a still-running job; absent on records from older builds. */
+  ownerPid?: number;
+  /** Present on install jobs started by this build; enables retry. */
+  request?: RuntimeJobRequest;
 }
 
 interface JobRecord extends RuntimeJobView {
   controller: AbortController;
   promise: Promise<unknown>;
+  /** Monotonic insertion order; breaks same-millisecond ties in retention. */
+  seq: number;
+  /** False for a running job restored from another live host: not cancellable here. */
+  owned: boolean;
+}
+
+/** Sink for a durable job projection; failures must not break the job itself. */
+export interface RuntimeJobPersistence {
+  save(views: readonly RuntimeJobView[]): void;
+}
+
+const JOB_STATUSES = new Set<string>(["running", "completed", "failed", "killed", "interrupted"]);
+
+/** Keep only a well-formed retry request; older or hand-edited records lose it. */
+function validRequest(value: unknown): RuntimeJobRequest | undefined {
+  const request = value as { runtimeId?: unknown; version?: unknown; sourceId?: unknown };
+  if (typeof request?.runtimeId !== "string" || typeof request?.version !== "string") {
+    return undefined;
+  }
+  return {
+    runtimeId: request.runtimeId,
+    version: request.version,
+    sourceId: typeof request.sourceId === "string" ? request.sourceId : undefined,
+  };
 }
 
 /** Bounded registry: settled jobs stay visible for a while, then fall out. */
 export class RuntimeJobs {
   private readonly records = new Map<string, JobRecord>();
+  private seq = 0;
 
-  constructor(private readonly retain = 20) {}
+  constructor(
+    private readonly retain = 20,
+    private readonly persistence?: RuntimeJobPersistence,
+  ) {}
+
+  /**
+   * Repopulate from a previous process. A job still marked `running` is only
+   * interrupted when its owner is gone; a live foreign owner keeps it running
+   * (another host sharing this dataDir may still be installing), but it is not
+   * cancellable from here. The caller persists the corrected projection once.
+   */
+  restore(
+    views: readonly RuntimeJobView[],
+    options: { isAlive?: (pid: number) => boolean } = {},
+  ): void {
+    const isAlive = options.isAlive ?? isProcessAlive;
+    for (const view of views) {
+      if (!view || typeof view.id !== "string" || typeof view.label !== "string") continue;
+      if (view.kind !== "install" && view.kind !== "remove") continue;
+      if (typeof view.startedAt !== "number") continue;
+      if (!JOB_STATUSES.has(view.status)) continue;
+      if (this.records.has(view.id)) continue;
+      const foreignRunning =
+        view.status === "running" &&
+        view.ownerPid !== undefined &&
+        view.ownerPid !== process.pid &&
+        isAlive(view.ownerPid);
+      const interrupted = view.status === "running" && !foreignRunning;
+      this.records.set(view.id, {
+        id: view.id,
+        kind: view.kind,
+        label: view.label,
+        status: interrupted ? "interrupted" : view.status,
+        progress: undefined,
+        result: interrupted ? undefined : view.result,
+        error: interrupted
+          ? { code: "E_JOB_INTERRUPTED", message: "host restarted before the job finished" }
+          : view.error,
+        startedAt: view.startedAt,
+        finishedAt: interrupted ? Date.now() : view.finishedAt,
+        ownerPid: view.ownerPid,
+        request: validRequest(view.request),
+        controller: new AbortController(),
+        promise: Promise.resolve(),
+        seq: ++this.seq,
+        owned: false,
+      });
+    }
+    this.trim();
+  }
 
   /** Start one job and return its id immediately. */
   start(
     kind: RuntimeJobView["kind"],
     label: string,
     runner: (context: RuntimeJobContext) => Promise<unknown>,
+    request?: RuntimeJobRequest,
   ): string {
     const id = `${kind}-${randomUUID().slice(0, 8)}`;
     const controller = new AbortController();
@@ -54,8 +141,12 @@ export class RuntimeJobs {
       label,
       status: "running",
       startedAt: Date.now(),
+      ownerPid: process.pid,
+      request: validRequest(request),
       controller,
       promise: Promise.resolve(),
+      seq: ++this.seq,
+      owned: true,
     };
     record.promise = runner({
       signal: controller.signal,
@@ -70,6 +161,8 @@ export class RuntimeJobs {
         }
         record.finishedAt = Date.now();
         record.progress = undefined;
+        this.trim();
+        this.notify();
       },
       (error: unknown) => {
         if (record.status !== "killed") {
@@ -82,18 +175,87 @@ export class RuntimeJobs {
         }
         record.finishedAt = Date.now();
         record.progress = undefined;
+        this.trim();
+        this.notify();
       },
     );
     this.records.set(id, record);
     this.trim();
+    this.notify();
     return id;
   }
 
   /** All visible jobs, newest first. */
   list(): RuntimeJobView[] {
     return [...this.records.values()]
-      .sort((left, right) => right.startedAt - left.startedAt)
+      .sort((left, right) => right.startedAt - left.startedAt || right.seq - left.seq)
       .map((record) => this.view(record));
+  }
+
+  /**
+   * Adopt jobs started by another process and refresh already-known foreign
+   * jobs from the disk projection. Records owned by this process stay
+   * authoritative: disk never rewinds them. A foreign job whose owner is gone
+   * is shown as interrupted instead of running forever.
+   */
+  syncExternal(views: readonly RuntimeJobView[], isAlive = isProcessAlive): boolean {
+    let changed = false;
+    for (const source of views) {
+      if (
+        !source ||
+        typeof source.id !== "string" ||
+        typeof source.startedAt !== "number" ||
+        !JOB_STATUSES.has(source.status)
+      ) {
+        continue;
+      }
+      const record = this.records.get(source.id);
+      if (record?.owned) continue;
+      const status =
+        source.status === "running" && (source.ownerPid === undefined || !isAlive(source.ownerPid))
+          ? "interrupted"
+          : source.status;
+      if (!record) {
+        const external: JobRecord = {
+          ...source,
+          status,
+          request: validRequest(source.request),
+          controller: new AbortController(),
+          promise: Promise.resolve(),
+          seq: ++this.seq,
+          owned: false,
+        };
+        if (status === "interrupted" && !external.error) {
+          external.error = {
+            code: "E_JOB_INTERRUPTED",
+            message: "owner process is gone before the job finished",
+          };
+        }
+        this.records.set(source.id, external);
+        changed = true;
+        continue;
+      }
+      if (
+        record.status === status &&
+        record.progress === source.progress &&
+        record.finishedAt === source.finishedAt &&
+        JSON.stringify(record.result) === JSON.stringify(source.result) &&
+        JSON.stringify(record.error) === JSON.stringify(source.error)
+      ) {
+        continue;
+      }
+      record.status = status;
+      record.progress = source.progress;
+      record.result = source.result;
+      record.error =
+        status === "interrupted" && !source.error
+          ? { code: "E_JOB_INTERRUPTED", message: "owner process is gone before the job finished" }
+          : source.error;
+      record.finishedAt = source.finishedAt;
+      changed = true;
+    }
+    if (changed) this.trim();
+    return changed;
   }
 
   /** One job or `undefined`. */
@@ -122,16 +284,18 @@ export class RuntimeJobs {
     return this.get(id);
   }
 
-  /** Request cancellation; returns false for an unknown or settled job. */
+  /** Request cancellation; false for unknown, settled or foreign-owned jobs. */
   cancel(id: string, reason = "cancelled by user"): boolean {
     const record = this.records.get(id);
-    if (!record || record.status !== "running") return false;
+    if (!record || record.status !== "running" || !record.owned) return false;
     record.status = "killed";
     record.progress = undefined;
     record.finishedAt = Date.now();
     record.error = undefined;
     record.result = reason;
     record.controller.abort(reason);
+    this.trim();
+    this.notify();
     return true;
   }
 
@@ -139,8 +303,20 @@ export class RuntimeJobs {
   private trim(): void {
     const settled = [...this.records.values()]
       .filter((record) => record.status !== "running")
-      .sort((left, right) => (right.finishedAt ?? 0) - (left.finishedAt ?? 0));
+      .sort(
+        (left, right) => (right.finishedAt ?? 0) - (left.finishedAt ?? 0) || right.seq - left.seq,
+      );
     for (const record of settled.slice(this.retain)) this.records.delete(record.id);
+  }
+
+  /** Persist the current projection; a storage failure never fails the job. */
+  private notify(): void {
+    if (!this.persistence) return;
+    try {
+      this.persistence.save(this.list());
+    } catch {
+      // Job history is advisory; the in-memory projection stays authoritative.
+    }
   }
 
   private view(record: JobRecord): RuntimeJobView {
@@ -154,6 +330,8 @@ export class RuntimeJobs {
       error: record.error,
       startedAt: record.startedAt,
       finishedAt: record.finishedAt,
+      ownerPid: record.ownerPid,
+      request: record.request,
     };
   }
 }

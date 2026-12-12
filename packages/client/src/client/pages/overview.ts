@@ -344,7 +344,9 @@ export function createOverviewPage(ui: Ui) {
               "div",
               { className: "dsh-env-diag", key: row.id || index },
               h("span", {
-                className: "dsh-env-diag-dot " + (row.status === "failed" ? "error" : "info"),
+                className:
+                  "dsh-env-diag-dot " +
+                  (row.status === "failed" || row.status === "interrupted" ? "error" : "info"),
               }),
               h(
                 "div",

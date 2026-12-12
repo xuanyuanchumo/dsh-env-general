@@ -53,6 +53,7 @@ const SCOPE_DEFS = [
 ];
 const TOOL_NAMES = /* @__PURE__ */ new Set([
 	"env_list",
+	"env_os",
 	"env_get",
 	"env_set",
 	"env_unset",
@@ -383,6 +384,7 @@ async function buildOverview(tools, requestedScope, core, options = {}) {
 		journal = Array.isArray(journalData.records) ? journalData.records : [];
 		journalTotal = typeof journalData.total === "number" ? journalData.total : 0;
 		jobs = Array.isArray(jobData.jobs) ? jobData.jobs : [];
+		if (typeof jobData.warning === "string" && jobData.warning) warnings.push(jobData.warning);
 		effective = await buildEffectiveEntries(core, selectedScope, lists, warnings);
 	}
 	let scopeNodes = [];
@@ -456,6 +458,26 @@ async function buildPaths(tools, options = {}) {
 		summary: probe.summary ?? null,
 		platform: probe.platform ?? process.platform,
 		warnings: [...warnings, ...probeWarnings]
+	};
+}
+/** Build the OS-domain inventory payload: domains, drift rows and warnings. */
+async function buildOsView(tools, options = {}) {
+	const warnings = [];
+	const scope = scopeOf(options.scope ?? null);
+	const args = {
+		action: "read",
+		scope
+	};
+	if (options.domains && options.domains.length > 0) args.domains = options.domains;
+	const data = await safeInvoke(tools, "env_os", args, warnings);
+	return {
+		scope,
+		platform: data.platform ?? process.platform,
+		domains: Array.isArray(data.domains) ? data.domains : [],
+		rows: Array.isArray(data.rows) ? data.rows : [],
+		summary: data.summary ?? null,
+		osDuplicates: Array.isArray(data.osDuplicates) ? data.osDuplicates : [],
+		warnings
 	};
 }
 /** Human-only machine-write status. The opt-in lives in the current process. */
@@ -647,6 +669,27 @@ function createRoutes(ctx, config) {
 		},
 		{
 			kind: "exact",
+			path: "/api/dsh-env/os",
+			auth: "anonymous",
+			handler: async (req, res) => {
+				if (!guard(req, res, "GET", config)) return;
+				try {
+					const url = new URL(req.url ?? "/", "http://localhost");
+					const domains = (url.searchParams.get("domains") ?? "").split(",").map((item) => item.trim()).filter(Boolean);
+					conditionalJson(req, res, await inSession(req, () => buildOsView(tools, {
+						scope: url.searchParams.get("scope") ?? void 0,
+						domains
+					})));
+				} catch (error) {
+					json(res, 500, {
+						ok: false,
+						error: errorBody(error)
+					});
+				}
+			}
+		},
+		{
+			kind: "exact",
 			path: "/api/dsh-env/tool",
 			auth: "anonymous",
 			handler: async (req, res) => {
@@ -684,4 +727,4 @@ function apply(ctx, config) {
 		};
 	}, "dsh-env-client: routes");
 }
-export { Config, apply, buildEffectiveEntries, buildOverview, buildPaths, createRoutes, inject, invokeTool, name };
+export { Config, apply, buildEffectiveEntries, buildOsView, buildOverview, buildPaths, createRoutes, inject, invokeTool, name };

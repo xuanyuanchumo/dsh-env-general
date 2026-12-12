@@ -80,7 +80,15 @@ function fakeRuntime(calls: Call[]) {
     },
     jobGet: (id: string) => {
       calls.push({ method: "jobGet", args: [id] });
-      return id === "job-1" ? { id, status: "running" } : undefined;
+      return id === "job-1"
+        ? { id, status: "running" }
+        : id === "job-2"
+          ? { id, status: "running" }
+          : undefined;
+    },
+    jobRetry: (id: string) => {
+      calls.push({ method: "jobRetry", args: [id] });
+      return "job-2";
     },
     jobCancel: (id: string, reason?: string) => {
       calls.push({ method: "jobCancel", args: [id, reason] });
@@ -493,6 +501,14 @@ describe("runtime tool surface", () => {
     )) as { cancelled: boolean };
     expect(cancelled.cancelled).toBe(true);
     expect(calls.at(-2)?.args).toEqual(["job-1", "user"]);
+
+    const retried = (await tool(ctx, "runtime_job").execute!(
+      { action: "retry", jobId: "job-1" },
+      {} as never,
+    )) as { jobId: string; job: { status: string } };
+    expect(retried.jobId).toBe("job-2");
+    expect(retried.job.status).toBe("running");
+    expect(calls.find((call) => call.method === "jobRetry")?.args).toEqual(["job-1"]);
 
     await expect(tool(ctx, "runtime_job").execute!({ action: "get" }, {} as never)).rejects.toThrow(
       "jobId is required",

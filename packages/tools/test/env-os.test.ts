@@ -1,0 +1,345 @@
+import { describe, expect, it } from "vitest";
+import { Context } from "@deepseek-ai/cordis";
+import { EnvService, MemoryStateStore } from "dsh-env-core";
+import type { OsDomainRead } from "dsh-env-system";
+import { envTools } from "../src/env-tools.js";
+
+const options = {
+  dryRunByDefault: true,
+  revealRequiresApproval: true,
+  defaultScope: "user",
+  syncUserScope: false,
+  allowSystemWrite: false,
+};
+
+function defaultDomains(platform: NodeJS.Platform): OsDomainRead[] {
+  return [
+    {
+      id: "user",
+      available: true,
+      writable: true,
+      source: "HKCU\\Environment",
+      values: { EDITOR: "vim", Shared: "from-user" },
+    },
+    {
+      id: "sys",
+      available: true,
+      writable: false,
+      source: "HKLM",
+      values: { Shared: "from-sys", SystemOnly: "yes" },
+    },
+    {
+      id: "volatile",
+      available: true,
+      writable: false,
+      source: "HKCU\\Volatile Environment",
+      values: { LOGONSERVER: "\\\\dc01" },
+    },
+    ...(platform === "linux"
+      ? [
+          {
+            id: "shell" as const,
+            available: true,
+            writable: false,
+            values: { FROM_RC: "$HOME/bin", LITERAL: "/opt/x" },
+            unresolved: ["FROM_RC"],
+          },
+        ]
+      : []),
+  ];
+}
+
+interface HarnessOptions {
+  platform?: NodeJS.Platform;
+  rows?: OsDomainRead[];
+  seed?: boolean;
+}
+
+async function harness(input: HarnessOptions = {}) {
+  const platform = input.platform ?? "win32";
+  const rows = input.rows ?? defaultDomains(platform);
+  const ctx = new Context();
+  const core = new EnvService(
+    ctx,
+    {
+      storageBackend: "json",
+      defaultProjectFile: ".dshenv.toml",
+      planTtlMs: 600_000,
+      maxSnapshots: 5,
+      journalLimit: 100,
+    },
+    { store: new MemoryStateStore() },
+  );
+  await core.ready();
+  if (input.seed !== false) {
+    await core.apply((await core.planSet("user", "EDITOR", "nano")).id, "test");
+    await core.apply((await core.planSet("user", "PLUGIN_ONLY", "local")).id, "test");
+  }
+  ctx.provide("envSystem", {
+    read: async () => ({}),
+    write: async () => undefined,
+    capabilities: () => ({
+      platform,
+      reads: platform === "win32" ? ["user", "sys", "volatile"] : ["user", "shell"],
+      writes: ["user"],
+    }),
+    domains: async (ids?: readonly string[]) =>
+      ids?.length ? rows.filter((row) => ids.includes(row.id)) : rows,
+  });
+  const tool = envTools(ctx, options).find((row) => row.name === "env_os");
+  const run = (args: Record<string, unknown>, exec: unknown = {}) =>
+    tool!.execute!(args, exec as never) as Promise<Record<string, any>>;
+  return { ctx, core, run };
+}
+
+describe("env_os read", () => {
+  it("compares OS domains with a scope and marks drift", async () => {
+    const { core, run } = await harness();
+    const result = await run({ scope: "user", domains: ["user", "sys", "volatile"] });
+    expect(result.platform).toBe("win32");
+    expect(result.domains.map((row: { id: string }) => row.id)).toEqual([
+      "user",
+      "sys",
+      "volatile",
+    ]);
+    const byKey = new Map(result.rows.map((row: { key: string }) => [row.key, row]));
+    expect(byKey.get("EDITOR")).toMatchObject({
+      status: "differs",
+      plugin: { value: "nano", masked: false },
+      os: { value: "vim", masked: false, domains: ["user"] },
+    });
+    expect(byKey.get("PLUGIN_ONLY")).toMatchObject({ status: "plugin-only", os: undefined });
+    expect(byKey.get("SystemOnly")).toMatchObject({ status: "os-only" });
+    expect(byKey.get("Shared")).toMatchObject({
+      status: "os-only",
+      os: { value: "from-user", domains: ["user", "sys"] },
+    });
+    expect(result.summary).toMatchObject({ differs: 1, "plugin-only": 1, "os-only": 3 });
+    await core.dispose();
+  });
+
+  it("defaults to the domains the host reports", async () => {
+    const { core, run } = await harness();
+    const result = await run({});
+    expect(result.domains.map((row: { id: string }) => row.id)).toEqual([
+      "user",
+      "sys",
+      "volatile",
+    ]);
+    await core.dispose();
+  });
+
+  it("masks sensitive names and keeps reveal behind approval", async () => {
+    const { core, run } = await harness({
+      seed: false,
+      rows: [
+        {
+          id: "user",
+          available: true,
+          writable: true,
+          values: { API_TOKEN: "super-secret", PLAIN: "visible" },
+        },
+      ],
+    });
+    const result = await run({ domains: ["user"] });
+    const byKey = new Map(result.rows.map((row: { key: string }) => [row.key, row]));
+    expect(byKey.get("API_TOKEN")?.os).toMatchObject({ value: "****", masked: true });
+    expect(byKey.get("PLAIN")?.os).toMatchObject({ value: "visible", masked: false });
+
+    const revealed = await run({ domains: ["user"], reveal: true, confirmReveal: true });
+    expect(revealed.reveal).toBe(true);
+    expect(revealed.rows.find((row: { key: string }) => row.key === "API_TOKEN")?.os?.value).toBe(
+      "super-secret",
+    );
+
+    const denied = await run({ domains: ["user"], reveal: true });
+    expect(denied.reveal).toBe(false);
+    expect(denied.hint).toContain("not approved");
+    await core.dispose();
+  });
+
+  it("reports an unreadable domain without failing the inventory", async () => {
+    const { core, run } = await harness({
+      seed: false,
+      rows: [
+        { id: "sys", available: false, reason: "Access is denied", writable: false, values: {} },
+      ],
+    });
+    const result = await run({ domains: ["sys"] });
+    expect(result.domains[0]).toMatchObject({
+      id: "sys",
+      available: false,
+      reason: "Access is denied",
+    });
+    await core.dispose();
+  });
+
+  it("rejects unknown domain names", async () => {
+    const { core, run } = await harness();
+    await expect(run({ domains: ["registry"] })).rejects.toMatchObject({ code: "E_VALUE_INVALID" });
+    await core.dispose();
+  });
+
+  it("flags OS keys that only differ by case", async () => {
+    const { core, run } = await harness({
+      seed: false,
+      rows: [
+        {
+          id: "user",
+          available: true,
+          writable: true,
+          values: { PATH: "a", Path: "b" },
+        },
+      ],
+    });
+    const result = await run({ domains: ["user"] });
+    expect(result.osDuplicates).toEqual(["Path"]);
+    await core.dispose();
+  });
+});
+
+describe("env_os import", () => {
+  it("stages OS-only keys by default and imports through the plan path", async () => {
+    const { core, run } = await harness();
+    const staged = await run({ action: "import", scope: "user" });
+    expect(staged.keys).toEqual(["LOGONSERVER", "Shared", "SystemOnly"]);
+    expect(
+      staged.diff
+        .filter((row: { action: string }) => row.action !== "unchanged")
+        .map((row: { action: string }) => row.action),
+    ).toEqual(["add", "add", "add"]);
+
+    const applied = await run({ action: "import", scope: "user", dryRun: false });
+    expect(applied).toMatchObject({ applied: 3 });
+    const listed = await core.list("user");
+    expect(listed.entries.map((row) => row.key)).toContain("SystemOnly");
+    await core.dispose();
+  });
+
+  it("imports explicit keys including a plugin override", async () => {
+    const { core, run } = await harness();
+    const staged = await run({ action: "import", scope: "user", keys: ["EDITOR"] });
+    expect(staged.keys).toEqual(["EDITOR"]);
+    expect(staged.diff[0]).toMatchObject({ key: "EDITOR", action: "update", after: "vim" });
+    await core.dispose();
+  });
+
+  it("fails closed for sensitive keys unless secret is set", async () => {
+    const { core, run } = await harness({
+      seed: false,
+      rows: [
+        {
+          id: "user",
+          available: true,
+          writable: true,
+          values: { API_TOKEN: "super-secret" },
+        },
+      ],
+    });
+    await expect(run({ action: "import", scope: "user" })).rejects.toMatchObject({
+      code: "E_VALUE_INVALID",
+    });
+
+    const staged = await run({ action: "import", scope: "user", secret: true });
+    expect(staged.diff[0]).toMatchObject({ key: "API_TOKEN", after: "****", masked: true });
+    await core.dispose();
+  });
+
+  it("skips unresolved shell expressions and reports why", async () => {
+    const { core, run } = await harness({ platform: "linux" });
+    const result = await run({
+      action: "import",
+      scope: "user",
+      domains: ["shell"],
+      keys: ["FROM_RC", "LITERAL"],
+    });
+    expect(result.keys).toEqual(["LITERAL"]);
+    expect(result.skipped[0]).toContain("FROM_RC");
+    await core.dispose();
+  });
+
+  it("reports when the requested keys have no OS value", async () => {
+    const { core, run } = await harness();
+    await expect(run({ action: "import", scope: "user", keys: ["MISSING"] })).rejects.toMatchObject(
+      {
+        code: "E_VALUE_INVALID",
+      },
+    );
+    await core.dispose();
+  });
+
+  it("rejects control characters in OS values", async () => {
+    const { core, run } = await harness({
+      seed: false,
+      rows: [
+        {
+          id: "user",
+          available: true,
+          writable: true,
+          values: { MULTI: "one\ntwo", OK: "fine" },
+        },
+      ],
+    });
+    const staged = await run({ action: "import", scope: "user", keys: ["MULTI", "OK"] });
+    expect(staged.keys).toEqual(["OK"]);
+    expect(staged.skipped[0]).toContain("MULTI");
+    await core.dispose();
+  });
+
+  it("imports only one of two OS keys that differ by case", async () => {
+    const { core, run } = await harness({
+      seed: false,
+      rows: [
+        {
+          id: "user",
+          available: true,
+          writable: true,
+          values: { PATH: "a", Path: "b" },
+        },
+      ],
+    });
+    const staged = await run({ action: "import", scope: "user", keys: ["PATH", "Path"] });
+    expect(staged.keys).toEqual(["PATH"]);
+    expect(staged.skipped[0]).toContain("Path");
+    await core.dispose();
+  });
+
+  it("refuses to shadow a differently-cased scope entry on Windows", async () => {
+    const { core, run } = await harness({
+      seed: false,
+      rows: [
+        {
+          id: "user",
+          available: true,
+          writable: true,
+          values: { PATH: "from-os", OK: "yes" },
+        },
+      ],
+    });
+    await core.apply((await core.planSet("user", "Path", "local")).id, "test");
+    const staged = await run({ action: "import", scope: "user", keys: ["PATH", "OK"] });
+    expect(staged.keys).toEqual(["OK"]);
+    expect(staged.skipped[0]).toContain("Path");
+    await core.dispose();
+  });
+
+  it("fails loudly when the host has no envSystem service", async () => {
+    const ctx = new Context();
+    const core = new EnvService(
+      ctx,
+      {
+        storageBackend: "json",
+        defaultProjectFile: ".dshenv.toml",
+        planTtlMs: 600_000,
+        maxSnapshots: 5,
+        journalLimit: 100,
+      },
+      { store: new MemoryStateStore() },
+    );
+    const tool = envTools(ctx, options).find((row) => row.name === "env_os");
+    await expect(tool!.execute!({}, {} as never)).rejects.toMatchObject({
+      code: "E_PROVIDER_FAILED",
+    });
+    await core.dispose();
+  });
+});

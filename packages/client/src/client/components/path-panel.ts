@@ -32,7 +32,7 @@ export function createPathPanel(ui: Ui) {
   };
 
   function PathPanel(props: AnyProps) {
-    const { scope, notify, onChanged } = props;
+    const { scope, notify, onChanged, refreshToken } = props;
     const [data, setData] = useState<PathData | null>(null);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState("");
@@ -64,7 +64,9 @@ export function createPathPanel(ui: Ui) {
       return () => {
         sequence.current += 1;
       };
-    }, [load]);
+      // A plan apply or top-bar refresh bumps the token; reload so PATH does
+      // not keep a pre-apply snapshot.
+    }, [load, refreshToken]);
     const settings = data?.settings || { sources: ["process", "user"], roots: [], verify: true };
     const segments = data?.segments || [];
     const conflicts = data?.conflicts || [];

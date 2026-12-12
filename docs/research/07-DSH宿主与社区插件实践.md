@@ -1,6 +1,6 @@
 # DSH 宿主与社区插件实践
 
-> 状态：v0.9.7 调研稿。宿主基线 `@deepseek-ai/dsh-* 0.2.3-alpha.4`、`@deepseek-ai/cordis 4.1.0`；本项目为 pnpm workspace 六包插件。本文只记录可核对的宿主契约、本项目现状和可落地差距，不把宿主内部实现当作稳定 API。
+> 状态：v0.9.28 调研稿。宿主基线 `@deepseek-ai/dsh-* 0.2.3-alpha.4`、`@deepseek-ai/cordis 4.1.0`；本项目为 pnpm workspace 六包插件。本文只记录可核对的宿主契约、本项目现状和可落地差距，不把宿主内部实现当作稳定 API。
 
 ## 1. 宿主能力基线
 
@@ -23,7 +23,7 @@ DSH 插件运行在 Cordis 容器中。`Service` 通过静态 `inject` 声明依
 - 可选 `presentationMeta`、`finalizeContent`、`guidance`、`timeout`、执行目标声明；
 - 工具错误应使用宿主错误码/结构化错误，不要把异常文本当协议。
 
-本项目 42 个工具全部声明 `output` 与 `render`，并把 `exec.agent.session` 传入核心服务；`env_*` 工具在 `execute` 外层做参数校验和错误映射。关于 `guidance`：宿主官方契约（`@deepseek-ai/dsh-tools` `contracts.d.ts`）明确它只保留既有工具的系统提示词段落，“adding guidance is discouraged, and a new tool puts what the model needs into its description and parameter descriptions”。因此本项目**不新增 guidance**，“何时用 env_apply 而不是 env_set”“plan 的 TTL 与回滚边界”这类选择依据写进工具 description 与参数描述（v0.9.14 核对并纠正了早期“补 1–2 段共享 guidance”的建议）。
+本项目 43 个工具全部声明 `output` 与 `render`，并把 `exec.agent.session` 传入核心服务；`env_*` 工具在 `execute` 外层做参数校验和错误映射。关于 `guidance`：宿主官方契约（`@deepseek-ai/dsh-tools` `contracts.d.ts`）明确它只保留既有工具的系统提示词段落，“adding guidance is discouraged, and a new tool puts what the model needs into its description and parameter descriptions”。因此本项目**不新增 guidance**，“何时用 env_apply 而不是 env_set”“plan 的 TTL 与回滚边界”这类选择依据写进工具 description 与参数描述（v0.9.14 核对并纠正了早期“补 1–2 段共享 guidance”的建议）。
 
 ### 1.3 存储、凭据与审批
 
@@ -37,14 +37,14 @@ DSH 插件运行在 Cordis 容器中。`Service` 通过静态 `inject` 声明依
 
 ### 1.4 面板与 HTTP 路由
 
-宿主 `sidebar.panellist` 注册面板入口，插件可挂只监听回环的 HTTP 路由。本项目五条路由（静态页、`/api/*`、`/tool`）都校验回环地址，`/tool` 只转发白名单内的 42 个工具，避免面板变成任意工具调用代理。面板是 React 单页，无前端路由库，靠 `page` 状态切换；所有写操作都二次确认或显式按钮触发。
+宿主 `sidebar.panellist` 注册面板入口，插件可挂只监听回环的 HTTP 路由。本项目六条路由（静态页、`/api/*`、`/tool`）都校验回环地址，`/tool` 只转发白名单内的 43 个工具，避免面板变成任意工具调用代理。面板是 React 单页，无前端路由库，靠 `page` 状态切换；传输集中在 `client/api.ts`，组件不直接拼 URL；所有写操作都二次确认或显式按钮触发。
 
 ## 2. 本项目分层与依赖方向
 
 ```
 bundle (宿主装配/配置 schema)
   ├─ client (React 面板 + HTTP)
-  ├─ tools  (39 个模型工具)
+  ├─ tools  (43 个模型工具)
   ├─ runtime(运行时/版本源/安装/PATH 探测)
   ├─ system (平台探测/系统 PATH 写入)
   └─ core   (作用域/合并/插值/计划/快照/日志/服务)
@@ -71,7 +71,7 @@ bundle (宿主装配/配置 schema)
 | 密钥管理 | 1Password/Keychain/环境变量 | vault ref + 宿主 credentials，拒绝明文落盘 | 已覆盖，需补轮换审计 |
 | 诊断 | `doctor` 子命令 | `env_diagnose` + runtime `C_ver`，面板冲突提示 | 已覆盖 |
 | 性能 | 缓存索引、并发去重 | 源索引 `indexInflight` 合并、EMA 评分、summary 计数快路径 | 已覆盖 |
-| 可观测性 | 结构化日志/事件 | journal、`env/changed`、`runtime/*` 事件 | 基本覆盖，缺 metrics |
+| 可观测性 | 结构化日志/事件 | journal、`env/changed`、`runtime/*` 事件、`runtime_metrics` 聚合计数器与审计导出 | 已覆盖 |
 
 对照结论：本项目在“作用域语义、计划/回滚、密钥引用、诊断闭环、生态版本文件导入”上比多数社区工具更完整；主要差距在**跨机器 lock、shell 自动激活、可观测性**，其中 lock 是 P1，后两项受宿主能力或运维需求约束。
 
@@ -86,11 +86,13 @@ bundle (宿主装配/配置 schema)
 
 ### 4.2 React
 
-- 面板按“页面 + 模态 + 纯展示组件”组织；数据请求集中在 `api.ts`，组件不直接拼 URL。
-- 所有异步写操作有 `busy` 状态、错误条和成功刷新；破坏性操作两步确认（本轮项目删除已按此实现）。
+- 分层固定为 `contracts`（wire 类型）→ `api`（传输/缓存/错误包络）→ `hooks`（请求生命周期与派生状态）→ `components/pages`（展示）→ `app`（页面组合）→ `main`（DSH slots 注册）。组件不直接 `fetch`，不拼 URL。
+- 读请求按需可取消：概览走 `AbortController`，切换作用域、刷新、卸载都会中止旧请求；旧响应不得覆盖新作用域。审计/运行时页仍以序号防陈旧，后续按同一模式接入。
+- 大列表输入用 `useDeferredValue` 降低同步过滤阻塞；行窗口已由 `virtual.ts` 提供，变量与系统值页按固定行高只渲染可见段。
+- 页面按“页面 + 模态 + 纯展示组件”组织；所有异步写操作有 `busy` 状态、错误条和成功刷新；破坏性操作两步确认。
 - 列表用稳定 key（scope id / source id），筛选与搜索在客户端做，避免每次输入打服务端。
-- 可访问性：按钮有 `aria-label`，模态有 `role="dialog"` 与 Esc 关闭，表格有表头；本轮新增删除确认沿用现有模态。
-- 文案集中在中英文字典，新增格式/删除动作必须同时补两种语言，避免半翻译。
+- 可访问性：按钮有 `aria-label`，模态有 `role="dialog"` 与 Esc 关闭，表格有表头。
+- 文案集中在中英文字典，新增格式/删除动作必须同时补两种语言；渲染错误边界也走字典并提供原地重试。
 
 ### 4.3 官方插件实践
 
@@ -99,7 +101,7 @@ bundle (宿主装配/配置 schema)
 - 事件命名用 `域/动作`（`env/changed`、`runtime/source-added`），payload 只带 id 与摘要，不带明文。
 - 测试按“纯函数单测 → 服务集成 → 工具契约 → 面板组件 → 沙箱 e2e → 真机 verify”分层；覆盖率阈值按包设置，core 最高。
 
-## 5. 本轮已落地的改进（v0.9.7）
+## 5. 已落地的改进（截至 v0.9.28）
 
 1. 插值遇未知引用不再中断后续已知引用，且保留环检测与 `$$` 转义。
 2. 命名 `profile:<name>`/`session:<name>` 不再叠加同级 active 选择，消除跨 profile/session 串值。
@@ -117,6 +119,8 @@ bundle (宿主装配/配置 schema)
 14. v0.9.9 补 `mise.toml` 的 `[tools]` 只读导入（字符串/数组/inline table/`[tools.<name>]`，跨行数组与坏值告警），并按 mise 语义让其优先于 `.tool-versions`。
 15. `package.json` 补 Corepack `packageManager`、`volta.yarn`、`engines.npm/pnpm`；精确声明顺序 Volta > packageManager > engines，范围仍走 `range-unmatched`，不自动安装。
 16. lock 应用在目标机缺指定源时，按 lock 的 SHA-256/SHA-512 回退到其他源；无校验和拒绝回退，校验和不一致仍拒绝。v0.9.9 的测试为 615 / 50 文件。
+17. v0.9.27 客户端分层：传输抽到 `client/api.ts`，`createApiClient` 支持注入 base/fetch；概览请求可中止；变量筛选用 `useDeferredValue`；错误边界本地化并支持重试。测试 768 / 62 文件。
+18. v0.9.28 配置三方合并：`runtime.json` 配置按加载/保存基线比较内存与磁盘，非重叠字段保留双方，源数组按 `id` 合并；重叠字段报 `E_STATE_INCONSISTENT` 并带路径；保存失败告警区分配置与作业。测试 772 / 62 文件。
 
 ### 5.1 DSH 打包装配的可复现命令
 
@@ -141,12 +145,12 @@ dsh --profile pkgprobe --no-open --port 0
 | P1（已完成 v0.9.7） | 项目级运行时 lock | 跨机器/CI 需要固定版本与哈希 | lock 含版本、源 id、sha256/sha512；默认预览，严格应用写入前拒绝不可验证行 |
 | P1（已完成 v0.9.9） | mise/packageManager 版本声明与 lock 源回退 | 社区项目常用 mise 与 Corepack；目标机源集合可能不同 | `mise.toml` 只读预览；`packageManager`/`volta.yarn`/`engines.npm,pnpm` 映射；缺源按校验和回退，无校验和拒绝 |
 | P2（已完成 v0.9.6） | 源签名/哈希策略可配置 | github/html 源目前只校验 digest（若有） | 每源 `inherit/off/warn/require`；`require` 无摘要拒绝 |
-| P2 | 面板虚拟列表与增量刷新 | 大项目/多版本时全量渲染卡顿 | 5000 行下滚动 60fps，刷新只 diff |
-| P2 | 指标与审计导出 | 运维需要安装成功率、源延迟 | 暴露 counters，不记录明文 |
+| P2（已完成） | 面板虚拟列表与增量刷新 | 大项目/多版本时全量渲染卡顿 | 5000 行下滚动 60fps，刷新只 diff |
+| P2（已完成） | 指标与审计导出 | 运维需要安装成功率、源延迟 | 暴露 counters，不记录明文 |
 | P3 | shell 自动激活 | 受宿主 cwd 事件限制 | 宿主提供事件后再做，不自行轮询 |
 
 以上 P1 两项不改变现有数据模型：导入只产生 `Plan`，lock 只是 `Plan` 的序列化视图；P2 的源校验在 `SourceSpec` 上增加可选策略字段，保持向后兼容。
 
 ## 7. 结论
 
-本项目已经具备“作用域语义核心 + 运行时管理 + 工具/面板双入口 + 计划/回滚/审计”的完整闭环，宿主适配遵循“探测能力、明确降级、稳定错误码”。v0.9.7 把项目级可移植 lock 落地后，跨机器复现从人工抄版本变成可校验文件；v0.9.8 补 Ruby 与 Volta/engines；v0.9.9 再补 `mise.toml`、Corepack `packageManager` 与 lock 缺源回退。剩余高价值缺口是发布者签名（需要信任根与轮换模型）、面板大数据量下的增量刷新，以及官方 primitives 的视觉/i18n 回归覆盖。
+本项目已经具备“作用域语义核心 + 运行时管理 + 工具/面板双入口 + 计划/回滚/审计”的完整闭环，宿主适配遵循“探测能力、明确降级、稳定错误码”。v0.9.7 把项目级可移植 lock 落地后，跨机器复现从人工抄版本变成可校验文件；v0.9.8 补 Ruby 与 Volta/engines；v0.9.9 再补 `mise.toml`、Corepack `packageManager` 与 lock 缺源回退；v0.9.21–v0.9.28 依次补齐多宿主写协调、锁忙语义、配置并发保护、shell 采样、保存退避、跨宿主作业同步、客户端传输分层与配置三方合并。剩余高价值缺口是发布者签名的信任根轮换、配置冲突的实时订阅/可视化选择，以及更大数据量下的增量刷新。

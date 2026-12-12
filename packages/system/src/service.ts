@@ -3,7 +3,15 @@ import Schema from "@deepseek-ai/schemastery";
 import { EnvError, ErrorCode } from "dsh-env-core";
 import { readPosix, writePosix } from "./posix.js";
 import { sanitizeEnv } from "./sanitize.js";
-import { readWindows, writeWindows, isElevatedWindows } from "./windows.js";
+import {
+  readWindows,
+  writeWindows,
+  isElevatedWindows,
+  type WindowsScope,
+  type WindowsWriteScope,
+} from "./windows.js";
+import { readOsDomains, readShellProfiles, type OsDomain, type OsDomainRead } from "./domains.js";
+import { sampleShellEnvironment } from "./shell-sample.js";
 
 /** Plugin configuration for system providers. */
 export interface Config {
@@ -16,6 +24,11 @@ export interface Config {
   pathLedger: boolean;
   /** Strip credentials from child-process environments. */
   sanitizeEnv: boolean;
+  /**
+   * Opt-in: run a fixed `env -0` under a login shell to resolve profile
+   * expansions. Off by default because it executes the user's rc files.
+   */
+  sampleShell: boolean;
 }
 
 /** Schemastery schema of {@link Config}. */
@@ -23,6 +36,7 @@ export const Config: Schema<Config> = Schema.object({
   allowSystemWrite: Schema.boolean().default(false),
   pathLedger: Schema.boolean().default(true),
   sanitizeEnv: Schema.boolean().default(true),
+  sampleShell: Schema.boolean().default(false),
 });
 
 /** Write request accepted by the provider. */
@@ -86,8 +100,8 @@ function assertSafeWrite(changes: SystemWrite): void {
 /** Injectable OS adapters, primarily for hermetic tests. */
 export interface EnvSystemDeps {
   platform?: NodeJS.Platform;
-  readWindows?: (scope: "user" | "sys") => Promise<Record<string, string>>;
-  writeWindows?: (scope: "user" | "sys", changes: SystemWrite) => Promise<void>;
+  readWindows?: (scope: WindowsScope) => Promise<Record<string, string>>;
+  writeWindows?: (scope: WindowsWriteScope, changes: SystemWrite) => Promise<void>;
   readPosix?: () => Promise<Record<string, string>>;
   writePosix?: (changes: SystemWrite) => Promise<void>;
   isElevated?: () => Promise<boolean>;
@@ -138,7 +152,9 @@ export class EnvSystemService extends Service {
     const windows = this.deps.platform === "win32";
     return {
       platform: this.deps.platform,
-      reads: windows ? ["user", "sys"] : ["user"],
+      // Windows exposes the machine store and the session's volatile store as
+      // read-only domains; POSIX keeps user values in shell rc files.
+      reads: windows ? ["user", "sys", "volatile"] : ["user", "shell"],
       writes: windows ? (this.machineAllowed() ? ["user", "sys"] : ["user"]) : ["user"],
     };
   }
@@ -153,6 +169,36 @@ export class EnvSystemService extends Service {
       );
     }
     return this.deps.readPosix();
+  }
+
+  /**
+   * Read the surrounding environment domains without writing anything. Each
+   * row reports availability separately so one unreadable domain (an unelevated
+   * machine store, a missing profile) never hides the others.
+   */
+  async domains(ids?: readonly OsDomain[]): Promise<OsDomainRead[]> {
+    let elevated = false;
+    try {
+      elevated = await this.isElevated();
+    } catch {
+      elevated = false;
+    }
+    return readOsDomains(ids, {
+      platform: this.deps.platform,
+      readRegistry: (scope) => this.deps.readWindows(scope),
+      readProfile: () => this.deps.readPosix(),
+      readShell: () => readShellProfiles(),
+      ...(this.config.sampleShell && this.deps.platform !== "win32"
+        ? {
+            sampleShell: async () => {
+              const sampled = await sampleShellEnvironment({ platform: this.deps.platform });
+              return { files: [sampled.shell], values: sampled.values, unresolved: [] };
+            },
+          }
+        : {}),
+      machineWritable: this.machineAllowed(),
+      elevated,
+    });
   }
 
   /** Apply changes to one OS scope and verify them. */

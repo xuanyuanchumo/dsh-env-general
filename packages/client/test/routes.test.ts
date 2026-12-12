@@ -163,6 +163,29 @@ const tools: ToolRegistry = {
         },
       };
     }
+    if (name === "env_os") {
+      return {
+        execute: async (args) => {
+          const patch = args as { action?: string };
+          if (patch.action === "import") return { planId: "plan-os", keys: ["A"] };
+          return {
+            platform: "win32",
+            scope: "user",
+            domains: [{ id: "user", available: true, writable: true, count: 1, source: "HKCU" }],
+            rows: [
+              {
+                key: "A",
+                status: "differs",
+                plugin: { value: "1" },
+                os: { value: "2", domains: ["user"] },
+              },
+            ],
+            summary: { same: 0, differs: 1, "os-only": 0, "plugin-only": 0 },
+            osDuplicates: [],
+          };
+        },
+      };
+    }
     if (name === "env_set") {
       return {
         execute: async (args) => ({ echo: args }),
@@ -177,7 +200,61 @@ describe("panel HTTP routes", () => {
   const health = routes.find((route) => route.path === "/api/dsh-env/health")!;
   const overview = routes.find((route) => route.path === "/api/dsh-env/overview")!;
   const paths = routes.find((route) => route.path === "/api/dsh-env/paths")!;
+  const os = routes.find((route) => route.path === "/api/dsh-env/os")!;
   const tool = routes.find((route) => route.path === "/api/dsh-env/tool")!;
+
+  it("serves the OS domain inventory and forwards the requested scope", async () => {
+    const res = await call(
+      os,
+      request({
+        url: "/api/dsh-env/os?scope=user&domains=user,sys",
+        headers: { host: "127.0.0.1" },
+      }),
+    );
+    expect(res.statusCode).toBe(200);
+    const data = jsonBody(res).data as {
+      scope: string;
+      platform: string;
+      domains: Array<{ id: string }>;
+      rows: Array<{ key: string; status: string }>;
+      summary: Record<string, number>;
+      warnings: string[];
+    };
+    expect(data.scope).toBe("user");
+    expect(data.platform).toBe("win32");
+    expect(data.domains[0]?.id).toBe("user");
+    expect(data.rows[0]).toMatchObject({ key: "A", status: "differs" });
+    expect(data.warnings).toEqual([]);
+  });
+
+  it("rejects non-loopback requests to the OS inventory", async () => {
+    const res = await call(
+      os,
+      request({ url: "/api/dsh-env/os", headers: { host: "evil.example" } }),
+    );
+    expect(res.statusCode).toBe(403);
+  });
+
+  it("turns a failed OS read into a warning instead of a silent empty table", async () => {
+    const failing = {
+      get: () => ({
+        execute: async () => {
+          throw new Error("domains unavailable");
+        },
+      }),
+    } as unknown as ToolRegistry;
+    const failingOs = createRoutes({ tools: failing } as unknown as Context, config).find(
+      (route) => route.path === "/api/dsh-env/os",
+    )!;
+    const res = await call(
+      failingOs,
+      request({ url: "/api/dsh-env/os", headers: { host: "127.0.0.1" } }),
+    );
+    expect(res.statusCode).toBe(200);
+    const data = jsonBody(res).data as { domains: unknown[]; warnings: string[] };
+    expect(data.domains).toEqual([]);
+    expect(data.warnings[0]).toContain("domains unavailable");
+  });
 
   it("serves machine-write status and requires explicit human confirmation", async () => {
     const context = new Context();
@@ -939,7 +1016,7 @@ describe("overview robustness", () => {
 });
 
 describe("panel mounting", () => {
-  it("registers five exact routes and disposes them", () => {
+  it("registers six exact routes and disposes them", () => {
     const register = vi.fn((route: { path: string }) => () => route);
     const disposed: unknown[] = [];
     const fake = {
@@ -958,6 +1035,7 @@ describe("panel mounting", () => {
       "/api/dsh-env/machine",
       "/api/dsh-env/overview",
       "/api/dsh-env/paths",
+      "/api/dsh-env/os",
       "/api/dsh-env/tool",
     ]);
     expect(disposed).toHaveLength(1);

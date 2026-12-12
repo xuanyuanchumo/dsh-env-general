@@ -38,6 +38,7 @@ import {
 } from "./adapters.js";
 import { fetchIndexMeta, isSourceFormat, type IndexEntry } from "./sources.js";
 import { RuntimeJobs, type RuntimeJobView } from "./jobs.js";
+import { acquireFileLock } from "./file-lock.js";
 import {
   PATH_SCOPES,
   cleanPathSegment,
@@ -473,11 +474,167 @@ export interface VersionFileApplyResult extends VersionFilePreview {
   skipped: Array<{ runtimeId: string; requested: string; reason: string }>;
 }
 
+/** Bounded backoff for a failed `runtime.json` save; exhausted stays visible. */
+const SAVE_RETRY_DELAYS = [500, 1_000, 2_000, 4_000, 8_000] as const;
+
+/** Canonical JSON so key order from disk or memory cannot fake a change. */
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`);
+    return `{${entries.join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+/** Configuration half of the runtime document; job history has its own merge. */
+type RuntimeConfig = Omit<RuntimeDoc, "jobs">;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+/** Deep, JSON-safe copy of the configuration half of a runtime document. */
+function configOf(doc: RuntimeDoc): RuntimeConfig {
+  const copy: Record<string, unknown> = { ...doc };
+  delete copy.jobs;
+  return JSON.parse(JSON.stringify(copy)) as RuntimeConfig;
+}
+
+/** Fingerprint everything except the mergeable job history. */
+function configFingerprint(doc: RuntimeDoc): string {
+  return canonicalJson(configOf(doc));
+}
+
+/**
+ * Merge arrays of records that carry a unique string `id` (source lists). The
+ * id is the identity, so two windows adding different sources do not conflict.
+ * Arrays without ids, or with duplicate ids, stay conservative and conflict.
+ */
+function mergeConfigArray(
+  base: unknown[],
+  memory: unknown[],
+  disk: unknown[],
+  path: string,
+  conflicts: string[],
+): unknown[] {
+  const keyed = (value: unknown): value is Record<string, unknown> & { id: string } =>
+    isRecord(value) && typeof value.id === "string";
+  if (![...base, ...memory, ...disk].every(keyed)) {
+    conflicts.push(path || "<root>");
+    return memory;
+  }
+  const index = (items: unknown[]): Map<string, unknown> => {
+    const map = new Map<string, unknown>();
+    for (const item of items) {
+      if (!keyed(item) || map.has(item.id)) return new Map();
+      map.set(item.id, item);
+    }
+    return map;
+  };
+  const baseItems = index(base);
+  const memoryItems = index(memory);
+  const diskItems = index(disk);
+  if (
+    baseItems.size !== base.length ||
+    memoryItems.size !== memory.length ||
+    diskItems.size !== disk.length
+  ) {
+    conflicts.push(path || "<root>");
+    return memory;
+  }
+  const ids = new Set([...baseItems.keys(), ...memoryItems.keys(), ...diskItems.keys()]);
+  const merged: unknown[] = [];
+  for (const id of ids) {
+    const value = mergeConfigValue(
+      baseItems.get(id),
+      memoryItems.get(id),
+      diskItems.get(id),
+      `${path}[${id}]`,
+      conflicts,
+    );
+    if (value !== undefined) merged.push(value);
+  }
+  return merged;
+}
+
+/**
+ * Three-way merge one configuration value. If only one side moved from the
+ * baseline, that side wins. If both moved identically, the value is stable.
+ * Plain records merge recursively and id-keyed arrays merge by id, so two
+ * windows editing different runtimes, fields or sources do not discard each
+ * other; arrays and scalars that both moved differently are genuine conflicts.
+ */
+function mergeConfigValue(
+  base: unknown,
+  memory: unknown,
+  disk: unknown,
+  path: string,
+  conflicts: string[],
+): unknown {
+  const memoryJson = canonicalJson(memory);
+  const diskJson = canonicalJson(disk);
+  const baseJson = canonicalJson(base);
+  if (memoryJson === diskJson) return memory;
+  if (memoryJson === baseJson) return disk;
+  if (diskJson === baseJson) return memory;
+  if (Array.isArray(memory) && Array.isArray(disk) && (base === undefined || Array.isArray(base))) {
+    return mergeConfigArray(Array.isArray(base) ? base : [], memory, disk, path, conflicts);
+  }
+  if (isRecord(memory) && isRecord(disk) && (base === undefined || isRecord(base))) {
+    const baseRecord = isRecord(base) ? base : {};
+    const merged: Record<string, unknown> = {};
+    const keys = new Set([
+      ...Object.keys(baseRecord),
+      ...Object.keys(memory),
+      ...Object.keys(disk),
+    ]);
+    for (const key of keys) {
+      const value = mergeConfigValue(
+        baseRecord[key],
+        memory[key],
+        disk[key],
+        path ? `${path}.${key}` : key,
+        conflicts,
+      );
+      if (value !== undefined) merged[key] = value;
+    }
+    return merged;
+  }
+  conflicts.push(path || "<root>");
+  return memory;
+}
+
+/** Merge the configuration halves; conflicts list overlapping field paths. */
+function mergeConfig(
+  base: RuntimeConfig,
+  memory: RuntimeConfig,
+  disk: RuntimeConfig,
+): { value: RuntimeConfig; conflicts: string[] } {
+  const conflicts: string[] = [];
+  const value = mergeConfigValue(base, memory, disk, "", conflicts) as RuntimeConfig;
+  return { value, conflicts };
+}
+
+/** Pick the more advanced record when merging job history from two processes. */ function preferredJob(
+  left: RuntimeJobView,
+  right: RuntimeJobView,
+): RuntimeJobView {
+  const leftRunning = left.status === "running";
+  const rightRunning = right.status === "running";
+  if (leftRunning !== rightRunning) return leftRunning ? right : left;
+  return (right.finishedAt ?? 0) > (left.finishedAt ?? 0) ? right : left;
+}
+
 /** Runtime version manager exposed as `ctx.envRuntime`. */
 export class EnvRuntimeService extends Service {
   readonly config: Config;
   private readonly specs: RuntimeSpec[];
   private doc: RuntimeDoc = { version: 1, sources: {}, locks: {} };
+  /** Canonical configuration seen at load or last successful save. */
+  private configBaseline?: RuntimeConfig;
   private readonly docPath: string;
   private readonly loaded: Promise<void>;
   private readonly locks = new Map<string, Promise<unknown>>();
@@ -500,13 +657,32 @@ export class EnvRuntimeService extends Service {
    */
   private readonly indexInflight = new Map<string, Promise<IndexEntry[]>>();
   private readonly sourceHealth = new Map<string, SourceHealth>();
-  private readonly jobs = new RuntimeJobs();
+  private readonly jobs: RuntimeJobs;
+  private persistenceFailure?: string;
+  private saveRetryTimer?: ReturnType<typeof setTimeout>;
+  private saveRetryAttempts = 0;
+  private jobsRefreshAt = 0;
+  private jobsRefresh?: Promise<void>;
 
   constructor(ctx: Context, config: Config) {
     super(ctx, "envRuntime");
     this.config = config;
     this.specs = config.runtimes.length > 0 ? config.runtimes : defaultRuntimes(config.dataDir);
     this.docPath = join(config.dataDir ?? defaultDataDir(), "runtime.json");
+    this.jobs = new RuntimeJobs(20, {
+      // Persist a projection on every transition. Wait for the document to
+      // load first, otherwise an early job would save the empty defaults over
+      // the real runtime.json. A failed save stays advisory and never turns a
+      // completed install into a failure.
+      save: (views) => {
+        void this.loaded
+          .then(() => {
+            this.doc.jobs = [...views];
+            return this.saveDoc();
+          })
+          .catch(() => undefined);
+      },
+    });
     this.loaded = this.loadDoc();
   }
 
@@ -520,16 +696,139 @@ export class EnvRuntimeService extends Service {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
+    const stored = this.doc.jobs ?? [];
+    this.configBaseline = configOf(this.doc);
+    this.jobs.restore(stored);
+    if (stored.some((job) => job.status === "running")) {
+      // No process owns a running job after a restart; persist the correction
+      // so a second restart does not report the same job again.
+      this.doc.jobs = this.jobs.list();
+      void this.saveDoc().catch(() => undefined);
+    }
   }
 
-  private saveDoc(): Promise<void> {
-    // Serialize renames so an older snapshot cannot overwrite a newer one.
+  private async saveDoc(): Promise<void> {
+    // A manual or retry-triggered save supersedes any pending timer; attempts
+    // keep accumulating until one save succeeds.
+    if (this.saveRetryTimer) {
+      clearTimeout(this.saveRetryTimer);
+      this.saveRetryTimer = undefined;
+    }
+    // Serialize renames so an older snapshot cannot overwrite a newer one, and
+    // take a cross-process lock so two hosts sharing `dataDir` cannot interleave
+    // a read-modify-write of the same runtime.json.
     return this.lock("doc-save", async () => {
-      await mkdir(dirname(this.docPath), { recursive: true });
-      const tmp = `${this.docPath}.tmp-${randomUUID().slice(0, 8)}`;
-      await writeFile(tmp, JSON.stringify(this.doc, null, 2), { mode: 0o600 });
-      await rename(tmp, this.docPath);
+      let fileLock: Awaited<ReturnType<typeof acquireFileLock>> | undefined;
+      let configDirty = false;
+      try {
+        // Attribute a failure correctly even when mkdir itself fails before the
+        // lock and merge steps run.
+        configDirty =
+          this.configBaseline === undefined ||
+          configFingerprint(this.doc) !== canonicalJson(this.configBaseline);
+        await mkdir(dirname(this.docPath), { recursive: true });
+        fileLock = await acquireFileLock(`${this.docPath}.lock`);
+        // Job history merges by id. Configuration merges three ways from the
+        // load/save baseline: non-overlapping edits survive, overlapping edits
+        // are refused instead of silently overwriting another window.
+        const disk = await this.readDiskDoc();
+        if (disk) {
+          const base = this.configBaseline;
+          if (base) {
+            const merged = mergeConfig(base, configOf(this.doc), configOf(disk));
+            if (merged.conflicts.length > 0) {
+              throw new EnvError(
+                ErrorCode.stateInconsistent,
+                `runtime.json configuration changed by another DSH window in overlapping fields (${merged.conflicts.join(
+                  ", ",
+                )}); reopen the panel before saving`,
+              );
+            }
+            this.doc = { ...merged.value, jobs: this.doc.jobs } as RuntimeDoc;
+          } else {
+            this.doc = { ...disk, jobs: this.doc.jobs };
+          }
+        }
+        this.doc.jobs = await this.mergeJobsWithDisk(this.doc.jobs ?? []);
+        const tmp = `${this.docPath}.tmp-${randomUUID().slice(0, 8)}`;
+        await writeFile(tmp, JSON.stringify(this.doc, null, 2), { mode: 0o600 });
+        await rename(tmp, this.docPath);
+        this.configBaseline = configOf(this.doc);
+        this.persistenceFailure = undefined;
+        this.saveRetryAttempts = 0;
+      } catch (error) {
+        const message = (error as Error).message ?? String(error);
+        const conflict =
+          error instanceof EnvError &&
+          error.code === ErrorCode.stateInconsistent &&
+          message.includes("configuration changed");
+        const subject = configDirty ? "runtime configuration and job history" : "job history";
+        this.persistenceFailure = `${subject} not saved${
+          this.saveRetryAttempts > 0 ? ` after ${this.saveRetryAttempts} retries` : ""
+        }: ${message}`;
+        // A configuration conflict needs a user decision; retrying the same
+        // document would fail forever. Transient I/O failures use the backoff.
+        if (!conflict) this.scheduleSaveRetry();
+        throw error;
+      } finally {
+        await fileLock?.release();
+      }
     });
+  }
+
+  /** Last persistence failure, surfaced through `runtime_job list`. */
+  persistenceWarning(): string | undefined {
+    return this.persistenceFailure;
+  }
+
+  /** Retry a transient save failure with bounded exponential backoff. */
+  private scheduleSaveRetry(): void {
+    const index = this.saveRetryAttempts;
+    if (index >= SAVE_RETRY_DELAYS.length) return;
+    const delay = SAVE_RETRY_DELAYS[index]!;
+    this.saveRetryAttempts += 1;
+    this.saveRetryTimer = setTimeout(() => {
+      this.saveRetryTimer = undefined;
+      // The retry itself records a new failure and schedules the next step.
+      void this.saveDoc().catch(() => undefined);
+    }, delay);
+    // Do not keep the host process alive only for a persistence retry.
+    this.saveRetryTimer.unref?.();
+  }
+
+  /** Read the on-disk document under the save lock; malformed files are absent. */
+  private async readDiskDoc(): Promise<RuntimeDoc | undefined> {
+    try {
+      const parsed = JSON.parse(await readFile(this.docPath, "utf8")) as RuntimeDoc;
+      if (!parsed || parsed.version !== 1 || !parsed.sources) return undefined;
+      // Normalize the same way `loadDoc` does so a missing optional map is not
+      // mistaken for a concurrent edit.
+      return { ...parsed, locks: parsed.locks ?? {} };
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Union this process's job projection with whatever is on disk. A settled
+   * record wins over a stale `running` one; otherwise the later `finishedAt`
+   * wins. Configuration fields are not merged.
+   */
+  private async mergeJobsWithDisk(memory: readonly RuntimeJobView[]): Promise<RuntimeJobView[]> {
+    let disk: RuntimeJobView[] = [];
+    try {
+      const parsed = JSON.parse(await readFile(this.docPath, "utf8")) as RuntimeDoc;
+      disk = Array.isArray(parsed.jobs) ? parsed.jobs : [];
+    } catch {
+      // Missing or half-written file: the atomic rename keeps this rare.
+    }
+    const byId = new Map<string, RuntimeJobView>();
+    for (const view of [...disk, ...memory]) {
+      if (!view || typeof view.id !== "string") continue;
+      const current = byId.get(view.id);
+      byId.set(view.id, current ? preferredJob(current, view) : view);
+    }
+    return [...byId.values()].sort((left, right) => right.startedAt - left.startedAt);
   }
 
   private async runCommand(
@@ -2039,24 +2338,72 @@ export class EnvRuntimeService extends Service {
   installBackground(id: string, version: string, sourceId?: string): string {
     void this.loaded;
     this.spec(id);
-    return this.jobs.start("install", `安装 ${id} ${version}`, (context) =>
-      this.install(id, version, sourceId, context.signal, context.progress),
+    return this.jobs.start(
+      "install",
+      `安装 ${id} ${version}`,
+      (context) => this.install(id, version, sourceId, context.signal, context.progress),
+      { runtimeId: id, version, sourceId },
     );
+  }
+
+  /**
+   * Lazily pull foreign job history from disk. Reads are throttled and never
+   * awaited by the caller: a poll renders the current projection and the next
+   * poll sees the refreshed one. Refreshing never writes, so two hosts cannot
+   * ping-pong saves just by looking at the job list.
+   */
+  private refreshJobsFromDisk(): void {
+    const now = Date.now();
+    if (this.jobsRefresh || now - this.jobsRefreshAt < 500) return;
+    this.jobsRefreshAt = now;
+    this.jobsRefresh = this.loaded
+      .then(() => this.readDiskDoc())
+      .then((disk) => {
+        if (disk?.jobs) this.jobs.syncExternal(disk.jobs);
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        this.jobsRefresh = undefined;
+      });
   }
 
   /** Background jobs, newest first. */
   jobList(): RuntimeJobView[] {
+    this.refreshJobsFromDisk();
     return this.jobs.list();
   }
 
   /** One background job projection. */
   jobGet(id: string): RuntimeJobView | undefined {
+    this.refreshJobsFromDisk();
     return this.jobs.get(id);
   }
 
   /** Cancel one background job. */
   jobCancel(id: string, reason?: string): boolean {
     return this.jobs.cancel(id, reason);
+  }
+
+  /**
+   * Start a fresh install job from the recorded request of a failed or
+   * interrupted job. Completed, running and request-less jobs are rejected:
+   * retrying them would either duplicate work or guess parameters.
+   */
+  jobRetry(id: string): string {
+    const job = this.jobs.get(id);
+    if (!job) {
+      throw new EnvError(ErrorCode.valueInvalid, `unknown job: ${id}`);
+    }
+    if (job.status !== "failed" && job.status !== "interrupted") {
+      throw new EnvError(
+        ErrorCode.valueInvalid,
+        `job ${id} is ${job.status}; only failed or interrupted jobs can be retried`,
+      );
+    }
+    if (!job.request) {
+      throw new EnvError(ErrorCode.valueInvalid, `job ${id} has no install request to replay`);
+    }
+    return this.installBackground(job.request.runtimeId, job.request.version, job.request.sourceId);
   }
 
   /** Remove one installed version. */

@@ -45,6 +45,8 @@ export {
   validateValue,
 } from "./plan.js";
 export { diagnoseAll, diagnoseScope } from "./diagnose.js";
+export { comparableValue, diffScopeWithOs } from "./osdiff.js";
+export type { OsDiffResult, OsDiffRow, OsDiffStatus } from "./osdiff.js";
 export { formatEnvExport, parseEnvFile, toDotenv, toYaml } from "./envfile.js";
 export type { EnvFileFormat, EnvFileRecord } from "./envfile.js";
 export {

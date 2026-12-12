@@ -1,11 +1,23 @@
 import type { Context } from "@deepseek-ai/cordis";
 import { Config, EnvSystemService } from "./service.js";
+import { broadcastWindowsEnvironment, writeWindows } from "./windows.js";
 
 export { Config, EnvSystemService } from "./service.js";
 export type { EnvSystemDeps, SystemWrite } from "./service.js";
 export { posixProfilePath, readPosix, writePosix } from "./posix.js";
 export {
+  SHELL_SAMPLE_CANDIDATES,
+  SHELL_SAMPLE_COMMAND,
+  SHELL_SAMPLE_DEFAULTS,
+  parseShellSample,
+  runShellCommand,
+  sampleShellEnvironment,
+} from "./shell-sample.js";
+export type { ShellSample, ShellSampleOptions } from "./shell-sample.js";
+export {
+  ENVIRONMENT_BROADCAST_CHANNEL,
   REGISTRY_PATHS,
+  broadcastWindowsEnvironment,
   classifyRegistryError,
   isElevatedWindows,
   parseRegQuery,
@@ -13,8 +25,18 @@ export {
   registryValueType,
   writeWindows,
 } from "./windows.js";
-export type { RegistryRunner, WindowsScope } from "./windows.js";
+export type { BroadcastRunner, RegistryRunner, WindowsScope } from "./windows.js";
 export { isSecretName, sanitizeEnv } from "./sanitize.js";
+export {
+  OS_DOMAINS,
+  OS_MERGE_ORDER,
+  mergeDomains,
+  parseShellProfile,
+  readOsDomains,
+  readShellProfiles,
+  shellProfileFiles,
+} from "./domains.js";
+export type { OsDomain, OsDomainDeps, OsDomainRead, ShellProfileRead } from "./domains.js";
 export { syncSystemScope, syncUserScope } from "./sync.js";
 export type { ScopeChange, ScopeSyncResult, SystemScope, SystemTarget } from "./sync.js";
 
@@ -23,5 +45,10 @@ export const name = "dsh-env-system";
 
 /** Mount the system provider service. */
 export function apply(ctx: Context, config: Config): void {
-  new EnvSystemService(ctx, config);
+  new EnvSystemService(ctx, config, {
+    // Plugin wiring opts into the post-write broadcast; the library default
+    // stays silent so unit tests and embedders never spawn PowerShell.
+    writeWindows: (scope, changes) =>
+      writeWindows(scope, changes, undefined, broadcastWindowsEnvironment),
+  });
 }

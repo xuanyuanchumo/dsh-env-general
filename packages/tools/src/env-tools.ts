@@ -7,8 +7,11 @@ import {
   ErrorCode,
   createEntry,
   defaultDataDir,
+  diffScopeWithOs,
   formatEnvExport,
   keyId,
+  toDotenv,
+  validateKey,
   type Diagnostic,
   type EnvEntry,
   type EnvFileFormat,
@@ -16,7 +19,17 @@ import {
   type SetOptions,
 } from "dsh-env-core";
 import type { EnvRuntimeService } from "dsh-env-runtime";
-import { syncSystemScope, type ScopeChange, type SystemTarget } from "dsh-env-system";
+import {
+  OS_DOMAINS,
+  isSecretName,
+  mergeDomains,
+  readOsDomains,
+  syncSystemScope,
+  type OsDomain,
+  type OsDomainRead,
+  type ScopeChange,
+  type SystemTarget,
+} from "dsh-env-system";
 import { OUT, asJson, coreOf, renderJson } from "./helpers.js";
 import {
   approveReveal,
@@ -46,6 +59,77 @@ function systemOf(ctx: Context): SystemTarget | undefined {
   return (ctx as unknown as { get?: (name: string) => SystemTarget | undefined }).get?.(
     "envSystem",
   );
+}
+
+/** Domains to read when the caller names none: follow the host's own contract. */
+function defaultOsDomains(ctx: Context): OsDomain[] {
+  const reads = systemOf(ctx)?.capabilities?.().reads ?? [];
+  const picked = reads.filter((id): id is OsDomain =>
+    (OS_DOMAINS as readonly string[]).includes(id),
+  );
+  if (picked.length > 0) return picked;
+  return process.platform === "win32" ? ["user", "sys", "volatile"] : ["user", "shell"];
+}
+
+function normalizeOsDomains(
+  input: readonly string[] | undefined,
+  fallback: readonly OsDomain[],
+): { ok: true; domains: OsDomain[] } | { ok: false; message: string } {
+  if (!input || input.length === 0) return { ok: true, domains: [...fallback] };
+  const domains: OsDomain[] = [];
+  for (const item of input) {
+    const id = item.trim() as OsDomain;
+    if (!OS_DOMAINS.includes(id)) {
+      return {
+        ok: false,
+        message: `unknown domain ${item}; expected one of ${OS_DOMAINS.join(", ")}`,
+      };
+    }
+    if (!domains.includes(id)) domains.push(id);
+  }
+  return { ok: true, domains };
+}
+
+async function readDomainRows(
+  ctx: Context,
+  domains: readonly OsDomain[],
+): Promise<{ rows: OsDomainRead[]; platform: NodeJS.Platform } | undefined> {
+  const system = systemOf(ctx);
+  if (system?.domains) {
+    return {
+      rows: (await system.domains(domains)) as OsDomainRead[],
+      platform: process.platform,
+    };
+  }
+  if (system) {
+    // Older hosts expose only read(); fall back to the standalone readers.
+    return {
+      rows: await readOsDomains(domains, { platform: process.platform }),
+      platform: process.platform,
+    };
+  }
+  return undefined;
+}
+
+/** True when a value cannot be stored as a single-line environment entry. */
+function hasControlChars(value: string): boolean {
+  for (const char of value) {
+    const code = char.codePointAt(0) ?? 0;
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function findOsValue(
+  values: Record<string, string>,
+  key: string,
+  windows: boolean,
+): string | undefined {
+  if (Object.hasOwn(values, key)) return values[key];
+  if (!windows) return undefined;
+  const wanted = keyId(key, true);
+  const match = Object.keys(values).find((name) => keyId(name, true) === wanted);
+  return match === undefined ? undefined : values[match];
 }
 
 function messageOf(error: unknown): string {
@@ -381,6 +465,225 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
           });
         }
         return asJson(value);
+      },
+    }),
+
+    defineTool({
+      name: "env_os",
+      description:
+        "Read the operating-system environment domains (process, user, sys, volatile, shell) without " +
+        "writing, compare them with one plugin scope, and stage a plan that imports selected OS values. " +
+        "Volatile and shell domains are read-only; import writes through the normal plan/apply path.",
+      parameters: {
+        action: {
+          type: "string",
+          description: "read (default) compares domains with a scope; import stages a plan.",
+        },
+        scope: {
+          type: "string",
+          description: "Plugin scope to compare or import into; default user.",
+        },
+        domains: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Domains to read: process, user, sys, volatile, shell. Defaults per platform: " +
+            "user+sys+volatile on Windows, user+shell elsewhere.",
+        },
+        keys: {
+          type: "array",
+          items: { type: "string" },
+          description: "Keys to import. Defaults to keys that exist only in the OS.",
+        },
+        secret: {
+          type: "boolean",
+          description:
+            "Mark every imported value as a secret. Required when a key looks sensitive.",
+        },
+        reveal: { type: "boolean", description: "Show values that are masked by default." },
+        confirmReveal: {
+          type: "boolean",
+          description: "Second confirmation required when the plugin protects secret reveal.",
+        },
+        dryRun: dryRunParam,
+      },
+      output: { schema: OUT, render: renderJson },
+      async execute(args, exec) {
+        const core = coreOf(ctx);
+        const wantsReveal = args.reveal === true;
+        const approved =
+          wantsReveal &&
+          (await approveReveal(
+            ctx,
+            exec,
+            {
+              revealRequiresApproval: options.revealRequiresApproval,
+              confirmReveal: args.confirmReveal,
+            },
+            "env_os",
+            "reveal operating-system environment values",
+          ));
+        const requested = normalizeOsDomains(args.domains, defaultOsDomains(ctx));
+        if (!requested.ok) {
+          throw new EnvError(ErrorCode.valueInvalid, requested.message);
+        }
+        const scope = args.scope ?? "user";
+        const read = await readDomainRows(ctx, requested.domains);
+        if (!read) {
+          throw new EnvError(
+            ErrorCode.providerFailed,
+            "the host does not expose an environment-domain reader",
+          );
+        }
+        // mergeDomains applies the platform precedence, so registry order from
+        // the host cannot let the machine value shadow the user value.
+        const merged = mergeDomains(read.rows);
+        const entries = await core.rawEntries(scope);
+        const windows = read.platform === "win32";
+        const diff = diffScopeWithOs(entries, merged, { windows });
+
+        if (args.action === "import") {
+          const selected: string[] = args.keys?.length
+            ? args.keys.map((key) => validateKey(key))
+            : diff.rows.filter((row) => row.status === "os-only").map((row) => row.key);
+          if (selected.length === 0) {
+            throw new EnvError(
+              ErrorCode.valueInvalid,
+              "nothing to import: pass keys, or the OS holds keys absent from the scope",
+            );
+          }
+          const values: Record<string, string> = {};
+          const skipped: string[] = [];
+          // Windows treats variable names case-insensitively, so importing both
+          // `PATH` and `Path` (or shadowing a differently-cased scope entry)
+          // would silently overwrite one of them.
+          const existing = new Map(
+            Object.keys(entries).map((key) => [key.toLowerCase(), key] as const),
+          );
+          const seen = new Map<string, string>();
+          const unresolved = new Set(
+            read.rows.flatMap((row) => (row.available ? (row.unresolved ?? []) : [])),
+          );
+          for (const key of selected) {
+            const lower = key.toLowerCase();
+            const twin = seen.get(lower);
+            if (windows && twin) {
+              skipped.push(`${key}: 与 ${twin} 大小写重复，导入会互相覆盖`);
+              continue;
+            }
+            const clash = existing.get(lower);
+            if (windows && clash && clash !== key) {
+              skipped.push(`${key}: 作用域已有 ${clash}，Windows 下视为同一变量`);
+              continue;
+            }
+            seen.set(lower, key);
+            const value = findOsValue(merged, key, windows);
+            if (value === undefined) {
+              skipped.push(`${key}: 系统域没有该变量`);
+              continue;
+            }
+            if (hasControlChars(value)) {
+              skipped.push(`${key}: 值包含控制字符，不能写入单行环境`);
+              continue;
+            }
+            if (unresolved.has(key)) {
+              skipped.push(`${key}: 值仍是 shell 表达式，未展开前不能导入`);
+              continue;
+            }
+            values[key] = value;
+          }
+          const keys = Object.keys(values);
+          if (keys.length === 0) {
+            throw new EnvError(
+              ErrorCode.valueInvalid,
+              `no importable values (${skipped.join("; ")})`,
+            );
+          }
+          const sensitive = keys.filter((key) => isSecretName(key));
+          if (sensitive.length > 0 && args.secret !== true) {
+            throw new EnvError(
+              ErrorCode.valueInvalid,
+              `keys look sensitive (${sensitive.join(", ")}); pass secret=true to store them masked`,
+            );
+          }
+          const imported = await core.importEnv(scope, toDotenv(values), {
+            kind: args.secret === true ? "secret" : undefined,
+            actor: "tool:env_os",
+          });
+          const planRow = {
+            planId: imported.plan.id,
+            scope: imported.plan.scope,
+            baseRevision: imported.plan.baseRevision,
+            diff: imported.plan.diff,
+            expiresAt: imported.plan.expiresAt,
+            count: imported.count,
+            keys: imported.keys,
+            skipped,
+          };
+          const dryRun = args.dryRun ?? options.dryRunByDefault;
+          if (dryRun) return asJson(planRow);
+          return asJson(await applyPlan(ctx, core, imported.plan.id, "tool:env_os", options));
+        }
+
+        const showValues = wantsReveal && approved;
+        const rows = diff.rows.map((row) => {
+          // Same policy as env_list: only credential-looking names and stored
+          // secrets are masked unless reveal was approved.
+          const pluginMasked =
+            !showValues && (row.pluginKind === "secret" || row.pluginKind === "ref");
+          const osMasked = !showValues && isSecretName(row.key);
+          const sources = read.rows
+            .filter(
+              (domain) =>
+                domain.available &&
+                Object.keys(domain.values).some(
+                  (name) => keyId(name, windows) === keyId(row.key, windows),
+                ),
+            )
+            .map((domain) => domain.id);
+          return {
+            key: row.key,
+            status: row.status,
+            plugin:
+              row.pluginValue === undefined
+                ? undefined
+                : {
+                    value: pluginMasked ? "****" : row.pluginValue,
+                    masked: pluginMasked,
+                    kind: row.pluginKind,
+                    strategy: row.pluginStrategy,
+                  },
+            os:
+              row.osValue === undefined
+                ? undefined
+                : {
+                    value: osMasked ? "****" : row.osValue,
+                    masked: osMasked,
+                    domains: sources,
+                  },
+          };
+        });
+        return asJson({
+          platform: read.platform,
+          scope,
+          domains: read.rows.map((domain) => ({
+            id: domain.id,
+            available: domain.available,
+            reason: domain.reason,
+            writable: domain.writable,
+            count: Object.keys(domain.values).length,
+            source: domain.source,
+            unresolved: domain.unresolved?.length ?? 0,
+          })),
+          rows,
+          summary: diff.summary,
+          osDuplicates: diff.osDuplicates,
+          reveal: showValues,
+          hint:
+            wantsReveal && !approved
+              ? "Reveal was not approved; values stay masked."
+              : "Import os-only keys with action=import, or pass keys explicitly.",
+        });
       },
     }),
 

@@ -4,7 +4,19 @@ import type { SystemWrite } from "./service.js";
 export interface SystemTarget {
   read(scope: "user" | "sys"): Promise<Record<string, string>>;
   write(scope: "user" | "sys", changes: SystemWrite): Promise<void>;
-  capabilities?(): { writes: string[] };
+  capabilities?(): { platform?: NodeJS.Platform; reads?: string[]; writes: string[] };
+  /** Optional read-only inventory of the surrounding environment domains. */
+  domains?(ids?: readonly string[]): Promise<
+    Array<{
+      id: string;
+      available: boolean;
+      reason?: string;
+      writable: boolean;
+      values: Record<string, string>;
+      source?: string;
+      unresolved?: string[];
+    }>
+  >;
 }
 
 /** One value that a scope wants the OS to carry. A missing value means remove. */

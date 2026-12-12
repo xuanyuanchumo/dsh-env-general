@@ -1,12 +1,13 @@
 import { Service } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
 import { EnvError, ErrorCode } from "dsh-env-core";
-import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { constants } from "node:fs";
 // src/posix.ts
 const BEGIN = "# >>> dsh-env-general >>>";
 const END = "# <<< dsh-env-general <<<";
@@ -170,8 +171,45 @@ const execFileAsync = promisify(execFile);
 /** Registry roots per scope. */
 const REGISTRY_PATHS = {
 	user: "HKCU\\Environment",
-	sys: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"
+	sys: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment",
+	/**
+	* Session-scoped values Windows writes at logon (USERDOMAIN, LOGONSERVER,
+	* APPDATA…). Read-only: changing them is the logon session's business.
+	*/
+	volatile: "HKCU\\Volatile Environment"
 };
+/** Channel name Windows uses to announce environment changes. */
+const ENVIRONMENT_BROADCAST_CHANNEL = "Environment";
+const BROADCAST_SCRIPT = [
+	"$sig='[DllImport(\"user32.dll\", SetLastError=true, CharSet=CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);'",
+	"Add-Type -Namespace DshEnvBroadcast -Name Native -MemberDefinition $sig",
+	"$channel=$env:DSH_ENV_BROADCAST_CHANNEL; if(-not $channel){$channel='Environment'}",
+	"$result=[UIntPtr]::Zero",
+	"[void][DshEnvBroadcast.Native]::SendMessageTimeout([IntPtr]0xffff,0x001A,[UIntPtr]::Zero,$channel,2,5000,[ref]$result)"
+].join("; ");
+/**
+* Broadcast `WM_SETTINGCHANGE` with the `Environment` channel. Without it,
+* Explorer and terminals started before the write keep the old environment
+* until the user logs out; the registry itself is already correct. Runs
+* PowerShell because Node has no Win32 message API; callers treat failures as
+* best-effort.
+*/
+async function broadcastWindowsEnvironment(channel = ENVIRONMENT_BROADCAST_CHANNEL) {
+	if (process.platform !== "win32") return;
+	await execFileAsync("powershell.exe", [
+		"-NoProfile",
+		"-NonInteractive",
+		"-Command",
+		BROADCAST_SCRIPT
+	], {
+		env: {
+			...cleanEnv(),
+			DSH_ENV_BROADCAST_CHANNEL: channel
+		},
+		timeout: 8e3,
+		windowsHide: true
+	});
+}
 function cleanEnv() {
 	const env = { ...process.env };
 	for (const key of Object.keys(env)) if (/(key|secret|token|password)/i.test(key)) delete env[key];
@@ -240,7 +278,7 @@ async function readWindows(scope, run = reg) {
 	return parseRegQuery(await run(["query", REGISTRY_PATHS[scope]]));
 }
 /** Apply set/unset operations to one registry scope and verify the result. */
-async function writeWindows(scope, changes, run = reg) {
+async function writeWindows(scope, changes, run = reg, broadcast) {
 	const root = REGISTRY_PATHS[scope];
 	for (const [key, value] of Object.entries(changes.set)) await run([
 		"add",
@@ -269,13 +307,388 @@ async function writeWindows(scope, changes, run = reg) {
 	const afterNames = new Map(Object.keys(after).map((name) => [name.toLowerCase(), name]));
 	for (const [key, value] of Object.entries(changes.set)) if ((after[afterNames.get(key.toLowerCase()) ?? key] ?? "") !== value) throw new EnvError(ErrorCode.verifyFailed, `registry read-back mismatch for ${key}`);
 	for (const key of changes.unset) if (afterNames.has(key.toLowerCase())) throw new EnvError(ErrorCode.verifyFailed, `registry still contains ${key} after removal`);
+	if (broadcast && (Object.keys(changes.set).length > 0 || changes.unset.length > 0)) try {
+		await broadcast(ENVIRONMENT_BROADCAST_CHANNEL);
+	} catch {}
+}
+// src/domains.ts
+/**
+* Read-only inventory of the environment domains around the plugin: the DSH
+* process, the Windows registry (user, machine and session volatile), the POSIX
+* profile block and the shell rc files a user actually sources.
+* @module dsh-env-system/domains
+*/
+/** Every domain a read may cover. */
+const OS_DOMAINS = [
+	"process",
+	"user",
+	"sys",
+	"volatile",
+	"shell"
+];
+/** Candidate shell rc files, in the order a login shell would source them. */
+function shellProfileFiles(home = homedir()) {
+	return [
+		".profile",
+		".bash_profile",
+		".bashrc",
+		".zshrc",
+		".config/fish/config.fish"
+	].map((name) => join(home, name));
+}
+const EXPORT_LINE = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$/u;
+const FISH_LINE = /^set\s+(?:-[A-Za-z]+\s+)*([A-Za-z_][A-Za-z0-9_]*)\s+(.+)$/u;
+const EXPANSION = /[$`]/u;
+/** Strip one matched quote pair and any trailing unquoted comment. */
+function shellValue(raw) {
+	const text = raw.trim();
+	const head = text[0];
+	if (text.length >= 2 && (head === "\"" || head === "'") && text.endsWith(head)) return text.slice(1, -1).trim();
+	const comment = text.search(/\s#/u);
+	return (comment === -1 ? text : text.slice(0, comment)).trim();
+}
+/**
+* Parse `export KEY=VALUE`, bare `KEY=VALUE` and fish `set -gx KEY VALUE` lines
+* at column zero. Lines inside `if`/function bodies are indented and therefore
+* skipped: the reader reports what a shell would export, not what it might
+* conditionally export.
+*/
+function parseShellProfile(text) {
+	const values = {};
+	const unresolved = [];
+	for (const line of text.split(/\r?\n/u)) {
+		if (!line || /^[\s#]/u.test(line)) continue;
+		const match = FISH_LINE.exec(line) ?? EXPORT_LINE.exec(line);
+		if (!match?.[1] || match[2] === void 0) continue;
+		const key = match[1];
+		const value = shellValue(match[2]);
+		if (value === "") continue;
+		values[key] = value;
+		if (EXPANSION.test(value)) {
+			if (!unresolved.includes(key)) unresolved.push(key);
+		} else {
+			const index = unresolved.indexOf(key);
+			if (index !== -1) unresolved.splice(index, 1);
+		}
+	}
+	return {
+		values,
+		unresolved
+	};
+}
+/** Read every existing rc file; later files win, matching shell sourcing order. */
+async function readShellProfiles(files = shellProfileFiles()) {
+	const values = {};
+	const unresolved = /* @__PURE__ */ new Set();
+	const read = [];
+	for (const file of files) {
+		let text;
+		try {
+			text = await readFile(file, "utf8");
+		} catch {
+			continue;
+		}
+		read.push(file);
+		const parsed = parseShellProfile(text);
+		for (const [key, value] of Object.entries(parsed.values)) {
+			values[key] = value;
+			if (parsed.unresolved.includes(key)) unresolved.add(key);
+			else unresolved.delete(key);
+		}
+	}
+	return {
+		files: read,
+		values,
+		unresolved: [...unresolved]
+	};
+}
+function messageOf$2(error) {
+	return error instanceof Error ? error.message : String(error);
+}
+function processValues(env) {
+	const values = {};
+	for (const [key, value] of Object.entries(env)) if (typeof value === "string") values[key] = value;
+	return values;
+}
+async function readWindowsDomain(id, deps) {
+	const writable = id === "user" ? true : id === "sys" ? deps.machineWritable === true && deps.elevated === true : false;
+	try {
+		return {
+			id,
+			available: true,
+			writable,
+			values: await deps.readRegistry(id),
+			source: REGISTRY_PATHS[id]
+		};
+	} catch (error) {
+		return {
+			id,
+			available: false,
+			reason: messageOf$2(error),
+			writable: false,
+			values: {}
+		};
+	}
+}
+/**
+* Read the requested domains. A domain that cannot be read reports why instead
+* of failing the whole inventory, so a panel can still show the others.
+*/
+async function readOsDomains(ids = OS_DOMAINS, deps = {}) {
+	const windows = (deps.platform ?? process.platform) === "win32";
+	const readRegistry = deps.readRegistry ?? readWindows;
+	const readProfile = deps.readProfile ?? readPosix;
+	const readShell = deps.readShell ?? readShellProfiles;
+	const ready = {
+		...deps,
+		readRegistry
+	};
+	const out = [];
+	for (const id of new Set(ids)) {
+		if (id === "process") {
+			out.push({
+				id,
+				available: true,
+				writable: false,
+				values: processValues(deps.processEnv ?? process.env),
+				source: "DSH 进程环境"
+			});
+			continue;
+		}
+		if (id === "shell") {
+			if (windows) {
+				out.push({
+					id,
+					available: false,
+					reason: "Windows 没有等价的 shell 配置域；用户与系统值已由注册表覆盖",
+					writable: false,
+					values: {}
+				});
+				continue;
+			}
+			try {
+				let shell;
+				let source;
+				if (deps.sampleShell) try {
+					shell = await deps.sampleShell();
+					source = shell.files.length > 0 ? `实时采样 ${shell.files.join(", ")}` : "实时采样未返回文件";
+				} catch (sampleError) {
+					shell = await readShell();
+					source = `实时采样失败，回退配置文件：${messageOf$2(sampleError)}`;
+				}
+				else {
+					shell = await readShell();
+					source = shell.files.join(", ") || "未找到 shell 配置文件";
+				}
+				out.push({
+					id,
+					available: true,
+					writable: false,
+					values: shell.values,
+					unresolved: shell.unresolved,
+					source
+				});
+			} catch (error) {
+				out.push({
+					id,
+					available: false,
+					reason: messageOf$2(error),
+					writable: false,
+					values: {}
+				});
+			}
+			continue;
+		}
+		if (id === "volatile") {
+			if (!windows) {
+				out.push({
+					id,
+					available: false,
+					reason: "会话易变环境只有 Windows 提供",
+					writable: false,
+					values: {}
+				});
+				continue;
+			}
+			out.push(await readWindowsDomain("volatile", ready));
+			continue;
+		}
+		if (id === "sys") {
+			if (!windows) {
+				out.push({
+					id,
+					available: false,
+					reason: "该平台没有机器级环境作用域；用户值在 shell 配置中",
+					writable: false,
+					values: {}
+				});
+				continue;
+			}
+			out.push(await readWindowsDomain("sys", ready));
+			continue;
+		}
+		if (windows) {
+			out.push(await readWindowsDomain("user", ready));
+			continue;
+		}
+		try {
+			const values = await readProfile();
+			out.push({
+				id,
+				available: true,
+				writable: true,
+				values,
+				source: "~/.profile"
+			});
+		} catch (error) {
+			out.push({
+				id,
+				available: false,
+				reason: messageOf$2(error),
+				writable: false,
+				values: {}
+			});
+		}
+	}
+	return out;
+}
+/** Merge precedence: machine first, process last, so the closest wins. */
+const OS_MERGE_ORDER = [
+	"sys",
+	"user",
+	"volatile",
+	"shell",
+	"process"
+];
+/**
+* Merge domains into the view a child process would see. Domains are ordered by
+* the platform's real precedence (`sys → user → volatile → shell → process`),
+* so a caller that passes them in registry order cannot let the machine value
+* shadow the user value. Later domains win and PATH-like values are left
+* verbatim; callers that need expansion use `expandPathValue` from the runtime
+* package.
+*/
+function mergeDomains(domains) {
+	const merged = {};
+	const ordered = [...domains].sort((left, right) => OS_MERGE_ORDER.indexOf(left.id) - OS_MERGE_ORDER.indexOf(right.id));
+	for (const domain of ordered) {
+		if (!domain.available) continue;
+		Object.assign(merged, domain.values);
+	}
+	return merged;
+}
+// src/shell-sample.ts
+/**
+* Opt-in shell sampling: resolve the environment a login shell would actually
+* produce by running a fixed command, without taking any user-supplied input.
+*
+* Safety boundaries:
+* - POSIX only; Windows has no equivalent login-shell rc chain.
+* - The binary is picked from a fixed allowlist, never from `PATH`.
+* - The command is the constant `env -0`; callers cannot pass arguments.
+* - The child gets a minimal environment (no plugin secrets) and a 2 s timeout.
+* - Output is capped at 256 KiB and parsed as NUL-separated `KEY=VALUE` pairs.
+* - Sampling is off by default and only runs when the host explicitly enables it.
+* @module dsh-env-system/shell-sample
+*/
+/** Constant command; no caller input reaches the shell. */
+const SHELL_SAMPLE_COMMAND = "env -0";
+/** Absolute candidates, tried in order; `PATH` is never consulted. */
+const SHELL_SAMPLE_CANDIDATES = [
+	"/bin/bash",
+	"/usr/bin/bash",
+	"/bin/sh",
+	"/usr/bin/sh"
+];
+/** Defaults chosen to bound a runaway rc file. */
+const SHELL_SAMPLE_DEFAULTS = {
+	timeoutMs: 2e3,
+	maxBytes: 262144,
+	maxEntries: 4096
+};
+const KEY = /^[A-Za-z_][A-Za-z0-9_]*$/u;
+function messageOf$1(error) {
+	return error instanceof Error ? error.message : String(error);
+}
+async function defaultResolveShell() {
+	for (const file of SHELL_SAMPLE_CANDIDATES) try {
+		await access(file, constants.X_OK);
+		return file;
+	} catch {}
+}
+/** Execute one command with the bounded options; exported for a smoke test. */
+function runShellCommand(file, args, options) {
+	return new Promise((resolve, reject) => {
+		execFile(file, [...args], {
+			timeout: options.timeout,
+			maxBuffer: options.maxBuffer,
+			env: options.env,
+			windowsHide: true,
+			encoding: "utf8"
+		}, (error, stdout) => {
+			if (error) reject(error);
+			else resolve({ stdout });
+		});
+	});
+}
+/** Parse NUL-separated output; malformed entries are skipped, not guessed. */
+function parseShellSample(stdout, maxEntries = SHELL_SAMPLE_DEFAULTS.maxEntries) {
+	const values = {};
+	let count = 0;
+	for (const entry of stdout.split("\0")) {
+		if (!entry) continue;
+		const separator = entry.indexOf("=");
+		if (separator <= 0) continue;
+		const key = entry.slice(0, separator);
+		if (!KEY.test(key)) continue;
+		if (count >= maxEntries) return {
+			values,
+			truncated: true
+		};
+		values[key] = entry.slice(separator + 1);
+		count += 1;
+	}
+	return {
+		values,
+		truncated: false
+	};
+}
+/**
+* Run the fixed sampling command. Throws `E_PROVIDER_FAILED` when the platform
+* has no POSIX shell, no allowlisted binary exists, or the command fails.
+*/
+async function sampleShellEnvironment(options = {}) {
+	if ((options.platform ?? process.platform) === "win32") throw new EnvError(ErrorCode.providerFailed, "shell sampling is not available on Windows; use the registry domains");
+	const shell = await (options.resolveShell ?? defaultResolveShell)();
+	if (!shell) throw new EnvError(ErrorCode.providerFailed, `no allowlisted shell found (${SHELL_SAMPLE_CANDIDATES.join(", ")})`);
+	const run = options.run ?? runShellCommand;
+	let stdout;
+	try {
+		({stdout} = await run(shell, ["-lc", SHELL_SAMPLE_COMMAND], {
+			timeout: options.timeoutMs ?? SHELL_SAMPLE_DEFAULTS.timeoutMs,
+			maxBuffer: options.maxBytes ?? SHELL_SAMPLE_DEFAULTS.maxBytes,
+			env: {
+				HOME: process.env.HOME ?? "/",
+				PATH: "/usr/local/bin:/usr/bin:/bin",
+				TERM: "dumb",
+				LANG: "C"
+			}
+		}));
+	} catch (error) {
+		throw new EnvError(ErrorCode.providerFailed, `shell sampling failed: ${messageOf$1(error)}`);
+	}
+	return {
+		shell,
+		...parseShellSample(stdout, options.maxEntries)
+	};
 }
 // src/service.ts
 /** Schemastery schema of {@link Config}. */
 const Config = Schema.object({
 	allowSystemWrite: Schema.boolean().default(false),
 	pathLedger: Schema.boolean().default(true),
-	sanitizeEnv: Schema.boolean().default(true)
+	sanitizeEnv: Schema.boolean().default(true),
+	sampleShell: Schema.boolean().default(false)
 });
 /**
 * Invert a failed write against the pre-write snapshot. Keys that existed
@@ -354,7 +767,11 @@ var EnvSystemService = class extends Service {
 		const windows = this.deps.platform === "win32";
 		return {
 			platform: this.deps.platform,
-			reads: windows ? ["user", "sys"] : ["user"],
+			reads: windows ? [
+				"user",
+				"sys",
+				"volatile"
+			] : ["user", "shell"],
 			writes: windows ? this.machineAllowed() ? ["user", "sys"] : ["user"] : ["user"]
 		};
 	}
@@ -363,6 +780,35 @@ var EnvSystemService = class extends Service {
 		if (this.deps.platform === "win32") return this.deps.readWindows(scope);
 		if (scope === "sys") throw new EnvError(ErrorCode.scopeNotWritable, "system scope is not supported on this platform");
 		return this.deps.readPosix();
+	}
+	/**
+	* Read the surrounding environment domains without writing anything. Each
+	* row reports availability separately so one unreadable domain (an unelevated
+	* machine store, a missing profile) never hides the others.
+	*/
+	async domains(ids) {
+		let elevated = false;
+		try {
+			elevated = await this.isElevated();
+		} catch {
+			elevated = false;
+		}
+		return readOsDomains(ids, {
+			platform: this.deps.platform,
+			readRegistry: (scope) => this.deps.readWindows(scope),
+			readProfile: () => this.deps.readPosix(),
+			readShell: () => readShellProfiles(),
+			...this.config.sampleShell && this.deps.platform !== "win32" ? { sampleShell: async () => {
+				const sampled = await sampleShellEnvironment({ platform: this.deps.platform });
+				return {
+					files: [sampled.shell],
+					values: sampled.values,
+					unresolved: []
+				};
+			} } : {},
+			machineWritable: this.machineAllowed(),
+			elevated
+		});
 	}
 	/** Apply changes to one OS scope and verify them. */
 	async write(scope, changes) {
@@ -463,6 +909,6 @@ async function syncUserScope(system, scope, changes) {
 const name = "dsh-env-system";
 /** Mount the system provider service. */
 function apply(ctx, config) {
-	new EnvSystemService(ctx, config);
+	new EnvSystemService(ctx, config, { writeWindows: (scope, changes) => writeWindows(scope, changes, void 0, broadcastWindowsEnvironment) });
 }
-export { Config, EnvSystemService, REGISTRY_PATHS, apply, classifyRegistryError, isElevatedWindows, isSecretName, name, parseRegQuery, posixProfilePath, readPosix, readWindows, registryValueType, sanitizeEnv, syncSystemScope, syncUserScope, writePosix, writeWindows };
+export { Config, ENVIRONMENT_BROADCAST_CHANNEL, EnvSystemService, OS_DOMAINS, OS_MERGE_ORDER, REGISTRY_PATHS, SHELL_SAMPLE_CANDIDATES, SHELL_SAMPLE_COMMAND, SHELL_SAMPLE_DEFAULTS, apply, broadcastWindowsEnvironment, classifyRegistryError, isElevatedWindows, isSecretName, mergeDomains, name, parseRegQuery, parseShellProfile, parseShellSample, posixProfilePath, readOsDomains, readPosix, readShellProfiles, readWindows, registryValueType, runShellCommand, sampleShellEnvironment, sanitizeEnv, shellProfileFiles, syncSystemScope, syncUserScope, writePosix, writeWindows };

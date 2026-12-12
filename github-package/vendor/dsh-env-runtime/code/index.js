@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, readlink, rename, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
 import { promisify } from "node:util";
@@ -1885,6 +1885,95 @@ async function fetchIndexMeta(source, timeoutMs, signal, etag) {
 async function fetchIndex(source, timeoutMs, signal) {
 	return (await fetchIndexMeta(source, timeoutMs, signal)).rows;
 }
+// src/file-lock.ts
+/**
+* Advisory cross-process lock for one file.
+*
+* `open(path, "wx")` is atomic on every platform Node supports, so the lock is
+* the lock file itself; the payload only carries the owner pid for stale
+* detection. This is not a distributed lock: it serializes hosts that share a
+* `dataDir` on one machine, which is exactly the multi-window case.
+* @module dsh-env-runtime/file-lock
+*/
+const DEFAULTS = {
+	timeoutMs: 5e3,
+	staleMs: 3e4,
+	retryMs: 25
+};
+/** True when a process with `pid` exists; EPERM still means alive. */
+function isProcessAlive(pid) {
+	if (!Number.isInteger(pid) || pid <= 0) return false;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return error.code === "EPERM";
+	}
+}
+async function readOwner(path) {
+	try {
+		const raw = await readFile(path, "utf8");
+		const parsed = JSON.parse(raw);
+		return {
+			pid: typeof parsed.pid === "number" ? parsed.pid : void 0,
+			at: typeof parsed.at === "number" ? parsed.at : void 0
+		};
+	} catch {
+		return;
+	}
+}
+/** A lock is stale when its owner is gone or the file is older than `staleMs`. */
+async function isLockStale(path, staleMs = DEFAULTS.staleMs) {
+	let age;
+	try {
+		age = Date.now() - (await stat(path)).mtimeMs;
+	} catch {
+		return true;
+	}
+	const owner = await readOwner(path);
+	if (owner?.pid !== void 0 && !isProcessAlive(owner.pid)) return true;
+	return age > staleMs;
+}
+function delay(ms) {
+	return new Promise((resolve) => {
+		setTimeout(resolve, ms).unref?.();
+	});
+}
+/** Acquire the lock or throw `stateLocked` after `timeoutMs`. */
+async function acquireFileLock(path, options = {}) {
+	const timeoutMs = options.timeoutMs ?? DEFAULTS.timeoutMs;
+	const staleMs = options.staleMs ?? DEFAULTS.staleMs;
+	const retryMs = options.retryMs ?? DEFAULTS.retryMs;
+	const deadline = Date.now() + timeoutMs;
+	for (;;) {
+		try {
+			const handle = await open(path, "wx", 384);
+			try {
+				await handle.writeFile(JSON.stringify({
+					pid: process.pid,
+					at: Date.now()
+				}));
+			} finally {
+				await handle.close();
+			}
+			return { release: () => releaseFileLock(path) };
+		} catch (error) {
+			if (error.code !== "EEXIST") throw error;
+		}
+		if (await isLockStale(path, staleMs)) {
+			await unlink(path).catch(() => void 0);
+			continue;
+		}
+		if (Date.now() >= deadline) throw new EnvError(ErrorCode.stateLocked, `timed out after ${timeoutMs}ms waiting for lock ${path}`);
+		await delay(retryMs);
+	}
+}
+/** Remove a lock file; a missing file is success. */
+async function releaseFileLock(path) {
+	await unlink(path).catch((error) => {
+		if (error.code !== "ENOENT") throw error;
+	});
+}
 // src/jobs.ts
 /**
 * Small in-process job registry for long runtime operations.
@@ -1892,15 +1981,74 @@ async function fetchIndex(source, timeoutMs, signal) {
 * service-owned work, so they keep one stable id and a pollable projection here.
 * @module dsh-env-runtime/jobs
 */
+const JOB_STATUSES = /* @__PURE__ */ new Set([
+	"running",
+	"completed",
+	"failed",
+	"killed",
+	"interrupted"
+]);
+/** Keep only a well-formed retry request; older or hand-edited records lose it. */
+function validRequest(value) {
+	const request = value;
+	if (typeof request?.runtimeId !== "string" || typeof request?.version !== "string") return;
+	return {
+		runtimeId: request.runtimeId,
+		version: request.version,
+		sourceId: typeof request.sourceId === "string" ? request.sourceId : void 0
+	};
+}
 /** Bounded registry: settled jobs stay visible for a while, then fall out. */
 var RuntimeJobs = class {
 	retain;
+	persistence;
 	records = /* @__PURE__ */ new Map();
-	constructor(retain = 20) {
+	seq = 0;
+	constructor(retain = 20, persistence) {
 		this.retain = retain;
+		this.persistence = persistence;
+	}
+	/**
+	* Repopulate from a previous process. A job still marked `running` is only
+	* interrupted when its owner is gone; a live foreign owner keeps it running
+	* (another host sharing this dataDir may still be installing), but it is not
+	* cancellable from here. The caller persists the corrected projection once.
+	*/
+	restore(views, options = {}) {
+		const isAlive = options.isAlive ?? isProcessAlive;
+		for (const view of views) {
+			if (!view || typeof view.id !== "string" || typeof view.label !== "string") continue;
+			if (view.kind !== "install" && view.kind !== "remove") continue;
+			if (typeof view.startedAt !== "number") continue;
+			if (!JOB_STATUSES.has(view.status)) continue;
+			if (this.records.has(view.id)) continue;
+			const foreignRunning = view.status === "running" && view.ownerPid !== void 0 && view.ownerPid !== process.pid && isAlive(view.ownerPid);
+			const interrupted = view.status === "running" && !foreignRunning;
+			this.records.set(view.id, {
+				id: view.id,
+				kind: view.kind,
+				label: view.label,
+				status: interrupted ? "interrupted" : view.status,
+				progress: void 0,
+				result: interrupted ? void 0 : view.result,
+				error: interrupted ? {
+					code: "E_JOB_INTERRUPTED",
+					message: "host restarted before the job finished"
+				} : view.error,
+				startedAt: view.startedAt,
+				finishedAt: interrupted ? Date.now() : view.finishedAt,
+				ownerPid: view.ownerPid,
+				request: validRequest(view.request),
+				controller: new AbortController(),
+				promise: Promise.resolve(),
+				seq: ++this.seq,
+				owned: false
+			});
+		}
+		this.trim();
 	}
 	/** Start one job and return its id immediately. */
-	start(kind, label, runner) {
+	start(kind, label, runner, request) {
 		const id = `${kind}-${randomUUID().slice(0, 8)}`;
 		const controller = new AbortController();
 		const record = {
@@ -1909,8 +2057,12 @@ var RuntimeJobs = class {
 			label,
 			status: "running",
 			startedAt: Date.now(),
+			ownerPid: process.pid,
+			request: validRequest(request),
 			controller,
-			promise: Promise.resolve()
+			promise: Promise.resolve(),
+			seq: ++this.seq,
+			owned: true
 		};
 		record.promise = runner({
 			signal: controller.signal,
@@ -1924,6 +2076,8 @@ var RuntimeJobs = class {
 			}
 			record.finishedAt = Date.now();
 			record.progress = void 0;
+			this.trim();
+			this.notify();
 		}, (error) => {
 			if (record.status !== "killed") {
 				record.status = "failed";
@@ -1935,14 +2089,62 @@ var RuntimeJobs = class {
 			}
 			record.finishedAt = Date.now();
 			record.progress = void 0;
+			this.trim();
+			this.notify();
 		});
 		this.records.set(id, record);
 		this.trim();
+		this.notify();
 		return id;
 	}
 	/** All visible jobs, newest first. */
 	list() {
-		return [...this.records.values()].sort((left, right) => right.startedAt - left.startedAt).map((record) => this.view(record));
+		return [...this.records.values()].sort((left, right) => right.startedAt - left.startedAt || right.seq - left.seq).map((record) => this.view(record));
+	}
+	/**
+	* Adopt jobs started by another process and refresh already-known foreign
+	* jobs from the disk projection. Records owned by this process stay
+	* authoritative: disk never rewinds them. A foreign job whose owner is gone
+	* is shown as interrupted instead of running forever.
+	*/
+	syncExternal(views, isAlive = isProcessAlive) {
+		let changed = false;
+		for (const source of views) {
+			if (!source || typeof source.id !== "string" || typeof source.startedAt !== "number" || !JOB_STATUSES.has(source.status)) continue;
+			const record = this.records.get(source.id);
+			if (record?.owned) continue;
+			const status = source.status === "running" && (source.ownerPid === void 0 || !isAlive(source.ownerPid)) ? "interrupted" : source.status;
+			if (!record) {
+				const external = {
+					...source,
+					status,
+					request: validRequest(source.request),
+					controller: new AbortController(),
+					promise: Promise.resolve(),
+					seq: ++this.seq,
+					owned: false
+				};
+				if (status === "interrupted" && !external.error) external.error = {
+					code: "E_JOB_INTERRUPTED",
+					message: "owner process is gone before the job finished"
+				};
+				this.records.set(source.id, external);
+				changed = true;
+				continue;
+			}
+			if (record.status === status && record.progress === source.progress && record.finishedAt === source.finishedAt && JSON.stringify(record.result) === JSON.stringify(source.result) && JSON.stringify(record.error) === JSON.stringify(source.error)) continue;
+			record.status = status;
+			record.progress = source.progress;
+			record.result = source.result;
+			record.error = status === "interrupted" && !source.error ? {
+				code: "E_JOB_INTERRUPTED",
+				message: "owner process is gone before the job finished"
+			} : source.error;
+			record.finishedAt = source.finishedAt;
+			changed = true;
+		}
+		if (changed) this.trim();
+		return changed;
 	}
 	/** One job or `undefined`. */
 	get(id) {
@@ -1964,22 +2166,31 @@ var RuntimeJobs = class {
 		}
 		return this.get(id);
 	}
-	/** Request cancellation; returns false for an unknown or settled job. */
+	/** Request cancellation; false for unknown, settled or foreign-owned jobs. */
 	cancel(id, reason = "cancelled by user") {
 		const record = this.records.get(id);
-		if (!record || record.status !== "running") return false;
+		if (!record || record.status !== "running" || !record.owned) return false;
 		record.status = "killed";
 		record.progress = void 0;
 		record.finishedAt = Date.now();
 		record.error = void 0;
 		record.result = reason;
 		record.controller.abort(reason);
+		this.trim();
+		this.notify();
 		return true;
 	}
 	/** Drop settled records beyond the retention bound. */
 	trim() {
-		const settled = [...this.records.values()].filter((record) => record.status !== "running").sort((left, right) => (right.finishedAt ?? 0) - (left.finishedAt ?? 0));
+		const settled = [...this.records.values()].filter((record) => record.status !== "running").sort((left, right) => (right.finishedAt ?? 0) - (left.finishedAt ?? 0) || right.seq - left.seq);
 		for (const record of settled.slice(this.retain)) this.records.delete(record.id);
+	}
+	/** Persist the current projection; a storage failure never fails the job. */
+	notify() {
+		if (!this.persistence) return;
+		try {
+			this.persistence.save(this.list());
+		} catch {}
 	}
 	view(record) {
 		return {
@@ -1991,7 +2202,9 @@ var RuntimeJobs = class {
 			result: record.result,
 			error: record.error,
 			startedAt: record.startedAt,
-			finishedAt: record.finishedAt
+			finishedAt: record.finishedAt,
+			ownerPid: record.ownerPid,
+			request: record.request
 		};
 	}
 };
@@ -3328,6 +3541,120 @@ const Config = Schema.object({
 	runtimeCacheMs: Schema.natural().default(6e4),
 	indexCacheMs: Schema.natural().default(6e5)
 });
+/** Bounded backoff for a failed `runtime.json` save; exhausted stays visible. */
+const SAVE_RETRY_DELAYS = [
+	500,
+	1e3,
+	2e3,
+	4e3,
+	8e3
+];
+/** Canonical JSON so key order from disk or memory cannot fake a change. */
+function canonicalJson(value) {
+	if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+	if (value && typeof value === "object") return `{${Object.entries(value).sort(([left], [right]) => left.localeCompare(right)).map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(",")}}`;
+	return JSON.stringify(value) ?? "null";
+}
+function isRecord(value) {
+	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+/** Deep, JSON-safe copy of the configuration half of a runtime document. */
+function configOf(doc) {
+	const copy = { ...doc };
+	delete copy.jobs;
+	return JSON.parse(JSON.stringify(copy));
+}
+/** Fingerprint everything except the mergeable job history. */
+function configFingerprint(doc) {
+	return canonicalJson(configOf(doc));
+}
+/**
+* Merge arrays of records that carry a unique string `id` (source lists). The
+* id is the identity, so two windows adding different sources do not conflict.
+* Arrays without ids, or with duplicate ids, stay conservative and conflict.
+*/
+function mergeConfigArray(base, memory, disk, path, conflicts) {
+	const keyed = (value) => isRecord(value) && typeof value.id === "string";
+	if (![
+		...base,
+		...memory,
+		...disk
+	].every(keyed)) {
+		conflicts.push(path || "<root>");
+		return memory;
+	}
+	const index = (items) => {
+		const map = /* @__PURE__ */ new Map();
+		for (const item of items) {
+			if (!keyed(item) || map.has(item.id)) return /* @__PURE__ */ new Map();
+			map.set(item.id, item);
+		}
+		return map;
+	};
+	const baseItems = index(base);
+	const memoryItems = index(memory);
+	const diskItems = index(disk);
+	if (baseItems.size !== base.length || memoryItems.size !== memory.length || diskItems.size !== disk.length) {
+		conflicts.push(path || "<root>");
+		return memory;
+	}
+	const ids = /* @__PURE__ */ new Set([
+		...baseItems.keys(),
+		...memoryItems.keys(),
+		...diskItems.keys()
+	]);
+	const merged = [];
+	for (const id of ids) {
+		const value = mergeConfigValue(baseItems.get(id), memoryItems.get(id), diskItems.get(id), `${path}[${id}]`, conflicts);
+		if (value !== void 0) merged.push(value);
+	}
+	return merged;
+}
+/**
+* Three-way merge one configuration value. If only one side moved from the
+* baseline, that side wins. If both moved identically, the value is stable.
+* Plain records merge recursively and id-keyed arrays merge by id, so two
+* windows editing different runtimes, fields or sources do not discard each
+* other; arrays and scalars that both moved differently are genuine conflicts.
+*/
+function mergeConfigValue(base, memory, disk, path, conflicts) {
+	const memoryJson = canonicalJson(memory);
+	const diskJson = canonicalJson(disk);
+	const baseJson = canonicalJson(base);
+	if (memoryJson === diskJson) return memory;
+	if (memoryJson === baseJson) return disk;
+	if (diskJson === baseJson) return memory;
+	if (Array.isArray(memory) && Array.isArray(disk) && (base === void 0 || Array.isArray(base))) return mergeConfigArray(Array.isArray(base) ? base : [], memory, disk, path, conflicts);
+	if (isRecord(memory) && isRecord(disk) && (base === void 0 || isRecord(base))) {
+		const baseRecord = isRecord(base) ? base : {};
+		const merged = {};
+		const keys = /* @__PURE__ */ new Set([
+			...Object.keys(baseRecord),
+			...Object.keys(memory),
+			...Object.keys(disk)
+		]);
+		for (const key of keys) {
+			const value = mergeConfigValue(baseRecord[key], memory[key], disk[key], path ? `${path}.${key}` : key, conflicts);
+			if (value !== void 0) merged[key] = value;
+		}
+		return merged;
+	}
+	conflicts.push(path || "<root>");
+	return memory;
+}
+/** Merge the configuration halves; conflicts list overlapping field paths. */
+function mergeConfig(base, memory, disk) {
+	const conflicts = [];
+	return {
+		value: mergeConfigValue(base, memory, disk, "", conflicts),
+		conflicts
+	};
+}
+/** Pick the more advanced record when merging job history from two processes. */ function preferredJob(left, right) {
+	const leftRunning = left.status === "running";
+	if (leftRunning !== (right.status === "running")) return leftRunning ? right : left;
+	return (right.finishedAt ?? 0) > (left.finishedAt ?? 0) ? right : left;
+}
 /** Runtime version manager exposed as `ctx.envRuntime`. */
 var EnvRuntimeService = class extends Service {
 	config;
@@ -3337,6 +3664,8 @@ var EnvRuntimeService = class extends Service {
 		sources: {},
 		locks: {}
 	};
+	/** Canonical configuration seen at load or last successful save. */
+	configBaseline;
 	docPath;
 	loaded;
 	locks = /* @__PURE__ */ new Map();
@@ -3353,12 +3682,23 @@ var EnvRuntimeService = class extends Service {
 	*/
 	indexInflight = /* @__PURE__ */ new Map();
 	sourceHealth = /* @__PURE__ */ new Map();
-	jobs = new RuntimeJobs();
+	jobs;
+	persistenceFailure;
+	saveRetryTimer;
+	saveRetryAttempts = 0;
+	jobsRefreshAt = 0;
+	jobsRefresh;
 	constructor(ctx, config) {
 		super(ctx, "envRuntime");
 		this.config = config;
 		this.specs = config.runtimes.length > 0 ? config.runtimes : defaultRuntimes(config.dataDir);
 		this.docPath = join(config.dataDir ?? defaultDataDir(), "runtime.json");
+		this.jobs = new RuntimeJobs(20, { save: (views) => {
+			this.loaded.then(() => {
+				this.doc.jobs = [...views];
+				return this.saveDoc();
+			}).catch(() => void 0);
+		} });
 		this.loaded = this.loadDoc();
 	}
 	async loadDoc() {
@@ -3372,14 +3712,107 @@ var EnvRuntimeService = class extends Service {
 		} catch (error) {
 			if (error.code !== "ENOENT") throw error;
 		}
+		const stored = this.doc.jobs ?? [];
+		this.configBaseline = configOf(this.doc);
+		this.jobs.restore(stored);
+		if (stored.some((job) => job.status === "running")) {
+			this.doc.jobs = this.jobs.list();
+			this.saveDoc().catch(() => void 0);
+		}
 	}
-	saveDoc() {
+	async saveDoc() {
+		if (this.saveRetryTimer) {
+			clearTimeout(this.saveRetryTimer);
+			this.saveRetryTimer = void 0;
+		}
 		return this.lock("doc-save", async () => {
-			await mkdir(dirname(this.docPath), { recursive: true });
-			const tmp = `${this.docPath}.tmp-${randomUUID().slice(0, 8)}`;
-			await writeFile(tmp, JSON.stringify(this.doc, null, 2), { mode: 384 });
-			await rename(tmp, this.docPath);
+			let fileLock;
+			let configDirty = false;
+			try {
+				configDirty = this.configBaseline === void 0 || configFingerprint(this.doc) !== canonicalJson(this.configBaseline);
+				await mkdir(dirname(this.docPath), { recursive: true });
+				fileLock = await acquireFileLock(`${this.docPath}.lock`);
+				const disk = await this.readDiskDoc();
+				if (disk) {
+					const base = this.configBaseline;
+					if (base) {
+						const merged = mergeConfig(base, configOf(this.doc), configOf(disk));
+						if (merged.conflicts.length > 0) throw new EnvError(ErrorCode.stateInconsistent, `runtime.json configuration changed by another DSH window in overlapping fields (${merged.conflicts.join(", ")}); reopen the panel before saving`);
+						this.doc = {
+							...merged.value,
+							jobs: this.doc.jobs
+						};
+					} else this.doc = {
+						...disk,
+						jobs: this.doc.jobs
+					};
+				}
+				this.doc.jobs = await this.mergeJobsWithDisk(this.doc.jobs ?? []);
+				const tmp = `${this.docPath}.tmp-${randomUUID().slice(0, 8)}`;
+				await writeFile(tmp, JSON.stringify(this.doc, null, 2), { mode: 384 });
+				await rename(tmp, this.docPath);
+				this.configBaseline = configOf(this.doc);
+				this.persistenceFailure = void 0;
+				this.saveRetryAttempts = 0;
+			} catch (error) {
+				const message = error.message ?? String(error);
+				const conflict = error instanceof EnvError && error.code === ErrorCode.stateInconsistent && message.includes("configuration changed");
+				const subject = configDirty ? "runtime configuration and job history" : "job history";
+				this.persistenceFailure = `${subject} not saved${this.saveRetryAttempts > 0 ? ` after ${this.saveRetryAttempts} retries` : ""}: ${message}`;
+				if (!conflict) this.scheduleSaveRetry();
+				throw error;
+			} finally {
+				await fileLock?.release();
+			}
 		});
+	}
+	/** Last persistence failure, surfaced through `runtime_job list`. */
+	persistenceWarning() {
+		return this.persistenceFailure;
+	}
+	/** Retry a transient save failure with bounded exponential backoff. */
+	scheduleSaveRetry() {
+		const index = this.saveRetryAttempts;
+		if (index >= SAVE_RETRY_DELAYS.length) return;
+		const delay = SAVE_RETRY_DELAYS[index];
+		this.saveRetryAttempts += 1;
+		this.saveRetryTimer = setTimeout(() => {
+			this.saveRetryTimer = void 0;
+			this.saveDoc().catch(() => void 0);
+		}, delay);
+		this.saveRetryTimer.unref?.();
+	}
+	/** Read the on-disk document under the save lock; malformed files are absent. */
+	async readDiskDoc() {
+		try {
+			const parsed = JSON.parse(await readFile(this.docPath, "utf8"));
+			if (!parsed || parsed.version !== 1 || !parsed.sources) return void 0;
+			return {
+				...parsed,
+				locks: parsed.locks ?? {}
+			};
+		} catch {
+			return;
+		}
+	}
+	/**
+	* Union this process's job projection with whatever is on disk. A settled
+	* record wins over a stale `running` one; otherwise the later `finishedAt`
+	* wins. Configuration fields are not merged.
+	*/
+	async mergeJobsWithDisk(memory) {
+		let disk = [];
+		try {
+			const parsed = JSON.parse(await readFile(this.docPath, "utf8"));
+			disk = Array.isArray(parsed.jobs) ? parsed.jobs : [];
+		} catch {}
+		const byId = /* @__PURE__ */ new Map();
+		for (const view of [...disk, ...memory]) {
+			if (!view || typeof view.id !== "string") continue;
+			const current = byId.get(view.id);
+			byId.set(view.id, current ? preferredJob(current, view) : view);
+		}
+		return [...byId.values()].sort((left, right) => right.startedAt - left.startedAt);
 	}
 	async runCommand(command, args, options) {
 		try {
@@ -4526,19 +4959,53 @@ var EnvRuntimeService = class extends Service {
 	installBackground(id, version, sourceId) {
 		this.loaded;
 		this.spec(id);
-		return this.jobs.start("install", `安装 ${id} ${version}`, (context) => this.install(id, version, sourceId, context.signal, context.progress));
+		return this.jobs.start("install", `安装 ${id} ${version}`, (context) => this.install(id, version, sourceId, context.signal, context.progress), {
+			runtimeId: id,
+			version,
+			sourceId
+		});
+	}
+	/**
+	* Lazily pull foreign job history from disk. Reads are throttled and never
+	* awaited by the caller: a poll renders the current projection and the next
+	* poll sees the refreshed one. Refreshing never writes, so two hosts cannot
+	* ping-pong saves just by looking at the job list.
+	*/
+	refreshJobsFromDisk() {
+		const now = Date.now();
+		if (this.jobsRefresh || now - this.jobsRefreshAt < 500) return;
+		this.jobsRefreshAt = now;
+		this.jobsRefresh = this.loaded.then(() => this.readDiskDoc()).then((disk) => {
+			if (disk?.jobs) this.jobs.syncExternal(disk.jobs);
+		}).catch(() => void 0).finally(() => {
+			this.jobsRefresh = void 0;
+		});
 	}
 	/** Background jobs, newest first. */
 	jobList() {
+		this.refreshJobsFromDisk();
 		return this.jobs.list();
 	}
 	/** One background job projection. */
 	jobGet(id) {
+		this.refreshJobsFromDisk();
 		return this.jobs.get(id);
 	}
 	/** Cancel one background job. */
 	jobCancel(id, reason) {
 		return this.jobs.cancel(id, reason);
+	}
+	/**
+	* Start a fresh install job from the recorded request of a failed or
+	* interrupted job. Completed, running and request-less jobs are rejected:
+	* retrying them would either duplicate work or guess parameters.
+	*/
+	jobRetry(id) {
+		const job = this.jobs.get(id);
+		if (!job) throw new EnvError(ErrorCode.valueInvalid, `unknown job: ${id}`);
+		if (job.status !== "failed" && job.status !== "interrupted") throw new EnvError(ErrorCode.valueInvalid, `job ${id} is ${job.status}; only failed or interrupted jobs can be retried`);
+		if (!job.request) throw new EnvError(ErrorCode.valueInvalid, `job ${id} has no install request to replay`);
+		return this.installBackground(job.request.runtimeId, job.request.version, job.request.sourceId);
 	}
 	/** Remove one installed version. */
 	async remove(id, version, options = {}) {

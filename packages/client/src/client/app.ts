@@ -71,6 +71,8 @@ export function createApp(ui: Ui, parts: ClientParts) {
     const [modal, setModal] = useState<ModalState | null>(null);
     const [runtimeFilter, setRuntimeFilter] = useState("");
     const [auditScoped, setAuditScoped] = useState(false);
+    /** Bumped whenever a write settles so lazily loaded tabs re-read their own data. */
+    const [refreshToken, setRefreshToken] = useState(0);
     const { toast, notify } = useToast(ui);
     const { data, loading, detailLoading, error, setError, reload } = useOverview(ui, scope);
     const { audit, auditBusy, loadAudit } = useAudit(ui, scope, tab, auditScoped, setError);
@@ -119,7 +121,15 @@ export function createApp(ui: Ui, parts: ClientParts) {
       setUpdateReport(null);
       notify(message);
       reload();
+      // The OS tab keeps its own snapshot; bump the token so an applied import
+      // or registry sync is re-read instead of leaving yesterday's table.
+      setRefreshToken((value) => value + 1);
       if (tab === "audit") loadAudit(auditScoped);
+    };
+
+    const refreshAll = () => {
+      void reload();
+      setRefreshToken((value) => value + 1);
     };
 
     const copyText = async (text: string, message: string) => {
@@ -529,6 +539,7 @@ export function createApp(ui: Ui, parts: ClientParts) {
       downloadAuditCsv,
       callTool,
       notify,
+      refreshToken,
     };
 
     const renderPage = () => {
@@ -543,6 +554,7 @@ export function createApp(ui: Ui, parts: ClientParts) {
           return h(PathPanel, {
             scope,
             notify,
+            refreshToken,
             onChanged: () => setUpdateReport(null),
           });
         case "snapshots":
@@ -628,7 +640,7 @@ export function createApp(ui: Ui, parts: ClientParts) {
           ),
           h(
             "button",
-            { className: "dsh-env-btn", onClick: reload, disabled: busy },
+            { className: "dsh-env-btn", onClick: refreshAll, disabled: busy },
             icon("refresh", 14),
             t("app.refresh"),
           ),
@@ -868,7 +880,20 @@ export function createApp(ui: Ui, parts: ClientParts) {
     }
     override render() {
       if (this.state.message) {
-        return h("div", { className: "dsh-env-banner" }, `环境面板渲染失败：${this.state.message}`);
+        return h(
+          "div",
+          { className: "dsh-env-banner" },
+          t("app.renderFailed", { message: this.state.message }),
+          h(
+            "button",
+            {
+              className: "dsh-env-btn ghost",
+              type: "button",
+              onClick: () => this.setState({ message: null }),
+            },
+            t("common.retry"),
+          ),
+        );
       }
       return this.props.children;
     }

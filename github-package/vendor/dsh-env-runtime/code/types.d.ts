@@ -1,5 +1,6 @@
 /** Runtime manager types. */
 import type { ApplyResult } from "dsh-env-core";
+import type { RuntimeJobView } from "./jobs.js";
 /** Where a version list comes from. */
 export type SourceKind = "official" | "custom" | "mirror";
 /** Version managers that can own an installed runtime. */
@@ -508,4 +509,9 @@ export interface RuntimeDoc {
      * signature fingerprint, so a key change starts a new sequence history.
      */
     indexSequences?: Record<string, SourceIndexSequence>;
+    /**
+     * Last known background jobs. Running entries are corrected to `interrupted`
+     * on the next load, so the panel never shows a job that no process owns.
+     */
+    jobs?: RuntimeJobView[];
 }

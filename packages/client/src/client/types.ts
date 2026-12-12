@@ -54,6 +54,8 @@ export interface ModalState {
 export interface PanelModel {
   data: OverviewData | null;
   detailLoading: boolean;
+  /** Increments after a write settles; lazy tabs use it to re-read their own data. */
+  refreshToken: number;
   scopes: ScopeView[];
   entries: EnvEntryView[];
   effectiveEntries: EffectiveEntryView[];
@@ -148,6 +150,8 @@ export type VariablesPageProps = Pick<
   PanelModel,
   | "data"
   | "detailLoading"
+  | "refreshToken"
+  | "scope"
   | "scopeLabel"
   | "variableMode"
   | "setVariableMode"
@@ -172,6 +176,8 @@ export type VariablesPageProps = Pick<
   | "openOverride"
   | "openMask"
   | "filteredEffective"
+  | "callTool"
+  | "openPlan"
 >;
 
 export type RuntimePageProps = Pick<

@@ -1,9 +1,12 @@
 import type * as ReactNS from "react";
-import type { AnyProps, AnyRecord, Locale, Ui } from "./types.js";
+import type { AnyProps, Locale, Ui } from "./types.js";
 import { errorText } from "./types.js";
 import { ACCENT, CSS, PANEL_ID } from "./constants.js";
+import { createApiClient } from "./api.js";
 import { createI18n } from "./i18n.js";
 import { translateText } from "./text.js";
+
+export { apiUrl, sessionIdFromBase } from "./api.js";
 
 /** Locale surface shared with the host locale service. */
 export interface UiLocale {
@@ -12,27 +15,6 @@ export interface UiLocale {
   setLocale: (locale: Locale) => Locale;
   toggle: () => Locale;
   subscribe?: (fn: () => void) => () => void;
-}
-
-/** Resolve an API path against the app origin, never the current route. */
-export function apiUrl(path: string, base: string): string {
-  return new URL(path.startsWith("/") ? path : `/${path}`, base).toString();
-}
-
-/**
- * Read the DSH session id from a `/session/<id>` page. The API itself stays
- * origin-relative; this id travels in a custom header so the server can pick
- * the matching session instead of the panel-wide last activation.
- */
-export function sessionIdFromBase(base: string): string | undefined {
-  try {
-    const match = /\/session\/([^/?#]+)/u.exec(new URL(base).pathname);
-    if (!match) return undefined;
-    const id = decodeURIComponent(match[1]!);
-    return id.length > 0 && id.length <= 128 ? id : undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 export function createUi(React: typeof ReactNS, locale?: UiLocale): Ui {
@@ -85,61 +67,7 @@ export function createUi(React: typeof ReactNS, locale?: UiLocale): Ui {
     return () => style.remove();
   }
 
-  const responseCache = new Map<string, { etag: string; data: unknown }>();
-
-  async function request<T = any>(path: string, init?: RequestInit): Promise<T> {
-    const url = apiUrl(path, document.baseURI);
-    const method = (init?.method ?? "GET").toUpperCase();
-    const session = sessionIdFromBase(document.baseURI);
-    // A panel page lives under `/session/<id>`; the API stays at the origin,
-    // so the session marker must travel as a header to keep the cache and
-    // project resolution scoped to this session.
-    const cacheKey = session ? `${url}#${session}` : url;
-    const cached = method === "GET" ? responseCache.get(cacheKey) : undefined;
-    const headers = new Headers(init?.headers);
-    // DSH Desktop's dsh-app:// protocol drops Origin and Sec-Fetch-* headers
-    // while forwarding. This marker is a custom header, so a cross-site form
-    // or no-cors fetch cannot set it; the server still requires loopback.
-    if (!headers.has("x-dsh-env-desktop")) headers.set("x-dsh-env-desktop", "1");
-    if (session && !headers.has("x-dsh-env-session")) {
-      headers.set("x-dsh-env-session", session);
-    }
-    if (cached && !headers.has("if-none-match")) headers.set("if-none-match", cached.etag);
-    const response = await fetch(url, {
-      cache: "no-store",
-      ...init,
-      headers,
-    });
-    if (response.status === 304 && cached) return cached.data as T;
-    let body: { ok?: boolean; error?: { message?: string }; data?: unknown };
-    try {
-      const parsed: unknown = await response.json();
-      if (!parsed || typeof parsed !== "object") {
-        throw new Error(`接口返回了非对象内容（HTTP ${response.status}）`);
-      }
-      body = parsed as typeof body;
-    } catch (reason) {
-      if (reason instanceof Error && reason.message.startsWith("接口返回了非对象内容"))
-        throw reason;
-      throw new Error(`接口返回了非 JSON 内容（HTTP ${response.status}）`);
-    }
-    if (!response.ok || body?.ok === false) {
-      throw new Error(body?.error?.message || `请求失败（HTTP ${response.status}）`);
-    }
-    const etag = response.headers.get("etag");
-    if (method === "GET" && etag) responseCache.set(cacheKey, { etag, data: body.data });
-    return body.data as T;
-  }
-
-  const callTool = async <T = any>(name: string, args?: AnyRecord): Promise<T> => {
-    const result = await request<T>("api/dsh-env/tool", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ name, args }),
-    });
-    responseCache.clear();
-    return result;
-  };
+  const { request, callTool } = createApiClient();
 
   function icon(name: string, size?: number): ReactNS.ReactNode {
     const common = {
@@ -256,6 +184,13 @@ export function createUi(React: typeof ReactNS, locale?: UiLocale): Ui {
         common,
         h("rect", { x: 4, y: 10, width: 16, height: 11, rx: 2 }),
         h("path", { d: "M8 10V7a4 4 0 0 1 8 0v3" }),
+      );
+    if (name === "eye")
+      return h(
+        "svg",
+        common,
+        h("path", { d: "M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6-10-6-10-6Z" }),
+        h("circle", { cx: 12, cy: 12, r: 3 }),
       );
     if (name === "wrench")
       return h(

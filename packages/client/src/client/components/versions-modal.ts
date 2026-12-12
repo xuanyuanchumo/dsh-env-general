@@ -61,7 +61,7 @@ export function createVersionsModal(ui: Ui) {
         setBusy(false);
       }
     };
-    const install = async (version: string) => {
+    const install = async (version: string, sourceId?: string) => {
       setInstalling(version);
       setError("");
       setJob(null);
@@ -69,6 +69,7 @@ export function createVersionsModal(ui: Ui) {
         const started = await callTool("runtime_install", {
           runtimeId,
           version,
+          ...(sourceId ? { sourceId } : {}),
           background: true,
         });
         if (!mounted.current) return;
@@ -92,6 +93,8 @@ export function createVersionsModal(ui: Ui) {
           setError(last.error?.message || "安装失败");
         } else if (last?.status === "killed") {
           setNotice("安装已取消");
+        } else if (last?.status === "interrupted") {
+          setError("上次安装被宿主重启中断，请重试");
         } else {
           setError("安装仍在后台运行，可稍后刷新或取消");
         }
@@ -194,6 +197,17 @@ export function createVersionsModal(ui: Ui) {
                       onClick: cancelJob,
                     },
                     "取消",
+                  )
+                : null,
+              (job.status === "failed" || job.status === "interrupted") && job.request?.version
+                ? h(
+                    "button",
+                    {
+                      className: "dsh-env-btn ghost",
+                      style: { marginLeft: "10px" },
+                      onClick: () => install(job.request.version, job.request.sourceId),
+                    },
+                    "重试",
                   )
                 : null,
             )

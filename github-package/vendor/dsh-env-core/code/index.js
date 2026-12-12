@@ -3251,6 +3251,118 @@ const DIAGNOSTIC_CODES = [
 	"C_ver",
 	"C_miss"
 ];
+// src/osdiff.ts
+/**
+* Compare one plugin scope with an operating-system environment snapshot.
+* @module dsh-env-core/osdiff
+*/
+const WINDOWS_VAR = /%([^%]+)%/gu;
+/**
+* Expand `%NAME%` references inside a Windows value. Names are matched
+* case-insensitively, matching how Windows resolves environment variables. A
+* reference the lookup does not know is left verbatim, so an unknown variable
+* never turns into an empty string.
+*/
+function expandWindowsVars(value, lookup = process.env) {
+	return value.replace(WINDOWS_VAR, (whole, name) => {
+		if (Object.hasOwn(lookup, name)) return lookup[name] ?? whole;
+		const lower = name.toLowerCase();
+		const found = Object.keys(lookup).find((key) => key.toLowerCase() === lower);
+		return found === void 0 ? whole : lookup[found] ?? whole;
+	});
+}
+/**
+* Reduce a value to the form used by drift comparison. PATH is compared as an
+* ordered list of normalized segments so `C:\a\;C:\b` and `C:\a;C:\b` agree,
+* while every other key compares its text verbatim (values are case-sensitive
+* even on Windows). On Windows `%NAME%` references are expanded first, because
+* the registry and the plugin commonly store the same directory in those two
+* forms.
+*/
+function comparableValue(key, value, windows, lookup = process.env) {
+	const text = windows ? expandWindowsVars(value, lookup) : value;
+	if (!isPathKey(key, windows)) return text;
+	return splitPath(text, windows).map((segment) => normalizeSegment(segment, windows)).join(windows ? ";" : ":");
+}
+/**
+* Compare the entries of one scope with a merged OS environment map.
+*
+* `os` is expected to be the merged view of the domains the caller selected
+* (for example machine, user and session). Mask entries are skipped: a
+* tombstone hides lower plugin layers and does not claim an OS value.
+*/
+function diffScopeWithOs(entries, os, options = {}) {
+	const windows = options.windows ?? process.platform === "win32";
+	const lookup = options.lookup ?? process.env;
+	const osByKey = /* @__PURE__ */ new Map();
+	const osDuplicates = [];
+	for (const [name, value] of Object.entries(os)) {
+		const id = keyId(name, windows);
+		const existing = osByKey.get(id);
+		if (existing) {
+			if (existing.key !== name) osDuplicates.push(name);
+			continue;
+		}
+		osByKey.set(id, {
+			key: name,
+			value
+		});
+	}
+	const pluginByKey = /* @__PURE__ */ new Map();
+	for (const entry of Object.values(entries)) {
+		if (entry.strategy === "mask") continue;
+		const id = keyId(entry.key, windows);
+		const existing = pluginByKey.get(id);
+		if (!existing || entry.priority > existing.priority) pluginByKey.set(id, entry);
+	}
+	const rows = [];
+	const summary = {
+		same: 0,
+		differs: 0,
+		"plugin-only": 0,
+		"os-only": 0
+	};
+	for (const [id, entry] of pluginByKey) {
+		const osRow = osByKey.get(id);
+		const row = {
+			key: entry.key,
+			status: "plugin-only",
+			pluginValue: entry.value,
+			pluginKind: entry.kind,
+			pluginStrategy: entry.strategy
+		};
+		if (osRow) {
+			row.status = comparableValue(entry.key, entry.value, windows, lookup) === comparableValue(osRow.key, osRow.value, windows, lookup) ? "same" : "differs";
+			row.osValue = osRow.value;
+		}
+		summary[row.status] += 1;
+		rows.push(row);
+	}
+	for (const [id, osRow] of osByKey) {
+		if (pluginByKey.has(id)) continue;
+		summary["os-only"] += 1;
+		rows.push({
+			key: osRow.key,
+			status: "os-only",
+			osValue: osRow.value
+		});
+	}
+	const order = {
+		differs: 0,
+		"os-only": 1,
+		"plugin-only": 2,
+		same: 3
+	};
+	rows.sort((left, right) => {
+		const byStatus = order[left.status] - order[right.status];
+		return byStatus !== 0 ? byStatus : left.key.localeCompare(right.key, "en");
+	});
+	return {
+		rows,
+		summary,
+		osDuplicates
+	};
+}
 // src/index.ts
 /** Plugin name used in logs. */
 const name = "dsh-env-core";
@@ -3331,4 +3443,4 @@ function apply(ctx, config) {
 	});
 	return service.ready();
 }
-export { Config, DIAGNOSTIC_CODES, EnvError, EnvService, ErrorCode, FileBlobStore, FileStateStore, KvStateStore, MemoryBlobStore, MemoryStateStore, SCOPE_ORDER, apply, applyOps, createEntry, createPlan, createState, currentSession, defaultDataDir, diagnoseAll, diagnoseScope, diffValues, discoverProjectFile, ensureScope, formatEnvExport, globToRegExp, interpolateValues, isEnvError, isPathKey, isWindowsPlatform, joinPath, keyId, matchProjectScope, mergeLayers, mountProjectAutoActivation, mountProjectDisposal, name, normalizeScopeId, normalizeSegment, normalizeState, openKvStore, parseEnvFile, parseProjectFile, parseScopeId, previewPath, projectMatches, reconcilePath, resolveLayers, resolveScopeId, runWithSession, scopeChain, scopeRank, splitPath, toDotenv, toYaml, validateKey, validateValue, watchProjectDirs };
+export { Config, DIAGNOSTIC_CODES, EnvError, EnvService, ErrorCode, FileBlobStore, FileStateStore, KvStateStore, MemoryBlobStore, MemoryStateStore, SCOPE_ORDER, apply, applyOps, comparableValue, createEntry, createPlan, createState, currentSession, defaultDataDir, diagnoseAll, diagnoseScope, diffScopeWithOs, diffValues, discoverProjectFile, ensureScope, formatEnvExport, globToRegExp, interpolateValues, isEnvError, isPathKey, isWindowsPlatform, joinPath, keyId, matchProjectScope, mergeLayers, mountProjectAutoActivation, mountProjectDisposal, name, normalizeScopeId, normalizeSegment, normalizeState, openKvStore, parseEnvFile, parseProjectFile, parseScopeId, previewPath, projectMatches, reconcilePath, resolveLayers, resolveScopeId, runWithSession, scopeChain, scopeRank, splitPath, toDotenv, toYaml, validateKey, validateValue, watchProjectDirs };

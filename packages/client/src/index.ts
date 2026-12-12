@@ -49,6 +49,7 @@ const SCOPE_DEFS = [
 
 const TOOL_NAMES = new Set([
   "env_list",
+  "env_os",
   "env_get",
   "env_set",
   "env_unset",
@@ -547,6 +548,9 @@ export async function buildOverview(
     journal = Array.isArray(journalData.records) ? journalData.records : [];
     journalTotal = typeof journalData.total === "number" ? journalData.total : 0;
     jobs = Array.isArray(jobData.jobs) ? jobData.jobs : [];
+    if (typeof jobData.warning === "string" && jobData.warning) {
+      warnings.push(jobData.warning);
+    }
     effective = await buildEffectiveEntries(core, selectedScope, lists, warnings);
   }
   let scopeNodes: Array<{ id: string; kind: string; readOnly?: boolean; origin?: string }> = [];
@@ -631,6 +635,29 @@ export async function buildPaths(
     summary: probe.summary ?? null,
     platform: probe.platform ?? process.platform,
     warnings: [...warnings, ...probeWarnings],
+  };
+}
+
+/** Build the OS-domain inventory payload: domains, drift rows and warnings. */
+export async function buildOsView(
+  tools: ToolRegistry,
+  options: { scope?: string; domains?: string[] } = {},
+): Promise<Record<string, unknown>> {
+  const warnings: string[] = [];
+  const scope = scopeOf(options.scope ?? null);
+  const args: Record<string, unknown> = { action: "read", scope };
+  // Only send domains when the caller narrowed the set: an explicit `undefined`
+  // property can trip host-side argument validation.
+  if (options.domains && options.domains.length > 0) args.domains = options.domains;
+  const data = await safeInvoke(tools, "env_os", args, warnings);
+  return {
+    scope,
+    platform: data.platform ?? process.platform,
+    domains: Array.isArray(data.domains) ? data.domains : [],
+    rows: Array.isArray(data.rows) ? data.rows : [],
+    summary: data.summary ?? null,
+    osDuplicates: Array.isArray(data.osDuplicates) ? data.osDuplicates : [],
+    warnings,
   };
 }
 
@@ -809,6 +836,30 @@ export function createRoutes(ctx: Context, config: Config): Route[] {
               sources: sources.length > 0 ? sources : undefined,
               verify: rawVerify === null ? undefined : rawVerify !== "0" && rawVerify !== "false",
               runtimeId: url.searchParams.get("runtimeId") ?? undefined,
+            }),
+          );
+          conditionalJson(req, res, data);
+        } catch (error) {
+          json(res, 500, { ok: false, error: errorBody(error) });
+        }
+      },
+    },
+    {
+      kind: "exact",
+      path: "/api/dsh-env/os",
+      auth: "anonymous",
+      handler: async (req, res) => {
+        if (!guard(req, res, "GET", config)) return;
+        try {
+          const url = new URL(req.url ?? "/", "http://localhost");
+          const domains = (url.searchParams.get("domains") ?? "")
+            .split(",")
+            .map((item) => item.trim())
+            .filter(Boolean);
+          const data = await inSession(req, () =>
+            buildOsView(tools, {
+              scope: url.searchParams.get("scope") ?? undefined,
+              domains,
             }),
           );
           conditionalJson(req, res, data);

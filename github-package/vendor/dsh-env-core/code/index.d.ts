@@ -21,6 +21,8 @@ export type { ProjectWatchHandle, ProjectWatchOptions } from "./project-watch.js
 export type { MergeLayer, MergeResult } from "./merge.js";
 export { applyOps, createEntry, createPlan, diffValues, validateKey, validateValue, } from "./plan.js";
 export { diagnoseAll, diagnoseScope } from "./diagnose.js";
+export { comparableValue, diffScopeWithOs } from "./osdiff.js";
+export type { OsDiffResult, OsDiffRow, OsDiffStatus } from "./osdiff.js";
 export { formatEnvExport, parseEnvFile, toDotenv, toYaml } from "./envfile.js";
 export type { EnvFileFormat, EnvFileRecord } from "./envfile.js";
 export { isPathKey, isWindowsPlatform, joinPath, keyId, normalizeSegment, previewPath, reconcilePath, splitPath, } from "./path.js";

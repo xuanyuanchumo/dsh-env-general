@@ -1,0 +1,329 @@
+import type * as ReactNS from "react";
+import type { AnyProps, AnyRecord, Ui } from "../types.js";
+import { errorText } from "../types.js";
+import { virtualWindow } from "../virtual.js";
+
+/** Status badge and colour for one plugin-versus-OS row. */
+function statusBadge(ui: Ui, status: string): ReactNS.ReactNode {
+  const { badge } = ui;
+  if (status === "differs") return badge("不同", "warn");
+  if (status === "os-only") return badge("仅系统", "path");
+  if (status === "plugin-only") return badge("仅插件", "secret");
+  return badge("一致");
+}
+
+function domainLabel(id: string): string {
+  if (id === "process") return "进程";
+  if (id === "user") return "用户";
+  if (id === "sys") return "系统";
+  if (id === "volatile") return "会话";
+  return "Shell";
+}
+
+/**
+ * Read-only inventory of the surrounding environment domains with a drift
+ * view and an import path. Data is fetched lazily when the tab opens so the
+ * first screen never pays for registry or shell reads.
+ */
+export function createOsPanel(ui: Ui) {
+  const { React, h, useState, useEffect, useCallback, icon, badge, t, scopeLabelOf } = ui;
+  const rowHeight = 34;
+  const viewport = 360;
+
+  return function OsPanel(props: AnyProps) {
+    const { scope, callTool, openPlan, refreshToken } = props;
+    const [data, setData] = useState<AnyRecord | null>(null);
+    const [loading, setLoading] = useState(false);
+    const [importing, setImporting] = useState(false);
+    const [error, setError] = useState("");
+    const [filter, setFilter] = useState("");
+    const [selected, setSelected] = useState<Record<string, true>>({});
+    const [scroll, setScroll] = useState(0);
+
+    const load = useCallback(async () => {
+      setLoading(true);
+      setError("");
+      try {
+        const next = await ui.request(`api/dsh-env/os?scope=${encodeURIComponent(scope)}`);
+        setData(next);
+        setSelected({});
+      } catch (reason) {
+        setError(errorText(reason));
+      } finally {
+        setLoading(false);
+      }
+    }, [scope]);
+
+    useEffect(() => {
+      void load();
+      // `refreshToken` changes when a plan applies, so the table reflects the
+      // import instead of the snapshot taken when the tab first opened.
+    }, [load, refreshToken]);
+
+    const rows: AnyRecord[] = Array.isArray(data?.rows) ? data.rows : [];
+    const query = filter.trim().toLowerCase();
+    const filtered = rows.filter(
+      (row) =>
+        !query ||
+        String(row.key).toLowerCase().includes(query) ||
+        (row.os?.domains || []).join(" ").toLowerCase().includes(query),
+    );
+    const window = virtualWindow(filtered.length, scroll, rowHeight, viewport);
+    const importable = (row: AnyRecord) => row.status === "differs" || row.status === "os-only";
+    const chosen = filtered.filter((row) => selected[row.key] && importable(row));
+    const summary = data?.summary || {};
+    const warnings: string[] = Array.isArray(data?.warnings) ? data.warnings.map(String) : [];
+
+    const toggle = (key: string) =>
+      setSelected((current) => {
+        const next = { ...current };
+        if (next[key]) delete next[key];
+        else next[key] = true;
+        return next;
+      });
+
+    const chooseVisible = () =>
+      setSelected(Object.fromEntries(filtered.filter(importable).map((row) => [row.key, true])));
+
+    const reveal = async () => {
+      setLoading(true);
+      try {
+        // The click is the human confirmation; store-level approval still
+        // applies to model-initiated reveals.
+        const next = await callTool("env_os", {
+          action: "read",
+          scope,
+          reveal: true,
+          confirmReveal: true,
+        });
+        setData((current) =>
+          current
+            ? {
+                ...current,
+                rows: next.rows,
+                domains: next.domains,
+                summary: next.summary,
+              }
+            : next,
+        );
+      } catch (reason) {
+        setError(errorText(reason));
+      } finally {
+        setLoading(false);
+      }
+    };
+
+    const runImport = async () => {
+      if (chosen.length === 0) return;
+      setImporting(true);
+      setError("");
+      try {
+        const keys = chosen.map((row) => row.key);
+        const sensitive = keys.some((key) => /(key|secret|token|password|credential)/i.test(key));
+        const plan = await callTool("env_os", {
+          action: "import",
+          scope,
+          keys,
+          secret: sensitive,
+          dryRun: true,
+        });
+        openPlan(plan, t("os.importTitle", { count: keys.length, scope: scopeLabelOf(scope) }));
+      } catch (reason) {
+        setError(errorText(reason));
+      } finally {
+        setImporting(false);
+      }
+    };
+
+    const domains: AnyRecord[] = Array.isArray(data?.domains) ? data.domains : [];
+    const spacer = (height: number, columns: number, key: string) =>
+      h(
+        "tr",
+        { key, "aria-hidden": true },
+        h("td", { colSpan: columns, style: { height, padding: 0, border: 0 } }),
+      );
+
+    return h(
+      React.Fragment,
+      null,
+      h(
+        "div",
+        { className: "dsh-env-toolbar" },
+        h("div", { className: "dsh-env-section-title" }, t("os.title")),
+        h(
+          "span",
+          { className: "dsh-env-muted" },
+          t("os.summary", {
+            same: Number(summary.same ?? 0),
+            differs: Number(summary.differs ?? 0),
+            osOnly: Number(summary["os-only"] ?? 0),
+            pluginOnly: Number(summary["plugin-only"] ?? 0),
+          }),
+        ),
+        h("span", { style: { flex: 1 } }),
+        h("input", {
+          className: "dsh-env-input",
+          "aria-label": t("os.filter"),
+          style: { width: "150px" },
+          placeholder: t("os.filter"),
+          value: filter,
+          onChange: (event: React.ChangeEvent<HTMLInputElement>) => setFilter(event.target.value),
+        }),
+        h(
+          "button",
+          { className: "dsh-env-btn", onClick: () => void load(), disabled: loading },
+          loading ? h("span", { className: "dsh-env-spin" }) : icon("refresh", 13),
+          t("os.refresh"),
+        ),
+        h(
+          "button",
+          { className: "dsh-env-btn", onClick: () => void reveal(), disabled: loading },
+          icon("eye", 13),
+          t("os.reveal"),
+        ),
+        h(
+          "button",
+          { className: "dsh-env-btn", onClick: chooseVisible, disabled: filtered.length === 0 },
+          t("os.selectImportable"),
+        ),
+        h(
+          "button",
+          {
+            className: "dsh-env-btn primary",
+            onClick: () => void runImport(),
+            disabled: importing || chosen.length === 0,
+            title: t("os.importHint"),
+          },
+          importing ? h("span", { className: "dsh-env-spin" }) : icon("upload", 13),
+          t("os.import", { count: chosen.length }),
+        ),
+      ),
+      h(
+        "div",
+        { className: "dsh-env-sourcechain", style: { margin: "4px 0 8px" } },
+        domains.map((domain) =>
+          h(
+            "span",
+            {
+              key: domain.id,
+              className: `dsh-env-badge ${domain.available ? "path" : "warn"}`,
+              title: domain.available
+                ? `${domain.source ?? ""} · ${domain.writable ? "可写" : "只读"}`
+                : domain.reason,
+            },
+            `${domainLabel(domain.id)} ${domain.available ? domain.count : "不可读"}`,
+          ),
+        ),
+        (data?.osDuplicates || []).length > 0
+          ? badge(t("os.duplicates", { keys: (data?.osDuplicates || []).join(", ") }), "warn")
+          : null,
+      ),
+      error ? h("div", { className: "dsh-env-banner" }, error) : null,
+      warnings.length > 0
+        ? h(
+            "div",
+            { className: "dsh-env-banner" },
+            t("os.degraded", {
+              count: warnings.length,
+              detail: warnings.slice(0, 2).join("; ") + (warnings.length > 2 ? " …" : ""),
+            }),
+          )
+        : null,
+      rows.length === 0 && !loading
+        ? h(
+            "div",
+            { className: "dsh-env-empty" },
+            h("div", null, t("os.empty")),
+            h(
+              "div",
+              { className: "dsh-env-muted", style: { marginTop: "6px" } },
+              t("os.emptyHint"),
+            ),
+          )
+        : h(
+            "div",
+            {
+              style: { maxHeight: `${viewport}px`, overflow: "auto" },
+              onScroll: (event: React.UIEvent<HTMLDivElement>) =>
+                setScroll(event.currentTarget.scrollTop),
+            },
+            h(
+              "table",
+              { className: "dsh-env-table" },
+              h(
+                "thead",
+                { style: { position: "sticky", top: 0, zIndex: 2 } },
+                h(
+                  "tr",
+                  null,
+                  h("th", { style: { width: "34px" } }, ""),
+                  h("th", null, t("os.columnKey")),
+                  h("th", null, t("os.columnStatus")),
+                  h("th", null, t("os.columnPlugin")),
+                  h("th", null, t("os.columnOs")),
+                  h("th", null, t("os.columnDomains")),
+                ),
+              ),
+              h(
+                "tbody",
+                null,
+                window.start > 0 ? spacer(window.top, 6, "os-top") : null,
+                filtered.slice(window.start, window.end).map((row) =>
+                  h(
+                    "tr",
+                    { key: row.key },
+                    h(
+                      "td",
+                      null,
+                      importable(row)
+                        ? h("input", {
+                            type: "checkbox",
+                            "aria-label": `${t("os.importOne")} ${row.key}`,
+                            checked: Boolean(selected[row.key]),
+                            onChange: () => toggle(row.key),
+                          })
+                        : null,
+                    ),
+                    h("td", { className: "dsh-env-key" }, row.key),
+                    h("td", null, statusBadge(ui, String(row.status))),
+                    h(
+                      "td",
+                      {
+                        className: "dsh-env-value",
+                        title: row.plugin?.masked ? t("os.masked") : row.plugin?.value,
+                      },
+                      row.plugin
+                        ? String(row.plugin.value)
+                        : h("span", { className: "dsh-env-muted" }, "—"),
+                    ),
+                    h(
+                      "td",
+                      {
+                        className: "dsh-env-value",
+                        title: row.os?.masked ? t("os.masked") : row.os?.value,
+                      },
+                      row.os
+                        ? String(row.os.value)
+                        : h("span", { className: "dsh-env-muted" }, "—"),
+                    ),
+                    h(
+                      "td",
+                      null,
+                      h(
+                        "div",
+                        { className: "dsh-env-sourcechain" },
+                        (row.os?.domains || []).map((id: string) =>
+                          h("span", { key: id, className: "dsh-env-badge path" }, domainLabel(id)),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                window.end < filtered.length ? spacer(window.bottom, 6, "os-bottom") : null,
+              ),
+            ),
+          ),
+      h("div", { className: "dsh-env-muted", style: { marginTop: "8px" } }, t("os.footnote")),
+    );
+  };
+}

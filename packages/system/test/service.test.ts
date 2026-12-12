@@ -33,7 +33,7 @@ describe("EnvSystemService", () => {
     const service = new EnvSystemService(ctx, config, fakeDeps("win32"));
     expect(service.capabilities()).toEqual({
       platform: "win32",
-      reads: ["user", "sys"],
+      reads: ["user", "sys", "volatile"],
       writes: ["user"],
     });
     await expect(service.isElevated()).resolves.toBe(false);
@@ -57,7 +57,7 @@ describe("EnvSystemService", () => {
     );
     expect(service.capabilities()).toEqual({
       platform: "linux",
-      reads: ["user"],
+      reads: ["user", "shell"],
       writes: ["user"],
     });
     await expect(service.read("user")).resolves.toEqual({ PATH: "/usr/bin" });
@@ -154,12 +154,17 @@ describe("EnvSystemService", () => {
     });
   });
 
-  it("defaults adapters to the current platform and mounts on a context", () => {
+  it("defaults adapters to the current platform and mounts on a context", async () => {
     const ctx = new Context();
     apply(ctx, config);
     const service = new EnvSystemService(new Context(), config);
     expect(service.capabilities().platform).toBe(process.platform);
     expect(service.childEnv()).toHaveProperty("PATH");
     expect(ctx.envSystem).toBeInstanceOf(EnvSystemService);
+    if (process.platform === "win32") {
+      // Exercises the plugin wiring (broadcast-enabled write adapter) with an
+      // empty change set, so the registry is only read, never modified.
+      await expect(ctx.envSystem.write("user", { set: {}, unset: [] })).resolves.toBeUndefined();
+    }
   });
 });

@@ -70,6 +70,8 @@ export declare class EnvRuntimeService extends Service {
     readonly config: Config;
     private readonly specs;
     private doc;
+    /** Canonical configuration seen at load or last successful save. */
+    private configBaseline?;
     private readonly docPath;
     private readonly loaded;
     private readonly locks;
@@ -87,9 +89,26 @@ export declare class EnvRuntimeService extends Service {
     private readonly indexInflight;
     private readonly sourceHealth;
     private readonly jobs;
+    private persistenceFailure?;
+    private saveRetryTimer?;
+    private saveRetryAttempts;
+    private jobsRefreshAt;
+    private jobsRefresh?;
     constructor(ctx: Context, config: Config);
     private loadDoc;
     private saveDoc;
+    /** Last persistence failure, surfaced through `runtime_job list`. */
+    persistenceWarning(): string | undefined;
+    /** Retry a transient save failure with bounded exponential backoff. */
+    private scheduleSaveRetry;
+    /** Read the on-disk document under the save lock; malformed files are absent. */
+    private readDiskDoc;
+    /**
+     * Union this process's job projection with whatever is on disk. A settled
+     * record wins over a stale `running` one; otherwise the later `finishedAt`
+     * wins. Configuration fields are not merged.
+     */
+    private mergeJobsWithDisk;
     private runCommand;
     /** Candidate adapters for an `auto` runtime, in detection order. */
     private preferredAdapters;
@@ -256,12 +275,25 @@ export declare class EnvRuntimeService extends Service {
     }): Promise<InstallResult>;
     /** Start an install in the background and return a pollable job id. */
     installBackground(id: string, version: string, sourceId?: string): string;
+    /**
+     * Lazily pull foreign job history from disk. Reads are throttled and never
+     * awaited by the caller: a poll renders the current projection and the next
+     * poll sees the refreshed one. Refreshing never writes, so two hosts cannot
+     * ping-pong saves just by looking at the job list.
+     */
+    private refreshJobsFromDisk;
     /** Background jobs, newest first. */
     jobList(): RuntimeJobView[];
     /** One background job projection. */
     jobGet(id: string): RuntimeJobView | undefined;
     /** Cancel one background job. */
     jobCancel(id: string, reason?: string): boolean;
+    /**
+     * Start a fresh install job from the recorded request of a failed or
+     * interrupted job. Completed, running and request-less jobs are rejected:
+     * retrying them would either duplicate work or guess parameters.
+     */
+    jobRetry(id: string): string;
     /** Remove one installed version. */
     remove(id: string, version: string, options?: {
         allowExternal?: boolean;

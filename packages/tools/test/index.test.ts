@@ -6,7 +6,7 @@ import { coreOf, renderJson, runtimeOf } from "../src/helpers.js";
 
 describe("tools plugin", () => {
   it("registers all forty-two tools through one effect and disposes them", () => {
-    const disposers = Array.from({ length: 42 }, () => vi.fn());
+    const disposers = Array.from({ length: 43 }, () => vi.fn());
     let index = 0;
     const register = vi.fn(() => disposers[index++]!);
     let disposeAll: (() => void) | undefined;
@@ -23,7 +23,7 @@ describe("tools plugin", () => {
       syncUserScope: true,
       allowSystemWrite: false,
     });
-    expect(register).toHaveBeenCalledTimes(42);
+    expect(register).toHaveBeenCalledTimes(43);
     disposeAll?.();
     for (const dispose of disposers) expect(dispose).toHaveBeenCalledTimes(1);
   });

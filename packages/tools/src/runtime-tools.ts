@@ -630,21 +630,33 @@ export function runtimeTools(ctx: Context): ToolDefinition[] {
     defineTool({
       name: "runtime_job",
       description:
-        "Inspect or cancel background runtime jobs: list, get or cancel. Install jobs report " +
-        "a live progress line and keep the terminal result.",
+        "Inspect, cancel or retry background runtime jobs: list, get, cancel or retry. Install jobs report " +
+        "a live progress line and keep the terminal result; retry replays a failed or interrupted install.",
       parameters: {
-        action: { type: "string", description: "list, get or cancel.", required: true },
+        action: { type: "string", description: "list, get, cancel or retry.", required: true },
         jobId: { type: "string", description: "Job id returned by runtime_install." },
         reason: { type: "string", description: "Cancellation reason." },
       },
       output: { schema: OUT, render: renderJson },
       async execute(args) {
         const runtime = runtimeOf(ctx);
-        if (args.action === "list") return asJson({ jobs: runtime.jobList() });
+        if (args.action === "list") {
+          return asJson({
+            jobs: runtime.jobList(),
+            warning:
+              typeof runtime.persistenceWarning === "function"
+                ? runtime.persistenceWarning()
+                : undefined,
+          });
+        }
         if (!args.jobId) throw new EnvError(ErrorCode.valueInvalid, "jobId is required");
         if (args.action === "cancel") {
           const cancelled = runtime.jobCancel(args.jobId, args.reason);
           return asJson({ jobId: args.jobId, cancelled, job: runtime.jobGet(args.jobId) ?? null });
+        }
+        if (args.action === "retry") {
+          const jobId = runtime.jobRetry(args.jobId);
+          return asJson({ jobId, job: runtime.jobGet(jobId) ?? null });
         }
         if (args.action === "get") {
           return asJson({ job: runtime.jobGet(args.jobId) ?? null });

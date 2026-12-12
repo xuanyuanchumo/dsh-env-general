@@ -60,6 +60,135 @@ describe("runtime background jobs", () => {
     expect(jobs.cancel(id)).toBe(true);
   });
 
+  it("persists start and settlement projections", async () => {
+    const saved: Array<Array<{ status: string }>> = [];
+    const jobs = new RuntimeJobs(20, {
+      save: (views) => {
+        saved.push(views.map((view) => ({ status: view.status })));
+      },
+    });
+    const id = jobs.start("install", "persisted", async () => "ok");
+    expect(saved.at(-1)).toEqual([{ status: "running" }]);
+    await jobs.wait(id);
+    expect(saved.at(-1)).toEqual([{ status: "completed" }]);
+  });
+
+  it("marks restored running jobs interrupted and keeps settled ones", () => {
+    const jobs = new RuntimeJobs();
+    jobs.restore([
+      {
+        id: "install-old",
+        kind: "install",
+        label: "old",
+        status: "running",
+        startedAt: 1,
+      },
+      {
+        id: "install-done",
+        kind: "install",
+        label: "done",
+        status: "completed",
+        result: { version: "1.0.0" },
+        startedAt: 2,
+        finishedAt: 3,
+      },
+      // Malformed records are ignored instead of crashing startup.
+      { id: "bad", kind: "install", label: "bad", status: "weird", startedAt: 4 } as never,
+    ]);
+    expect(jobs.get("install-old")).toMatchObject({
+      status: "interrupted",
+      error: { code: "E_JOB_INTERRUPTED" },
+    });
+    expect(jobs.get("install-done")).toMatchObject({
+      status: "completed",
+      result: { version: "1.0.0" },
+    });
+    expect(jobs.get("bad")).toBeUndefined();
+  });
+
+  it("keeps a well-formed retry request and drops a malformed one", async () => {
+    const jobs = new RuntimeJobs();
+    const id = jobs.start("install", "retryable", async () => "failed", {
+      runtimeId: "node",
+      version: "24.11.0",
+      sourceId: "official",
+    });
+    await jobs.wait(id);
+    expect(jobs.get(id)?.request).toEqual({
+      runtimeId: "node",
+      version: "24.11.0",
+      sourceId: "official",
+    });
+
+    const restored = new RuntimeJobs();
+    restored.restore([
+      {
+        id: "install-keep",
+        kind: "install",
+        label: "keep",
+        status: "failed",
+        startedAt: 1,
+        request: { runtimeId: "node", version: "22.0.0" },
+      },
+      {
+        id: "install-drop",
+        kind: "install",
+        label: "drop",
+        status: "failed",
+        startedAt: 2,
+        request: { runtimeId: 7 } as never,
+      },
+    ]);
+    expect(restored.get("install-keep")?.request).toEqual({ runtimeId: "node", version: "22.0.0" });
+    expect(restored.get("install-drop")?.request).toBeUndefined();
+  });
+
+  it("keeps a foreign live job running and refuses to cancel it", () => {
+    const jobs = new RuntimeJobs();
+    jobs.restore(
+      [
+        {
+          id: "install-live",
+          kind: "install",
+          label: "other host",
+          status: "running",
+          ownerPid: 4242,
+          startedAt: 1,
+        },
+      ],
+      { isAlive: (pid) => pid === 4242 },
+    );
+    expect(jobs.get("install-live")?.status).toBe("running");
+    expect(jobs.cancel("install-live")).toBe(false);
+
+    const dead = new RuntimeJobs();
+    dead.restore(
+      [
+        {
+          id: "install-dead",
+          kind: "install",
+          label: "gone host",
+          status: "running",
+          ownerPid: 4243,
+          startedAt: 1,
+        },
+      ],
+      { isAlive: () => false },
+    );
+    expect(dead.get("install-dead")?.status).toBe("interrupted");
+  });
+
+  it("keeps a job successful when persistence throws", async () => {
+    const jobs = new RuntimeJobs(20, {
+      save: () => {
+        throw new Error("disk full");
+      },
+    });
+    const id = jobs.start("install", "resilient", async () => "ok");
+    await jobs.wait(id);
+    expect(jobs.get(id)?.status).toBe("completed");
+  });
+
   it("ignores late progress and forgets settled jobs beyond the retention bound", async () => {
     const jobs = new RuntimeJobs(1);
     let late: ((line: string) => void) | undefined;
@@ -75,10 +204,75 @@ describe("runtime background jobs", () => {
     await jobs.wait(second);
     const third = jobs.start("install", "third", async () => "ok");
     await jobs.wait(third);
-    expect(jobs.list()).toHaveLength(2);
+    expect(jobs.list()).toHaveLength(1);
     expect(jobs.list().map((row) => row.label)).toContain("third");
     expect(jobs.get("missing")).toBeUndefined();
     await expect(jobs.wait("missing")).resolves.toBeUndefined();
     expect(jobs.cancel("missing")).toBe(false);
+  });
+
+  it("adopts and refreshes foreign jobs from disk without rewinding owned ones", () => {
+    const jobs = new RuntimeJobs();
+    const owned = jobs.start("install", "mine", async () => new Promise(() => undefined));
+    jobs.syncExternal(
+      [
+        {
+          id: "install-foreign",
+          kind: "install",
+          label: "other",
+          status: "running",
+          ownerPid: 4242,
+          startedAt: 1,
+        },
+        {
+          id: "install-dead",
+          kind: "install",
+          label: "dead",
+          status: "running",
+          ownerPid: 4243,
+          startedAt: 2,
+        },
+        // A malformed row is ignored instead of entering the registry.
+        { id: "install-bad", status: "running" } as unknown as RuntimeJobView,
+        // Disk must never rewind a job this process owns.
+        {
+          id: owned,
+          kind: "install",
+          label: "stale",
+          status: "completed",
+          startedAt: 3,
+          finishedAt: 4,
+        },
+      ],
+      (pid) => pid === 4242,
+    );
+    expect(jobs.get("install-foreign")?.status).toBe("running");
+    expect(jobs.get("install-dead")).toMatchObject({
+      status: "interrupted",
+      error: { code: "E_JOB_INTERRUPTED" },
+    });
+    expect(jobs.get("install-bad")).toBeUndefined();
+    expect(jobs.get(owned)?.status).toBe("running");
+
+    jobs.syncExternal(
+      [
+        {
+          id: "install-foreign",
+          kind: "install",
+          label: "other",
+          status: "completed",
+          ownerPid: 4242,
+          startedAt: 1,
+          finishedAt: 9,
+          result: { version: "1.0.0" },
+        },
+      ],
+      (pid) => pid === 4242,
+    );
+    expect(jobs.get("install-foreign")).toMatchObject({
+      status: "completed",
+      result: { version: "1.0.0" },
+    });
+    jobs.cancel(owned);
   });
 });

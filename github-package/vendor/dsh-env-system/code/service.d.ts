@@ -1,5 +1,7 @@
 import { Service, type Context } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
+import { type WindowsScope, type WindowsWriteScope } from "./windows.js";
+import { type OsDomain, type OsDomainRead } from "./domains.js";
 /** Plugin configuration for system providers. */
 export interface Config {
     /**
@@ -11,6 +13,11 @@ export interface Config {
     pathLedger: boolean;
     /** Strip credentials from child-process environments. */
     sanitizeEnv: boolean;
+    /**
+     * Opt-in: run a fixed `env -0` under a login shell to resolve profile
+     * expansions. Off by default because it executes the user's rc files.
+     */
+    sampleShell: boolean;
 }
 /** Schemastery schema of {@link Config}. */
 export declare const Config: Schema<Config>;
@@ -22,8 +29,8 @@ export interface SystemWrite {
 /** Injectable OS adapters, primarily for hermetic tests. */
 export interface EnvSystemDeps {
     platform?: NodeJS.Platform;
-    readWindows?: (scope: "user" | "sys") => Promise<Record<string, string>>;
-    writeWindows?: (scope: "user" | "sys", changes: SystemWrite) => Promise<void>;
+    readWindows?: (scope: WindowsScope) => Promise<Record<string, string>>;
+    writeWindows?: (scope: WindowsWriteScope, changes: SystemWrite) => Promise<void>;
     readPosix?: () => Promise<Record<string, string>>;
     writePosix?: (changes: SystemWrite) => Promise<void>;
     isElevated?: () => Promise<boolean>;
@@ -49,6 +56,12 @@ export declare class EnvSystemService extends Service {
     };
     /** Read one OS scope. */
     read(scope: "user" | "sys"): Promise<Record<string, string>>;
+    /**
+     * Read the surrounding environment domains without writing anything. Each
+     * row reports availability separately so one unreadable domain (an unelevated
+     * machine store, a missing profile) never hides the others.
+     */
+    domains(ids?: readonly OsDomain[]): Promise<OsDomainRead[]>;
     /** Apply changes to one OS scope and verify them. */
     write(scope: "user" | "sys", changes: SystemWrite): Promise<void>;
     private writeRaw;

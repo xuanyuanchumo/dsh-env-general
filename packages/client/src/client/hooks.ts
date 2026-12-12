@@ -29,18 +29,23 @@ export function useToast(ui: Ui) {
 export function useOverview(ui: Ui, scope: string) {
   const { React, useState, useEffect, useCallback, request } = ui;
   const sequence = React.useRef(0);
+  const active = React.useRef<AbortController | null>(null);
   const [data, setData] = useState<OverviewData | null>(null);
   const [loading, setLoading] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
   const [error, setError] = useState("");
   const reload = useCallback(async () => {
     const id = ++sequence.current;
+    active.current?.abort();
+    const controller = new AbortController();
+    active.current = controller;
     setLoading(true);
     setDetailLoading(false);
     setError("");
     try {
       const summary = await request<OverviewData>(
         `api/dsh-env/overview?scope=${encodeURIComponent(scope)}&mode=summary`,
+        { signal: controller.signal },
       );
       if (id !== sequence.current) return;
       setData(summary);
@@ -48,21 +53,25 @@ export function useOverview(ui: Ui, scope: string) {
       setDetailLoading(true);
       const full = await request<OverviewData>(
         `api/dsh-env/overview?scope=${encodeURIComponent(scope)}`,
+        { signal: controller.signal },
       );
       if (id !== sequence.current) return;
       setData(full);
       setDetailLoading(false);
     } catch (reason) {
-      if (id !== sequence.current) return;
+      if (controller.signal.aborted || id !== sequence.current) return;
       setError(errorText(reason));
       setLoading(false);
       setDetailLoading(false);
+    } finally {
+      if (active.current === controller) active.current = null;
     }
   }, [scope]);
   useEffect(() => {
     reload();
     return () => {
       sequence.current += 1;
+      active.current?.abort();
     };
   }, [reload]);
   return { data, loading, detailLoading, error, setError, reload };
@@ -143,13 +152,17 @@ export function useVariableFilters(
   entries: EnvEntryView[],
   effectiveEntries: EffectiveEntryView[],
 ) {
-  const { useState, useMemo } = ui;
+  const { React, useState, useMemo } = ui;
   const [filter, setFilter] = useState("");
   const [kindFilter, setKindFilter] = useState("all");
   const [variableMode, setVariableMode] = useState("owned");
   const [revealed, setRevealed] = useState<Record<string, string>>({});
+  // The input stays responsive while a large project list filters in a
+  // concurrent, lower-priority render. React falls back to the live value when
+  // the list is small or the browser is idle.
+  const deferredFilter = React.useDeferredValue(filter);
   const filtered = useMemo(() => {
-    const query = filter.trim().toLowerCase();
+    const query = deferredFilter.trim().toLowerCase();
     return entries.filter(
       (entry: EnvEntryView) =>
         (kindFilter === "all" ||
@@ -162,9 +175,9 @@ export function useVariableFilters(
                 : entry.strategy === "mask")) &&
         (!query || entry.key.toLowerCase().includes(query)),
     );
-  }, [entries, filter, kindFilter]);
+  }, [entries, deferredFilter, kindFilter]);
   const filteredEffective = useMemo(() => {
-    const query = filter.trim().toLowerCase();
+    const query = deferredFilter.trim().toLowerCase();
     return effectiveEntries.filter(
       (entry: EnvEntryView) =>
         (kindFilter === "all" ||
@@ -179,7 +192,7 @@ export function useVariableFilters(
           entry.key.toLowerCase().includes(query) ||
           (entry.sources || []).join(" ").toLowerCase().includes(query)),
     );
-  }, [effectiveEntries, filter, kindFilter]);
+  }, [effectiveEntries, deferredFilter, kindFilter]);
   return {
     filter,
     setFilter,
