@@ -6,7 +6,7 @@
 
 DeepSeek Harness（DSH）的统一环境与运行时管理器。用一个插件管理六层作用域的环境变量，以及 Node、npm、pnpm、Python、Java、Maven、Go、Rust 等运行时的版本安装与切换。
 
-> 当前状态：**v0.9.33 watcher 降级自愈与取数并行**。在 v0.9.32 的 watcher 快路径之上，本轮处理剩余边界：①watcher 构造失败或异步报错后不再永久放弃，轮询从 750 ms 压到 250 ms，并按 30→300 s 退避重试，恢复后回到 750 ms；②`documentStamp()` 并行 `stat` 三个文档，单次轮询最多省两次串行往返；③复核“重复通知”，保留幂等重复以规避吞掉并发 runtime 写入；④长轮询仍按进程维护 revision，客户端 cursor 超前时 `reset`。六个包通过 `pnpm gate`（816 个测试 + 五包覆盖率阈值，43 个工具）。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §15–§88](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
+> 当前状态：**v0.9.34 静默 watcher 探测**。在 v0.9.33 的 watcher 自愈之上，本轮处理“网络盘接受 `fs.watch` 但永不触发”：①定时轮询连续两次观察到文档变化、且最近一次 watcher 事件超过 `2 × pollMs` 时，判定 watcher 静默失效，关闭并重建，同时进入 250 ms 快轮询；②watcher 事件与宿主 `env/changed` 的 `bump()` 都刷新时间戳，避免把同进程已覆盖的提交误判为漏报；③首次变化仍由 750 ms 轮询发现，第二次才触发重建，不在空闲时增加心跳。六个包通过 `pnpm gate`（817 个测试 + 五包覆盖率阈值，43 个工具）。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §15–§89](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
 
 ## 解决什么问题
 
@@ -45,7 +45,7 @@ DSH 的 profile、项目与会话各自有环境需求，但环境变量和运�
 - [数据与存储设计](./docs/design/05-数据与存储设计.md)
 - [接口契约](./docs/design/06-接口契约.md)
 - [测试与验收](./docs/design/07-测试与验收.md) ｜ [实施计划](./docs/design/08-实施计划.md)
-- [实现说明（v0.9.33）](./docs/implementation/00-实现说明.md)
+- [实现说明（v0.9.34）](./docs/implementation/00-实现说明.md)
 - [一致性审计与优化建议](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)
 - 参考项目研究：[XuanSysEnv 研究](./docs/research/00-项目研究总览.md)
 
@@ -77,8 +77,8 @@ packages/
 pnpm install
 pnpm engine:check     # Node >=24.11.0；gate 首步也会执行
 pnpm -r run check     # 每个包格式 + Lint + 类型
-pnpm -r run test      # 816 个测试
-pnpm test:coverage    # 816 个测试 + 分包含覆盖率阈值
+pnpm -r run test      # 817 个测试
+pnpm test:coverage    # 817 个测试 + 分包含覆盖率阈值
 pnpm eol:check        # 校验 LF；.bat/.cmd 允许 CRLF
 pnpm docs:check       # 对照覆盖率和测试数，校验文档硬数字
 pnpm -r run build     # vp pack + tsc 声明

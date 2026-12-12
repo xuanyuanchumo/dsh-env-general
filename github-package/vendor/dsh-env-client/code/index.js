@@ -59,6 +59,8 @@ function createChangeFeed(options = {}) {
 	let watchBroken = false;
 	let watchRetries = 0;
 	let watchRetryAt = 0;
+	let watchMisses = 0;
+	let lastWatchEventAt = 0;
 	function clearTimer() {
 		if (timer) clearInterval(timer);
 		timer = void 0;
@@ -84,6 +86,24 @@ function createChangeFeed(options = {}) {
 		}, watchDebounceMs);
 		watchTimer.unref?.();
 	}
+	/**
+	* A network share can accept `fs.watch` yet never emit. Polling still sees
+	* the change; two consecutive poll-observed changes with no watch event
+	* prove the watcher is blind, so rebuild it and poll faster in the meantime.
+	*/
+	function checkSilentWatcher() {
+		if (!watchEnabled || !watcher || watchBroken || closed) return;
+		if (now() - lastWatchEventAt <= pollMs * 2) return;
+		watchMisses += 1;
+		if (watchMisses < 2) return;
+		watchMisses = 0;
+		closeWatcher();
+		markWatchBroken();
+	}
+	function noteWatchEvent() {
+		lastWatchEventAt = now();
+		watchMisses = 0;
+	}
 	function markWatchBroken() {
 		watchBroken = true;
 		const delay = Math.min(watchRetryMs * 2 ** watchRetries, 3e5);
@@ -96,6 +116,7 @@ function createChangeFeed(options = {}) {
 		try {
 			const created = watchFactory(watchDir, (_event, fileName) => {
 				if (fileName !== null && !WATCHED_FILES.includes(String(fileName))) return;
+				noteWatchEvent();
 				schedulePoll();
 			});
 			created.on("error", () => {
@@ -105,6 +126,8 @@ function createChangeFeed(options = {}) {
 			created.unref?.();
 			watcher = created;
 			watchRetries = 0;
+			watchMisses = 0;
+			lastWatchEventAt = now();
 		} catch {
 			markWatchBroken();
 		}
@@ -176,7 +199,7 @@ function createChangeFeed(options = {}) {
 			}
 		}))).join("|");
 	}
-	async function pollNow() {
+	async function runPoll(watchCheck) {
 		if (closed) return;
 		const next = await snapshot();
 		if (baseline === void 0) {
@@ -184,12 +207,16 @@ function createChangeFeed(options = {}) {
 			return;
 		}
 		if (next !== baseline) {
+			if (watchCheck) checkSilentWatcher();
 			baseline = next;
 			broadcast();
 			return;
 		}
 		if (clients.size === 0) return;
 		for (const client of clients.values()) if (now() - client.lastWrite >= heartbeatMs) write(client.res, ": ping\n\n");
+	}
+	async function pollNow() {
+		await runPoll(false);
 	}
 	function effectivePollMs() {
 		return watchBroken ? Math.min(pollMs, fallbackPollMs) : pollMs;
@@ -199,7 +226,7 @@ function createChangeFeed(options = {}) {
 		if (closed || clients.size === 0 && waiters.size === 0) return;
 		timer = setInterval(() => {
 			retryWatcherIfDue();
-			pollNow().catch(() => void 0);
+			runPoll(true).catch(() => void 0);
 		}, interval);
 		timer.unref?.();
 	}
@@ -229,6 +256,7 @@ function createChangeFeed(options = {}) {
 	function bump() {
 		if (closed) return;
 		if (clients.size === 0 && waiters.size === 0) return;
+		noteWatchEvent();
 		broadcast();
 	}
 	function close() {

@@ -148,6 +148,8 @@ export function createChangeFeed(options: ChangeFeedOptions = {}): ChangeFeed {
   let watchBroken = false;
   let watchRetries = 0;
   let watchRetryAt = 0;
+  let watchMisses = 0;
+  let lastWatchEventAt = 0;
 
   function clearTimer(): void {
     if (timer) clearInterval(timer);
@@ -180,6 +182,26 @@ export function createChangeFeed(options: ChangeFeedOptions = {}): ChangeFeed {
     watchTimer.unref?.();
   }
 
+  /**
+   * A network share can accept `fs.watch` yet never emit. Polling still sees
+   * the change; two consecutive poll-observed changes with no watch event
+   * prove the watcher is blind, so rebuild it and poll faster in the meantime.
+   */
+  function checkSilentWatcher(): void {
+    if (!watchEnabled || !watcher || watchBroken || closed) return;
+    if (now() - lastWatchEventAt <= pollMs * 2) return;
+    watchMisses += 1;
+    if (watchMisses < 2) return;
+    watchMisses = 0;
+    closeWatcher();
+    markWatchBroken();
+  }
+
+  function noteWatchEvent(): void {
+    lastWatchEventAt = now();
+    watchMisses = 0;
+  }
+
   function markWatchBroken(): void {
     watchBroken = true;
     const delay = Math.min(watchRetryMs * 2 ** watchRetries, 300_000);
@@ -198,6 +220,7 @@ export function createChangeFeed(options: ChangeFeedOptions = {}): ChangeFeed {
         if (fileName !== null && !(WATCHED_FILES as readonly string[]).includes(String(fileName))) {
           return;
         }
+        noteWatchEvent();
         schedulePoll();
       });
       created.on("error", () => {
@@ -208,6 +231,8 @@ export function createChangeFeed(options: ChangeFeedOptions = {}): ChangeFeed {
       created.unref?.();
       watcher = created;
       watchRetries = 0;
+      watchMisses = 0;
+      lastWatchEventAt = now();
     } catch {
       markWatchBroken();
     }
@@ -290,7 +315,7 @@ export function createChangeFeed(options: ChangeFeedOptions = {}): ChangeFeed {
     return stamps.join("|");
   }
 
-  async function pollNow(): Promise<void> {
+  async function runPoll(watchCheck: boolean): Promise<void> {
     if (closed) return;
     const next = await snapshot();
     if (baseline === undefined) {
@@ -298,6 +323,7 @@ export function createChangeFeed(options: ChangeFeedOptions = {}): ChangeFeed {
       return;
     }
     if (next !== baseline) {
+      if (watchCheck) checkSilentWatcher();
       baseline = next;
       broadcast();
       return;
@@ -306,6 +332,10 @@ export function createChangeFeed(options: ChangeFeedOptions = {}): ChangeFeed {
     for (const client of clients.values()) {
       if (now() - client.lastWrite >= heartbeatMs) write(client.res, ": ping\n\n");
     }
+  }
+
+  async function pollNow(): Promise<void> {
+    await runPoll(false);
   }
 
   function effectivePollMs(): number {
@@ -317,7 +347,7 @@ export function createChangeFeed(options: ChangeFeedOptions = {}): ChangeFeed {
     if (closed || (clients.size === 0 && waiters.size === 0)) return;
     timer = setInterval(() => {
       retryWatcherIfDue();
-      void pollNow().catch(() => undefined);
+      void runPoll(true).catch(() => undefined);
     }, interval);
     timer.unref?.();
   }
@@ -349,6 +379,9 @@ export function createChangeFeed(options: ChangeFeedOptions = {}): ChangeFeed {
   function bump(): void {
     if (closed) return;
     if (clients.size === 0 && waiters.size === 0) return;
+    // The host event already covers this commit, so a following poll must not
+    // count it as a missed watch event.
+    noteWatchEvent();
     broadcast();
   }
 

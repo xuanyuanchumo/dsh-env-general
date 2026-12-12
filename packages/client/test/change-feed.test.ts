@@ -424,4 +424,36 @@ describe("cross-process change feed", () => {
     expect(attempts).toBeGreaterThanOrEqual(2);
     feed.close();
   });
+
+  it("rebuilds a watcher that silently misses polled changes", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-feed-watch-silent-"));
+    temporary.push(dataDir);
+    let attempts = 0;
+    const feed = createChangeFeed({
+      dataDir,
+      pollMs: 100,
+      fallbackPollMs: 100,
+      watchRetryMs: 100,
+      watchFactory: () => {
+        attempts += 1;
+        return {
+          on: () => undefined,
+          close: () => undefined,
+          unref: () => undefined,
+        } as unknown as FSWatcher;
+      },
+    });
+    const { res, frames } = response();
+    feed.subscribe(res);
+    await feed.pollNow();
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    await writeFile(join(dataDir, "state.json"), '{"revision":1}\n');
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    expect(attempts).toBe(1);
+    await writeFile(join(dataDir, "state.json"), '{"revision":2}\n');
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    expect(attempts).toBeGreaterThanOrEqual(2);
+    expect(frames.join("")).toContain("event: changed");
+    feed.close();
+  });
 });
