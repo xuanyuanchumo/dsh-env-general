@@ -1,6 +1,6 @@
 {
   "name": "dsh-env-general",
-  "version": "0.9.41",
+  "version": "0.9.42",
   "description": "Unified environment and runtime manager for DeepSeek Harness",
   "homepage": "https://github.com/xuanyuanchumo/dsh-env-general#readme",
   "bugs": {

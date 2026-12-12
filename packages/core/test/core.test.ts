@@ -166,6 +166,45 @@ describe("merge", () => {
     expect(result.values.get("PATH")?.value).toBe("/opt/a:/proj/bin:/usr/bin");
   });
 
+  it("keeps PATH secret once a composed layer contributed a secret", () => {
+    const secret = { ...entry("PATH", "/secret/bin", "append"), kind: "secret" as const };
+    const result = resolveLayers(
+      [
+        { scope: "user", entries: { PATH: secret } },
+        { scope: "project", entries: { PATH: entry("PATH", "/proj/bin", "prepend") } },
+      ],
+      false,
+    );
+    expect(result.values.get("PATH")?.value).toBe("/proj/bin:/secret/bin");
+    expect(result.values.get("PATH")?.secret).toBe(true);
+  });
+
+  it("clears PATH secret when a replace drops every lower segment", () => {
+    const secret = { ...entry("PATH", "/secret/bin", "append"), kind: "secret" as const };
+    const result = resolveLayers(
+      [
+        { scope: "user", entries: { PATH: secret } },
+        { scope: "project", entries: { PATH: entry("PATH", "/proj/bin") } },
+      ],
+      false,
+    );
+    expect(result.values.get("PATH")?.value).toBe("/proj/bin");
+    expect(result.values.get("PATH")?.secret).toBe(false);
+  });
+
+  it("keeps PATH secret when a later secret layer appends", () => {
+    const secret = { ...entry("PATH", "/secret/bin", "append"), kind: "secret" as const };
+    const result = resolveLayers(
+      [
+        { scope: "user", entries: { PATH: entry("PATH", "/usr/bin", "append") } },
+        { scope: "project", entries: { PATH: secret } },
+      ],
+      false,
+    );
+    expect(result.values.get("PATH")?.value).toBe("/usr/bin:/secret/bin");
+    expect(result.values.get("PATH")?.secret).toBe(true);
+  });
+
   it("lets a later scalar win and records both sources", () => {
     const result = resolveLayers(
       [

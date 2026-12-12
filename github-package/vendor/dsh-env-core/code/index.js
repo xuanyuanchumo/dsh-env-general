@@ -634,7 +634,8 @@ function resolveLayers(layers, windows = process.platform === "win32") {
 				}
 				const incoming = splitPath(entry.value, windows);
 				let next;
-				if (entry.strategy === "replace" || pathSegments.length === 0) {
+				const replacing = entry.strategy === "replace" || pathSegments.length === 0;
+				if (replacing) {
 					next = incoming;
 					pathSources = [layer.scope];
 				} else if (entry.strategy === "prepend") {
@@ -647,7 +648,7 @@ function resolveLayers(layers, windows = process.platform === "win32") {
 				pathSegments.length = 0;
 				pathSegments.push(...next);
 				pathKind = entry.kind;
-				pathSecret = entry.kind === "secret";
+				pathSecret = replacing ? entry.kind === "secret" : pathSecret || entry.kind === "secret";
 				continue;
 			}
 			if (entry.strategy === "mask") {

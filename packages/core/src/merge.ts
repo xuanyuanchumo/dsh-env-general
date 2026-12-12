@@ -55,7 +55,8 @@ export function resolveLayers(
         }
         const incoming = splitPath(entry.value, windows);
         let next: string[];
-        if (entry.strategy === "replace" || pathSegments.length === 0) {
+        const replacing = entry.strategy === "replace" || pathSegments.length === 0;
+        if (replacing) {
           next = incoming;
           // A replace discards every lower segment, so those layers no longer
           // contribute to the effective value or its provenance chain.
@@ -70,7 +71,11 @@ export function resolveLayers(
         pathSegments.length = 0;
         pathSegments.push(...next);
         pathKind = entry.kind;
-        pathSecret = entry.kind === "secret";
+        // Masking is sticky for a composed value: once a secret layer has
+        // contributed segments, dropping the flag because a later plain layer
+        // prepends its own would expose the retained secret segments. A replace
+        // drops every lower segment and may legitimately clear the flag.
+        pathSecret = replacing ? entry.kind === "secret" : pathSecret || entry.kind === "secret";
         continue;
       }
 
