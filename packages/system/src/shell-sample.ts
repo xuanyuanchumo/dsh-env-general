@@ -1,12 +1,13 @@
 /**
- * Opt-in shell sampling: resolve the environment a login shell would actually
+ * Opt-in shell sampling: resolve the environment a shell would actually
  * produce by running a fixed command, without taking any user-supplied input.
  *
  * Safety boundaries:
- * - POSIX only; Windows has no equivalent login-shell rc chain.
+ * - POSIX only; Windows has no equivalent rc chain.
  * - The binary is picked from a fixed allowlist, never from `PATH`.
  * - The command is the constant `env -0`; callers cannot pass arguments.
  * - The child gets a minimal environment (no plugin secrets) and a 2 s timeout.
+ * - `clean` (default) skips rc files; `login` must be explicitly selected.
  * - Output is capped at 256 KiB and parsed as NUL-separated `KEY=VALUE` pairs.
  * - Sampling is off by default and only runs when the host explicitly enables it.
  * @module dsh-env-system/shell-sample
@@ -25,15 +26,26 @@ export const SHELL_SAMPLE_COMMAND = "env -0";
 export const SHELL_SAMPLE_CANDIDATES = [
   "/bin/bash",
   "/usr/bin/bash",
+  "/bin/zsh",
+  "/usr/bin/zsh",
+  "/usr/bin/fish",
+  "/bin/fish",
   "/bin/sh",
   "/usr/bin/sh",
+  "/bin/dash",
+  "/usr/bin/dash",
 ] as const;
+
+/** How much of the user's shell configuration the child may read. */
+export type ShellSampleMode = "clean" | "login";
 
 /** Defaults chosen to bound a runaway rc file. */
 export const SHELL_SAMPLE_DEFAULTS = {
   timeoutMs: 2_000,
   maxBytes: 256 * 1024,
   maxEntries: 4_096,
+  /** `clean` avoids executing `.bashrc`/`.zshrc` by default. */
+  mode: "clean" as ShellSampleMode,
 } as const;
 
 /** Result of one successful sample. */
@@ -50,6 +62,8 @@ export interface ShellSampleOptions {
   timeoutMs?: number;
   maxBytes?: number;
   maxEntries?: number;
+  /** `clean` skips rc files; `login` preserves the old login-shell behavior. */
+  mode?: ShellSampleMode;
   /** Resolve the shell binary; injectable for tests. */
   resolveShell?: () => Promise<string | undefined>;
   /** Run the fixed command; injectable for tests. */
@@ -76,6 +90,26 @@ async function defaultResolveShell(): Promise<string | undefined> {
     }
   }
   return undefined;
+}
+
+/** Fixed argument lists; no caller-provided shell code can enter. */
+export function shellSampleArgs(
+  shell: string,
+  mode: ShellSampleMode = SHELL_SAMPLE_DEFAULTS.mode,
+): string[] {
+  const name = shell.split(/[\\/]/u).pop()?.toLowerCase() ?? "";
+  if (name.includes("fish")) {
+    return mode === "clean"
+      ? ["--no-config", "-c", SHELL_SAMPLE_COMMAND]
+      : ["-l", "-c", SHELL_SAMPLE_COMMAND];
+  }
+  if (name.includes("zsh")) {
+    return mode === "clean" ? ["-f", "-c", SHELL_SAMPLE_COMMAND] : ["-lc", SHELL_SAMPLE_COMMAND];
+  }
+  if (name.includes("bash") && mode === "clean") {
+    return ["--noprofile", "--norc", "-c", SHELL_SAMPLE_COMMAND];
+  }
+  return mode === "clean" ? ["-c", SHELL_SAMPLE_COMMAND] : ["-lc", SHELL_SAMPLE_COMMAND];
 }
 
 /** Execute one command with the bounded options; exported for a smoke test. */
@@ -146,9 +180,10 @@ export async function sampleShellEnvironment(
     );
   }
   const run = options.run ?? runShellCommand;
+  const mode = options.mode ?? SHELL_SAMPLE_DEFAULTS.mode;
   let stdout: string;
   try {
-    ({ stdout } = await run(shell, ["-lc", SHELL_SAMPLE_COMMAND], {
+    ({ stdout } = await run(shell, shellSampleArgs(shell, mode), {
       timeout: options.timeoutMs ?? SHELL_SAMPLE_DEFAULTS.timeoutMs,
       maxBuffer: options.maxBytes ?? SHELL_SAMPLE_DEFAULTS.maxBytes,
       env: {

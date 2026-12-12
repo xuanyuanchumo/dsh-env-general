@@ -12,8 +12,9 @@ export {
   parseShellSample,
   runShellCommand,
   sampleShellEnvironment,
+  shellSampleArgs,
 } from "./shell-sample.js";
-export type { ShellSample, ShellSampleOptions } from "./shell-sample.js";
+export type { ShellSample, ShellSampleMode, ShellSampleOptions } from "./shell-sample.js";
 export {
   ENVIRONMENT_BROADCAST_CHANNEL,
   REGISTRY_PATHS,

@@ -3539,6 +3539,9 @@ const Config = Schema.object({
 		"require"
 	]).default("warn"),
 	runtimeCacheMs: Schema.natural().default(6e4),
+	lockTimeoutMs: Schema.natural().default(5e3),
+	lockStaleMs: Schema.natural().default(3e4),
+	lockRetryMs: Schema.natural().default(25),
 	indexCacheMs: Schema.natural().default(6e5)
 });
 /** Bounded backoff for a failed `runtime.json` save; exhausted stays visible. */
@@ -3731,7 +3734,11 @@ var EnvRuntimeService = class extends Service {
 			try {
 				configDirty = this.configBaseline === void 0 || configFingerprint(this.doc) !== canonicalJson(this.configBaseline);
 				await mkdir(dirname(this.docPath), { recursive: true });
-				fileLock = await acquireFileLock(`${this.docPath}.lock`);
+				fileLock = await acquireFileLock(`${this.docPath}.lock`, {
+					timeoutMs: this.config.lockTimeoutMs,
+					staleMs: this.config.lockStaleMs,
+					retryMs: this.config.lockRetryMs
+				});
 				const disk = await this.readDiskDoc();
 				if (disk) {
 					const base = this.configBaseline;

@@ -44,18 +44,24 @@ export function createPathPanel(ui: Ui) {
       version?: string;
     } | null>(null);
     const sequence = React.useRef(0);
+    const active = React.useRef<AbortController | null>(null);
     const load = useCallback(async () => {
       const id = ++sequence.current;
+      active.current?.abort();
+      const controller = new AbortController();
+      active.current = controller;
       setBusy(true);
       setError("");
       try {
         const next = await request<PathData>(
           `api/dsh-env/paths?scope=${encodeURIComponent(scope)}`,
+          { signal: controller.signal },
         );
         if (id === sequence.current) setData(next);
       } catch (reason) {
-        if (id === sequence.current) setError(errorText(reason));
+        if (!controller.signal.aborted && id === sequence.current) setError(errorText(reason));
       } finally {
+        if (active.current === controller) active.current = null;
         if (id === sequence.current) setBusy(false);
       }
     }, [scope]);
@@ -63,6 +69,7 @@ export function createPathPanel(ui: Ui) {
       load();
       return () => {
         sequence.current += 1;
+        active.current?.abort();
       };
       // A plan apply or top-bar refresh bumps the token; reload so PATH does
       // not keep a pre-apply snapshot.

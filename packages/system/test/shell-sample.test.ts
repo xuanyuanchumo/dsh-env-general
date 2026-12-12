@@ -7,6 +7,7 @@ import {
   parseShellSample,
   runShellCommand,
   sampleShellEnvironment,
+  shellSampleArgs,
 } from "../src/shell-sample.js";
 import { readOsDomains } from "../src/domains.js";
 
@@ -37,11 +38,23 @@ describe("shell sampling", () => {
     });
     const [file, args, options] = run.mock.calls[0]!;
     expect(file).toBe("/bin/bash");
-    expect(args).toEqual(["-lc", SHELL_SAMPLE_COMMAND]);
+    expect(args).toEqual(shellSampleArgs("/bin/bash"));
+    expect(args).toEqual(["--noprofile", "--norc", "-c", SHELL_SAMPLE_COMMAND]);
     expect(options.timeout).toBe(2000);
     expect(options.maxBuffer).toBe(256 * 1024);
     expect(options.env).not.toHaveProperty("SECRET");
     expect(options.env.TERM).toBe("dumb");
+  });
+
+  it("keeps rc execution opt-in and covers zsh/fish argument shapes", () => {
+    expect(shellSampleArgs("/bin/bash", "login")).toEqual(["-lc", SHELL_SAMPLE_COMMAND]);
+    expect(shellSampleArgs("/bin/zsh", "clean")).toEqual(["-f", "-c", SHELL_SAMPLE_COMMAND]);
+    expect(shellSampleArgs("/usr/bin/fish", "clean")).toEqual([
+      "--no-config",
+      "-c",
+      SHELL_SAMPLE_COMMAND,
+    ]);
+    expect(shellSampleArgs("/usr/bin/fish", "login")).toEqual(["-l", "-c", SHELL_SAMPLE_COMMAND]);
   });
 
   it("rejects Windows before resolving a shell", async () => {

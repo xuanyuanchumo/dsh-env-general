@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import { Context } from "@deepseek-ai/cordis";
@@ -8,6 +9,7 @@ import {
   buildPaths,
   createRoutes,
   invokeTool,
+  requestAbortSignal,
   type ToolRegistry,
 } from "../src/index.js";
 
@@ -17,22 +19,33 @@ interface FakeResponse {
   statusCode: number;
   headers: Record<string, string | number>;
   body: string;
+  destroyed: boolean;
   setHeader(name: string, value: string | number): void;
   end(chunk?: unknown): void;
+  once(event: string, listener: (...args: unknown[]) => void): FakeResponse;
+  off(event: string, listener: (...args: unknown[]) => void): FakeResponse;
 }
 
 function response(): FakeResponse {
-  return {
+  const result: FakeResponse = {
     statusCode: 0,
     headers: {},
     body: "",
+    destroyed: false,
     setHeader(name, value) {
       this.headers[name.toLowerCase()] = value;
     },
     end(chunk) {
       this.body = chunk === undefined ? "" : String(chunk);
     },
+    once() {
+      return this;
+    },
+    off() {
+      return this;
+    },
   };
+  return result;
 }
 
 function request(options: {
@@ -1040,6 +1053,16 @@ describe("panel mounting", () => {
     ]);
     expect(disposed).toHaveLength(1);
     (disposed[0] as () => void)();
+  });
+
+  it("aborts a tool when the client closes the request", () => {
+    const req = new EventEmitter();
+    const res = new EventEmitter();
+    const bridge = requestAbortSignal(req as never, res as never, 60_000);
+    expect(bridge.signal.aborted).toBe(false);
+    res.emit("close");
+    expect(bridge.signal.aborted).toBe(true);
+    bridge.dispose();
   });
 
   it("does nothing when disabled or no web server is mounted", () => {

@@ -17,22 +17,37 @@ export function createVersionsModal(ui: Ui) {
     const [versionFilter, setVersionFilter] = useState(focusVersion || "");
     const [job, setJob] = useState<any>(null);
     const mounted = React.useRef(true);
+    const activeLoad = React.useRef<AbortController | null>(null);
+    const activeJob = React.useRef<AbortController | null>(null);
     useEffect(
       () => () => {
         mounted.current = false;
+        activeLoad.current?.abort();
+        activeJob.current?.abort();
+        activeLoad.current = null;
+        activeJob.current = null;
       },
       [],
     );
     const load = useCallback(
       async (includePrerelease: boolean) => {
+        activeLoad.current?.abort();
+        const controller = new AbortController();
+        activeLoad.current = controller;
         try {
-          const next = await callTool("runtime_versions", {
-            runtimeId,
-            prerelease: includePrerelease === true,
-          });
+          const next = await callTool(
+            "runtime_versions",
+            {
+              runtimeId,
+              prerelease: includePrerelease === true,
+            },
+            { signal: controller.signal },
+          );
           if (mounted.current) setData(next);
         } catch (reason) {
-          if (mounted.current) setError(errorText(reason));
+          if (!controller.signal.aborted && mounted.current) setError(errorText(reason));
+        } finally {
+          if (activeLoad.current === controller) activeLoad.current = null;
         }
       },
       [runtimeId],
@@ -65,22 +80,33 @@ export function createVersionsModal(ui: Ui) {
       setInstalling(version);
       setError("");
       setJob(null);
+      activeJob.current?.abort();
+      const controller = new AbortController();
+      activeJob.current = controller;
       try {
-        const started = await callTool("runtime_install", {
-          runtimeId,
-          version,
-          ...(sourceId ? { sourceId } : {}),
-          background: true,
-        });
+        const started = await callTool(
+          "runtime_install",
+          {
+            runtimeId,
+            version,
+            ...(sourceId ? { sourceId } : {}),
+            background: true,
+          },
+          { signal: controller.signal },
+        );
         if (!mounted.current) return;
         if (!started?.jobId) throw new Error("后台任务未返回 jobId");
         setJob({ id: started.jobId, status: "running", progress: "已排队" });
         let last = null;
         for (let tick = 0; tick < 240; tick += 1) {
           await new Promise((resolve) => setTimeout(resolve, 700));
-          if (!mounted.current) return;
-          const result = await callTool("runtime_job", { action: "get", jobId: started.jobId });
-          if (!mounted.current) return;
+          if (!mounted.current || controller.signal.aborted) return;
+          const result = await callTool(
+            "runtime_job",
+            { action: "get", jobId: started.jobId },
+            { signal: controller.signal },
+          );
+          if (!mounted.current || controller.signal.aborted) return;
           last = result?.job;
           setJob(last);
           if (!last || last.status !== "running") break;
@@ -99,8 +125,9 @@ export function createVersionsModal(ui: Ui) {
           setError("安装仍在后台运行，可稍后刷新或取消");
         }
       } catch (reason) {
-        if (mounted.current) setError(errorText(reason));
+        if (!controller.signal.aborted && mounted.current) setError(errorText(reason));
       } finally {
+        if (activeJob.current === controller) activeJob.current = null;
         if (mounted.current) setInstalling("");
       }
     };

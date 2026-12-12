@@ -12,6 +12,8 @@ export interface EnvToolOptions {
      * opt-in exposed by the core service; this value is accepted but ignored.
      */
     allowSystemWrite?: boolean;
+    /** Rotation warning threshold in days; 0 disables the hint. */
+    vaultMaxAgeDays?: number;
 }
 /** Build the seventeen env_* tools. */
 export declare function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[];

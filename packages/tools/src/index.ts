@@ -13,6 +13,8 @@ export interface Config {
   syncUserScope: boolean;
   /** Deprecated compatibility key; machine sync follows the panel opt-in. */
   allowSystemWrite: boolean;
+  /** Warn when a vault secret has not been rotated for this many days (0 disables). */
+  vaultMaxAgeDays: number;
 }
 
 /** Schemastery schema of {@link Config}. */
@@ -22,6 +24,7 @@ export const Config: Schema<Config> = Schema.object({
   defaultScope: Schema.string().default("project"),
   syncUserScope: Schema.boolean().default(true),
   allowSystemWrite: Schema.boolean().default(false),
+  vaultMaxAgeDays: Schema.natural().default(90),
 });
 
 /** Plugin name used in logs. */
@@ -51,6 +54,7 @@ export function apply(ctx: Context, config: Config): void {
       defaultScope: config.defaultScope,
       syncUserScope: config.syncUserScope,
       allowSystemWrite: config.allowSystemWrite,
+      vaultMaxAgeDays: config.vaultMaxAgeDays,
     }),
     ...runtimeTools(ctx),
   ].map(bindSession);

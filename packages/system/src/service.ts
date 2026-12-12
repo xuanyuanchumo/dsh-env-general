@@ -25,10 +25,12 @@ export interface Config {
   /** Strip credentials from child-process environments. */
   sanitizeEnv: boolean;
   /**
-   * Opt-in: run a fixed `env -0` under a login shell to resolve profile
-   * expansions. Off by default because it executes the user's rc files.
+   * Opt-in: run a fixed `env -0` under a shell to resolve profile expansions.
+   * Off by default; `shellSampleMode` controls whether rc files are read.
    */
   sampleShell: boolean;
+  /** `clean` skips user rc files; `login` preserves the old behavior. */
+  shellSampleMode: "clean" | "login";
 }
 
 /** Schemastery schema of {@link Config}. */
@@ -37,6 +39,7 @@ export const Config: Schema<Config> = Schema.object({
   pathLedger: Schema.boolean().default(true),
   sanitizeEnv: Schema.boolean().default(true),
   sampleShell: Schema.boolean().default(false),
+  shellSampleMode: Schema.union(["clean", "login"]).default("clean"),
 });
 
 /** Write request accepted by the provider. */
@@ -191,7 +194,10 @@ export class EnvSystemService extends Service {
       ...(this.config.sampleShell && this.deps.platform !== "win32"
         ? {
             sampleShell: async () => {
-              const sampled = await sampleShellEnvironment({ platform: this.deps.platform });
+              const sampled = await sampleShellEnvironment({
+                platform: this.deps.platform,
+                mode: this.config.shellSampleMode,
+              });
               return { files: [sampled.shell], values: sampled.values, unresolved: [] };
             },
           }

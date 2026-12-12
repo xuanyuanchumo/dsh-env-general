@@ -26,6 +26,8 @@ export const MESSAGES: Record<Locale, Record<string, string>> = {
     "app.githubTitle": "在 GitHub 打开项目",
     "app.errorCopied": "已复制错误信息",
     "app.renderFailed": "环境面板渲染失败：{message}",
+    "app.conflictHint": "另一个 DSH 窗口修改了相同配置，磁盘内容未被覆盖。",
+    "app.conflictReload": "重新加载配置",
     "common.copy": "复制",
     "common.retry": "重试",
     "feedback.title": "反馈与支持",
@@ -96,6 +98,9 @@ export const MESSAGES: Record<Locale, Record<string, string>> = {
     "app.githubTitle": "Open the project on GitHub",
     "app.errorCopied": "Error copied",
     "app.renderFailed": "The environment panel failed to render: {message}",
+    "app.conflictHint":
+      "Another DSH window changed overlapping configuration; the disk copy was not overwritten.",
+    "app.conflictReload": "Reload configuration",
     "common.copy": "Copy",
     "common.retry": "Retry",
     "feedback.title": "Feedback & support",

@@ -20,7 +20,13 @@ export interface ApiClientOptions {
 
 export interface ApiClient {
   request: <T = unknown>(path: string, init?: RequestInit) => Promise<T>;
-  callTool: <T = unknown>(name: string, args?: Record<string, unknown>) => Promise<T>;
+  callTool: <T = unknown>(
+    name: string,
+    args?: Record<string, unknown>,
+    options?: { signal?: AbortSignal },
+  ) => Promise<T>;
+  /** Observe successful panel writes, including writes from another panel. */
+  subscribeChanges(listener: () => void): () => void;
 }
 
 interface ApiEnvelope {
@@ -51,6 +57,42 @@ export function sessionIdFromBase(base: string): string | undefined {
 }
 
 /**
+ * Pure reads. `env_project` and `runtime_job` are mixed and checked separately.
+ * Keeping this list conservative matters: waking every panel after a poll would
+ * turn version/audit refreshes into a reload storm.
+ */
+const READ_TOOLS = new Set([
+  "env_diagnose",
+  "env_diff",
+  "env_export",
+  "env_get",
+  "env_journal",
+  "env_list",
+  "env_os",
+  "env_vault_list",
+  "runtime_check_updates",
+  "runtime_versions",
+  "source_list",
+  "source_test",
+]);
+
+function isWriteTool(name: string, args?: Record<string, unknown>): boolean {
+  if (READ_TOOLS.has(name)) return false;
+  if (name === "env_project") {
+    const action = String(args?.action ?? "");
+    return ["bind", "activate", "deactivate"].includes(action);
+  }
+  if (name === "runtime_job") {
+    const action = String(args?.action ?? "list");
+    return action !== "get" && action !== "list";
+  }
+  if (name === "runtime_lockfile") {
+    return args?.action === "apply" ? args?.apply === true : args?.write === true;
+  }
+  return true;
+}
+
+/**
  * Build a transport client with a per-instance response cache. GET responses
  * with an ETag are revalidated by the next request; any successful write
  * clears the cache because it may change any read model.
@@ -59,6 +101,33 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
   const cache = new Map<string, { etag: string; data: unknown }>();
   const base = options.base ?? (() => document.baseURI);
   const fetchImpl: FetchLike = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
+  const listeners = new Set<() => void>();
+  let channel: BroadcastChannel | undefined;
+  const channelName = "dsh-env-panel-changes";
+
+  function ensureChannel(): BroadcastChannel | undefined {
+    if (channel) return channel;
+    if (typeof BroadcastChannel !== "function") return undefined;
+    try {
+      channel = new BroadcastChannel(channelName);
+      // Node's BroadcastChannel has unref(); the DOM type does not declare it.
+      (channel as BroadcastChannel & { unref?: () => void }).unref?.();
+      channel.onmessage = (event: MessageEvent) => {
+        if ((event.data as { type?: unknown } | null)?.type !== "changed") return;
+        for (const listener of listeners) listener();
+      };
+      return channel;
+    } catch {
+      // A partial browser shim may expose the constructor but deny the channel.
+      return undefined;
+    }
+  }
+
+  /** Wake this panel and sibling panels after a successful write. */
+  function notifyChanged(): void {
+    for (const listener of listeners) listener();
+    ensureChannel()?.postMessage({ type: "changed" });
+  }
 
   async function request<T = unknown>(path: string, init?: RequestInit): Promise<T> {
     const baseUrl = base();
@@ -106,13 +175,20 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
     return body.data as T;
   }
 
-  async function callTool<T = unknown>(name: string, args?: Record<string, unknown>): Promise<T> {
+  async function callTool<T = unknown>(
+    name: string,
+    args?: Record<string, unknown>,
+    options?: { signal?: AbortSignal },
+  ): Promise<T> {
     try {
-      return await request<T>("api/dsh-env/tool", {
+      const result = await request<T>("api/dsh-env/tool", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ name, args }),
+        signal: options?.signal,
       });
+      if (isWriteTool(name, args)) notifyChanged();
+      return result;
     } finally {
       // A write may have reached the server even when the response is an error
       // or malformed; never keep a read model from before the attempt.
@@ -120,5 +196,13 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
     }
   }
 
-  return { request, callTool };
+  function subscribeChanges(listener: () => void): () => void {
+    listeners.add(listener);
+    ensureChannel();
+    return () => {
+      listeners.delete(listener);
+    };
+  }
+
+  return { request, callTool, subscribeChanges };
 }

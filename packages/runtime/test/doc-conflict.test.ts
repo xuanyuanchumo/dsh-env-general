@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { Context } from "@deepseek-ai/cordis";
 import { ErrorCode } from "dsh-env-core";
 import { Config, EnvRuntimeService } from "../src/index.js";
+import { acquireFileLock } from "../src/file-lock.js";
 
 const temporary: string[] = [];
 
@@ -134,6 +135,30 @@ describe("runtime document configuration conflicts", () => {
     const doc = JSON.parse(await readFile(join(dataDir, "runtime.json"), "utf8"));
     expect(JSON.stringify(doc.sources.node)).toContain("mirror-a");
     expect(JSON.stringify(doc.sources.python)).toContain("mirror-b");
+  });
+
+  it("honors configured lock timeout and retry interval", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-lock-config-"));
+    temporary.push(dataDir);
+    const service = new EnvRuntimeService(
+      new Context(),
+      Config({
+        dataDir,
+        offline: true,
+        runtimes: [],
+        lockTimeoutMs: 40,
+        lockRetryMs: 5,
+      }),
+    );
+    await service.chosen();
+    const lock = await acquireFileLock(join(dataDir, "runtime.json.lock"));
+    try {
+      await expect(service.addSource("node", source("blocked"))).rejects.toMatchObject({
+        code: ErrorCode.stateLocked,
+      });
+    } finally {
+      await lock.release();
+    }
   });
 
   it("keeps primitive arrays conservative when both windows replace them", async () => {

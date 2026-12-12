@@ -8,6 +8,8 @@ export interface Config {
     syncUserScope: boolean;
     /** Deprecated compatibility key; machine sync follows the panel opt-in. */
     allowSystemWrite: boolean;
+    /** Warn when a vault secret has not been rotated for this many days (0 disables). */
+    vaultMaxAgeDays: number;
 }
 /** Schemastery schema of {@link Config}. */
 export declare const Config: Schema<Config>;

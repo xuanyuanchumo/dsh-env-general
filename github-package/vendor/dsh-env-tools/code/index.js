@@ -46,6 +46,32 @@ function approvalOf(ctx) {
 function vaultRef(scope, key) {
 	return `DSH_ENV_${scope.replace(/[^A-Za-z0-9]+/gu, "_").toUpperCase()}_${key.replace(/[^A-Za-z0-9]+/gu, "_").toUpperCase()}`;
 }
+/**
+* Find the newest successful vault write for `key` and classify its age.
+* `maxAgeDays <= 0` disables the policy; a missing journal entry is unknown,
+* not stale, because old state may predate journal retention.
+*/
+function vaultRotation(records, key, maxAgeDays, now = Date.now()) {
+	const wanted = keyId(key);
+	let newest;
+	for (const record of records) {
+		if (record.result !== "ok" || !record.actor.includes("vault")) continue;
+		if (!record.keys?.some((item) => keyId(item) === wanted)) continue;
+		const time = Date.parse(record.ts);
+		if (!Number.isFinite(time)) continue;
+		if (!newest || time > newest.time) newest = {
+			ts: record.ts,
+			time
+		};
+	}
+	if (!newest) return { rotationDue: false };
+	const ageDays = Math.max(0, Math.floor((now - newest.time) / 864e5));
+	return {
+		rotatedAt: newest.ts,
+		ageDays,
+		rotationDue: maxAgeDays > 0 && ageDays >= maxAgeDays
+	};
+}
 /** Resolve one vault reference; `undefined` when unconfigured or no provider exists. */
 async function resolveVaultRef(ctx, ref) {
 	const credentials = credentialsOf(ctx);
@@ -1128,7 +1154,7 @@ function envTools(ctx, options) {
 		}),
 		defineTool({
 			name: "env_vault_set",
-			description: "Store a secret in the host credential vault and reference it by a stable refId. The vault value never enters plugin state; only the refId is planned.",
+			description: "Store a secret in the host credential vault and reference it by a stable refId. The vault value never enters plugin state; only the refId is planned. Writing an existing ref rotates the secret in place.",
 			parameters: {
 				scope: scopeParam,
 				key: {
@@ -1157,6 +1183,7 @@ function envTools(ctx, options) {
 				await storeVaultForPlan(ctx, core, plan.id, ref, args.value);
 				return asJson({
 					ref,
+					rotated: previous !== void 0,
 					...await applyVaultPlan(ctx, core, plan.id, args.scope, args.key, ref, "tool:env_vault_set", options, previous)
 				});
 			}
@@ -1240,7 +1267,7 @@ function envTools(ctx, options) {
 		}),
 		defineTool({
 			name: "env_vault_list",
-			description: "List referenced variables and whether each vault record is configured.",
+			description: "List referenced variables, whether each vault record is configured, and rotation age.",
 			parameters: {
 				scope: scopeParam,
 				reveal: {
@@ -1253,22 +1280,36 @@ function envTools(ctx, options) {
 				render: renderJson
 			},
 			async execute(args) {
-				const refs = (await coreOf(ctx).list(args.scope, { limit: 500 })).entries.filter((entry) => entry.kind === "ref");
+				const core = coreOf(ctx);
+				const refs = (await core.list(args.scope, { limit: 500 })).entries.filter((entry) => entry.kind === "ref");
 				const credentials = credentialsOf(ctx);
+				const journal = await core.journal({
+					scope: args.scope,
+					limit: 500
+				});
+				const maxAgeDays = options.vaultMaxAgeDays ?? 90;
 				const rows = await Promise.all(refs.map(async (entry) => {
 					const info = credentials?.describe ? await credentials.describe(entry.value).catch(() => void 0) : void 0;
+					const rotation = vaultRotation(journal.records, entry.key, maxAgeDays);
 					return {
 						key: entry.key,
 						ref: entry.value,
 						configured: info?.configured === true,
 						source: info?.source,
-						masked: args.reveal === true ? info?.masked : void 0
+						masked: args.reveal === true ? info?.masked : void 0,
+						...rotation.rotatedAt ? {
+							rotatedAt: rotation.rotatedAt,
+							ageDays: rotation.ageDays,
+							rotationDue: rotation.rotationDue
+						} : {}
 					};
 				}));
 				return asJson({
 					scope: args.scope,
 					refs: rows,
-					count: rows.length
+					count: rows.length,
+					rotationDue: rows.filter((row) => row.rotationDue === true).length,
+					maxAgeDays
 				});
 			}
 		})
@@ -2339,7 +2380,8 @@ const Config = Schema.object({
 	revealRequiresApproval: Schema.boolean().default(true),
 	defaultScope: Schema.string().default("project"),
 	syncUserScope: Schema.boolean().default(true),
-	allowSystemWrite: Schema.boolean().default(false)
+	allowSystemWrite: Schema.boolean().default(false),
+	vaultMaxAgeDays: Schema.natural().default(90)
 });
 /** Plugin name used in logs. */
 const name = "dsh-env-tools";
@@ -2366,7 +2408,8 @@ function apply(ctx, config) {
 		revealRequiresApproval: config.revealRequiresApproval,
 		defaultScope: config.defaultScope,
 		syncUserScope: config.syncUserScope,
-		allowSystemWrite: config.allowSystemWrite
+		allowSystemWrite: config.allowSystemWrite,
+		vaultMaxAgeDays: config.vaultMaxAgeDays
 	}), ...runtimeTools(ctx)].map(bindSession);
 	ctx.effect(() => {
 		const disposers = definitions.map((definition) => ctx.tools.register(definition));

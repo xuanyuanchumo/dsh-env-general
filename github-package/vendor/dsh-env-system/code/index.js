@@ -579,14 +579,15 @@ function mergeDomains(domains) {
 }
 // src/shell-sample.ts
 /**
-* Opt-in shell sampling: resolve the environment a login shell would actually
+* Opt-in shell sampling: resolve the environment a shell would actually
 * produce by running a fixed command, without taking any user-supplied input.
 *
 * Safety boundaries:
-* - POSIX only; Windows has no equivalent login-shell rc chain.
+* - POSIX only; Windows has no equivalent rc chain.
 * - The binary is picked from a fixed allowlist, never from `PATH`.
 * - The command is the constant `env -0`; callers cannot pass arguments.
 * - The child gets a minimal environment (no plugin secrets) and a 2 s timeout.
+* - `clean` (default) skips rc files; `login` must be explicitly selected.
 * - Output is capped at 256 KiB and parsed as NUL-separated `KEY=VALUE` pairs.
 * - Sampling is off by default and only runs when the host explicitly enables it.
 * @module dsh-env-system/shell-sample
@@ -597,14 +598,22 @@ const SHELL_SAMPLE_COMMAND = "env -0";
 const SHELL_SAMPLE_CANDIDATES = [
 	"/bin/bash",
 	"/usr/bin/bash",
+	"/bin/zsh",
+	"/usr/bin/zsh",
+	"/usr/bin/fish",
+	"/bin/fish",
 	"/bin/sh",
-	"/usr/bin/sh"
+	"/usr/bin/sh",
+	"/bin/dash",
+	"/usr/bin/dash"
 ];
 /** Defaults chosen to bound a runaway rc file. */
 const SHELL_SAMPLE_DEFAULTS = {
 	timeoutMs: 2e3,
 	maxBytes: 262144,
-	maxEntries: 4096
+	maxEntries: 4096,
+	/** `clean` avoids executing `.bashrc`/`.zshrc` by default. */
+	mode: "clean"
 };
 const KEY = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 function messageOf$1(error) {
@@ -615,6 +624,31 @@ async function defaultResolveShell() {
 		await access(file, constants.X_OK);
 		return file;
 	} catch {}
+}
+/** Fixed argument lists; no caller-provided shell code can enter. */
+function shellSampleArgs(shell, mode = SHELL_SAMPLE_DEFAULTS.mode) {
+	const name = shell.split(/[\\/]/u).pop()?.toLowerCase() ?? "";
+	if (name.includes("fish")) return mode === "clean" ? [
+		"--no-config",
+		"-c",
+		SHELL_SAMPLE_COMMAND
+	] : [
+		"-l",
+		"-c",
+		SHELL_SAMPLE_COMMAND
+	];
+	if (name.includes("zsh")) return mode === "clean" ? [
+		"-f",
+		"-c",
+		SHELL_SAMPLE_COMMAND
+	] : ["-lc", SHELL_SAMPLE_COMMAND];
+	if (name.includes("bash") && mode === "clean") return [
+		"--noprofile",
+		"--norc",
+		"-c",
+		SHELL_SAMPLE_COMMAND
+	];
+	return mode === "clean" ? ["-c", SHELL_SAMPLE_COMMAND] : ["-lc", SHELL_SAMPLE_COMMAND];
 }
 /** Execute one command with the bounded options; exported for a smoke test. */
 function runShellCommand(file, args, options) {
@@ -662,9 +696,10 @@ async function sampleShellEnvironment(options = {}) {
 	const shell = await (options.resolveShell ?? defaultResolveShell)();
 	if (!shell) throw new EnvError(ErrorCode.providerFailed, `no allowlisted shell found (${SHELL_SAMPLE_CANDIDATES.join(", ")})`);
 	const run = options.run ?? runShellCommand;
+	const mode = options.mode ?? SHELL_SAMPLE_DEFAULTS.mode;
 	let stdout;
 	try {
-		({stdout} = await run(shell, ["-lc", SHELL_SAMPLE_COMMAND], {
+		({stdout} = await run(shell, shellSampleArgs(shell, mode), {
 			timeout: options.timeoutMs ?? SHELL_SAMPLE_DEFAULTS.timeoutMs,
 			maxBuffer: options.maxBytes ?? SHELL_SAMPLE_DEFAULTS.maxBytes,
 			env: {
@@ -688,7 +723,8 @@ const Config = Schema.object({
 	allowSystemWrite: Schema.boolean().default(false),
 	pathLedger: Schema.boolean().default(true),
 	sanitizeEnv: Schema.boolean().default(true),
-	sampleShell: Schema.boolean().default(false)
+	sampleShell: Schema.boolean().default(false),
+	shellSampleMode: Schema.union(["clean", "login"]).default("clean")
 });
 /**
 * Invert a failed write against the pre-write snapshot. Keys that existed
@@ -799,7 +835,10 @@ var EnvSystemService = class extends Service {
 			readProfile: () => this.deps.readPosix(),
 			readShell: () => readShellProfiles(),
 			...this.config.sampleShell && this.deps.platform !== "win32" ? { sampleShell: async () => {
-				const sampled = await sampleShellEnvironment({ platform: this.deps.platform });
+				const sampled = await sampleShellEnvironment({
+					platform: this.deps.platform,
+					mode: this.config.shellSampleMode
+				});
 				return {
 					files: [sampled.shell],
 					values: sampled.values,
@@ -911,4 +950,4 @@ const name = "dsh-env-system";
 function apply(ctx, config) {
 	new EnvSystemService(ctx, config, { writeWindows: (scope, changes) => writeWindows(scope, changes, void 0, broadcastWindowsEnvironment) });
 }
-export { Config, ENVIRONMENT_BROADCAST_CHANNEL, EnvSystemService, OS_DOMAINS, OS_MERGE_ORDER, REGISTRY_PATHS, SHELL_SAMPLE_CANDIDATES, SHELL_SAMPLE_COMMAND, SHELL_SAMPLE_DEFAULTS, apply, broadcastWindowsEnvironment, classifyRegistryError, isElevatedWindows, isSecretName, mergeDomains, name, parseRegQuery, parseShellProfile, parseShellSample, posixProfilePath, readOsDomains, readPosix, readShellProfiles, readWindows, registryValueType, runShellCommand, sampleShellEnvironment, sanitizeEnv, shellProfileFiles, syncSystemScope, syncUserScope, writePosix, writeWindows };
+export { Config, ENVIRONMENT_BROADCAST_CHANNEL, EnvSystemService, OS_DOMAINS, OS_MERGE_ORDER, REGISTRY_PATHS, SHELL_SAMPLE_CANDIDATES, SHELL_SAMPLE_COMMAND, SHELL_SAMPLE_DEFAULTS, apply, broadcastWindowsEnvironment, classifyRegistryError, isElevatedWindows, isSecretName, mergeDomains, name, parseRegQuery, parseShellProfile, parseShellSample, posixProfilePath, readOsDomains, readPosix, readShellProfiles, readWindows, registryValueType, runShellCommand, sampleShellEnvironment, sanitizeEnv, shellProfileFiles, shellSampleArgs, syncSystemScope, syncUserScope, writePosix, writeWindows };

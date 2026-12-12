@@ -308,13 +308,15 @@ describe("env tools against a live service", () => {
       refs: Array<{ configured: boolean }>;
     };
     expect(refs.refs).toEqual([
-      {
+      expect.objectContaining({
         key: "TOKEN",
         ref: "DSH_ENV_PROJECT_TOKEN",
         configured: true,
         source: "file",
         masked: undefined,
-      },
+        rotationDue: false,
+        ageDays: 0,
+      }),
     ]);
   });
 

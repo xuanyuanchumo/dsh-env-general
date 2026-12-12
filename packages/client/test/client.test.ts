@@ -337,12 +337,16 @@ describe("api client", () => {
       },
     });
     await api.request("/api/dsh-env/overview");
-    await expect(api.callTool("env_list", { scope: "user" })).resolves.toEqual({ ok: true });
+    const controller = new AbortController();
+    await expect(
+      api.callTool("env_list", { scope: "user" }, { signal: controller.signal }),
+    ).resolves.toEqual({ ok: true });
     await api.request("/api/dsh-env/overview");
 
     const post = calls[1]!;
     expect(post.url).toBe("https://host.example/api/dsh-env/tool");
     expect(post.init?.method).toBe("POST");
+    expect(post.init?.signal).toBe(controller.signal);
     expect(new Headers(post.init?.headers).get("content-type")).toBe("application/json");
     expect(JSON.parse(String(post.init?.body))).toEqual({
       name: "env_list",
@@ -364,6 +368,28 @@ describe("api client", () => {
     const controller = new AbortController();
     await expect(api.request("/api/x", { signal: controller.signal })).rejects.toThrow("非 JSON");
     expect(calls[0]?.init?.signal).toBe(controller.signal);
+  });
+
+  it("wakes subscribers after writes but not after polling reads", async () => {
+    const api = createApiClient({
+      base: () => "https://host.example/",
+      fetch: async () =>
+        new Response(JSON.stringify({ ok: true, data: {} }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    });
+    let changes = 0;
+    const unsubscribe = api.subscribeChanges(() => {
+      changes += 1;
+    });
+    await api.callTool("env_list", { scope: "project" });
+    await api.callTool("runtime_job", { action: "get", jobId: "j1" });
+    await api.callTool("runtime_versions", { runtimeId: "node" });
+    expect(changes).toBe(0);
+    await api.callTool("env_set", { scope: "project", key: "A", value: "1" });
+    expect(changes).toBe(1);
+    unsubscribe();
   });
 
   it("surfaces the server error message and non-object payloads", async () => {

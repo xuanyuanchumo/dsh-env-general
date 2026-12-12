@@ -42,6 +42,47 @@ export function vaultRef(scope: string, key: string): string {
   return `DSH_ENV_${scopePart}_${keyPart}`;
 }
 
+/** Rotation age derived from the audit journal, never from the secret itself. */
+export interface VaultRotation {
+  rotatedAt?: string;
+  ageDays?: number;
+  rotationDue: boolean;
+}
+
+/**
+ * Find the newest successful vault write for `key` and classify its age.
+ * `maxAgeDays <= 0` disables the policy; a missing journal entry is unknown,
+ * not stale, because old state may predate journal retention.
+ */
+export function vaultRotation(
+  records: readonly {
+    ts: string;
+    actor: string;
+    result: string;
+    keys?: string[];
+  }[],
+  key: string,
+  maxAgeDays: number,
+  now: number = Date.now(),
+): VaultRotation {
+  const wanted = keyId(key);
+  let newest: { ts: string; time: number } | undefined;
+  for (const record of records) {
+    if (record.result !== "ok" || !record.actor.includes("vault")) continue;
+    if (!record.keys?.some((item) => keyId(item) === wanted)) continue;
+    const time = Date.parse(record.ts);
+    if (!Number.isFinite(time)) continue;
+    if (!newest || time > newest.time) newest = { ts: record.ts, time };
+  }
+  if (!newest) return { rotationDue: false };
+  const ageDays = Math.max(0, Math.floor((now - newest.time) / 86_400_000));
+  return {
+    rotatedAt: newest.ts,
+    ageDays,
+    rotationDue: maxAgeDays > 0 && ageDays >= maxAgeDays,
+  };
+}
+
 /** Resolve one vault reference; `undefined` when unconfigured or no provider exists. */
 export async function resolveVaultRef(
   ctx: Context,

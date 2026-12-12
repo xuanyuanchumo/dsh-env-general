@@ -154,6 +154,24 @@ function errorBody(error) {
 		message: typeof value?.message === "string" ? value.message : String(error)
 	};
 }
+/**
+* Bridge an HTTP disconnect (or the configured timeout) to a tool AbortSignal.
+* The panel must stop work when the browser closes the request; otherwise a
+* long version/index probe keeps running after the user navigated away.
+*/
+function requestAbortSignal(req, res, timeoutMs) {
+	const controller = new AbortController();
+	const onAbort = () => controller.abort();
+	req.once("aborted", onAbort);
+	res.once("close", onAbort);
+	return {
+		signal: AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)]),
+		dispose() {
+			req.off("aborted", onAbort);
+			res.off("close", onAbort);
+		}
+	};
+}
 function isLoopback(req) {
 	const raw = req.socket.remoteAddress ?? "";
 	const address = raw.startsWith("::ffff:") ? raw.slice(7) : raw;
@@ -694,22 +712,25 @@ function createRoutes(ctx, config) {
 			auth: "anonymous",
 			handler: async (req, res) => {
 				if (!guard(req, res, "POST", config)) return;
+				const abort = requestAbortSignal(req, res, config.timeoutMs);
 				try {
 					const body = JSON.parse(await readBody(req, config.maxBodyBytes));
 					if (typeof body.name !== "string") throw new Error("name is required");
 					const args = body.args === void 0 ? {} : body.args;
 					if (args === null || typeof args !== "object" || Array.isArray(args)) throw new Error("args must be an object");
-					const data = await inSession(req, () => invokeTool(tools, body.name, args, AbortSignal.timeout(config.timeoutMs)));
+					const data = await inSession(req, () => invokeTool(tools, body.name, args, abort.signal));
 					overviewCache.clear();
-					json(res, 200, {
+					if (!res.destroyed) json(res, 200, {
 						ok: true,
 						data
 					});
 				} catch (error) {
-					json(res, 400, {
+					if (!res.destroyed) json(res, 400, {
 						ok: false,
 						error: errorBody(error)
 					});
+				} finally {
+					abort.dispose();
 				}
 			}
 		}
@@ -727,4 +748,4 @@ function apply(ctx, config) {
 		};
 	}, "dsh-env-client: routes");
 }
-export { Config, apply, buildEffectiveEntries, buildOsView, buildOverview, buildPaths, createRoutes, inject, invokeTool, name };
+export { Config, apply, buildEffectiveEntries, buildOsView, buildOverview, buildPaths, createRoutes, inject, invokeTool, name, requestAbortSignal };

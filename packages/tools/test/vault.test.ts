@@ -7,6 +7,7 @@ import {
   storeVaultRef,
   approveReveal,
   vaultRef,
+  vaultRotation,
 } from "../src/vault.js";
 import type { EnvEntry } from "dsh-env-core";
 
@@ -58,6 +59,38 @@ describe("vault helpers", () => {
     expect(credentials.set).toHaveBeenCalledWith("REF", "secret");
     await removeVaultRef(ctxWith({ credentials }), "REF");
     expect(credentials.unset).toHaveBeenCalledWith("REF");
+  });
+
+  it("derives rotation age from the newest successful vault journal entry", () => {
+    const now = Date.parse("2026-06-01T00:00:00.000Z");
+    const records = [
+      {
+        ts: "2026-05-20T00:00:00.000Z",
+        actor: "tool:env_vault_set",
+        result: "ok",
+        keys: ["TOKEN"],
+      },
+      {
+        ts: "2026-05-30T00:00:00.000Z",
+        actor: "tool:env_vault_set",
+        result: "ok",
+        keys: ["TOKEN"],
+      },
+      {
+        ts: "2026-05-31T00:00:00.000Z",
+        actor: "tool:env_vault_set",
+        result: "failed",
+        keys: ["TOKEN"],
+      },
+    ];
+    expect(vaultRotation(records, "token", 30, now)).toEqual({
+      rotatedAt: "2026-05-30T00:00:00.000Z",
+      ageDays: 2,
+      rotationDue: false,
+    });
+    expect(vaultRotation(records, "TOKEN", 1, now).rotationDue).toBe(true);
+    expect(vaultRotation(records, "OTHER", 1, now)).toEqual({ rotationDue: false });
+    expect(vaultRotation(records, "TOKEN", 0, now).rotationDue).toBe(false);
   });
 
   it("materializes refs and warns about missing ones", async () => {

@@ -61,6 +61,15 @@ interface Route {
     auth: "anonymous";
     handler: (req: IncomingMessage, res: ServerResponse) => Promise<void> | void;
 }
+/**
+ * Bridge an HTTP disconnect (or the configured timeout) to a tool AbortSignal.
+ * The panel must stop work when the browser closes the request; otherwise a
+ * long version/index probe keeps running after the user navigated away.
+ */
+export declare function requestAbortSignal(req: Pick<IncomingMessage, "once" | "off">, res: Pick<ServerResponse, "once" | "off">, timeoutMs: number): {
+    signal: AbortSignal;
+    dispose: () => void;
+};
 /** Invoke one of the plugin's registered tools by its wire name. */
 export declare function invokeTool(tools: ToolRegistry, toolName: string, args: unknown, signal?: AbortSignal): Promise<unknown>;
 interface ScopeEntries {

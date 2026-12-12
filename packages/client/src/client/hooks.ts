@@ -74,6 +74,20 @@ export function useOverview(ui: Ui, scope: string) {
       active.current?.abort();
     };
   }, [reload]);
+  useEffect(() => {
+    if (!ui.subscribeChanges) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const unsubscribe = ui.subscribeChanges(() => {
+      if (timer) clearTimeout(timer);
+      // A sibling panel may write several fields in a row; collapse the wakeups
+      // into one read so the cache is not thrashed.
+      timer = setTimeout(() => reload(), 200);
+    });
+    return () => {
+      if (timer) clearTimeout(timer);
+      unsubscribe();
+    };
+  }, [reload]);
   return { data, loading, detailLoading, error, setError, reload };
 }
 
@@ -86,21 +100,27 @@ export function useAudit(
 ) {
   const { React, useState, useEffect, useCallback, callTool } = ui;
   const sequence = React.useRef(0);
+  const active = React.useRef<AbortController | null>(null);
   const [audit, setAudit] = useState<AuditData | null>(null);
   const [auditBusy, setAuditBusy] = useState(false);
   const loadAudit = useCallback(
     async (scoped: boolean) => {
       const id = ++sequence.current;
+      active.current?.abort();
+      const controller = new AbortController();
+      active.current = controller;
       setAuditBusy(true);
       try {
         const next = await callTool<AuditData>(
           "env_journal",
           scoped ? { scope, limit: 100 } : { limit: 100 },
+          { signal: controller.signal },
         );
         if (id === sequence.current) setAudit(next);
       } catch (reason) {
-        if (id === sequence.current) onError(errorText(reason));
+        if (!controller.signal.aborted && id === sequence.current) onError(errorText(reason));
       } finally {
+        if (active.current === controller) active.current = null;
         if (id === sequence.current) setAuditBusy(false);
       }
     },
@@ -110,6 +130,7 @@ export function useAudit(
     if (tab === "audit") loadAudit(auditScoped);
     return () => {
       sequence.current += 1;
+      active.current?.abort();
     };
   }, [tab, auditScoped, loadAudit]);
   return { audit, auditBusy, loadAudit };
@@ -122,14 +143,28 @@ export function useUpdateReport(
 ) {
   const { React, useState, callTool } = ui;
   const inFlight = React.useRef(false);
+  const active = React.useRef<AbortController | null>(null);
   const [updateReport, setUpdateReport] = useState<UpdateReportView | null>(null);
   const [updateBusy, setUpdateBusy] = useState(false);
+  React.useEffect(
+    () => () => {
+      active.current?.abort();
+      active.current = null;
+    },
+    [],
+  );
   const runUpdateCheck = async () => {
     if (inFlight.current) return;
     inFlight.current = true;
+    const controller = new AbortController();
+    active.current = controller;
     setUpdateBusy(true);
     try {
-      const report = await callTool<UpdateReportView>("runtime_check_updates", {});
+      const report = await callTool<UpdateReportView>(
+        "runtime_check_updates",
+        {},
+        { signal: controller.signal },
+      );
       setUpdateReport(report);
       const rows = report.runtimes || [];
       const count = (status: string) => rows.filter((row) => row.status === status).length;
@@ -138,8 +173,9 @@ export function useUpdateReport(
           (count("unavailable") ? `，${count("unavailable")} 个失败` : ""),
       );
     } catch (reason) {
-      onError(errorText(reason));
+      if (!controller.signal.aborted) onError(errorText(reason));
     } finally {
+      if (active.current === controller) active.current = null;
       inFlight.current = false;
       setUpdateBusy(false);
     }

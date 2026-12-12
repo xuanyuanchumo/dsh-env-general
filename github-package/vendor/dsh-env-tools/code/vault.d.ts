@@ -34,6 +34,23 @@ export declare function credentialsOf(ctx: Context): CredentialFace | undefined;
 export declare function approvalOf(ctx: Context): ApprovalFace | undefined;
 /** Deterministic vault address for one scoped variable. */
 export declare function vaultRef(scope: string, key: string): string;
+/** Rotation age derived from the audit journal, never from the secret itself. */
+export interface VaultRotation {
+    rotatedAt?: string;
+    ageDays?: number;
+    rotationDue: boolean;
+}
+/**
+ * Find the newest successful vault write for `key` and classify its age.
+ * `maxAgeDays <= 0` disables the policy; a missing journal entry is unknown,
+ * not stale, because old state may predate journal retention.
+ */
+export declare function vaultRotation(records: readonly {
+    ts: string;
+    actor: string;
+    result: string;
+    keys?: string[];
+}[], key: string, maxAgeDays: number, now?: number): VaultRotation;
 /** Resolve one vault reference; `undefined` when unconfigured or no provider exists. */
 export declare function resolveVaultRef(ctx: Context, ref: string): Promise<{
     value: string;

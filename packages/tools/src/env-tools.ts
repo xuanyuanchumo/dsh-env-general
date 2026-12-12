@@ -39,6 +39,7 @@ import {
   resolveVaultRef,
   storeVaultRef,
   vaultRef,
+  vaultRotation,
 } from "./vault.js";
 
 /** Behaviour switches shared by the env tools. */
@@ -53,6 +54,8 @@ export interface EnvToolOptions {
    * opt-in exposed by the core service; this value is accepted but ignored.
    */
   allowSystemWrite?: boolean;
+  /** Rotation warning threshold in days; 0 disables the hint. */
+  vaultMaxAgeDays?: number;
 }
 
 function systemOf(ctx: Context): SystemTarget | undefined {
@@ -1241,7 +1244,8 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
       name: "env_vault_set",
       description:
         "Store a secret in the host credential vault and reference it by a stable refId. " +
-        "The vault value never enters plugin state; only the refId is planned.",
+        "The vault value never enters plugin state; only the refId is planned. " +
+        "Writing an existing ref rotates the secret in place.",
       parameters: {
         scope: scopeParam,
         key: { type: "string", description: "Variable name.", required: true },
@@ -1259,6 +1263,7 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
         await storeVaultForPlan(ctx, core, plan.id, ref, args.value);
         return asJson({
           ref,
+          rotated: previous !== undefined,
           ...(await applyVaultPlan(
             ctx,
             core,
@@ -1357,7 +1362,8 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
 
     defineTool({
       name: "env_vault_list",
-      description: "List referenced variables and whether each vault record is configured.",
+      description:
+        "List referenced variables, whether each vault record is configured, and rotation age.",
       parameters: {
         scope: scopeParam,
         reveal: { type: "boolean", description: "Ask the host for a masked preview." },
@@ -1368,21 +1374,37 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
         const list = await core.list(args.scope, { limit: 500 });
         const refs = list.entries.filter((entry) => entry.kind === "ref");
         const credentials = credentialsOf(ctx);
+        const journal = await core.journal({ scope: args.scope, limit: 500 });
+        const maxAgeDays = options.vaultMaxAgeDays ?? 90;
         const rows = await Promise.all(
           refs.map(async (entry) => {
             const info = credentials?.describe
               ? await credentials.describe(entry.value as never).catch(() => undefined)
               : undefined;
+            const rotation = vaultRotation(journal.records, entry.key, maxAgeDays);
             return {
               key: entry.key,
               ref: entry.value,
               configured: info?.configured === true,
               source: info?.source,
               masked: args.reveal === true ? info?.masked : undefined,
+              ...(rotation.rotatedAt
+                ? {
+                    rotatedAt: rotation.rotatedAt,
+                    ageDays: rotation.ageDays,
+                    rotationDue: rotation.rotationDue,
+                  }
+                : {}),
             };
           }),
         );
-        return asJson({ scope: args.scope, refs: rows, count: rows.length });
+        return asJson({
+          scope: args.scope,
+          refs: rows,
+          count: rows.length,
+          rotationDue: rows.filter((row) => row.rotationDue === true).length,
+          maxAgeDays,
+        });
       },
     }),
   ];

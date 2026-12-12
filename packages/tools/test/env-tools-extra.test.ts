@@ -480,8 +480,15 @@ describe("env tool workflows", () => {
 
     const list = await run("env_vault_list", { scope: "project", reveal: true });
     expect(list.refs).toEqual([
-      expect.objectContaining({ key: "TOKEN", configured: true, masked: "***" }),
+      expect.objectContaining({
+        key: "TOKEN",
+        configured: true,
+        masked: "***",
+        rotationDue: false,
+        ageDays: 0,
+      }),
     ]);
+    expect(list).toMatchObject({ rotationDue: 0, maxAgeDays: 90 });
 
     const removed = await run("env_vault_remove", { scope: "project", key: "TOKEN" });
     expect(removed.removed).toBe(imported.ref);

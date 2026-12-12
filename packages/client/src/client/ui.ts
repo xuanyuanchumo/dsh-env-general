@@ -67,7 +67,7 @@ export function createUi(React: typeof ReactNS, locale?: UiLocale): Ui {
     return () => style.remove();
   }
 
-  const { request, callTool } = createApiClient();
+  const { request, callTool, subscribeChanges } = createApiClient();
 
   function icon(name: string, size?: number): ReactNS.ReactNode {
     const common = {
@@ -363,6 +363,7 @@ export function createUi(React: typeof ReactNS, locale?: UiLocale): Ui {
     useState,
     request,
     callTool,
+    subscribeChanges,
     ensureStyles,
     icon,
     badge,

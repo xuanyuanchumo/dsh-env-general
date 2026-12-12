@@ -224,6 +224,30 @@ function errorBody(error: unknown): { code: string; message: string } {
   };
 }
 
+/**
+ * Bridge an HTTP disconnect (or the configured timeout) to a tool AbortSignal.
+ * The panel must stop work when the browser closes the request; otherwise a
+ * long version/index probe keeps running after the user navigated away.
+ */
+export function requestAbortSignal(
+  req: Pick<IncomingMessage, "once" | "off">,
+  res: Pick<ServerResponse, "once" | "off">,
+  timeoutMs: number,
+): { signal: AbortSignal; dispose: () => void } {
+  const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  req.once("aborted", onAbort);
+  res.once("close", onAbort);
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)]);
+  return {
+    signal,
+    dispose() {
+      req.off("aborted", onAbort);
+      res.off("close", onAbort);
+    },
+  };
+}
+
 function isLoopback(req: IncomingMessage): boolean {
   const raw = req.socket.remoteAddress ?? "";
   const address = raw.startsWith("::ffff:") ? raw.slice(7) : raw;
@@ -874,6 +898,7 @@ export function createRoutes(ctx: Context, config: Config): Route[] {
       auth: "anonymous",
       handler: async (req, res) => {
         if (!guard(req, res, "POST", config)) return;
+        const abort = requestAbortSignal(req, res, config.timeoutMs);
         try {
           const body = JSON.parse(await readBody(req, config.maxBodyBytes)) as {
             name?: unknown;
@@ -885,14 +910,16 @@ export function createRoutes(ctx: Context, config: Config): Route[] {
             throw new Error("args must be an object");
           }
           const data = await inSession(req, () =>
-            invokeTool(tools, body.name as string, args, AbortSignal.timeout(config.timeoutMs)),
+            invokeTool(tools, body.name as string, args, abort.signal),
           );
           // A tool may change runtime.json, projects or machine mode without
           // touching an env scope revision; never serve the previous overview.
           overviewCache.clear();
-          json(res, 200, { ok: true, data });
+          if (!res.destroyed) json(res, 200, { ok: true, data });
         } catch (error) {
-          json(res, 400, { ok: false, error: errorBody(error) });
+          if (!res.destroyed) json(res, 400, { ok: false, error: errorBody(error) });
+        } finally {
+          abort.dispose();
         }
       },
     },

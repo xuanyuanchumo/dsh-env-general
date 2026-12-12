@@ -152,6 +152,12 @@ export interface Config {
   checksumPolicy: "off" | "warn" | "require";
   /** TTL of the installed-version cache, in milliseconds. */
   runtimeCacheMs: number;
+  /** Total wait for the runtime.json cross-process lock, in milliseconds. */
+  lockTimeoutMs: number;
+  /** Age after which an abandoned runtime.json lock may be removed. */
+  lockStaleMs: number;
+  /** Poll interval while another process holds the runtime.json lock. */
+  lockRetryMs: number;
   /** TTL of remote index cache, in milliseconds. */
   indexCacheMs: number;
 }
@@ -438,6 +444,9 @@ export const Config: Schema<Config> = Schema.object({
   probeBudgetMs: Schema.natural().default(15_000),
   checksumPolicy: Schema.union(["off", "warn", "require"]).default("warn"),
   runtimeCacheMs: Schema.natural().default(60_000),
+  lockTimeoutMs: Schema.natural().default(5_000),
+  lockStaleMs: Schema.natural().default(30_000),
+  lockRetryMs: Schema.natural().default(25),
   indexCacheMs: Schema.natural().default(600_000),
 });
 
@@ -727,7 +736,11 @@ export class EnvRuntimeService extends Service {
           this.configBaseline === undefined ||
           configFingerprint(this.doc) !== canonicalJson(this.configBaseline);
         await mkdir(dirname(this.docPath), { recursive: true });
-        fileLock = await acquireFileLock(`${this.docPath}.lock`);
+        fileLock = await acquireFileLock(`${this.docPath}.lock`, {
+          timeoutMs: this.config.lockTimeoutMs,
+          staleMs: this.config.lockStaleMs,
+          retryMs: this.config.lockRetryMs,
+        });
         // Job history merges by id. Configuration merges three ways from the
         // load/save baseline: non-overlapping edits survive, overlapping edits
         // are refused instead of silently overwriting another window.

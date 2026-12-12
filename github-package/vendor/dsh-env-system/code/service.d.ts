@@ -14,10 +14,12 @@ export interface Config {
     /** Strip credentials from child-process environments. */
     sanitizeEnv: boolean;
     /**
-     * Opt-in: run a fixed `env -0` under a login shell to resolve profile
-     * expansions. Off by default because it executes the user's rc files.
+     * Opt-in: run a fixed `env -0` under a shell to resolve profile expansions.
+     * Off by default; `shellSampleMode` controls whether rc files are read.
      */
     sampleShell: boolean;
+    /** `clean` skips user rc files; `login` preserves the old behavior. */
+    shellSampleMode: "clean" | "login";
 }
 /** Schemastery schema of {@link Config}. */
 export declare const Config: Schema<Config>;

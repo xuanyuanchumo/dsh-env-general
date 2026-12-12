@@ -6,6 +6,10 @@
     function errorText(reason) {
       return reason instanceof Error ? reason.message : String(reason);
     }
+    /** True when the server rejected a save because another window changed the same fields. */
+    function isConfigConflict(message) {
+      return /configuration changed by another DSH window/u.test(message);
+    }
     var REPO_URL = "https://github.com/xuanyuanchumo/dsh-env-general";
     var ISSUES_URL = `${REPO_URL}/issues`;
     var RELEASES_URL = `${REPO_URL}/releases`;
@@ -114,6 +118,18 @@
           active.current?.abort();
         };
       }, [reload]);
+      useEffect(() => {
+        if (!ui.subscribeChanges) return;
+        let timer;
+        const unsubscribe = ui.subscribeChanges(() => {
+          if (timer) clearTimeout(timer);
+          timer = setTimeout(() => reload(), 200);
+        });
+        return () => {
+          if (timer) clearTimeout(timer);
+          unsubscribe();
+        };
+      }, [reload]);
       return {
         data,
         loading,
@@ -126,11 +142,15 @@
     function useAudit(ui, scope, tab, auditScoped, onError) {
       const { React, useState, useEffect, useCallback, callTool } = ui;
       const sequence = React.useRef(0);
+      const active = React.useRef(null);
       const [audit, setAudit] = useState(null);
       const [auditBusy, setAuditBusy] = useState(false);
       const loadAudit = useCallback(
         async (scoped) => {
           const id = ++sequence.current;
+          active.current?.abort();
+          const controller = new AbortController();
+          active.current = controller;
           setAuditBusy(true);
           try {
             const next = await callTool(
@@ -141,11 +161,13 @@
                     limit: 100,
                   }
                 : { limit: 100 },
+              { signal: controller.signal },
             );
             if (id === sequence.current) setAudit(next);
           } catch (reason) {
-            if (id === sequence.current) onError(errorText(reason));
+            if (!controller.signal.aborted && id === sequence.current) onError(errorText(reason));
           } finally {
+            if (active.current === controller) active.current = null;
             if (id === sequence.current) setAuditBusy(false);
           }
         },
@@ -155,6 +177,7 @@
         if (tab === "audit") loadAudit(auditScoped);
         return () => {
           sequence.current += 1;
+          active.current?.abort();
         };
       }, [tab, auditScoped, loadAudit]);
       return {
@@ -166,14 +189,24 @@
     function useUpdateReport(ui, notify, onError) {
       const { React, useState, callTool } = ui;
       const inFlight = React.useRef(false);
+      const active = React.useRef(null);
       const [updateReport, setUpdateReport] = useState(null);
       const [updateBusy, setUpdateBusy] = useState(false);
+      React.useEffect(
+        () => () => {
+          active.current?.abort();
+          active.current = null;
+        },
+        [],
+      );
       const runUpdateCheck = async () => {
         if (inFlight.current) return;
         inFlight.current = true;
+        const controller = new AbortController();
+        active.current = controller;
         setUpdateBusy(true);
         try {
-          const report = await callTool("runtime_check_updates", {});
+          const report = await callTool("runtime_check_updates", {}, { signal: controller.signal });
           setUpdateReport(report);
           const rows = report.runtimes || [];
           const count = (status) => rows.filter((row) => row.status === status).length;
@@ -182,8 +215,9 @@
               (count("unavailable") ? `，${count("unavailable")} 个失败` : ""),
           );
         } catch (reason) {
-          onError(errorText(reason));
+          if (!controller.signal.aborted) onError(errorText(reason));
         } finally {
+          if (active.current === controller) active.current = null;
           inFlight.current = false;
           setUpdateBusy(false);
         }
@@ -953,10 +987,28 @@
               ? h(
                   "div",
                   { className: "dsh-env-banner dsh-env-banner-row" },
-                  h("span", null, error),
+                  h(
+                    "span",
+                    null,
+                    isConfigConflict(error) ? `${t("app.conflictHint")} ${error}` : error,
+                  ),
                   h(
                     "div",
                     { className: "dsh-env-banner-actions" },
+                    isConfigConflict(error)
+                      ? h(
+                          "button",
+                          {
+                            className: "dsh-env-btn",
+                            onClick: () => {
+                              setError("");
+                              reload();
+                            },
+                            disabled: busy,
+                          },
+                          t("app.conflictReload"),
+                        )
+                      : null,
                     h(
                       "button",
                       {
@@ -965,15 +1017,17 @@
                       },
                       t("common.copy"),
                     ),
-                    h(
-                      "button",
-                      {
-                        className: "dsh-env-link",
-                        onClick: reload,
-                        disabled: busy,
-                      },
-                      t("common.retry"),
-                    ),
+                    isConfigConflict(error)
+                      ? null
+                      : h(
+                          "button",
+                          {
+                            className: "dsh-env-link",
+                            onClick: reload,
+                            disabled: busy,
+                          },
+                          t("common.retry"),
+                        ),
                   ),
                 )
               : null,
@@ -1712,16 +1766,23 @@
         const [root, setRoot] = useState("");
         const [pending, setPending] = useState(null);
         const sequence = React.useRef(0);
+        const active = React.useRef(null);
         const load = useCallback(async () => {
           const id = ++sequence.current;
+          active.current?.abort();
+          const controller = new AbortController();
+          active.current = controller;
           setBusy(true);
           setError("");
           try {
-            const next = await request(`api/dsh-env/paths?scope=${encodeURIComponent(scope)}`);
+            const next = await request(`api/dsh-env/paths?scope=${encodeURIComponent(scope)}`, {
+              signal: controller.signal,
+            });
             if (id === sequence.current) setData(next);
           } catch (reason) {
-            if (id === sequence.current) setError(errorText(reason));
+            if (!controller.signal.aborted && id === sequence.current) setError(errorText(reason));
           } finally {
+            if (active.current === controller) active.current = null;
             if (id === sequence.current) setBusy(false);
           }
         }, [scope]);
@@ -1729,6 +1790,7 @@
           load();
           return () => {
             sequence.current += 1;
+            active.current?.abort();
           };
         }, [load, refreshToken]);
         const settings = data?.settings || {
@@ -5647,22 +5709,37 @@
         const [versionFilter, setVersionFilter] = useState(focusVersion || "");
         const [job, setJob] = useState(null);
         const mounted = React.useRef(true);
+        const activeLoad = React.useRef(null);
+        const activeJob = React.useRef(null);
         useEffect(
           () => () => {
             mounted.current = false;
+            activeLoad.current?.abort();
+            activeJob.current?.abort();
+            activeLoad.current = null;
+            activeJob.current = null;
           },
           [],
         );
         const load = useCallback(
           async (includePrerelease) => {
+            activeLoad.current?.abort();
+            const controller = new AbortController();
+            activeLoad.current = controller;
             try {
-              const next = await callTool("runtime_versions", {
-                runtimeId,
-                prerelease: includePrerelease === true,
-              });
+              const next = await callTool(
+                "runtime_versions",
+                {
+                  runtimeId,
+                  prerelease: includePrerelease === true,
+                },
+                { signal: controller.signal },
+              );
               if (mounted.current) setData(next);
             } catch (reason) {
-              if (mounted.current) setError(errorText(reason));
+              if (!controller.signal.aborted && mounted.current) setError(errorText(reason));
+            } finally {
+              if (activeLoad.current === controller) activeLoad.current = null;
             }
           },
           [runtimeId],
@@ -5695,13 +5772,20 @@
           setInstalling(version);
           setError("");
           setJob(null);
+          activeJob.current?.abort();
+          const controller = new AbortController();
+          activeJob.current = controller;
           try {
-            const started = await callTool("runtime_install", {
-              runtimeId,
-              version,
-              ...(sourceId ? { sourceId } : {}),
-              background: true,
-            });
+            const started = await callTool(
+              "runtime_install",
+              {
+                runtimeId,
+                version,
+                ...(sourceId ? { sourceId } : {}),
+                background: true,
+              },
+              { signal: controller.signal },
+            );
             if (!mounted.current) return;
             if (!started?.jobId) throw new Error("后台任务未返回 jobId");
             setJob({
@@ -5712,12 +5796,16 @@
             let last = null;
             for (let tick = 0; tick < 240; tick += 1) {
               await new Promise((resolve) => setTimeout(resolve, 700));
-              if (!mounted.current) return;
-              const result = await callTool("runtime_job", {
-                action: "get",
-                jobId: started.jobId,
-              });
-              if (!mounted.current) return;
+              if (!mounted.current || controller.signal.aborted) return;
+              const result = await callTool(
+                "runtime_job",
+                {
+                  action: "get",
+                  jobId: started.jobId,
+                },
+                { signal: controller.signal },
+              );
+              if (!mounted.current || controller.signal.aborted) return;
               last = result?.job;
               setJob(last);
               if (!last || last.status !== "running") break;
@@ -5731,8 +5819,9 @@
             else if (last?.status === "interrupted") setError("上次安装被宿主重启中断，请重试");
             else setError("安装仍在后台运行，可稍后刷新或取消");
           } catch (reason) {
-            if (mounted.current) setError(errorText(reason));
+            if (!controller.signal.aborted && mounted.current) setError(errorText(reason));
           } finally {
+            if (activeJob.current === controller) activeJob.current = null;
             if (mounted.current) setInstalling("");
           }
         };
@@ -6039,6 +6128,8 @@
         "app.githubTitle": "在 GitHub 打开项目",
         "app.errorCopied": "已复制错误信息",
         "app.renderFailed": "环境面板渲染失败：{message}",
+        "app.conflictHint": "另一个 DSH 窗口修改了相同配置，磁盘内容未被覆盖。",
+        "app.conflictReload": "重新加载配置",
         "common.copy": "复制",
         "common.retry": "重试",
         "feedback.title": "反馈与支持",
@@ -6110,6 +6201,9 @@
         "app.githubTitle": "Open the project on GitHub",
         "app.errorCopied": "Error copied",
         "app.renderFailed": "The environment panel failed to render: {message}",
+        "app.conflictHint":
+          "Another DSH window changed overlapping configuration; the disk copy was not overwritten.",
+        "app.conflictReload": "Reload configuration",
         "common.copy": "Copy",
         "common.retry": "Retry",
         "feedback.title": "Feedback & support",
@@ -8564,6 +8658,39 @@
       }
     }
     /**
+     * Pure reads. `env_project` and `runtime_job` are mixed and checked separately.
+     * Keeping this list conservative matters: waking every panel after a poll would
+     * turn version/audit refreshes into a reload storm.
+     */
+    var READ_TOOLS = /* @__PURE__ */ new Set([
+      "env_diagnose",
+      "env_diff",
+      "env_export",
+      "env_get",
+      "env_journal",
+      "env_list",
+      "env_os",
+      "env_vault_list",
+      "runtime_check_updates",
+      "runtime_versions",
+      "source_list",
+      "source_test",
+    ]);
+    function isWriteTool(name, args) {
+      if (READ_TOOLS.has(name)) return false;
+      if (name === "env_project") {
+        const action = String(args?.action ?? "");
+        return ["bind", "activate", "deactivate"].includes(action);
+      }
+      if (name === "runtime_job") {
+        const action = String(args?.action ?? "list");
+        return action !== "get" && action !== "list";
+      }
+      if (name === "runtime_lockfile")
+        return args?.action === "apply" ? args?.apply === true : args?.write === true;
+      return true;
+    }
+    /**
      * Build a transport client with a per-instance response cache. GET responses
      * with an ETag are revalidated by the next request; any successful write
      * clears the cache because it may change any read model.
@@ -8572,6 +8699,29 @@
       const cache = /* @__PURE__ */ new Map();
       const base = options.base ?? (() => document.baseURI);
       const fetchImpl = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
+      const listeners = /* @__PURE__ */ new Set();
+      let channel;
+      const channelName = "dsh-env-panel-changes";
+      function ensureChannel() {
+        if (channel) return channel;
+        if (typeof BroadcastChannel !== "function") return void 0;
+        try {
+          channel = new BroadcastChannel(channelName);
+          channel.unref?.();
+          channel.onmessage = (event) => {
+            if (event.data?.type !== "changed") return;
+            for (const listener of listeners) listener();
+          };
+          return channel;
+        } catch {
+          return;
+        }
+      }
+      /** Wake this panel and sibling panels after a successful write. */
+      function notifyChanged() {
+        for (const listener of listeners) listener();
+        ensureChannel()?.postMessage({ type: "changed" });
+      }
       async function request(path, init) {
         const baseUrl = base();
         const url = apiUrl(path, baseUrl);
@@ -8610,23 +8760,34 @@
           });
         return body.data;
       }
-      async function callTool(name, args) {
+      async function callTool(name, args, options) {
         try {
-          return await request("api/dsh-env/tool", {
+          const result = await request("api/dsh-env/tool", {
             method: "POST",
             headers: { "content-type": "application/json" },
             body: JSON.stringify({
               name,
               args,
             }),
+            signal: options?.signal,
           });
+          if (isWriteTool(name, args)) notifyChanged();
+          return result;
         } finally {
           cache.clear();
         }
       }
+      function subscribeChanges(listener) {
+        listeners.add(listener);
+        ensureChannel();
+        return () => {
+          listeners.delete(listener);
+        };
+      }
       return {
         request,
         callTool,
+        subscribeChanges,
       };
     }
     // src/client/text-more.ts
@@ -9329,7 +9490,7 @@
         document.head.appendChild(style);
         return () => style.remove();
       }
-      const { request, callTool } = createApiClient();
+      const { request, callTool, subscribeChanges } = createApiClient();
       function icon(name, size) {
         const common = {
           className: "dsh-env-icon",
@@ -9670,6 +9831,7 @@
         useState,
         request,
         callTool,
+        subscribeChanges,
         ensureStyles,
         icon,
         badge,

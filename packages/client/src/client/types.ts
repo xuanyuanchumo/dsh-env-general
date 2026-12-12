@@ -120,7 +120,12 @@ export interface PanelModel {
   updateBadge: Handler;
   downloadAudit: Handler;
   downloadAuditCsv: Handler;
-  callTool: <T = any>(name: string, args?: AnyRecord) => Promise<T>;
+  callTool: <T = any>(
+    name: string,
+    args?: AnyRecord,
+    options?: { signal?: AbortSignal },
+  ) => Promise<T>;
+  subscribeChanges?: (listener: () => void) => () => void;
   notify: (text: string, kind?: ToastKind) => void;
 }
 
@@ -271,7 +276,12 @@ export interface Ui {
   useMemo: typeof ReactNS.useMemo;
   useCallback: typeof ReactNS.useCallback;
   request: <T = any>(path: string, init?: RequestInit) => Promise<T>;
-  callTool: <T = any>(name: string, args?: AnyRecord) => Promise<T>;
+  callTool: <T = any>(
+    name: string,
+    args?: AnyRecord,
+    options?: { signal?: AbortSignal },
+  ) => Promise<T>;
+  subscribeChanges?: (listener: () => void) => () => void;
   ensureStyles: () => () => void;
   icon: (name: string, size?: number) => ReactNS.ReactNode;
   badge: (text: string, className?: string) => ReactNS.ReactNode;
@@ -292,4 +302,9 @@ export interface Ui {
 
 export function errorText(reason: unknown): string {
   return reason instanceof Error ? reason.message : String(reason);
+}
+
+/** True when the server rejected a save because another window changed the same fields. */
+export function isConfigConflict(message: string): boolean {
+  return /configuration changed by another DSH window/u.test(message);
 }

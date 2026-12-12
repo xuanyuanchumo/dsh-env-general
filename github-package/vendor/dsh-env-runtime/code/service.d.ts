@@ -26,6 +26,12 @@ export interface Config {
     checksumPolicy: "off" | "warn" | "require";
     /** TTL of the installed-version cache, in milliseconds. */
     runtimeCacheMs: number;
+    /** Total wait for the runtime.json cross-process lock, in milliseconds. */
+    lockTimeoutMs: number;
+    /** Age after which an abandoned runtime.json lock may be removed. */
+    lockStaleMs: number;
+    /** Poll interval while another process holds the runtime.json lock. */
+    lockRetryMs: number;
     /** TTL of remote index cache, in milliseconds. */
     indexCacheMs: number;
 }

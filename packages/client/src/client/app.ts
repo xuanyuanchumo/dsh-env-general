@@ -10,7 +10,7 @@ import type {
   UpdateCheckView,
 } from "./contracts.js";
 import type { AnyRecord, ClientParts, ModalState, PanelModel, Ui } from "./types.js";
-import { errorText } from "./types.js";
+import { errorText, isConfigConflict } from "./types.js";
 import { REPO_URL } from "./feedback.js";
 import { useAudit, useOverview, useToast, useUpdateReport, useVariableFilters } from "./hooks.js";
 
@@ -671,10 +671,28 @@ export function createApp(ui: Ui, parts: ClientParts) {
           ? h(
               "div",
               { className: "dsh-env-banner dsh-env-banner-row" },
-              h("span", null, error),
+              h(
+                "span",
+                null,
+                isConfigConflict(error) ? `${t("app.conflictHint")} ${error}` : error,
+              ),
               h(
                 "div",
                 { className: "dsh-env-banner-actions" },
+                isConfigConflict(error)
+                  ? h(
+                      "button",
+                      {
+                        className: "dsh-env-btn",
+                        onClick: () => {
+                          setError("");
+                          reload();
+                        },
+                        disabled: busy,
+                      },
+                      t("app.conflictReload"),
+                    )
+                  : null,
                 h(
                   "button",
                   {
@@ -683,11 +701,13 @@ export function createApp(ui: Ui, parts: ClientParts) {
                   },
                   t("common.copy"),
                 ),
-                h(
-                  "button",
-                  { className: "dsh-env-link", onClick: reload, disabled: busy },
-                  t("common.retry"),
-                ),
+                isConfigConflict(error)
+                  ? null
+                  : h(
+                      "button",
+                      { className: "dsh-env-link", onClick: reload, disabled: busy },
+                      t("common.retry"),
+                    ),
               ),
             )
           : null,
