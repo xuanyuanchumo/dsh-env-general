@@ -47,6 +47,7 @@ function createChangeFeed(options = {}) {
 	let timer;
 	let baseline;
 	let closed = false;
+	let pollInFlight;
 	let revision = 0;
 	const watchDir = options.dataDir;
 	const watchEnabled = options.watch !== false && Boolean(watchDir);
@@ -200,8 +201,7 @@ function createChangeFeed(options = {}) {
 			}
 		}))).join("|");
 	}
-	async function runPoll(watchCheck) {
-		if (closed) return;
+	async function pollOnce(watchCheck) {
 		const next = await snapshot();
 		if (baseline === void 0) {
 			baseline = next;
@@ -215,6 +215,20 @@ function createChangeFeed(options = {}) {
 		}
 		if (clients.size === 0) return;
 		for (const client of clients.values()) if (now() - client.lastWrite >= heartbeatMs) write(client.res, ": ping\n\n");
+	}
+	/**
+	* Serialize polls: a slow or hung stat on a network share must not let timer
+	* ticks stack up unbounded. Explicit `pollNow()` callers join the in-flight
+	* pass instead of starting a second one.
+	*/
+	function runPoll(watchCheck) {
+		if (closed) return Promise.resolve();
+		if (pollInFlight) return pollInFlight;
+		const task = pollOnce(watchCheck).finally(() => {
+			if (pollInFlight === task) pollInFlight = void 0;
+		});
+		pollInFlight = task;
+		return task;
 	}
 	async function pollNow() {
 		await runPoll(false);

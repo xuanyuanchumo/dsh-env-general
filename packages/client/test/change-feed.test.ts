@@ -459,4 +459,35 @@ describe("cross-process change feed", () => {
     expect(frames.join("")).toContain("event: changed");
     feed.close();
   });
+
+  it("skips overlapping ticks while a filesystem stat is still pending", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-feed-slow-stat-"));
+    temporary.push(dataDir);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let calls = 0;
+    let blocked = true;
+    const feed = createChangeFeed({
+      dataDir,
+      pollMs: 50,
+      watch: false,
+      statFile: async () => {
+        calls += 1;
+        if (blocked) await gate;
+        return { mtimeMs: 1, size: 1 };
+      },
+    });
+    const { res } = response();
+    feed.subscribe(res);
+    await new Promise((resolve) => setTimeout(resolve, 230));
+    // One snapshot covers three watched files; later ticks must not pile up.
+    expect(calls).toBe(3);
+    blocked = false;
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 160));
+    expect(calls).toBeGreaterThan(3);
+    feed.close();
+  });
 });

@@ -135,6 +135,7 @@ export function createChangeFeed(options: ChangeFeedOptions = {}): ChangeFeed {
   let timer: ReturnType<typeof setInterval> | undefined;
   let baseline: string | undefined;
   let closed = false;
+  let pollInFlight: Promise<void> | undefined;
   let revision = 0;
 
   // Watcher fast path. The polling interval stays as the correctness safety
@@ -322,8 +323,7 @@ export function createChangeFeed(options: ChangeFeedOptions = {}): ChangeFeed {
     return stamps.join("|");
   }
 
-  async function runPoll(watchCheck: boolean): Promise<void> {
-    if (closed) return;
+  async function pollOnce(watchCheck: boolean): Promise<void> {
     const next = await snapshot();
     if (baseline === undefined) {
       baseline = next;
@@ -339,6 +339,21 @@ export function createChangeFeed(options: ChangeFeedOptions = {}): ChangeFeed {
     for (const client of clients.values()) {
       if (now() - client.lastWrite >= heartbeatMs) write(client.res, ": ping\n\n");
     }
+  }
+
+  /**
+   * Serialize polls: a slow or hung stat on a network share must not let timer
+   * ticks stack up unbounded. Explicit `pollNow()` callers join the in-flight
+   * pass instead of starting a second one.
+   */
+  function runPoll(watchCheck: boolean): Promise<void> {
+    if (closed) return Promise.resolve();
+    if (pollInFlight) return pollInFlight;
+    const task = pollOnce(watchCheck).finally(() => {
+      if (pollInFlight === task) pollInFlight = undefined;
+    });
+    pollInFlight = task;
+    return task;
   }
 
   async function pollNow(): Promise<void> {
