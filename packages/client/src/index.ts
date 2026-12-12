@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { stat } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { join } from "node:path";
 import type { Context } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
 import { createChangeFeed, type ChangeFeed } from "./change-feed.js";
@@ -20,6 +22,8 @@ export interface Config {
   eventPollMs?: number;
   /** Idle SSE keep-alive interval. */
   eventHeartbeatMs?: number;
+  /** Default long-poll window for hosts without `EventSource`. */
+  eventWaitMs?: number;
 }
 
 /** Schemastery schema of {@link Config}. */
@@ -29,6 +33,7 @@ export const Config: Schema<Config> = Schema.object({
   timeoutMs: Schema.number().default(60_000),
   eventPollMs: Schema.natural().default(750),
   eventHeartbeatMs: Schema.natural().default(15_000),
+  eventWaitMs: Schema.natural().default(25_000),
 });
 
 const VERSION = (() => {
@@ -112,7 +117,9 @@ export interface ToolRegistry {
 
 /** Optional face of the core service used for a merged, read-only view. */
 export interface CoreFace {
-  /** Public core config; only the data directory is needed for file watching. */
+  /** Effective data directory, including the service default. */
+  dataDir?: string;
+  /** Public core config; older hosts expose only `config.dataDir`. */
   config?: { dataDir?: string };
   resolve?: (
     scope: string,
@@ -143,6 +150,8 @@ interface SystemFace {
 
 /** Optional runtime control face used by the conflict resolver. */
 interface RuntimeFace {
+  /** Effective data directory, including the service default. */
+  dataDir?: string;
   config?: { dataDir?: string };
   resolveConfigConflict?: (
     choices: Record<string, "mine" | "disk">,
@@ -494,6 +503,13 @@ export async function buildOverview(
     cache?: Map<string, OverviewCacheEntry>;
     /** Panel session id; keeps two sessions from sharing one cached body. */
     session?: string;
+    /**
+     * Metadata stamp of `state.json`, `runtime.json` and the change marker.
+     * Scope revisions cover env writes, but another host can change runtime
+     * configuration, job history or the journal without touching them; the
+     * stamp keeps the cached body from masking a cross-process change.
+     */
+    stamp?: string;
   } = {},
 ): Promise<Record<string, unknown>> {
   const summary = options.mode === "summary";
@@ -570,7 +586,8 @@ export async function buildOverview(
   const cacheKey = `${summary ? "summary" : "full"}:${selectedScope}:${options.session ?? ""}`;
   const signature =
     lists.map((row) => `${row.id}:${row.revision}:${row.count}`).join("|") +
-    `|projects:${knownProjects.map((row) => String(row.id ?? "")).join(",")}`;
+    `|projects:${knownProjects.map((row) => String(row.id ?? "")).join(",")}` +
+    `|documents:${options.stamp ?? ""}`;
   const cached = options.cache?.get(cacheKey);
   if (cached && cached.signature === signature) return cached.data;
   let runtimeData: Record<string, unknown> = {};
@@ -708,6 +725,26 @@ export async function buildOsView(
   };
 }
 
+/**
+ * Metadata stamp of the durable documents plus core's change marker. It
+ * deliberately uses size and mtime, never content: the overview cache only
+ * needs to notice that *some* writer changed a file, not what it holds.
+ */
+async function documentStamp(dataDir: string | undefined): Promise<string> {
+  if (!dataDir) return "";
+  const parts: string[] = [];
+  for (const name of ["state.json", "runtime.json", ".dsh-env-change.json"]) {
+    try {
+      const info = await stat(join(dataDir, name));
+      parts.push(`${name}:${info.mtimeMs}:${info.size}`);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      parts.push(`${name}:${code === "ENOENT" ? "-" : "error"}`);
+    }
+  }
+  return parts.join("|");
+}
+
 /** Human-only machine-write status. The opt-in lives in the current process. */
 async function buildMachineStatus(ctx: Context): Promise<Record<string, unknown>> {
   const core = coreOf(ctx);
@@ -739,15 +776,46 @@ export function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSign
   const core = coreOf(ctx);
   const runtime = runtimeOf(ctx);
   const overviewCache = new Map<string, OverviewCacheEntry>();
-  const changeFeed: ChangeFeed = createChangeFeed({
-    dataDir: runtime?.config?.dataDir ?? core?.config?.dataDir,
-    pollMs: config.eventPollMs,
-    heartbeatMs: config.eventHeartbeatMs,
-  });
-  if (lifecycle) {
-    if (lifecycle.aborted) changeFeed.close();
-    else lifecycle.addEventListener("abort", () => changeFeed.close(), { once: true });
-  }
+  /**
+   * Services can register after this plugin's `apply` runs, so resolve their
+   * faces per request instead of caching the first (possibly undefined) value.
+   */
+  const liveCore = (): CoreFace | undefined => coreOf(ctx) ?? core;
+  const liveRuntime = (): RuntimeFace | undefined => runtimeOf(ctx) ?? runtime;
+  /**
+   * `config.dataDir` is often unset in a stock install; both services resolve
+   * their own default, so prefer the effective path they expose. The feed is
+   * created lazily for the same load-order reason and rebuilt once the path
+   * becomes known.
+   */
+  const currentDataDir = (): string | undefined => {
+    const rt = liveRuntime();
+    const co = liveCore();
+    return rt?.dataDir ?? rt?.config?.dataDir ?? co?.dataDir ?? co?.config?.dataDir;
+  };
+  let feed: ChangeFeed | undefined;
+  let feedDir: string | undefined;
+  const changeFeed = (): ChangeFeed => {
+    const dir = currentDataDir();
+    if (feed && feedDir !== dir) {
+      feed.close();
+      feed = undefined;
+    }
+    if (!feed) {
+      feedDir = dir;
+      feed = createChangeFeed({
+        dataDir: dir,
+        pollMs: config.eventPollMs,
+        heartbeatMs: config.eventHeartbeatMs,
+      });
+      const created = feed;
+      if (lifecycle) {
+        if (lifecycle.aborted) created.close();
+        else lifecycle.addEventListener("abort", () => created.close(), { once: true });
+      }
+    }
+    return feed;
+  };
   /**
    * Read the panel's session marker. It is only a lookup key into core's
    * session table, so a forged or stale value yields an empty session rather
@@ -761,7 +829,8 @@ export function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSign
   };
   const inSession = <T>(req: IncomingMessage, run: () => T | Promise<T>): Promise<T> => {
     const id = requestSession(req);
-    if (id && core?.runInSession) return core.runInSession(id, run);
+    const co = liveCore();
+    if (id && co?.runInSession) return co.runInSession(id, run);
     return Promise.resolve().then(run);
   };
   return [
@@ -860,11 +929,13 @@ export function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSign
         try {
           const url = new URL(req.url ?? "/", "http://localhost");
           const session = requestSession(req);
+          const stamp = await documentStamp(currentDataDir());
           const data = await inSession(req, () =>
-            buildOverview(tools, url.searchParams.get("scope") ?? "project", core, {
+            buildOverview(tools, url.searchParams.get("scope") ?? "project", liveCore(), {
               mode: url.searchParams.get("mode") === "summary" ? "summary" : "full",
               cache: overviewCache,
               session,
+              stamp,
             }),
           );
           conditionalJson(req, res, data);
@@ -958,6 +1029,41 @@ export function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSign
     },
     {
       kind: "exact",
+      path: "/api/dsh-env/changes",
+      auth: "anonymous",
+      handler: async (req, res) => {
+        if (!guard(req, res, "GET", config)) return;
+        const url = new URL(req.url ?? "/", "http://localhost");
+        const cursor = Number(url.searchParams.get("cursor") ?? "0");
+        if (!Number.isFinite(cursor) || cursor < 0) {
+          json(res, 400, {
+            ok: false,
+            error: { code: "E_VALUE_INVALID", message: "cursor must be a non-negative integer" },
+          });
+          return;
+        }
+        const defaultWait = config.eventWaitMs ?? 25_000;
+        const requested = Number(url.searchParams.get("timeoutMs") ?? defaultWait);
+        const waitMs = Math.min(
+          Math.max(Number.isFinite(requested) ? requested : defaultWait, 1_000),
+          55_000,
+        );
+        const abort = requestAbortSignal(req, res, waitMs + 5_000);
+        try {
+          const result = await changeFeed().waitForChange(cursor, waitMs, abort.signal);
+          if (!res.destroyed) {
+            json(res, 200, {
+              ok: true,
+              data: { ...result, cursor: result.revision, at: new Date().toISOString() },
+            });
+          }
+        } finally {
+          abort.dispose();
+        }
+      },
+    },
+    {
+      kind: "exact",
       path: "/api/dsh-env/events",
       auth: "anonymous",
       handler: (req, res) => {
@@ -969,7 +1075,7 @@ export function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSign
         res.setHeader("connection", "keep-alive");
         res.setHeader("x-accel-buffering", "no");
         res.flushHeaders?.();
-        const unsubscribe = changeFeed.subscribe(res);
+        const unsubscribe = changeFeed().subscribe(res);
         req.once("close", unsubscribe);
         res.once("close", unsubscribe);
       },
@@ -986,7 +1092,8 @@ export function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSign
             action?: unknown;
             choices?: unknown;
           };
-          if (!runtime?.resolveConfigConflict || !runtime.discardConfigChanges) {
+          const rt = liveRuntime();
+          if (!rt?.resolveConfigConflict || !rt.discardConfigChanges) {
             json(res, 501, {
               ok: false,
               error: {
@@ -998,7 +1105,7 @@ export function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSign
           }
           let data: unknown;
           if (body.action === "discard") {
-            await runtime.discardConfigChanges();
+            await rt.discardConfigChanges();
             data = { discarded: true };
           } else if (body.action === "resolve") {
             if (!body.choices || typeof body.choices !== "object" || Array.isArray(body.choices)) {
@@ -1011,7 +1118,7 @@ export function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSign
               }
               choices[path] = value;
             }
-            data = await runtime.resolveConfigConflict(choices);
+            data = await rt.resolveConfigConflict(choices);
           } else {
             throw new Error("action must be resolve or discard");
           }

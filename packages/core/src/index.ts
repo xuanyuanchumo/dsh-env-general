@@ -8,7 +8,7 @@ declare module "@deepseek-ai/cordis" {
   }
 }
 
-export { Config, EnvService } from "./service.js";
+export { Config, EnvService, CHANGE_MARKER } from "./service.js";
 export { currentSession, runWithSession } from "./session.js";
 export type {
   Config as EnvConfig,

@@ -40,6 +40,12 @@ export interface Config {
      */
     singleWriter?: boolean;
 }
+/**
+ * Shared change marker written after every durable commit. Hosts that keep the
+ * state in a KV unit leave no `state.json` on disk; the panel still needs one
+ * backend-agnostic file whose metadata says "re-read your models".
+ */
+export declare const CHANGE_MARKER = ".dsh-env-change.json";
 /** Schemastery schema of {@link Config}. */
 export declare const Config: Schema<Config>;
 /** Where the engine keeps state. */
@@ -72,7 +78,8 @@ export declare class EnvService extends Service {
     readonly config: Config;
     private store;
     private blobs;
-    private readonly dataDir;
+    /** Effective data directory. Public so the panel can watch the same files. */
+    readonly dataDir: string;
     private state;
     private readonly now;
     private initialized;
@@ -106,6 +113,8 @@ export declare class EnvService extends Service {
     private readonly commits;
     /** Cross-process single-writer lease; absent for injected stores and opt-out. */
     private ownerLease;
+    /** True when the service owns the medium and may emit the change marker. */
+    private readonly ownsStore;
     constructor(ctx: Context, config: Config, deps?: EnvServiceDeps);
     private init;
     /** Drop plans whose TTL elapsed before this process started. */

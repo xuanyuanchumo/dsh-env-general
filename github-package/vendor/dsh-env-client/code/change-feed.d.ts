@@ -25,14 +25,37 @@ export interface ChangeFeedOptions {
     /** Injectable stat for tests or alternate storage. */
     statFile?: (file: string) => Promise<FileStamp>;
 }
+/**
+ * Result of one long-poll wait. `cursor` is the revision the caller should
+ * send on the next request. `reset` means the caller's cursor is ahead of this
+ * process (the host restarted), so the panel must re-read its models.
+ */
+export interface ChangeWaitResult {
+    revision: number;
+    changed: boolean;
+    reset: boolean;
+    /** The wait window elapsed with no change; the caller should poll again. */
+    timeout: boolean;
+    /** The feed was closed while the caller was waiting. */
+    closed: boolean;
+}
 export interface ChangeFeed {
     /** Attach one SSE response; the caller owns the HTTP handshake headers. */
     subscribe(res: ServerResponse): () => void;
+    /**
+     * Wait until the shared documents move past `cursor`, the timeout elapses or
+     * the signal aborts. This is the transport fallback for hosts where
+     * `EventSource` cannot open a `dsh-app://` stream.
+     */
+    waitForChange(cursor: number, timeoutMs: number, signal?: AbortSignal): Promise<ChangeWaitResult>;
     /** Poll once; exported so tests do not wait for a timer. */
     pollNow(): Promise<void>;
-    /** Stop timers and close every attached response. */
+    /** Stop timers and close every attached response and waiter. */
     close(): void;
+    /** Monotonic change count; resets to 0 when the host process restarts. */
+    readonly revision: number;
     readonly clients: number;
+    readonly waiters: number;
 }
 export declare function createChangeFeed(options?: ChangeFeedOptions): ChangeFeed;
 export {};

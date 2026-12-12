@@ -115,6 +115,11 @@ export declare class EnvRuntimeService extends Service {
     private saveRetryAttempts;
     private jobsRefreshAt;
     private jobsRefresh?;
+    /**
+     * Effective data directory. Public so the panel can watch `runtime.json`
+     * even when `config.dataDir` is left to the service default.
+     */
+    get dataDir(): string;
     constructor(ctx: Context, config: Config);
     private loadDoc;
     private saveDoc;

@@ -13,7 +13,12 @@ import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import type { ServerResponse } from "node:http";
 
-const WATCHED_FILES = ["state.json", "runtime.json"] as const;
+/**
+ * Files whose metadata means "models moved". `state.json` exists for the JSON
+ * backend; the marker is written by core after every durable commit, including
+ * hosts that keep state in a KV unit; `runtime.json` is always a file.
+ */
+const WATCHED_FILES = ["state.json", "runtime.json", ".dsh-env-change.json"] as const;
 
 interface FileStamp {
   mtimeMs: number;
@@ -33,19 +38,52 @@ export interface ChangeFeedOptions {
   statFile?: (file: string) => Promise<FileStamp>;
 }
 
+/**
+ * Result of one long-poll wait. `cursor` is the revision the caller should
+ * send on the next request. `reset` means the caller's cursor is ahead of this
+ * process (the host restarted), so the panel must re-read its models.
+ */
+export interface ChangeWaitResult {
+  revision: number;
+  changed: boolean;
+  reset: boolean;
+  /** The wait window elapsed with no change; the caller should poll again. */
+  timeout: boolean;
+  /** The feed was closed while the caller was waiting. */
+  closed: boolean;
+}
+
 export interface ChangeFeed {
   /** Attach one SSE response; the caller owns the HTTP handshake headers. */
   subscribe(res: ServerResponse): () => void;
+  /**
+   * Wait until the shared documents move past `cursor`, the timeout elapses or
+   * the signal aborts. This is the transport fallback for hosts where
+   * `EventSource` cannot open a `dsh-app://` stream.
+   */
+  waitForChange(cursor: number, timeoutMs: number, signal?: AbortSignal): Promise<ChangeWaitResult>;
   /** Poll once; exported so tests do not wait for a timer. */
   pollNow(): Promise<void>;
-  /** Stop timers and close every attached response. */
+  /** Stop timers and close every attached response and waiter. */
   close(): void;
+  /** Monotonic change count; resets to 0 when the host process restarts. */
+  readonly revision: number;
   readonly clients: number;
+  readonly waiters: number;
 }
 
 interface Client {
   res: ServerResponse;
   lastWrite: number;
+}
+
+interface Waiter {
+  cursor: number;
+  settled: boolean;
+  timer: ReturnType<typeof setTimeout>;
+  signal?: AbortSignal;
+  onAbort?: () => void;
+  finish: (result: ChangeWaitResult) => void;
 }
 
 function writable(res: ServerResponse): boolean {
@@ -68,18 +106,25 @@ export function createChangeFeed(options: ChangeFeedOptions = {}): ChangeFeed {
     });
   const files = options.dataDir ? WATCHED_FILES.map((name) => join(options.dataDir!, name)) : [];
   const clients = new Map<ServerResponse, Client>();
+  const waiters = new Set<Waiter>();
   let timer: ReturnType<typeof setInterval> | undefined;
   let baseline: string | undefined;
   let closed = false;
+  let revision = 0;
 
   function clearTimer(): void {
     if (timer) clearInterval(timer);
     timer = undefined;
   }
 
+  /** Keep polling while at least one SSE client or long-poll waiter exists. */
+  function maybeClearTimer(): void {
+    if (clients.size === 0 && waiters.size === 0) clearTimer();
+  }
+
   function remove(res: ServerResponse): void {
     clients.delete(res);
-    if (clients.size === 0) clearTimer();
+    maybeClearTimer();
   }
 
   function write(res: ServerResponse, text: string): void {
@@ -97,8 +142,29 @@ export function createChangeFeed(options: ChangeFeedOptions = {}): ChangeFeed {
   }
 
   function broadcast(): void {
+    revision += 1;
     for (const res of clients.keys())
       write(res, frame("changed", { at: new Date(now()).toISOString() }));
+    settleWaiters();
+  }
+
+  /** Resolve every waiter whose cursor predates the new revision. */
+  function settleWaiters(): void {
+    // Removing the current entry from a Set during iteration is safe.
+    for (const waiter of waiters) {
+      if (waiter.cursor >= revision) continue;
+      settle(waiter, { revision, changed: true, reset: false, timeout: false, closed: false });
+    }
+  }
+
+  function settle(waiter: Waiter, result: ChangeWaitResult): void {
+    if (waiter.settled) return;
+    waiter.settled = true;
+    clearTimeout(waiter.timer);
+    if (waiter.signal && waiter.onAbort) waiter.signal.removeEventListener("abort", waiter.onAbort);
+    waiters.delete(waiter);
+    maybeClearTimer();
+    waiter.finish(result);
   }
 
   async function snapshot(): Promise<string> {
@@ -159,6 +225,9 @@ export function createChangeFeed(options: ChangeFeedOptions = {}): ChangeFeed {
   function close(): void {
     closed = true;
     clearTimer();
+    for (const waiter of waiters) {
+      settle(waiter, { revision, changed: false, reset: false, timeout: false, closed: true });
+    }
     for (const res of clients.keys()) {
       if (writable(res)) {
         try {
@@ -171,12 +240,90 @@ export function createChangeFeed(options: ChangeFeedOptions = {}): ChangeFeed {
     clients.clear();
   }
 
+  function waitForChange(
+    cursor: number,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<ChangeWaitResult> {
+    const at = Number.isFinite(cursor) && cursor > 0 ? Math.floor(cursor) : 0;
+    if (closed) {
+      return Promise.resolve({
+        revision,
+        changed: false,
+        reset: false,
+        timeout: false,
+        closed: true,
+      });
+    }
+    if (at > revision) {
+      // The process restarted and lost its revision counter. The caller's
+      // models may predate the restart, so force one fresh read.
+      return Promise.resolve({
+        revision,
+        changed: true,
+        reset: true,
+        timeout: false,
+        closed: false,
+      });
+    }
+    if (at < revision) {
+      return Promise.resolve({
+        revision,
+        changed: true,
+        reset: false,
+        timeout: false,
+        closed: false,
+      });
+    }
+    return new Promise<ChangeWaitResult>((resolve) => {
+      const waiter: Waiter = {
+        cursor: at,
+        settled: false,
+        timer: undefined as unknown as ReturnType<typeof setTimeout>,
+        signal,
+        finish: resolve,
+      };
+      const window = Math.min(
+        Math.max(Number.isFinite(timeoutMs) ? timeoutMs : 25_000, 100),
+        55_000,
+      );
+      waiter.timer = setTimeout(() => {
+        settle(waiter, { revision, changed: false, reset: false, timeout: true, closed: false });
+      }, window);
+      waiter.timer.unref?.();
+      if (signal) {
+        waiter.onAbort = () => {
+          settle(waiter, {
+            revision,
+            changed: false,
+            reset: false,
+            timeout: false,
+            closed: false,
+          });
+        };
+        signal.addEventListener("abort", waiter.onAbort, { once: true });
+      }
+      waiters.add(waiter);
+      ensureTimer();
+      // Establish the metadata baseline now instead of after the first tick,
+      // so a change that lands right after the request is not missed.
+      void pollNow().catch(() => undefined);
+    });
+  }
+
   return {
     subscribe,
+    waitForChange,
     pollNow,
     close,
+    get revision() {
+      return revision;
+    },
     get clients() {
       return clients.size;
+    },
+    get waiters() {
+      return waiters.size;
     },
   };
 }

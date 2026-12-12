@@ -8906,7 +8906,13 @@
       let events;
       let eventsOpened = false;
       let lastLocalWriteAt = 0;
+      let polling = false;
+      let pollAbort;
+      let pollCursor = 0;
       const channelName = "dsh-env-panel-changes";
+      const POLL_WAIT_MS = 25e3;
+      const POLL_RETRY_MS = 3e3;
+      const LOCAL_WRITE_QUIET_MS = 1500;
       function emitChange() {
         for (const listener of listeners) listener();
       }
@@ -8932,30 +8938,102 @@
        */
       function ensureEvents() {
         if (events) return events;
-        if (!options.eventSource && typeof document === "undefined") return void 0;
-        if (!options.eventSource && typeof EventSource !== "function") return void 0;
+        if (!options.eventSource && typeof EventSource !== "function") {
+          startPolling();
+          return;
+        }
         try {
           const source = options.eventSource
             ? options.eventSource(apiUrl("api/dsh-env/events", base()))
             : new EventSource(apiUrl("api/dsh-env/events", base()));
           source.addEventListener("changed", () => {
-            if (Date.now() - lastLocalWriteAt < 1500) return;
+            if (Date.now() - lastLocalWriteAt < LOCAL_WRITE_QUIET_MS) return;
             emitChange();
           });
           source.addEventListener("open", () => {
             if (eventsOpened) emitChange();
             eventsOpened = true;
           });
+          source.addEventListener("error", () => {
+            if (source.readyState === 2) {
+              closeEvents();
+              startPolling();
+            }
+          });
           events = source;
           return source;
         } catch {
+          startPolling();
           return;
         }
+      }
+      function pollEnabled() {
+        return options.pollFallback ?? typeof document !== "undefined";
+      }
+      function stopPolling() {
+        polling = false;
+        pollAbort?.abort();
+        pollAbort = void 0;
+      }
+      function wait(ms, signal) {
+        return new Promise((resolve) => {
+          const timer = setTimeout(resolve, ms);
+          signal.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+              resolve();
+            },
+            { once: true },
+          );
+        });
+      }
+      /**
+       * Transport fallback used when `EventSource` cannot open. One request is held
+       * open server-side for up to 25 s and answers only when the shared documents
+       * move or the window elapses, so idle panels do not poll in a tight loop.
+       */
+      function startPolling() {
+        if (polling || !pollEnabled()) return;
+        polling = true;
+        const controller = new AbortController();
+        pollAbort = controller;
+        (async () => {
+          while (polling && !controller.signal.aborted)
+            try {
+              const response = await fetchImpl(
+                apiUrl(
+                  `api/dsh-env/changes?cursor=${pollCursor}&timeoutMs=${POLL_WAIT_MS}`,
+                  base(),
+                ),
+                {
+                  cache: "no-store",
+                  headers: { "x-dsh-env-desktop": "1" },
+                  signal: controller.signal,
+                },
+              );
+              if (!response.ok) throw new Error(`change poll failed: ${response.status}`);
+              const body = await response.json();
+              if (!body || body.ok === false) throw new Error("change poll rejected");
+              const data = body.data;
+              const next = Number(data?.cursor);
+              if (Number.isFinite(next) && next >= 0) pollCursor = next;
+              if (
+                (data?.changed === true || data?.reset === true) &&
+                Date.now() - lastLocalWriteAt >= LOCAL_WRITE_QUIET_MS
+              )
+                emitChange();
+            } catch {
+              if (controller.signal.aborted || !polling) return;
+              await wait(POLL_RETRY_MS, controller.signal);
+            }
+        })();
       }
       function closeEvents() {
         events?.close();
         events = void 0;
         eventsOpened = false;
+        stopPolling();
       }
       /** Wake this panel and sibling panels after a successful write. */
       function notifyChanged() {

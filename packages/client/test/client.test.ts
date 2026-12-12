@@ -120,6 +120,7 @@ describe("client host bridge", () => {
       "/api/dsh-env/paths",
       "/api/dsh-env/os",
       "/api/dsh-env/tool",
+      "/api/dsh-env/changes",
       "/api/dsh-env/events",
       "/api/dsh-env/conflict",
     ]);
@@ -415,6 +416,45 @@ describe("api client", () => {
     expect(changes).toBe(1);
     unsubscribe();
     expect(source.close).toHaveBeenCalled();
+  });
+
+  it("falls back to the JSON long poll when EventSource cannot open", async () => {
+    const urls: string[] = [];
+    let release: (() => void) | undefined;
+    const stalled = new Promise<Response>((resolve) => {
+      release = () =>
+        resolve(
+          new Response(JSON.stringify({ ok: true, data: { changed: false, cursor: 1 } }), {
+            status: 200,
+          }),
+        );
+    });
+    const api = createApiClient({
+      base: () => "https://host.example/",
+      pollFallback: true,
+      eventSource: () => {
+        throw new Error("dsh-app:// has no EventSource");
+      },
+      fetch: async (input) => {
+        urls.push(String(input));
+        if (urls.length === 1) {
+          return new Response(
+            JSON.stringify({ ok: true, data: { changed: true, cursor: 1, reset: false } }),
+            { status: 200 },
+          );
+        }
+        return stalled;
+      },
+    });
+    let changes = 0;
+    const unsubscribe = api.subscribeChanges(() => {
+      changes += 1;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(changes).toBe(1);
+    expect(urls[0]).toContain("/api/dsh-env/changes?cursor=0");
+    unsubscribe();
+    release?.();
   });
 
   it("surfaces the server error message and non-object payloads", async () => {

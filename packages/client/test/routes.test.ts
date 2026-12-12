@@ -1041,7 +1041,7 @@ describe("overview robustness", () => {
 });
 
 describe("panel mounting", () => {
-  it("registers eight exact routes and disposes them", () => {
+  it("registers nine exact routes and disposes them", () => {
     const register = vi.fn((route: { path: string }) => () => route);
     const disposed: unknown[] = [];
     const fake = {
@@ -1062,6 +1062,7 @@ describe("panel mounting", () => {
       "/api/dsh-env/paths",
       "/api/dsh-env/os",
       "/api/dsh-env/tool",
+      "/api/dsh-env/changes",
       "/api/dsh-env/events",
       "/api/dsh-env/conflict",
     ]);
@@ -1104,6 +1105,90 @@ describe("panel mounting", () => {
     await new Promise((resolve) => setTimeout(resolve, 260));
     expect(res.body).toContain("event: changed");
     lifecycle.abort();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  it("answers a long poll when a watched document moves", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-changes-"));
+    const lifecycle = new AbortController();
+    const context = {
+      tools,
+      get: (name: string) => (name === "envRuntime" ? { config: { dataDir } } : undefined),
+    } as unknown as Context;
+    const routes = createRoutes(
+      context,
+      { ...config, eventPollMs: 100, eventWaitMs: 2_000 },
+      lifecycle.signal,
+    );
+    const changes = routes.find((route) => route.path === "/api/dsh-env/changes")!;
+    const pending = call(changes, request({ url: "/api/dsh-env/changes?cursor=0&timeoutMs=600" }));
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    await writeFile(join(dataDir, "state.json"), '{"revision":2}\n');
+    const res = await pending;
+    const body = jsonBody(res) as {
+      ok: boolean;
+      data: { changed: boolean; cursor: number; revision: number; reset: boolean };
+    };
+    expect(body.ok).toBe(true);
+    expect(body.data.changed).toBe(true);
+    expect(body.data.reset).toBe(false);
+    expect(body.data.cursor).toBeGreaterThan(0);
+    lifecycle.abort();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  it("resets a cursor ahead of this process and rejects a negative cursor", async () => {
+    const routes = createRoutes({ tools } as unknown as Context, config);
+    const changes = routes.find((route) => route.path === "/api/dsh-env/changes")!;
+    const ahead = await call(
+      changes,
+      request({ url: "/api/dsh-env/changes?cursor=9&timeoutMs=500" }),
+    );
+    expect(jsonBody(ahead)).toMatchObject({
+      ok: true,
+      data: { changed: true, reset: true, revision: 0 },
+    });
+    const invalid = await call(changes, request({ url: "/api/dsh-env/changes?cursor=-1" }));
+    expect(invalid.statusCode).toBe(400);
+  });
+
+  it("invalidates the overview cache when runtime.json changes", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-stamp-"));
+    let runtimeVersion = 1;
+    const localTools = {
+      get(name: string) {
+        if (name === "env_list") {
+          return { execute: async () => ({ revision: 5, entries: [], total: 0 }) };
+        }
+        if (name === "env_project") {
+          return {
+            execute: async (args: { action?: string }) =>
+              args?.action === "list" ? { projects: [] } : {},
+          };
+        }
+        if (name === "runtime_list") {
+          return { execute: async () => ({ runtimes: [{ id: `node-v${runtimeVersion}` }] }) };
+        }
+        return { execute: async () => ({}) };
+      },
+    };
+    const context = {
+      tools: localTools,
+      get: (name: string) => (name === "envRuntime" ? { config: { dataDir } } : undefined),
+    } as unknown as Context;
+    const routes = createRoutes(context, config);
+    const overview = routes.find((route) => route.path === "/api/dsh-env/overview")!;
+    const first = jsonBody(
+      await call(overview, request({ url: "/api/dsh-env/overview?scope=user" })),
+    ) as { data: { runtimes: Array<{ id: string }> } };
+    expect(first.data.runtimes[0]?.id).toBe("node-v1");
+
+    runtimeVersion = 2;
+    await writeFile(join(dataDir, "runtime.json"), '{"sources":[]}\n');
+    const second = jsonBody(
+      await call(overview, request({ url: "/api/dsh-env/overview?scope=user" })),
+    ) as { data: { runtimes: Array<{ id: string }> } };
+    expect(second.data.runtimes[0]?.id).toBe("node-v2");
     await rm(dataDir, { recursive: true, force: true });
   });
 

@@ -1,11 +1,11 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, rmSync, statSync, watch } from "node:fs";
+import { mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute as isAbsolute$1, join, relative, resolve, sep } from "node:path";
 import { Service } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
 import { HarnessError } from "@deepseek-ai/dsh-llm";
-import { mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 // src/session.ts
 /**
@@ -1491,6 +1491,12 @@ function buildLayerChain(layers, key, reveal) {
 		};
 	});
 }
+/**
+* Shared change marker written after every durable commit. Hosts that keep the
+* state in a KV unit leave no `state.json` on disk; the panel still needs one
+* backend-agnostic file whose metadata says "re-read your models".
+*/
+const CHANGE_MARKER = ".dsh-env-change.json";
 /** Schemastery schema of {@link Config}. */
 const Config = Schema.object({
 	dataDir: Schema.string(),
@@ -1513,6 +1519,7 @@ var EnvService = class extends Service {
 	config;
 	store;
 	blobs;
+	/** Effective data directory. Public so the panel can watch the same files. */
 	dataDir;
 	state;
 	now;
@@ -1547,10 +1554,13 @@ var EnvService = class extends Service {
 	commits = new SerialQueue();
 	/** Cross-process single-writer lease; absent for injected stores and opt-out. */
 	ownerLease;
+	/** True when the service owns the medium and may emit the change marker. */
+	ownsStore;
 	constructor(ctx, config, deps = {}) {
 		super(ctx, "envCore");
 		this.config = config;
 		this.now = deps.now ?? (() => /* @__PURE__ */ new Date());
+		this.ownsStore = deps.store === void 0;
 		const dataDir = config.dataDir ?? defaultDataDir();
 		this.dataDir = dataDir;
 		this.store = deps.store ?? new FileStateStore(dataDir, { fsync: config.journalFsync });
@@ -1842,7 +1852,15 @@ var EnvService = class extends Service {
 	}
 	/** Persist everything except session-local scopes. */
 	persist() {
-		return this.store.save(this.persistableState());
+		return this.store.save(this.persistableState()).then(async () => {
+			if (!this.ownsStore) return;
+			try {
+				await writeFile(join(this.dataDir, CHANGE_MARKER), `${JSON.stringify({
+					seq: this.state.seq,
+					at: this.now().toISOString()
+				})}\n`);
+			} catch {}
+		});
 	}
 	get entries() {
 		return this.state.entries;
@@ -3446,4 +3464,4 @@ function apply(ctx, config) {
 	});
 	return service.ready();
 }
-export { Config, DIAGNOSTIC_CODES, EnvError, EnvService, ErrorCode, FileBlobStore, FileStateStore, KvStateStore, MemoryBlobStore, MemoryStateStore, SCOPE_ORDER, apply, applyOps, comparableValue, createEntry, createPlan, createState, currentSession, defaultDataDir, diagnoseAll, diagnoseScope, diffScopeWithOs, diffValues, discoverProjectFile, ensureScope, formatEnvExport, globToRegExp, interpolateValues, isEnvError, isPathKey, isWindowsPlatform, joinPath, keyId, matchProjectScope, mergeLayers, mountProjectAutoActivation, mountProjectDisposal, name, normalizeScopeId, normalizeSegment, normalizeState, openKvStore, parseEnvFile, parseProjectFile, parseScopeId, previewPath, projectMatches, reconcilePath, resolveLayers, resolveScopeId, runWithSession, scopeChain, scopeRank, splitPath, toDotenv, toYaml, validateKey, validateValue, watchProjectDirs };
+export { CHANGE_MARKER, Config, DIAGNOSTIC_CODES, EnvError, EnvService, ErrorCode, FileBlobStore, FileStateStore, KvStateStore, MemoryBlobStore, MemoryStateStore, SCOPE_ORDER, apply, applyOps, comparableValue, createEntry, createPlan, createState, currentSession, defaultDataDir, diagnoseAll, diagnoseScope, diffScopeWithOs, diffValues, discoverProjectFile, ensureScope, formatEnvExport, globToRegExp, interpolateValues, isEnvError, isPathKey, isWindowsPlatform, joinPath, keyId, matchProjectScope, mergeLayers, mountProjectAutoActivation, mountProjectDisposal, name, normalizeScopeId, normalizeSegment, normalizeState, openKvStore, parseEnvFile, parseProjectFile, parseScopeId, previewPath, projectMatches, reconcilePath, resolveLayers, resolveScopeId, runWithSession, scopeChain, scopeRank, splitPath, toDotenv, toYaml, validateKey, validateValue, watchProjectDirs };

@@ -124,4 +124,74 @@ describe("cross-process change feed", () => {
     expect(feed.clients).toBe(0);
     feed.close();
   });
+
+  it("resolves a long-poll waiter when a watched document moves", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-feed-wait-"));
+    temporary.push(dataDir);
+    const feed = createChangeFeed({ dataDir, pollMs: 60_000 });
+    const waiting = feed.waitForChange(0, 30_000);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(feed.waiters).toBe(1);
+    await writeFile(join(dataDir, "runtime.json"), '{"sources":[]}\n');
+    await feed.pollNow();
+    await expect(waiting).resolves.toMatchObject({
+      revision: 1,
+      changed: true,
+      reset: false,
+      timeout: false,
+      closed: false,
+    });
+    expect(feed.revision).toBe(1);
+    expect(feed.waiters).toBe(0);
+    feed.close();
+  });
+
+  it("returns immediately for a stale or ahead cursor", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-feed-cursor-"));
+    temporary.push(dataDir);
+    const feed = createChangeFeed({ dataDir, pollMs: 60_000 });
+    await feed.pollNow();
+    await writeFile(join(dataDir, "state.json"), '{"revision":1}\n');
+    await feed.pollNow();
+    await writeFile(join(dataDir, "state.json"), '{"revision":2}\n');
+    await feed.pollNow();
+    expect(feed.revision).toBe(2);
+
+    await expect(feed.waitForChange(0, 1_000)).resolves.toMatchObject({
+      changed: true,
+      reset: false,
+    });
+    await expect(feed.waitForChange(9, 1_000)).resolves.toMatchObject({
+      changed: true,
+      reset: true,
+      revision: 2,
+    });
+    feed.close();
+  });
+
+  it("times out an idle waiter and settles waiters on close", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-feed-timeout-"));
+    temporary.push(dataDir);
+    const feed = createChangeFeed({ dataDir, pollMs: 60_000 });
+    await expect(feed.waitForChange(0, 100)).resolves.toMatchObject({
+      changed: false,
+      timeout: true,
+      closed: false,
+    });
+    const pending = feed.waitForChange(0, 30_000);
+    feed.close();
+    await expect(pending).resolves.toMatchObject({ changed: false, closed: true });
+    expect(feed.waiters).toBe(0);
+  });
+
+  it("settles a waiter when its request is aborted", async () => {
+    const feed = createChangeFeed({ pollMs: 60_000 });
+    const controller = new AbortController();
+    const pending = feed.waitForChange(0, 30_000, controller.signal);
+    expect(feed.waiters).toBe(1);
+    controller.abort();
+    await expect(pending).resolves.toMatchObject({ changed: false, closed: false });
+    expect(feed.waiters).toBe(0);
+    feed.close();
+  });
 });

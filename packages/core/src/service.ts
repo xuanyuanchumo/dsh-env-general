@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { writeFile } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { Service, type Context } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
 import { EnvError, ErrorCode } from "./errors.js";
@@ -157,6 +158,13 @@ export interface Config {
   singleWriter?: boolean;
 }
 
+/**
+ * Shared change marker written after every durable commit. Hosts that keep the
+ * state in a KV unit leave no `state.json` on disk; the panel still needs one
+ * backend-agnostic file whose metadata says "re-read your models".
+ */
+export const CHANGE_MARKER = ".dsh-env-change.json";
+
 /** Schemastery schema of {@link Config}. */
 export const Config: Schema<Config> = Schema.object({
   dataDir: Schema.string(),
@@ -216,7 +224,8 @@ export class EnvService extends Service {
   readonly config: Config;
   private store: StateStore;
   private blobs: BlobStore | undefined;
-  private readonly dataDir: string;
+  /** Effective data directory. Public so the panel can watch the same files. */
+  readonly dataDir: string;
   private state!: EnvState;
   private readonly now: () => Date;
   private initialized = false;
@@ -250,11 +259,14 @@ export class EnvService extends Service {
   private readonly commits = new SerialQueue();
   /** Cross-process single-writer lease; absent for injected stores and opt-out. */
   private ownerLease: OwnerLease | undefined;
+  /** True when the service owns the medium and may emit the change marker. */
+  private readonly ownsStore: boolean;
 
   constructor(ctx: Context, config: Config, deps: EnvServiceDeps = {}) {
     super(ctx, "envCore");
     this.config = config;
     this.now = deps.now ?? (() => new Date());
+    this.ownsStore = deps.store === undefined;
     const dataDir = config.dataDir ?? defaultDataDir();
     this.dataDir = dataDir;
     this.store = deps.store ?? new FileStateStore(dataDir, { fsync: config.journalFsync });
@@ -605,7 +617,20 @@ export class EnvService extends Service {
 
   /** Persist everything except session-local scopes. */
   private persist(): Promise<void> {
-    return this.store.save(this.persistableState());
+    return this.store.save(this.persistableState()).then(async () => {
+      if (!this.ownsStore) return;
+      // Backends differ: a host KV unit leaves no `state.json` to watch, so
+      // write a tiny shared marker after every durable commit. The panel only
+      // needs its mtime/size; the body is for human diagnostics.
+      try {
+        await writeFile(
+          join(this.dataDir, CHANGE_MARKER),
+          `${JSON.stringify({ seq: this.state.seq, at: this.now().toISOString() })}\n`,
+        );
+      } catch {
+        // Advisory only; a read-only data directory must not fail the write.
+      }
+    });
   }
 
   private get entries(): EnvState["entries"] {

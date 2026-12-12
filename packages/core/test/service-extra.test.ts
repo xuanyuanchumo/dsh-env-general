@@ -557,4 +557,21 @@ describe("project directory sync", () => {
       }),
     ).toBe(false);
   });
+
+  it("writes a shared change marker after a durable apply", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-marker-"));
+    temporary.push(dataDir);
+    const core = new EnvService(
+      new Context(),
+      { ...config, dataDir },
+      { now: () => new Date("2026-01-02T03:04:05.000Z") },
+    );
+    const plan = await core.planSet("project", "MARK", "1");
+    await core.apply(plan.id);
+    const marker = JSON.parse(await readFile(join(dataDir, ".dsh-env-change.json"), "utf8")) as {
+      seq?: number;
+      at?: string;
+    };
+    expect(marker).toEqual({ seq: 1, at: "2026-01-02T03:04:05.000Z" });
+  });
 });

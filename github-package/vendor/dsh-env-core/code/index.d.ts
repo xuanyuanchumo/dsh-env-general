@@ -5,7 +5,7 @@ declare module "@deepseek-ai/cordis" {
         envCore: EnvService;
     }
 }
-export { Config, EnvService } from "./service.js";
+export { Config, EnvService, CHANGE_MARKER } from "./service.js";
 export { currentSession, runWithSession } from "./session.js";
 export type { Config as EnvConfig, EnvServiceDeps, ProjectWatchView, ResolveView, } from "./service.js";
 export { EnvError, ErrorCode, isEnvError } from "./errors.js";

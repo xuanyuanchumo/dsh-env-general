@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import Schema from "@deepseek-ai/schemastery";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
+import Schema from "@deepseek-ai/schemastery";
 // src/change-feed.ts
 /**
 * Cross-process change feed for the panel.
@@ -14,7 +14,16 @@ import { join } from "node:path";
 * boundary.
 * @module dsh-env-client/change-feed
 */
-const WATCHED_FILES = ["state.json", "runtime.json"];
+/**
+* Files whose metadata means "models moved". `state.json` exists for the JSON
+* backend; the marker is written by core after every durable commit, including
+* hosts that keep state in a KV unit; `runtime.json` is always a file.
+*/
+const WATCHED_FILES = [
+	"state.json",
+	"runtime.json",
+	".dsh-env-change.json"
+];
 function writable(res) {
 	return !res.writableEnded && !res.destroyed;
 }
@@ -34,16 +43,22 @@ function createChangeFeed(options = {}) {
 	});
 	const files = options.dataDir ? WATCHED_FILES.map((name) => join(options.dataDir, name)) : [];
 	const clients = /* @__PURE__ */ new Map();
+	const waiters = /* @__PURE__ */ new Set();
 	let timer;
 	let baseline;
 	let closed = false;
+	let revision = 0;
 	function clearTimer() {
 		if (timer) clearInterval(timer);
 		timer = void 0;
 	}
+	/** Keep polling while at least one SSE client or long-poll waiter exists. */
+	function maybeClearTimer() {
+		if (clients.size === 0 && waiters.size === 0) clearTimer();
+	}
 	function remove(res) {
 		clients.delete(res);
-		if (clients.size === 0) clearTimer();
+		maybeClearTimer();
 	}
 	function write(res, text) {
 		if (!writable(res)) {
@@ -59,7 +74,31 @@ function createChangeFeed(options = {}) {
 		}
 	}
 	function broadcast() {
+		revision += 1;
 		for (const res of clients.keys()) write(res, frame("changed", { at: new Date(now()).toISOString() }));
+		settleWaiters();
+	}
+	/** Resolve every waiter whose cursor predates the new revision. */
+	function settleWaiters() {
+		for (const waiter of waiters) {
+			if (waiter.cursor >= revision) continue;
+			settle(waiter, {
+				revision,
+				changed: true,
+				reset: false,
+				timeout: false,
+				closed: false
+			});
+		}
+	}
+	function settle(waiter, result) {
+		if (waiter.settled) return;
+		waiter.settled = true;
+		clearTimeout(waiter.timer);
+		if (waiter.signal && waiter.onAbort) waiter.signal.removeEventListener("abort", waiter.onAbort);
+		waiters.delete(waiter);
+		maybeClearTimer();
+		waiter.finish(result);
 	}
 	async function snapshot() {
 		if (files.length === 0) return "unwatched";
@@ -110,17 +149,89 @@ function createChangeFeed(options = {}) {
 	function close() {
 		closed = true;
 		clearTimer();
+		for (const waiter of waiters) settle(waiter, {
+			revision,
+			changed: false,
+			reset: false,
+			timeout: false,
+			closed: true
+		});
 		for (const res of clients.keys()) if (writable(res)) try {
 			res.end();
 		} catch {}
 		clients.clear();
 	}
+	function waitForChange(cursor, timeoutMs, signal) {
+		const at = Number.isFinite(cursor) && cursor > 0 ? Math.floor(cursor) : 0;
+		if (closed) return Promise.resolve({
+			revision,
+			changed: false,
+			reset: false,
+			timeout: false,
+			closed: true
+		});
+		if (at > revision) return Promise.resolve({
+			revision,
+			changed: true,
+			reset: true,
+			timeout: false,
+			closed: false
+		});
+		if (at < revision) return Promise.resolve({
+			revision,
+			changed: true,
+			reset: false,
+			timeout: false,
+			closed: false
+		});
+		return new Promise((resolve) => {
+			const waiter = {
+				cursor: at,
+				settled: false,
+				timer: void 0,
+				signal,
+				finish: resolve
+			};
+			waiter.timer = setTimeout(() => {
+				settle(waiter, {
+					revision,
+					changed: false,
+					reset: false,
+					timeout: true,
+					closed: false
+				});
+			}, Math.min(Math.max(Number.isFinite(timeoutMs) ? timeoutMs : 25e3, 100), 55e3));
+			waiter.timer.unref?.();
+			if (signal) {
+				waiter.onAbort = () => {
+					settle(waiter, {
+						revision,
+						changed: false,
+						reset: false,
+						timeout: false,
+						closed: false
+					});
+				};
+				signal.addEventListener("abort", waiter.onAbort, { once: true });
+			}
+			waiters.add(waiter);
+			ensureTimer();
+			pollNow().catch(() => void 0);
+		});
+	}
 	return {
 		subscribe,
+		waitForChange,
 		pollNow,
 		close,
+		get revision() {
+			return revision;
+		},
 		get clients() {
 			return clients.size;
+		},
+		get waiters() {
+			return waiters.size;
 		}
 	};
 }
@@ -135,7 +246,8 @@ const Config = Schema.object({
 	maxBodyBytes: Schema.number().default(262144),
 	timeoutMs: Schema.number().default(6e4),
 	eventPollMs: Schema.natural().default(750),
-	eventHeartbeatMs: Schema.natural().default(15e3)
+	eventHeartbeatMs: Schema.natural().default(15e3),
+	eventWaitMs: Schema.natural().default(25e3)
 });
 const VERSION = (() => {
 	try {
@@ -508,7 +620,7 @@ async function buildOverview(tools, requestedScope, core, options = {}) {
 	}
 	const selected = lists.find((row) => row.id === selectedScope) ?? lists[lists.length - 1];
 	const cacheKey = `${summary ? "summary" : "full"}:${selectedScope}:${options.session ?? ""}`;
-	const signature = lists.map((row) => `${row.id}:${row.revision}:${row.count}`).join("|") + `|projects:${knownProjects.map((row) => String(row.id ?? "")).join(",")}`;
+	const signature = lists.map((row) => `${row.id}:${row.revision}:${row.count}`).join("|") + `|projects:${knownProjects.map((row) => String(row.id ?? "")).join(",")}|documents:${options.stamp ?? ""}`;
 	const cached = options.cache?.get(cacheKey);
 	if (cached && cached.signature === signature) return cached.data;
 	let runtimeData = {};
@@ -627,6 +739,27 @@ async function buildOsView(tools, options = {}) {
 		warnings
 	};
 }
+/**
+* Metadata stamp of the durable documents plus core's change marker. It
+* deliberately uses size and mtime, never content: the overview cache only
+* needs to notice that *some* writer changed a file, not what it holds.
+*/
+async function documentStamp(dataDir) {
+	if (!dataDir) return "";
+	const parts = [];
+	for (const name of [
+		"state.json",
+		"runtime.json",
+		".dsh-env-change.json"
+	]) try {
+		const info = await stat(join(dataDir, name));
+		parts.push(`${name}:${info.mtimeMs}:${info.size}`);
+	} catch (error) {
+		const code = error.code;
+		parts.push(`${name}:${code === "ENOENT" ? "-" : "error"}`);
+	}
+	return parts.join("|");
+}
 /** Human-only machine-write status. The opt-in lives in the current process. */
 async function buildMachineStatus(ctx) {
 	const core = coreOf(ctx);
@@ -654,15 +787,46 @@ function createRoutes(ctx, config, lifecycle) {
 	const core = coreOf(ctx);
 	const runtime = runtimeOf(ctx);
 	const overviewCache = /* @__PURE__ */ new Map();
-	const changeFeed = createChangeFeed({
-		dataDir: runtime?.config?.dataDir ?? core?.config?.dataDir,
-		pollMs: config.eventPollMs,
-		heartbeatMs: config.eventHeartbeatMs
-	});
-	if (lifecycle) {
-		if (lifecycle.aborted) changeFeed.close();
-		else lifecycle.addEventListener("abort", () => changeFeed.close(), { once: true });
-	}
+	/**
+	* Services can register after this plugin's `apply` runs, so resolve their
+	* faces per request instead of caching the first (possibly undefined) value.
+	*/
+	const liveCore = () => coreOf(ctx) ?? core;
+	const liveRuntime = () => runtimeOf(ctx) ?? runtime;
+	/**
+	* `config.dataDir` is often unset in a stock install; both services resolve
+	* their own default, so prefer the effective path they expose. The feed is
+	* created lazily for the same load-order reason and rebuilt once the path
+	* becomes known.
+	*/
+	const currentDataDir = () => {
+		const rt = liveRuntime();
+		const co = liveCore();
+		return rt?.dataDir ?? rt?.config?.dataDir ?? co?.dataDir ?? co?.config?.dataDir;
+	};
+	let feed;
+	let feedDir;
+	const changeFeed = () => {
+		const dir = currentDataDir();
+		if (feed && feedDir !== dir) {
+			feed.close();
+			feed = void 0;
+		}
+		if (!feed) {
+			feedDir = dir;
+			feed = createChangeFeed({
+				dataDir: dir,
+				pollMs: config.eventPollMs,
+				heartbeatMs: config.eventHeartbeatMs
+			});
+			const created = feed;
+			if (lifecycle) {
+				if (lifecycle.aborted) created.close();
+				else lifecycle.addEventListener("abort", () => created.close(), { once: true });
+			}
+		}
+		return feed;
+	};
 	/**
 	* Read the panel's session marker. It is only a lookup key into core's
 	* session table, so a forged or stale value yields an empty session rather
@@ -676,7 +840,8 @@ function createRoutes(ctx, config, lifecycle) {
 	};
 	const inSession = (req, run) => {
 		const id = requestSession(req);
-		if (id && core?.runInSession) return core.runInSession(id, run);
+		const co = liveCore();
+		if (id && co?.runInSession) return co.runInSession(id, run);
 		return Promise.resolve().then(run);
 	};
 	return [
@@ -787,10 +952,12 @@ function createRoutes(ctx, config, lifecycle) {
 				try {
 					const url = new URL(req.url ?? "/", "http://localhost");
 					const session = requestSession(req);
-					conditionalJson(req, res, await inSession(req, () => buildOverview(tools, url.searchParams.get("scope") ?? "project", core, {
+					const stamp = await documentStamp(currentDataDir());
+					conditionalJson(req, res, await inSession(req, () => buildOverview(tools, url.searchParams.get("scope") ?? "project", liveCore(), {
 						mode: url.searchParams.get("mode") === "summary" ? "summary" : "full",
 						cache: overviewCache,
-						session
+						session,
+						stamp
 					})));
 				} catch (error) {
 					json(res, 500, {
@@ -875,6 +1042,43 @@ function createRoutes(ctx, config, lifecycle) {
 		},
 		{
 			kind: "exact",
+			path: "/api/dsh-env/changes",
+			auth: "anonymous",
+			handler: async (req, res) => {
+				if (!guard(req, res, "GET", config)) return;
+				const url = new URL(req.url ?? "/", "http://localhost");
+				const cursor = Number(url.searchParams.get("cursor") ?? "0");
+				if (!Number.isFinite(cursor) || cursor < 0) {
+					json(res, 400, {
+						ok: false,
+						error: {
+							code: "E_VALUE_INVALID",
+							message: "cursor must be a non-negative integer"
+						}
+					});
+					return;
+				}
+				const defaultWait = config.eventWaitMs ?? 25e3;
+				const requested = Number(url.searchParams.get("timeoutMs") ?? defaultWait);
+				const waitMs = Math.min(Math.max(Number.isFinite(requested) ? requested : defaultWait, 1e3), 55e3);
+				const abort = requestAbortSignal(req, res, waitMs + 5e3);
+				try {
+					const result = await changeFeed().waitForChange(cursor, waitMs, abort.signal);
+					if (!res.destroyed) json(res, 200, {
+						ok: true,
+						data: {
+							...result,
+							cursor: result.revision,
+							at: (/* @__PURE__ */ new Date()).toISOString()
+						}
+					});
+				} finally {
+					abort.dispose();
+				}
+			}
+		},
+		{
+			kind: "exact",
 			path: "/api/dsh-env/events",
 			auth: "anonymous",
 			handler: (req, res) => {
@@ -886,7 +1090,7 @@ function createRoutes(ctx, config, lifecycle) {
 				res.setHeader("connection", "keep-alive");
 				res.setHeader("x-accel-buffering", "no");
 				res.flushHeaders?.();
-				const unsubscribe = changeFeed.subscribe(res);
+				const unsubscribe = changeFeed().subscribe(res);
 				req.once("close", unsubscribe);
 				res.once("close", unsubscribe);
 			}
@@ -900,7 +1104,8 @@ function createRoutes(ctx, config, lifecycle) {
 				const abort = requestAbortSignal(req, res, config.timeoutMs);
 				try {
 					const body = JSON.parse(await readBody(req, config.maxBodyBytes));
-					if (!runtime?.resolveConfigConflict || !runtime.discardConfigChanges) {
+					const rt = liveRuntime();
+					if (!rt?.resolveConfigConflict || !rt.discardConfigChanges) {
 						json(res, 501, {
 							ok: false,
 							error: {
@@ -912,7 +1117,7 @@ function createRoutes(ctx, config, lifecycle) {
 					}
 					let data;
 					if (body.action === "discard") {
-						await runtime.discardConfigChanges();
+						await rt.discardConfigChanges();
 						data = { discarded: true };
 					} else if (body.action === "resolve") {
 						if (!body.choices || typeof body.choices !== "object" || Array.isArray(body.choices)) throw new Error("choices must be an object");
@@ -921,7 +1126,7 @@ function createRoutes(ctx, config, lifecycle) {
 							if (value !== "mine" && value !== "disk") throw new Error(`invalid conflict choice for ${path}`);
 							choices[path] = value;
 						}
-						data = await runtime.resolveConfigConflict(choices);
+						data = await rt.resolveConfigConflict(choices);
 					} else throw new Error("action must be resolve or discard");
 					overviewCache.clear();
 					if (!res.destroyed) json(res, 200, {

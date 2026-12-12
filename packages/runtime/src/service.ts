@@ -745,6 +745,14 @@ export class EnvRuntimeService extends Service {
   private jobsRefreshAt = 0;
   private jobsRefresh?: Promise<void>;
 
+  /**
+   * Effective data directory. Public so the panel can watch `runtime.json`
+   * even when `config.dataDir` is left to the service default.
+   */
+  get dataDir(): string {
+    return dirname(this.docPath);
+  }
+
   constructor(ctx: Context, config: Config) {
     super(ctx, "envRuntime");
     this.config = config;

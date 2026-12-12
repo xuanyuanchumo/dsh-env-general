@@ -18,6 +18,13 @@ export interface ApiClientOptions {
   fetch?: FetchLike;
   /** EventSource factory; defaults to the browser constructor outside tests/SSR. */
   eventSource?: (url: string) => EventSource;
+  /**
+   * Allow the long-poll fallback when `EventSource` is unavailable. Defaults to
+   * true inside a browser and false in SSR/tests without a document. A host
+   * that loads the panel from `dsh-app://` can lack `EventSource`; the JSON
+   * long poll carries the same `changed` signal over `fetch`.
+   */
+  pollFallback?: boolean;
 }
 
 export interface ApiClient {
@@ -121,7 +128,13 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
   let events: EventSource | undefined;
   let eventsOpened = false;
   let lastLocalWriteAt = 0;
+  let polling = false;
+  let pollAbort: AbortController | undefined;
+  let pollCursor = 0;
   const channelName = "dsh-env-panel-changes";
+  const POLL_WAIT_MS = 25_000;
+  const POLL_RETRY_MS = 3_000;
+  const LOCAL_WRITE_QUIET_MS = 1_500;
 
   function emitChange(): void {
     for (const listener of listeners) listener();
@@ -152,8 +165,10 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
    */
   function ensureEvents(): EventSource | undefined {
     if (events) return events;
-    if (!options.eventSource && typeof document === "undefined") return undefined;
-    if (!options.eventSource && typeof EventSource !== "function") return undefined;
+    if (!options.eventSource && typeof EventSource !== "function") {
+      startPolling();
+      return undefined;
+    }
     try {
       const source = options.eventSource
         ? options.eventSource(apiUrl("api/dsh-env/events", base()))
@@ -161,7 +176,7 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
       source.addEventListener("changed", () => {
         // A local write already woke panels immediately; avoid a second reload
         // when the file watcher notices the same save.
-        if (Date.now() - lastLocalWriteAt < 1_500) return;
+        if (Date.now() - lastLocalWriteAt < LOCAL_WRITE_QUIET_MS) return;
         emitChange();
       });
       source.addEventListener("open", () => {
@@ -169,19 +184,97 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
         if (eventsOpened) emitChange();
         eventsOpened = true;
       });
+      source.addEventListener("error", () => {
+        // A permanent protocol failure (EventSource.CLOSED) will not recover on
+        // its own. Switch to the JSON long poll instead of silently losing
+        // cross-process updates.
+        if (source.readyState === 2) {
+          closeEvents();
+          startPolling();
+        }
+      });
       events = source;
       return source;
     } catch {
-      // `dsh-app://` or a restricted WebView may reject EventSource; local
-      // BroadcastChannel notifications still work.
+      // `dsh-app://` or a restricted WebView may reject EventSource; the JSON
+      // long poll carries the same "changed" signal over fetch.
+      startPolling();
       return undefined;
     }
+  }
+
+  function pollEnabled(): boolean {
+    return options.pollFallback ?? typeof document !== "undefined";
+  }
+
+  function stopPolling(): void {
+    polling = false;
+    pollAbort?.abort();
+    pollAbort = undefined;
+  }
+
+  function wait(ms: number, signal: AbortSignal): Promise<void> {
+    return new Promise((resolve) => {
+      const timer = setTimeout(resolve, ms);
+      signal.addEventListener(
+        "abort",
+        () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        { once: true },
+      );
+    });
+  }
+
+  /**
+   * Transport fallback used when `EventSource` cannot open. One request is held
+   * open server-side for up to 25 s and answers only when the shared documents
+   * move or the window elapses, so idle panels do not poll in a tight loop.
+   */
+  function startPolling(): void {
+    if (polling || !pollEnabled()) return;
+    polling = true;
+    const controller = new AbortController();
+    pollAbort = controller;
+    void (async () => {
+      while (polling && !controller.signal.aborted) {
+        try {
+          const response = await fetchImpl(
+            apiUrl(`api/dsh-env/changes?cursor=${pollCursor}&timeoutMs=${POLL_WAIT_MS}`, base()),
+            {
+              cache: "no-store",
+              headers: { "x-dsh-env-desktop": "1" },
+              signal: controller.signal,
+            },
+          );
+          if (!response.ok) throw new Error(`change poll failed: ${response.status}`);
+          const body = (await response.json()) as ApiEnvelope;
+          if (!body || body.ok === false) throw new Error("change poll rejected");
+          const data = body.data as
+            | { cursor?: unknown; changed?: unknown; reset?: unknown }
+            | undefined;
+          const next = Number(data?.cursor);
+          if (Number.isFinite(next) && next >= 0) pollCursor = next;
+          if (
+            (data?.changed === true || data?.reset === true) &&
+            Date.now() - lastLocalWriteAt >= LOCAL_WRITE_QUIET_MS
+          ) {
+            emitChange();
+          }
+        } catch {
+          if (controller.signal.aborted || !polling) return;
+          await wait(POLL_RETRY_MS, controller.signal);
+        }
+      }
+    })();
   }
 
   function closeEvents(): void {
     events?.close();
     events = undefined;
     eventsOpened = false;
+    stopPolling();
   }
 
   /** Wake this panel and sibling panels after a successful write. */
@@ -190,7 +283,6 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
     emitChange();
     if (listeners.size > 0) ensureChannel()?.postMessage({ type: "changed" });
   }
-
   async function request<T = unknown>(path: string, init?: RequestInit): Promise<T> {
     const baseUrl = base();
     const url = apiUrl(path, baseUrl);

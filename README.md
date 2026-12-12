@@ -6,7 +6,7 @@
 
 DeepSeek Harness（DSH）的统一环境与运行时管理器。用一个插件管理六层作用域的环境变量，以及 Node、npm、pnpm、Python、Java、Maven、Go、Rust 等运行时的版本安装与切换。
 
-> 当前状态：**v0.9.30 跨进程实时与字段级冲突闭环**。在 v0.9.29 的端到端取消与边界收口之上，本轮补两条剩余边界：①面板通过 `GET /api/dsh-env/events` 订阅 SSE，宿主轮询同一 `dataDir` 下 `state.json` / `runtime.json` 的元数据，跨 DSH 进程广播 `changed` 事件；同浏览器上下文继续用 `BroadcastChannel`，本地写有 1.5 s 抑制窗口，连接随最后一个订阅者和插件卸载回收。②配置冲突从整份拒绝升级为字段级选择：冲突错误携带 `details.conflicts`，`POST /api/dsh-env/conflict` 支持逐字段选择 `mine` / `disk` 后原子保存，或放弃内存修改重载磁盘；面板按字段显示基线与两侧预览。新增 SSE、冲突选择、生命周期和错误详情测试，六个包通过 `pnpm gate`（792 个测试 + 五包覆盖率阈值，43 个工具）。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §15–§85](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
+> 当前状态：**v0.9.31 跨进程变更的取数与传输兜底**。在 v0.9.30 的 SSE 与字段级冲突之上，本轮补三条取数/传输边界：①core 每次成功持久化后写 `<dataDir>/.dsh-env-change.json`；宿主走 KV 存储时磁盘上没有 `state.json`，该标记成为文件/KV 后端共用的变更信号；②`/overview` 缓存签名纳入 `state.json`、`runtime.json` 与变更标记的元数据戳，另一进程修改 runtime 配置、作业或日志后不会继续返回旧 body 或 304；③新增 `GET /api/dsh-env/changes` 长轮询与单调 revision，`EventSource` 不可用或进入 `CLOSED` 时客户端自动切换到 fetch 通道，25 s/轮、错误退避 3 s，`cursor` 超前返回 `reset` 触发重读。同时公开服务的有效 `dataDir`，服务晚注册时按请求重解析。六个包通过 `pnpm gate`（801 个测试 + 五包覆盖率阈值，43 个工具）。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §15–§86](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
 
 ## 解决什么问题
 
@@ -45,7 +45,7 @@ DSH 的 profile、项目与会话各自有环境需求，但环境变量和运�
 - [数据与存储设计](./docs/design/05-数据与存储设计.md)
 - [接口契约](./docs/design/06-接口契约.md)
 - [测试与验收](./docs/design/07-测试与验收.md) ｜ [实施计划](./docs/design/08-实施计划.md)
-- [实现说明（v0.9.30）](./docs/implementation/00-实现说明.md)
+- [实现说明（v0.9.31）](./docs/implementation/00-实现说明.md)
 - [一致性审计与优化建议](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)
 - 参考项目研究：[XuanSysEnv 研究](./docs/research/00-项目研究总览.md)
 
@@ -77,8 +77,8 @@ packages/
 pnpm install
 pnpm engine:check     # Node >=24.11.0；gate 首步也会执行
 pnpm -r run check     # 每个包格式 + Lint + 类型
-pnpm -r run test      # 792 个测试
-pnpm test:coverage    # 792 个测试 + 分包含覆盖率阈值
+pnpm -r run test      # 801 个测试
+pnpm test:coverage    # 801 个测试 + 分包含覆盖率阈值
 pnpm eol:check        # 校验 LF；.bat/.cmd 允许 CRLF
 pnpm docs:check       # 对照覆盖率和测试数，校验文档硬数字
 pnpm -r run build     # vp pack + tsc 声明

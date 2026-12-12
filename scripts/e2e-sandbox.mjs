@@ -235,6 +235,30 @@ async function main() {
     events.contentType,
   );
 
+  // Hosts without EventSource use the JSON long poll instead; it must answer
+  // only after a shared document moves, not on a fixed interval.
+  await page.evaluate(() => {
+    window.__dshEnvPoll = fetch("/api/dsh-env/changes?cursor=0&timeoutMs=3000").then(
+      (response) => response.json(),
+    );
+  });
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  const write = await api("env_set", {
+    scope: "project",
+    key: "DSH_ENV_E2E_POLL",
+    value: "1",
+    dryRun: false,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 1_500));
+  const longPoll = await page.evaluate(async () => ({
+    body: await window.__dshEnvPoll,
+  }));
+  check(
+    "long-poll change endpoint",
+    write.body?.ok === true && longPoll.body?.data?.changed === true,
+    JSON.stringify({ write: write.body?.data, data: longPoll.body?.data }),
+  );
+
   const overview = await page.evaluate(async () => {
     const response = await fetch("/api/dsh-env/overview?scope=project", { credentials: "include" });
     return { status: response.status, body: await response.json() };
@@ -627,7 +651,7 @@ async function main() {
   check("audit CSV", audit.body.data?.csv?.startsWith("seq,ts,op,scope"));
   const unset = await api("env_unset", {
     scope: "project",
-    keys: ["DSH_ENV_E2E"],
+    keys: ["DSH_ENV_E2E", "DSH_ENV_E2E_POLL"],
     dryRun: false,
   });
   check("env_unset applied", unset.status === 200);

@@ -14,6 +14,8 @@ export interface Config {
     eventPollMs?: number;
     /** Idle SSE keep-alive interval. */
     eventHeartbeatMs?: number;
+    /** Default long-poll window for hosts without `EventSource`. */
+    eventWaitMs?: number;
 }
 /** Schemastery schema of {@link Config}. */
 export declare const Config: Schema<Config>;
@@ -27,7 +29,9 @@ export interface ToolRegistry {
 }
 /** Optional face of the core service used for a merged, read-only view. */
 export interface CoreFace {
-    /** Public core config; only the data directory is needed for file watching. */
+    /** Effective data directory, including the service default. */
+    dataDir?: string;
+    /** Public core config; older hosts expose only `config.dataDir`. */
     config?: {
         dataDir?: string;
     };
@@ -115,6 +119,13 @@ export declare function buildOverview(tools: ToolRegistry, requestedScope: strin
     cache?: Map<string, OverviewCacheEntry>;
     /** Panel session id; keeps two sessions from sharing one cached body. */
     session?: string;
+    /**
+     * Metadata stamp of `state.json`, `runtime.json` and the change marker.
+     * Scope revisions cover env writes, but another host can change runtime
+     * configuration, job history or the journal without touching them; the
+     * stamp keeps the cached body from masking a cross-process change.
+     */
+    stamp?: string;
 }): Promise<Record<string, unknown>>;
 /** Build the PATH probe payload: saved selection plus the probed segments. */
 export declare function buildPaths(tools: ToolRegistry, options?: {

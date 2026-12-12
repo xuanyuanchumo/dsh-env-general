@@ -3718,6 +3718,13 @@ var EnvRuntimeService = class extends Service {
 	saveRetryAttempts = 0;
 	jobsRefreshAt = 0;
 	jobsRefresh;
+	/**
+	* Effective data directory. Public so the panel can watch `runtime.json`
+	* even when `config.dataDir` is left to the service default.
+	*/
+	get dataDir() {
+		return dirname(this.docPath);
+	}
 	constructor(ctx, config) {
 		super(ctx, "envRuntime");
 		this.config = config;
