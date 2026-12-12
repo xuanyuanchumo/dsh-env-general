@@ -2,6 +2,7 @@ import { Service, type Context } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
 import { type WindowsScope, type WindowsWriteScope } from "./windows.js";
 import { type OsDomain, type OsDomainRead } from "./domains.js";
+import { type OsInventory, type OsInventoryOptions, type OsScanView } from "./inventory.js";
 /** Plugin configuration for system providers. */
 export interface Config {
     /**
@@ -20,6 +21,13 @@ export interface Config {
     sampleShell: boolean;
     /** `clean` skips user rc files; `login` preserves the old behavior. */
     shellSampleMode: "clean" | "login";
+    /**
+     * Warm the OS-domain inventory once after activation. The scan is deferred
+     * and unref'd, so it never blocks host startup or keeps the process alive.
+     */
+    inventoryWarmup?: boolean;
+    /** Reuse a completed inventory for this long; 0 disables reuse. */
+    inventoryCacheMs?: number;
 }
 /** Schemastery schema of {@link Config}. */
 export declare const Config: Schema<Config>;
@@ -41,7 +49,15 @@ export interface EnvSystemDeps {
 export declare class EnvSystemService extends Service {
     readonly config: Config;
     private readonly deps;
+    private readonly inventoryCache;
     constructor(ctx: Context, config: Config, deps?: EnvSystemDeps);
+    /**
+     * Kick the deferred startup scan and return a disposer. The timer is
+     * intentionally short but asynchronous: service registration must finish
+     * before the first registry query, and an unref'd timer cannot hold the host
+     * process open during shutdown.
+     */
+    start(): () => void;
     /**
      * The registry is writable only when a human enabled the session-only panel
      * opt-in on the core service. The provider never turns this on by itself;
@@ -61,9 +77,18 @@ export declare class EnvSystemService extends Service {
     /**
      * Read the surrounding environment domains without writing anything. Each
      * row reports availability separately so one unreadable domain (an unelevated
-     * machine store, a missing profile) never hides the others.
+     * machine store, a missing profile) never hides the others. Public callers go
+     * through the inventory cache so a startup warm-up and a panel open share one
+     * scan; `readDomains` is the uncached primitive used by that cache.
      */
     domains(ids?: readonly OsDomain[]): Promise<OsDomainRead[]>;
+    /** Cached inventory with a values-free status projection. */
+    inventory(ids?: readonly OsDomain[], options?: OsInventoryOptions): Promise<OsInventory>;
+    /** Last scan status, starting a background scan when none is in flight. */
+    scanStatus(ids?: readonly OsDomain[]): Promise<OsScanView>;
+    /** Drop cached OS values after a write or a cross-process change. */
+    invalidate(): void;
+    private readDomains;
     /** Apply changes to one OS scope and verify them. */
     write(scope: "user" | "sys", changes: SystemWrite): Promise<void>;
     private writeRaw;

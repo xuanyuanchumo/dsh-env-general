@@ -402,7 +402,7 @@ async function readShellProfiles(files = shellProfileFiles()) {
 		unresolved: [...unresolved]
 	};
 }
-function messageOf$2(error) {
+function messageOf$3(error) {
 	return error instanceof Error ? error.message : String(error);
 }
 function processValues(env) {
@@ -424,7 +424,7 @@ async function readWindowsDomain(id, deps) {
 		return {
 			id,
 			available: false,
-			reason: messageOf$2(error),
+			reason: messageOf$3(error),
 			writable: false,
 			values: {}
 		};
@@ -474,7 +474,7 @@ async function readOsDomains(ids = OS_DOMAINS, deps = {}) {
 					source = shell.files.length > 0 ? `实时采样 ${shell.files.join(", ")}` : "实时采样未返回文件";
 				} catch (sampleError) {
 					shell = await readShell();
-					source = `实时采样失败，回退配置文件：${messageOf$2(sampleError)}`;
+					source = `实时采样失败，回退配置文件：${messageOf$3(sampleError)}`;
 				}
 				else {
 					shell = await readShell();
@@ -492,7 +492,7 @@ async function readOsDomains(ids = OS_DOMAINS, deps = {}) {
 				out.push({
 					id,
 					available: false,
-					reason: messageOf$2(error),
+					reason: messageOf$3(error),
 					writable: false,
 					values: {}
 				});
@@ -544,7 +544,7 @@ async function readOsDomains(ids = OS_DOMAINS, deps = {}) {
 			out.push({
 				id,
 				available: false,
-				reason: messageOf$2(error),
+				reason: messageOf$3(error),
 				writable: false,
 				values: {}
 			});
@@ -577,6 +577,282 @@ function mergeDomains(domains) {
 	}
 	return merged;
 }
+// src/inventory.ts
+/**
+* Process-local inventory cache around the read-only OS environment domains.
+*
+* A panel can open long after plugin activation, but the first paint must not
+* pay for three registry queries or a shell-profile read. The cache warms in the
+* background, serves a stale snapshot while one refresh is in flight, and keeps
+* only one reader per domain set so repeated route calls cannot stampede the OS.
+*
+* Values stay in memory only. The status projection deliberately exposes counts
+* and reasons, never values: the OS panel still goes through `env_os` for the
+* masked rows.
+*/
+const DEFAULT_CACHE_MS = 3e4;
+function messageOf$2(error) {
+	return error instanceof Error ? error.message : String(error);
+}
+function iso(value) {
+	return new Date(value).toISOString();
+}
+/** Keep a stable request order and reject duplicates while preserving caller order. */
+function normalizeDomains(ids, fallback) {
+	const requested = ids && ids.length > 0 ? ids : fallback;
+	const out = [];
+	for (const id of requested) {
+		if (!OS_DOMAINS.includes(id) || out.includes(id)) continue;
+		out.push(id);
+	}
+	return out;
+}
+/** Cache key is order-insensitive; the read still preserves caller order. */
+function cacheKey(domains) {
+	return [...domains].sort().join("|");
+}
+function summarize(domains) {
+	return domains.map((domain) => ({
+		id: domain.id,
+		available: domain.available,
+		writable: domain.writable,
+		count: Object.keys(domain.values).length,
+		...domain.source ? { source: domain.source } : {},
+		...domain.reason ? { reason: domain.reason } : {},
+		...domain.unresolved && domain.unresolved.length > 0 ? { unresolved: domain.unresolved.length } : {}
+	}));
+}
+function stateOf(domains) {
+	if (domains.length === 0) return "error";
+	const available = domains.filter((domain) => domain.available).length;
+	if (available === 0) return "error";
+	return available === domains.length ? "ready" : "degraded";
+}
+/**
+* Single-flight, stale-while-revalidate cache for OS domain reads.
+*
+* `get()` never rejects for a reader failure: it returns an error projection so
+* the panel can show the degraded state and keep its other tabs usable.
+*/
+var OsInventoryCache = class {
+	entries = /* @__PURE__ */ new Map();
+	inflight = /* @__PURE__ */ new Map();
+	starts = /* @__PURE__ */ new Map();
+	failures = /* @__PURE__ */ new Map();
+	deps;
+	cacheMs;
+	revision = 0;
+	disposed = false;
+	constructor(deps) {
+		this.deps = deps;
+		this.cacheMs = typeof deps.cacheMs === "number" && Number.isFinite(deps.cacheMs) ? Math.max(0, Math.trunc(deps.cacheMs)) : DEFAULT_CACHE_MS;
+	}
+	/** Last known status without starting a read. */
+	status(ids) {
+		const list = this.resolve(ids);
+		const key = cacheKey(list);
+		const entry = this.entries.get(key);
+		if (entry) {
+			const ageMs = Math.max(0, this.now() - entry.capturedAt);
+			const stale = entry.invalidated || this.cacheMs === 0 || ageMs > this.cacheMs;
+			return this.project(entry, stale, this.inflight.has(key));
+		}
+		const failure = this.failures.get(key);
+		if (failure) {
+			if (this.inflight.has(key)) return this.emptyScan(list, "scanning", "request", this.starts.get(key), true);
+			const scan = this.emptyScan(list, "error", failure.trigger, failure.startedAt, false);
+			scan.finishedAt = iso(failure.capturedAt);
+			scan.durationMs = failure.durationMs;
+			scan.error = failure.error;
+			return scan;
+		}
+		const startedAt = this.starts.get(key);
+		return this.emptyScan(list, startedAt === void 0 ? "idle" : "scanning", startedAt === void 0 ? "request" : "request", startedAt, this.inflight.has(key));
+	}
+	/** Read a set, reusing a fresh snapshot when possible. */
+	async get(ids, options = {}) {
+		const list = this.resolve(ids);
+		const key = cacheKey(list);
+		const entry = this.entries.get(key);
+		const fresh = entry !== void 0 && !entry.invalidated && this.cacheMs > 0 && this.now() - entry.capturedAt <= this.cacheMs;
+		if (entry && fresh && options.force !== true) return {
+			domains: entry.domains,
+			scan: this.project(entry, false, false)
+		};
+		if (entry && !entry.invalidated && this.cacheMs > 0 && options.force !== true) {
+			this.background(list, key, options.trigger ?? "request");
+			return {
+				domains: entry.domains,
+				scan: this.project(entry, true, true)
+			};
+		}
+		return this.run(list, key, options.trigger ?? (options.force === true ? "refresh" : "request"));
+	}
+	/** Force one read and wait for it. */
+	refresh(ids, trigger = "refresh") {
+		const list = this.resolve(ids);
+		return this.run(list, cacheKey(list), trigger);
+	}
+	/**
+	* Drop cached values after a write. The next caller performs a fresh read;
+	* an in-flight scan is detached so its pre-write result cannot be published.
+	*/
+	invalidate() {
+		for (const entry of this.entries.values()) entry.invalidated = true;
+		this.entries.clear();
+		this.inflight.clear();
+		this.starts.clear();
+		this.failures.clear();
+	}
+	/** Stop publishing results from scans still running at plugin teardown. */
+	dispose() {
+		this.disposed = true;
+		this.entries.clear();
+		this.inflight.clear();
+		this.starts.clear();
+		this.failures.clear();
+	}
+	now() {
+		return this.deps.now?.() ?? Date.now();
+	}
+	resolve(ids) {
+		return normalizeDomains(ids, this.deps.defaultDomains());
+	}
+	background(list, key, trigger) {
+		if (this.disposed || this.inflight.has(key)) return;
+		this.run(list, key, trigger).catch(() => void 0);
+	}
+	run(list, key, trigger) {
+		if (this.disposed) return Promise.resolve(this.fatal(list, "inventory disposed"));
+		const current = this.inflight.get(key);
+		if (current) return current;
+		const startedAt = this.now();
+		this.starts.set(key, startedAt);
+		let promise;
+		promise = (async () => {
+			let domains = [];
+			let error;
+			try {
+				domains = await this.deps.read(list);
+			} catch (reason) {
+				error = messageOf$2(reason);
+			}
+			const capturedAt = this.now();
+			const durationMs = Math.max(0, capturedAt - startedAt);
+			const attached = this.inflight.get(key) === promise;
+			if (error || domains.length === 0) {
+				const detail = error ?? "no OS domains were read";
+				this.entries.delete(key);
+				this.failures.set(key, {
+					startedAt,
+					capturedAt,
+					durationMs,
+					trigger,
+					error: detail
+				});
+				return this.fatal(list, detail, startedAt, capturedAt, durationMs, trigger);
+			}
+			if (this.disposed || !attached) {
+				const scan = this.project({
+					domains,
+					startedAt,
+					capturedAt,
+					durationMs,
+					trigger,
+					revision: this.revision,
+					invalidated: true
+				}, true, false);
+				return {
+					domains,
+					scan
+				};
+			}
+			this.revision += 1;
+			this.failures.delete(key);
+			const entry = {
+				domains,
+				startedAt,
+				capturedAt,
+				durationMs,
+				trigger,
+				revision: this.revision,
+				invalidated: false
+			};
+			this.entries.set(key, entry);
+			return {
+				domains,
+				scan: this.project(entry, false, false)
+			};
+		})();
+		this.inflight.set(key, promise);
+		promise.then(() => {
+			if (this.inflight.get(key) === promise) {
+				this.inflight.delete(key);
+				this.starts.delete(key);
+			}
+		}, () => {
+			if (this.inflight.get(key) === promise) {
+				this.inflight.delete(key);
+				this.starts.delete(key);
+			}
+		});
+		return promise;
+	}
+	project(entry, stale, refreshing) {
+		const domains = summarize(entry.domains);
+		const available = domains.filter((domain) => domain.available).length;
+		return {
+			state: stateOf(entry.domains),
+			trigger: entry.trigger,
+			startedAt: iso(entry.startedAt),
+			finishedAt: iso(entry.capturedAt),
+			durationMs: entry.durationMs,
+			ageMs: Math.max(0, this.now() - entry.capturedAt),
+			stale,
+			refreshing,
+			revision: entry.revision,
+			cacheMs: this.cacheMs,
+			domains,
+			available,
+			unavailable: domains.length - available,
+			total: domains.length,
+			entries: domains.filter((domain) => domain.available).reduce((total, domain) => total + domain.count, 0)
+		};
+	}
+	emptyScan(list, state, trigger, startedAt, refreshing = false) {
+		return {
+			state,
+			trigger,
+			...startedAt !== void 0 ? { startedAt: iso(startedAt) } : {},
+			stale: true,
+			refreshing,
+			revision: this.revision,
+			cacheMs: this.cacheMs,
+			domains: list.map((id) => ({
+				id,
+				available: false,
+				writable: false,
+				count: 0,
+				reason: state === "idle" ? "尚未扫描" : state === "scanning" ? "正在扫描" : "扫描失败"
+			})),
+			available: 0,
+			unavailable: list.length,
+			total: list.length,
+			entries: 0
+		};
+	}
+	fatal(list, error, startedAt, capturedAt, durationMs, trigger = "request") {
+		const scan = this.emptyScan(list, "error", trigger, startedAt, false);
+		scan.error = error;
+		if (capturedAt !== void 0) scan.finishedAt = iso(capturedAt);
+		if (durationMs !== void 0) scan.durationMs = durationMs;
+		scan.revision = this.revision;
+		return {
+			domains: [],
+			scan
+		};
+	}
+};
 // src/shell-sample.ts
 /**
 * Opt-in shell sampling: resolve the environment a shell would actually
@@ -724,7 +1000,9 @@ const Config = Schema.object({
 	pathLedger: Schema.boolean().default(true),
 	sanitizeEnv: Schema.boolean().default(true),
 	sampleShell: Schema.boolean().default(false),
-	shellSampleMode: Schema.union(["clean", "login"]).default("clean")
+	shellSampleMode: Schema.union(["clean", "login"]).default("clean"),
+	inventoryWarmup: Schema.boolean().default(true),
+	inventoryCacheMs: Schema.number().default(3e4)
 });
 /**
 * Invert a failed write against the pre-write snapshot. Keys that existed
@@ -773,6 +1051,7 @@ function assertSafeWrite(changes) {
 var EnvSystemService = class extends Service {
 	config;
 	deps;
+	inventoryCache;
 	constructor(ctx, config, deps = {}) {
 		super(ctx, "envSystem");
 		this.config = config;
@@ -783,6 +1062,31 @@ var EnvSystemService = class extends Service {
 			readPosix: deps.readPosix ?? readPosix,
 			writePosix: deps.writePosix ?? writePosix,
 			isElevated: deps.isElevated ?? isElevatedWindows
+		};
+		this.inventoryCache = new OsInventoryCache({
+			read: (ids) => this.readDomains(ids),
+			defaultDomains: () => this.capabilities().reads,
+			cacheMs: config.inventoryCacheMs
+		});
+	}
+	/**
+	* Kick the deferred startup scan and return a disposer. The timer is
+	* intentionally short but asynchronous: service registration must finish
+	* before the first registry query, and an unref'd timer cannot hold the host
+	* process open during shutdown.
+	*/
+	start() {
+		if (this.config.inventoryWarmup === false) return () => void 0;
+		let disposed = false;
+		const timer = setTimeout(() => {
+			if (disposed) return;
+			this.inventory(void 0, { trigger: "startup" }).catch(() => void 0);
+		}, 50);
+		timer.unref?.();
+		return () => {
+			disposed = true;
+			clearTimeout(timer);
+			this.inventoryCache.dispose();
 		};
 	}
 	/**
@@ -820,9 +1124,28 @@ var EnvSystemService = class extends Service {
 	/**
 	* Read the surrounding environment domains without writing anything. Each
 	* row reports availability separately so one unreadable domain (an unelevated
-	* machine store, a missing profile) never hides the others.
+	* machine store, a missing profile) never hides the others. Public callers go
+	* through the inventory cache so a startup warm-up and a panel open share one
+	* scan; `readDomains` is the uncached primitive used by that cache.
 	*/
 	async domains(ids) {
+		return (await this.inventory(ids)).domains;
+	}
+	/** Cached inventory with a values-free status projection. */
+	async inventory(ids, options = {}) {
+		return this.inventoryCache.get(ids, options);
+	}
+	/** Last scan status, starting a background scan when none is in flight. */
+	async scanStatus(ids) {
+		const current = this.inventoryCache.status(ids);
+		if (current.state === "idle" || current.stale && current.state !== "error") this.inventory(ids, { trigger: "request" }).catch(() => void 0);
+		return this.inventoryCache.status(ids);
+	}
+	/** Drop cached OS values after a write or a cross-process change. */
+	invalidate() {
+		this.inventoryCache.invalidate();
+	}
+	async readDomains(ids) {
 		let elevated = false;
 		try {
 			elevated = await this.isElevated();
@@ -868,6 +1191,8 @@ var EnvSystemService = class extends Service {
 			}
 			const code = error instanceof EnvError ? error.code : ErrorCode.providerFailed;
 			throw new EnvError(code, `${messageOf(error)}; previous values were restored`, { cause: error });
+		} finally {
+			this.inventoryCache.invalidate();
 		}
 	}
 	async writeRaw(scope, changes) {
@@ -948,6 +1273,7 @@ async function syncUserScope(system, scope, changes) {
 const name = "dsh-env-system";
 /** Mount the system provider service. */
 function apply(ctx, config) {
-	new EnvSystemService(ctx, config, { writeWindows: (scope, changes) => writeWindows(scope, changes, void 0, broadcastWindowsEnvironment) });
+	const service = new EnvSystemService(ctx, config, { writeWindows: (scope, changes) => writeWindows(scope, changes, void 0, broadcastWindowsEnvironment) });
+	ctx.effect(() => service.start(), "dsh-env-system: inventory warmup");
 }
-export { Config, ENVIRONMENT_BROADCAST_CHANNEL, EnvSystemService, OS_DOMAINS, OS_MERGE_ORDER, REGISTRY_PATHS, SHELL_SAMPLE_CANDIDATES, SHELL_SAMPLE_COMMAND, SHELL_SAMPLE_DEFAULTS, apply, broadcastWindowsEnvironment, classifyRegistryError, isElevatedWindows, isSecretName, mergeDomains, name, parseRegQuery, parseShellProfile, parseShellSample, posixProfilePath, readOsDomains, readPosix, readShellProfiles, readWindows, registryValueType, runShellCommand, sampleShellEnvironment, sanitizeEnv, shellProfileFiles, shellSampleArgs, syncSystemScope, syncUserScope, writePosix, writeWindows };
+export { Config, ENVIRONMENT_BROADCAST_CHANNEL, EnvSystemService, OS_DOMAINS, OS_MERGE_ORDER, OsInventoryCache, REGISTRY_PATHS, SHELL_SAMPLE_CANDIDATES, SHELL_SAMPLE_COMMAND, SHELL_SAMPLE_DEFAULTS, apply, broadcastWindowsEnvironment, classifyRegistryError, isElevatedWindows, isSecretName, mergeDomains, name, parseRegQuery, parseShellProfile, parseShellSample, posixProfilePath, readOsDomains, readPosix, readShellProfiles, readWindows, registryValueType, runShellCommand, sampleShellEnvironment, sanitizeEnv, shellProfileFiles, shellSampleArgs, syncSystemScope, syncUserScope, writePosix, writeWindows };

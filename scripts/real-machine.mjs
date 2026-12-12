@@ -4,7 +4,13 @@ import { join } from "node:path";
 import { Context } from "@deepseek-ai/cordis";
 import { EnvService, MemoryStateStore } from "../packages/core/lib/index.js";
 import { EnvRuntimeService, Config as RuntimeConfig } from "../packages/runtime/lib/index.js";
-import { readPosix, readWindows, readOsDomains, mergeDomains } from "../packages/system/lib/index.js";
+import {
+  readPosix,
+  readWindows,
+  readOsDomains,
+  mergeDomains,
+  OsInventoryCache,
+} from "../packages/system/lib/index.js";
 import { diffScopeWithOs } from "../packages/core/lib/index.js";
 
 const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-real-"));
@@ -66,6 +72,24 @@ try {
       `${drift.summary["os-only"]} os-only`,
     );
     check("drift report leaves HKCU unchanged", digest(await readWindows("user")) === beforeDigest);
+
+    const inventory = new OsInventoryCache({
+      read: (ids) => readOsDomains(ids),
+      defaultDomains: () => ["user", "sys", "volatile"],
+    });
+    const cold = await inventory.get(["user", "sys", "volatile"]);
+    check(
+      "inventory cold scan settles",
+      cold.scan.state !== "error" && cold.scan.available >= 1,
+      `${cold.scan.state} ${cold.scan.available}/${cold.scan.total} domains`,
+    );
+    const warm = await inventory.get(["user", "sys", "volatile"]);
+    check(
+      "inventory warm scan reuses snapshot",
+      warm.scan.revision === cold.scan.revision && warm.scan.stale === false,
+      `revision=${warm.scan.revision}`,
+    );
+    inventory.dispose();
   } else {
     const profile = await readPosix();
     check(

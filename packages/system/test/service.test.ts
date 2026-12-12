@@ -28,6 +28,39 @@ describe("EnvSystemService", () => {
     expect(deps.writeWindows).toHaveBeenCalledWith("sys", { set: { A: "1" }, unset: [] });
   });
 
+  it("skips the startup warmup when it is disabled", () => {
+    const service = new EnvSystemService(
+      new Context(),
+      { ...config, inventoryWarmup: false },
+      fakeDeps("win32"),
+    );
+    const stop = service.start();
+    expect(() => stop()).not.toThrow();
+  });
+
+  it("swallows a rejected startup scan instead of surfacing an unhandled rejection", async () => {
+    const service = new EnvSystemService(
+      new Context(),
+      { ...config, inventoryWarmup: true },
+      fakeDeps("win32"),
+    );
+    const inventory = vi.spyOn(service, "inventory").mockRejectedValueOnce(new Error("denied"));
+    const stop = service.start();
+    await vi.waitFor(() => expect(inventory).toHaveBeenCalled());
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    stop();
+    expect(inventory).toHaveBeenCalledTimes(1);
+  });
+
+  it("invalidates on demand and swallows a failed background status scan", async () => {
+    const service = new EnvSystemService(new Context(), config, fakeDeps("win32"));
+    service.invalidate();
+    const inventory = vi.spyOn(service, "inventory").mockRejectedValueOnce(new Error("denied"));
+    await expect(service.scanStatus()).resolves.toMatchObject({ state: "idle" });
+    await Promise.resolve();
+    expect(inventory).toHaveBeenCalledTimes(1);
+  });
+
   it("reports Windows capabilities for read and write scopes", async () => {
     const ctx = new Context();
     const service = new EnvSystemService(ctx, config, fakeDeps("win32"));
@@ -165,6 +198,49 @@ describe("EnvSystemService", () => {
       // Exercises the plugin wiring (broadcast-enabled write adapter) with an
       // empty change set, so the registry is only read, never modified.
       await expect(ctx.envSystem.write("user", { set: {}, unset: [] })).resolves.toBeUndefined();
+    }
+  });
+
+  it("warms one inventory scan after start without blocking registration", async () => {
+    vi.useFakeTimers();
+    try {
+      const deps = fakeDeps("win32");
+      const service = new EnvSystemService(
+        new Context(),
+        { ...config, inventoryWarmup: true, inventoryCacheMs: 60_000 },
+        deps,
+      );
+      const dispose = service.start();
+      expect(deps.readWindows).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(60);
+      const status = await service.scanStatus();
+      expect(status).toMatchObject({
+        state: "ready",
+        available: 3,
+        total: 3,
+        stale: false,
+      });
+      expect(deps.readWindows).toHaveBeenCalledTimes(3);
+      dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancels the deferred scan when the plugin effect is disposed", async () => {
+    vi.useFakeTimers();
+    try {
+      const deps = fakeDeps("win32");
+      const service = new EnvSystemService(
+        new Context(),
+        { ...config, inventoryWarmup: true },
+        deps,
+      );
+      service.start()();
+      await vi.advanceTimersByTimeAsync(60);
+      expect(deps.readWindows).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

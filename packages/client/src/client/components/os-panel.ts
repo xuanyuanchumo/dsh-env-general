@@ -22,11 +22,12 @@ function domainLabel(id: string): string {
 
 /**
  * Read-only inventory of the surrounding environment domains with a drift
- * view and an import path. Data is fetched lazily when the tab opens so the
- * first screen never pays for registry or shell reads.
+ * view and an import path. The value table is still fetched when the tab
+ * opens; only the values-free scan status is warmed by the overview card.
  */
 export function createOsPanel(ui: Ui) {
-  const { React, h, useState, useEffect, useCallback, icon, badge, t, scopeLabelOf } = ui;
+  const { React, h, useState, useEffect, useCallback, icon, badge, t, scopeLabelOf, formatTime } =
+    ui;
   const rowHeight = 34;
   const viewport = 360;
 
@@ -40,19 +41,24 @@ export function createOsPanel(ui: Ui) {
     const [selected, setSelected] = useState<Record<string, true>>({});
     const [scroll, setScroll] = useState(0);
 
-    const load = useCallback(async () => {
-      setLoading(true);
-      setError("");
-      try {
-        const next = await ui.request(`api/dsh-env/os?scope=${encodeURIComponent(scope)}`);
-        setData(next);
-        setSelected({});
-      } catch (reason) {
-        setError(errorText(reason));
-      } finally {
-        setLoading(false);
-      }
-    }, [scope]);
+    const load = useCallback(
+      async (force = false) => {
+        setLoading(true);
+        setError("");
+        try {
+          const next = await ui.request(
+            `api/dsh-env/os?scope=${encodeURIComponent(scope)}` + (force ? "&refresh=1" : ""),
+          );
+          setData(next);
+          setSelected({});
+        } catch (reason) {
+          setError(errorText(reason));
+        } finally {
+          setLoading(false);
+        }
+      },
+      [scope],
+    );
 
     useEffect(() => {
       void load();
@@ -73,6 +79,31 @@ export function createOsPanel(ui: Ui) {
     const chosen = filtered.filter((row) => selected[row.key] && importable(row));
     const summary = data?.summary || {};
     const warnings: string[] = Array.isArray(data?.warnings) ? data.warnings.map(String) : [];
+    const scan = data?.scan && typeof data.scan === "object" ? (data.scan as AnyRecord) : null;
+    const scanTime = scan?.finishedAt ? formatTime(scan.finishedAt) : "";
+    const scanText = !scan
+      ? data
+        ? t("os.scan.unsupported")
+        : ""
+      : scan.state === "idle" || scan.state === "scanning"
+        ? t("os.scan.scanning")
+        : scan.state === "error"
+          ? t("os.scan.error", { detail: String(scan.error || scan.domains?.[0]?.reason || "") })
+          : scan.stale
+            ? t("os.scan.stale", { time: scanTime || "…" })
+            : scan.state === "degraded"
+              ? t("os.scan.degraded", {
+                  available: Number(scan.available || 0),
+                  total: Number(scan.total || 0),
+                  entries: Number(scan.entries || 0),
+                  time: scanTime,
+                })
+              : t("os.scan.ready", {
+                  available: Number(scan.available || 0),
+                  total: Number(scan.total || 0),
+                  entries: Number(scan.entries || 0),
+                  time: scanTime,
+                });
 
     const toggle = (key: string) =>
       setSelected((current) => {
@@ -171,7 +202,7 @@ export function createOsPanel(ui: Ui) {
         }),
         h(
           "button",
-          { className: "dsh-env-btn", onClick: () => void load(), disabled: loading },
+          { className: "dsh-env-btn", onClick: () => void load(true), disabled: loading },
           loading ? h("span", { className: "dsh-env-spin" }) : icon("refresh", 13),
           t("os.refresh"),
         ),
@@ -198,6 +229,13 @@ export function createOsPanel(ui: Ui) {
           t("os.import", { count: chosen.length }),
         ),
       ),
+      scanText
+        ? h(
+            "div",
+            { className: "dsh-env-muted", style: { margin: "0 0 6px" }, title: scanText },
+            scanText,
+          )
+        : null,
       h(
         "div",
         { className: "dsh-env-sourcechain", style: { margin: "4px 0 8px" } },

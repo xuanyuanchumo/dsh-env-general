@@ -19,7 +19,14 @@ import type {
 } from "./types.js";
 import { conflictFields, errorText, isConfigConflict } from "./types.js";
 import { REPO_URL } from "./feedback.js";
-import { useAudit, useOverview, useToast, useUpdateReport, useVariableFilters } from "./hooks.js";
+import {
+  useAudit,
+  useOsStatus,
+  useOverview,
+  useToast,
+  useUpdateReport,
+  useVariableFilters,
+} from "./hooks.js";
 
 export function createApp(ui: Ui, parts: ClientParts) {
   const {
@@ -92,6 +99,11 @@ export function createApp(ui: Ui, parts: ClientParts) {
       loadMoreEntries,
       loadEffective,
     } = useOverview(ui, scope);
+    const {
+      data: osStatus,
+      error: osStatusError,
+      reloadOsStatus,
+    } = useOsStatus(ui, scope, refreshToken);
     const { audit, auditBusy, loadAudit } = useAudit(ui, scope, tab, auditScoped, setError);
     const { updateReport, setUpdateReport, updateBusy, runUpdateCheck } = useUpdateReport(
       ui,
@@ -218,6 +230,10 @@ export function createApp(ui: Ui, parts: ClientParts) {
     const openScope = (value: string) => {
       setScope(value);
       setTab("variables");
+      // The overview action means "show this scope's own variables", not
+      // whichever sub-view (effective/system) was open before.
+      setVariableMode("owned");
+      setFilter("");
       setRevealed({});
       setKindFilter("all");
     };
@@ -544,6 +560,9 @@ export function createApp(ui: Ui, parts: ClientParts) {
 
     const model: PanelModel = {
       data,
+      osStatus,
+      osStatusError,
+      reloadOsStatus,
       detailLoading,
       pageBusy,
       loadMoreEntries,

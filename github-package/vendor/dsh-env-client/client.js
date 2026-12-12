@@ -216,6 +216,70 @@
         loadEffective,
       };
     }
+    /**
+     * Values-free system inventory status. The server warms one scan at plugin
+     * activation; this hook only polls while that scan is idle, running, stale or
+     * refreshing, then stops. It deliberately drives the overview card without
+     * pulling thousands of OS values into first paint.
+     */
+    function useOsStatus(ui, scope, refreshToken = 0) {
+      const { React, useState, useEffect, useCallback, request } = ui;
+      const sequence = React.useRef(0);
+      const active = React.useRef(null);
+      const attempts = React.useRef(0);
+      const [data, setData] = useState(null);
+      const [error, setError] = useState("");
+      const reload = useCallback(async () => {
+        const id = ++sequence.current;
+        active.current?.abort();
+        const controller = new AbortController();
+        active.current = controller;
+        setError("");
+        try {
+          const next = await request(`api/dsh-env/os?status=1&scope=${encodeURIComponent(scope)}`, {
+            signal: controller.signal,
+          });
+          if (id === sequence.current) setData(next);
+        } catch (reason) {
+          if (controller.signal.aborted || id !== sequence.current) return;
+          setError(errorText(reason));
+        } finally {
+          if (active.current === controller) active.current = null;
+        }
+      }, [scope]);
+      useEffect(() => {
+        attempts.current = 0;
+        reload();
+        return () => {
+          sequence.current += 1;
+          active.current?.abort();
+        };
+      }, [reload, refreshToken]);
+      useEffect(() => {
+        const scan = data?.scan;
+        if (!scan) return;
+        if (!(
+          scan.state === "idle" ||
+          scan.state === "scanning" ||
+          scan.stale ||
+          scan.refreshing
+        )) {
+          attempts.current = 0;
+          return;
+        }
+        if (attempts.current >= 12) return;
+        const timer = setTimeout(() => {
+          attempts.current += 1;
+          reload();
+        }, 1200);
+        return () => clearTimeout(timer);
+      }, [data?.scan, reload]);
+      return {
+        data,
+        error,
+        reloadOsStatus: reload,
+      };
+    }
     function useAudit(ui, scope, tab, auditScoped, onError) {
       const { React, useState, useEffect, useCallback, callTool } = ui;
       const sequence = React.useRef(0);
@@ -427,6 +491,11 @@
           loadMoreEntries,
           loadEffective,
         } = useOverview(ui, scope);
+        const {
+          data: osStatus,
+          error: osStatusError,
+          reloadOsStatus,
+        } = useOsStatus(ui, scope, refreshToken);
         const { audit, auditBusy, loadAudit } = useAudit(ui, scope, tab, auditScoped, setError);
         const { updateReport, setUpdateReport, updateBusy, runUpdateCheck } = useUpdateReport(
           ui,
@@ -545,6 +614,8 @@
         const openScope = (value) => {
           setScope(value);
           setTab("variables");
+          setVariableMode("owned");
+          setFilter("");
           setRevealed({});
           setKindFilter("all");
         };
@@ -912,6 +983,9 @@
         const runtimeQuery = runtimeFilter.trim().toLowerCase();
         const model = {
           data,
+          osStatus,
+          osStatusError,
+          reloadOsStatus,
           detailLoading,
           pageBusy,
           loadMoreEntries,
@@ -6410,6 +6484,12 @@
         "os.masked": "密钥已掩码",
         "os.duplicates": "系统域大小写重复：{keys}",
         "os.degraded": "部分系统域读取失败（{count} 条告警），下表可能不完整：{detail}",
+        "os.scan.ready": "扫描于 {time} · {available}/{total} 域 · {entries} 项",
+        "os.scan.degraded": "{available}/{total} 域可读 · {entries} 项 · 扫描于 {time}",
+        "os.scan.scanning": "正在扫描系统环境…",
+        "os.scan.stale": "缓存于 {time}，正在后台刷新…",
+        "os.scan.error": "扫描失败：{detail}",
+        "os.scan.unsupported": "当前宿主未提供扫描状态",
         "os.empty": "没有可读的系统环境域。",
         "os.emptyHint":
           "在管理员进程中重启 DSH 可读取机器级作用域；空结果也可能表示该平台没有对应域。",
@@ -6498,6 +6578,13 @@
         "os.duplicates": "Case-duplicate OS keys: {keys}",
         "os.degraded":
           "Some domains could not be read ({count} warnings), so the table may be incomplete: {detail}",
+        "os.scan.ready": "Scanned {time} · {available}/{total} domains · {entries} values",
+        "os.scan.degraded":
+          "{available}/{total} domains readable · {entries} values · scanned {time}",
+        "os.scan.scanning": "Scanning the system environment…",
+        "os.scan.stale": "Cached {time}; refreshing in the background…",
+        "os.scan.error": "Scan failed: {detail}",
+        "os.scan.unsupported": "This host does not expose scan status",
         "os.empty": "No readable environment domain.",
         "os.emptyHint":
           "Restart DSH in an elevated process to read the machine scope; an empty result can also mean the platform has no such domain.",
@@ -6803,6 +6890,8 @@
           callTool,
           notify,
           load,
+          osStatus,
+          osStatusError,
         } = props;
         const [projectBusy, setProjectBusy] = useState("");
         const [pendingDelete, setPendingDelete] = useState("");
@@ -6858,6 +6947,24 @@
         const pending = data?.partial === true && detailLoading;
         const pendingValue = h("span", { className: "dsh-env-muted" }, "…");
         const pendingHint = (text) => h("div", { className: "dsh-env-metric-hint" }, text);
+        const osScan = osStatus?.scan;
+        const osScanning =
+          !osScan || osScan.state === "idle" || osScan.state === "scanning" || osScan.refreshing;
+        const osHint = osStatusError
+          ? `状态不可用：${osStatusError}`
+          : !osScan
+            ? osStatus
+              ? "当前宿主未提供扫描状态"
+              : "启动扫描中…"
+            : osScan.state === "error"
+              ? `扫描失败：${osScan.error || "部分系统域不可读"}`
+              : osScan.state === "idle" || osScan.state === "scanning"
+                ? "正在扫描系统环境…"
+                : osScan.state === "degraded"
+                  ? `${osScan.unavailable} 个域不可读 · 已读取 ${osScan.entries} 项`
+                  : osScan.stale
+                    ? `缓存于 ${osScan.finishedAt ? formatTime(osScan.finishedAt) : "较早时间"}，正在刷新…`
+                    : `${osScan.entries} 项 · ${osScan.finishedAt ? formatTime(osScan.finishedAt) : "已扫描"}`;
         return h(
           React.Fragment,
           null,
@@ -6903,6 +7010,28 @@
                     { className: "dsh-env-metric-hint" },
                     `${installedCount} 个已安装版本${runtimeRows.length > selectedRuntimes.length ? ` · ${runtimeRows.length - selectedRuntimes.length} 个未选` : ""}`,
                   ),
+            ),
+            h(
+              "div",
+              { className: "dsh-env-card" },
+              h("div", { className: "dsh-env-metric-label" }, icon("terminal", 14), "系统环境"),
+              h(
+                "div",
+                { className: "dsh-env-metric-value" },
+                osScan ? `${osScan.available}/${osScan.total}` : "…",
+              ),
+              h(
+                "div",
+                {
+                  className: "dsh-env-metric-hint",
+                  title: osHint,
+                },
+                osScanning && !osStatus
+                  ? "启动扫描中…"
+                  : osScan?.state === "error"
+                    ? "扫描失败"
+                    : osHint,
+              ),
             ),
             h(
               "div",
@@ -7793,11 +7922,22 @@
     }
     /**
      * Read-only inventory of the surrounding environment domains with a drift
-     * view and an import path. Data is fetched lazily when the tab opens so the
-     * first screen never pays for registry or shell reads.
+     * view and an import path. The value table is still fetched when the tab
+     * opens; only the values-free scan status is warmed by the overview card.
      */
     function createOsPanel(ui) {
-      const { React, h, useState, useEffect, useCallback, icon, badge, t, scopeLabelOf } = ui;
+      const {
+        React,
+        h,
+        useState,
+        useEffect,
+        useCallback,
+        icon,
+        badge,
+        t,
+        scopeLabelOf,
+        formatTime,
+      } = ui;
       const rowHeight = 34;
       const viewport = 360;
       return function OsPanel(props) {
@@ -7809,19 +7949,24 @@
         const [filter, setFilter] = useState("");
         const [selected, setSelected] = useState({});
         const [scroll, setScroll] = useState(0);
-        const load = useCallback(async () => {
-          setLoading(true);
-          setError("");
-          try {
-            const next = await ui.request(`api/dsh-env/os?scope=${encodeURIComponent(scope)}`);
-            setData(next);
-            setSelected({});
-          } catch (reason) {
-            setError(errorText(reason));
-          } finally {
-            setLoading(false);
-          }
-        }, [scope]);
+        const load = useCallback(
+          async (force = false) => {
+            setLoading(true);
+            setError("");
+            try {
+              const next = await ui.request(
+                `api/dsh-env/os?scope=${encodeURIComponent(scope)}` + (force ? "&refresh=1" : ""),
+              );
+              setData(next);
+              setSelected({});
+            } catch (reason) {
+              setError(errorText(reason));
+            } finally {
+              setLoading(false);
+            }
+          },
+          [scope],
+        );
         useEffect(() => {
           load();
         }, [load, refreshToken]);
@@ -7838,6 +7983,33 @@
         const chosen = filtered.filter((row) => selected[row.key] && importable(row));
         const summary = data?.summary || {};
         const warnings = Array.isArray(data?.warnings) ? data.warnings.map(String) : [];
+        const scan = data?.scan && typeof data.scan === "object" ? data.scan : null;
+        const scanTime = scan?.finishedAt ? formatTime(scan.finishedAt) : "";
+        const scanText = !scan
+          ? data
+            ? t("os.scan.unsupported")
+            : ""
+          : scan.state === "idle" || scan.state === "scanning"
+            ? t("os.scan.scanning")
+            : scan.state === "error"
+              ? t("os.scan.error", {
+                  detail: String(scan.error || scan.domains?.[0]?.reason || ""),
+                })
+              : scan.stale
+                ? t("os.scan.stale", { time: scanTime || "…" })
+                : scan.state === "degraded"
+                  ? t("os.scan.degraded", {
+                      available: Number(scan.available || 0),
+                      total: Number(scan.total || 0),
+                      entries: Number(scan.entries || 0),
+                      time: scanTime,
+                    })
+                  : t("os.scan.ready", {
+                      available: Number(scan.available || 0),
+                      total: Number(scan.total || 0),
+                      entries: Number(scan.entries || 0),
+                      time: scanTime,
+                    });
         const toggle = (key) =>
           setSelected((current) => {
             const next = { ...current };
@@ -7950,7 +8122,7 @@
               "button",
               {
                 className: "dsh-env-btn",
-                onClick: () => void load(),
+                onClick: () => void load(true),
                 disabled: loading,
               },
               loading ? h("span", { className: "dsh-env-spin" }) : icon("refresh", 13),
@@ -7987,6 +8159,17 @@
               t("os.import", { count: chosen.length }),
             ),
           ),
+          scanText
+            ? h(
+                "div",
+                {
+                  className: "dsh-env-muted",
+                  style: { margin: "0 0 6px" },
+                  title: scanText,
+                },
+                scanText,
+              )
+            : null,
           h(
             "div",
             {

@@ -230,10 +230,15 @@ function normalizeOsDomains(input, fallback) {
 }
 async function readDomainRows(ctx, domains) {
 	const system = systemOf(ctx);
-	if (system?.domains) return {
-		rows: await system.domains(domains),
-		platform: process.platform
-	};
+	if (system?.domains) {
+		const rows = await system.domains(domains);
+		const scan = system.scanStatus ? await system.scanStatus(domains).catch(() => void 0) : void 0;
+		return {
+			rows,
+			platform: process.platform,
+			...scan ? { scan } : {}
+		};
+	}
 	if (system) return {
 		rows: await readOsDomains(domains, { platform: process.platform }),
 		platform: process.platform
@@ -669,6 +674,7 @@ function envTools(ctx, options) {
 					summary: diff.summary,
 					osDuplicates: diff.osDuplicates,
 					reveal: showValues,
+					...read.scan ? { scan: read.scan } : {},
 					hint: wantsReveal && !approved ? "Reveal was not approved; values stay masked." : "Import os-only keys with action=import, or pass keys explicitly."
 				});
 			}

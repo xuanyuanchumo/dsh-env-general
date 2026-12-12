@@ -38,6 +38,16 @@ export {
   shellProfileFiles,
 } from "./domains.js";
 export type { OsDomain, OsDomainDeps, OsDomainRead, ShellProfileRead } from "./domains.js";
+export {
+  OsInventoryCache,
+  type OsInventory,
+  type OsInventoryDeps,
+  type OsInventoryOptions,
+  type OsScanDomainView,
+  type OsScanState,
+  type OsScanTrigger,
+  type OsScanView,
+} from "./inventory.js";
 export { syncSystemScope, syncUserScope } from "./sync.js";
 export type { ScopeChange, ScopeSyncResult, SystemScope, SystemTarget } from "./sync.js";
 
@@ -46,10 +56,13 @@ export const name = "dsh-env-system";
 
 /** Mount the system provider service. */
 export function apply(ctx: Context, config: Config): void {
-  new EnvSystemService(ctx, config, {
+  const service = new EnvSystemService(ctx, config, {
     // Plugin wiring opts into the post-write broadcast; the library default
     // stays silent so unit tests and embedders never spawn PowerShell.
     writeWindows: (scope, changes) =>
       writeWindows(scope, changes, undefined, broadcastWindowsEnvironment),
   });
+  // Deferred and unref'd: registration returns before any registry query, and
+  // an idle host can still exit without waiting for the inventory.
+  ctx.effect(() => service.start(), "dsh-env-system: inventory warmup");
 }

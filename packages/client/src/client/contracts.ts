@@ -47,6 +47,45 @@ export interface MachineStatusView {
   supported: boolean;
 }
 
+export type OsScanState = "idle" | "scanning" | "ready" | "degraded" | "error";
+
+export interface OsScanDomainView {
+  id: string;
+  available: boolean;
+  writable: boolean;
+  count: number;
+  source?: string;
+  reason?: string;
+  unresolved?: number;
+}
+
+export interface OsScanView {
+  state: OsScanState;
+  trigger?: string;
+  startedAt?: string;
+  finishedAt?: string;
+  durationMs?: number;
+  ageMs?: number;
+  stale: boolean;
+  refreshing: boolean;
+  revision: number;
+  cacheMs: number;
+  domains: OsScanDomainView[];
+  available: number;
+  unavailable: number;
+  total: number;
+  entries: number;
+  error?: string;
+}
+
+export interface OsStatusData {
+  scope?: string;
+  platform?: string;
+  scan?: OsScanView | null;
+  warnings?: string[];
+  [key: string]: any;
+}
+
 export interface RuntimeView {
   id: string;
   displayName?: string;

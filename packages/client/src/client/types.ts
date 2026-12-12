@@ -4,6 +4,7 @@ import type {
   DiagnosticView,
   EffectiveEntryView,
   EnvEntryView,
+  OsStatusData,
   OverviewData,
   RuntimeView,
   ScopeView,
@@ -53,6 +54,10 @@ export interface ModalState {
 
 export interface PanelModel {
   data: OverviewData | null;
+  /** Weakly-consistent OS scan projection for the overview card. */
+  osStatus: OsStatusData | null;
+  osStatusError: string;
+  reloadOsStatus: Handler;
   detailLoading: boolean;
   pageBusy: boolean;
   loadMoreEntries: Handler;
@@ -152,6 +157,9 @@ export type OverviewPageProps = Pick<
   | "callTool"
   | "notify"
   | "load"
+  | "osStatus"
+  | "osStatusError"
+  | "reloadOsStatus"
 >;
 
 export type VariablesPageProps = Pick<

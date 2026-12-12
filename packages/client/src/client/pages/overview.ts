@@ -24,6 +24,8 @@ export function createOverviewPage(ui: Ui) {
       callTool,
       notify,
       load,
+      osStatus,
+      osStatusError,
     } = props;
     const [projectBusy, setProjectBusy] = useState("");
     const [pendingDelete, setPendingDelete] = useState("");
@@ -75,6 +77,24 @@ export function createOverviewPage(ui: Ui) {
     const pending = data?.partial === true && detailLoading;
     const pendingValue = h("span", { className: "dsh-env-muted" }, "…");
     const pendingHint = (text: string) => h("div", { className: "dsh-env-metric-hint" }, text);
+    const osScan = osStatus?.scan;
+    const osScanning =
+      !osScan || osScan.state === "idle" || osScan.state === "scanning" || osScan.refreshing;
+    const osHint = osStatusError
+      ? `状态不可用：${osStatusError}`
+      : !osScan
+        ? osStatus
+          ? "当前宿主未提供扫描状态"
+          : "启动扫描中…"
+        : osScan.state === "error"
+          ? `扫描失败：${osScan.error || "部分系统域不可读"}`
+          : osScan.state === "idle" || osScan.state === "scanning"
+            ? "正在扫描系统环境…"
+            : osScan.state === "degraded"
+              ? `${osScan.unavailable} 个域不可读 · 已读取 ${osScan.entries} 项`
+              : osScan.stale
+                ? `缓存于 ${osScan.finishedAt ? formatTime(osScan.finishedAt) : "较早时间"}，正在刷新…`
+                : `${osScan.entries} 项 · ${osScan.finishedAt ? formatTime(osScan.finishedAt) : "已扫描"}`;
     return h(
       React.Fragment,
       null,
@@ -120,6 +140,25 @@ export function createOverviewPage(ui: Ui) {
                 { className: "dsh-env-metric-hint" },
                 `${installedCount} 个已安装版本${runtimeRows.length > selectedRuntimes.length ? ` · ${runtimeRows.length - selectedRuntimes.length} 个未选` : ""}`,
               ),
+        ),
+        h(
+          "div",
+          { className: "dsh-env-card" },
+          h("div", { className: "dsh-env-metric-label" }, icon("terminal", 14), "系统环境"),
+          h(
+            "div",
+            { className: "dsh-env-metric-value" },
+            osScan ? `${osScan.available}/${osScan.total}` : "…",
+          ),
+          h(
+            "div",
+            { className: "dsh-env-metric-hint", title: osHint },
+            osScanning && !osStatus
+              ? "启动扫描中…"
+              : osScan?.state === "error"
+                ? "扫描失败"
+                : osHint,
+          ),
         ),
         h(
           "div",

@@ -252,6 +252,98 @@ describe("panel HTTP routes", () => {
     expect(data.warnings).toEqual([]);
   });
 
+  it("serves a values-free scan status and attaches it to the inventory", async () => {
+    const scan = {
+      state: "ready",
+      stale: false,
+      refreshing: false,
+      revision: 4,
+      cacheMs: 30_000,
+      domains: [{ id: "user", available: true, writable: true, count: 1 }],
+      available: 1,
+      unavailable: 0,
+      total: 1,
+      entries: 1,
+      finishedAt: "2026-12-13T00:00:00.000Z",
+    };
+    const invalidate = vi.fn();
+    const system = {
+      scanStatus: vi.fn(async () => scan),
+      invalidate,
+    };
+    const ctx = {
+      tools,
+      get: (name: string) => (name === "envSystem" ? system : undefined),
+    } as unknown as Context;
+    const routesWithSystem = createRoutes(ctx, config);
+    const osRoute = routesWithSystem.find((route) => route.path === "/api/dsh-env/os")!;
+
+    const statusRes = await call(osRoute, request({ url: "/api/dsh-env/os?status=1&scope=user" }));
+    const statusData = jsonBody(statusRes).data as {
+      scope: string;
+      scan: { state: string };
+      rows?: unknown;
+    };
+    expect(statusData.scope).toBe("user");
+    expect(statusData.scan.state).toBe("ready");
+    expect(statusData.rows).toBeUndefined();
+
+    const inventoryRes = await call(
+      osRoute,
+      request({ url: "/api/dsh-env/os?scope=user&refresh=1" }),
+    );
+    const inventoryData = jsonBody(inventoryRes).data as {
+      rows: unknown[];
+      scan: { revision: number };
+    };
+    expect(inventoryData.rows[0]).toMatchObject({ key: "A" });
+    expect(inventoryData.scan.revision).toBe(4);
+    expect(invalidate).toHaveBeenCalledTimes(1);
+  });
+
+  it("degrades the status response when the system scan throws", async () => {
+    const system = {
+      scanStatus: vi.fn(async () => {
+        throw new Error("registry probe failed");
+      }),
+    };
+    const ctx = {
+      tools,
+      get: (name: string) => (name === "envSystem" ? system : undefined),
+    } as unknown as Context;
+    const routesWithSystem = createRoutes(ctx, config);
+    const osRoute = routesWithSystem.find((route) => route.path === "/api/dsh-env/os")!;
+    const res = await call(osRoute, request({ url: "/api/dsh-env/os?status=1&scope=user" }));
+    const data = jsonBody(res).data as { scan: unknown; warnings: string[] };
+    expect(data.scan).toBeNull();
+    expect(data.warnings[0]).toContain("registry probe failed");
+  });
+
+  it("filters unknown domains from a status request instead of scanning everything", async () => {
+    const scanStatus = vi.fn(async () => ({ state: "idle" }));
+    const ctx = {
+      tools,
+      get: (name: string) => (name === "envSystem" ? { scanStatus } : undefined),
+    } as unknown as Context;
+    const routesWithSystem = createRoutes(ctx, config);
+    const osRoute = routesWithSystem.find((route) => route.path === "/api/dsh-env/os")!;
+
+    const mixed = await call(
+      osRoute,
+      request({ url: "/api/dsh-env/os?status=1&domains=user,bogus" }),
+    );
+    const mixedData = jsonBody(mixed).data as { scan: unknown; warnings: string[] };
+    expect(scanStatus).toHaveBeenCalledWith(["user"]);
+    expect(mixedData.scan).toEqual({ state: "idle" });
+    expect(mixedData.warnings[0]).toContain("bogus");
+
+    scanStatus.mockClear();
+    const invalid = await call(osRoute, request({ url: "/api/dsh-env/os?status=1&domains=bogus" }));
+    const invalidData = jsonBody(invalid).data as { scan: unknown };
+    expect(scanStatus).not.toHaveBeenCalled();
+    expect(invalidData.scan).toBeNull();
+  });
+
   it("rejects non-loopback requests to the OS inventory", async () => {
     const res = await call(
       os,

@@ -97,13 +97,14 @@ function normalizeOsDomains(
 async function readDomainRows(
   ctx: Context,
   domains: readonly OsDomain[],
-): Promise<{ rows: OsDomainRead[]; platform: NodeJS.Platform } | undefined> {
+): Promise<{ rows: OsDomainRead[]; platform: NodeJS.Platform; scan?: unknown } | undefined> {
   const system = systemOf(ctx);
   if (system?.domains) {
-    return {
-      rows: (await system.domains(domains)) as OsDomainRead[],
-      platform: process.platform,
-    };
+    const rows = (await system.domains(domains)) as OsDomainRead[];
+    const scan = system.scanStatus
+      ? await system.scanStatus(domains).catch(() => undefined)
+      : undefined;
+    return { rows, platform: process.platform, ...(scan ? { scan } : {}) };
   }
   if (system) {
     // Older hosts expose only read(); fall back to the standalone readers.
@@ -709,6 +710,7 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
           summary: diff.summary,
           osDuplicates: diff.osDuplicates,
           reveal: showValues,
+          ...(read.scan ? { scan: read.scan } : {}),
           hint:
             wantsReveal && !approved
               ? "Reveal was not approved; values stay masked."

@@ -2,6 +2,7 @@ import type {
   AuditData,
   EffectiveEntryView,
   EnvEntryView,
+  OsStatusData,
   OverviewData,
   UpdateReportView,
 } from "./contracts.js";
@@ -150,6 +151,65 @@ export function useOverview(ui: Ui, scope: string) {
     loadMoreEntries,
     loadEffective,
   };
+}
+
+/**
+ * Values-free system inventory status. The server warms one scan at plugin
+ * activation; this hook only polls while that scan is idle, running, stale or
+ * refreshing, then stops. It deliberately drives the overview card without
+ * pulling thousands of OS values into first paint.
+ */
+export function useOsStatus(ui: Ui, scope: string, refreshToken = 0) {
+  const { React, useState, useEffect, useCallback, request } = ui;
+  const sequence = React.useRef(0);
+  const active = React.useRef<AbortController | null>(null);
+  const attempts = React.useRef(0);
+  const [data, setData] = useState<OsStatusData | null>(null);
+  const [error, setError] = useState("");
+  const reload = useCallback(async () => {
+    const id = ++sequence.current;
+    active.current?.abort();
+    const controller = new AbortController();
+    active.current = controller;
+    setError("");
+    try {
+      const next = await request<OsStatusData>(
+        `api/dsh-env/os?status=1&scope=${encodeURIComponent(scope)}`,
+        { signal: controller.signal },
+      );
+      if (id === sequence.current) setData(next);
+    } catch (reason) {
+      if (controller.signal.aborted || id !== sequence.current) return;
+      setError(errorText(reason));
+    } finally {
+      if (active.current === controller) active.current = null;
+    }
+  }, [scope]);
+  useEffect(() => {
+    attempts.current = 0;
+    void reload();
+    return () => {
+      sequence.current += 1;
+      active.current?.abort();
+    };
+  }, [reload, refreshToken]);
+  useEffect(() => {
+    const scan = data?.scan;
+    if (!scan) return;
+    const pending =
+      scan.state === "idle" || scan.state === "scanning" || scan.stale || scan.refreshing;
+    if (!pending) {
+      attempts.current = 0;
+      return;
+    }
+    if (attempts.current >= 12) return;
+    const timer = setTimeout(() => {
+      attempts.current += 1;
+      void reload();
+    }, 1_200);
+    return () => clearTimeout(timer);
+  }, [data?.scan, reload]);
+  return { data, error, reloadOsStatus: reload };
 }
 
 export function useAudit(

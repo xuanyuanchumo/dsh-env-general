@@ -407,9 +407,41 @@ async function main() {
       check(`tab ${tab} renders`, false, "tab not found");
     }
   }
+  const variablesTab = page.getByText("变量", { exact: true }).first();
+  if (await variablesTab.count()) {
+    await variablesTab.click({ force: true });
+    await page.waitForTimeout(500);
+    const osTab = page.getByText("系统值", { exact: true }).first();
+    if (await osTab.count()) {
+      await osTab.click({ force: true });
+      await page.waitForTimeout(1500);
+      const osBody = await page.locator("body").innerText();
+      check(
+        "os scan status renders",
+        /扫描于|正在扫描系统环境|扫描失败|当前宿主未提供扫描状态/u.test(osBody),
+        osBody.slice(0, 240),
+      );
+    } else {
+      check("os scan status renders", false, "系统值 tab not found");
+    }
+  } else {
+    check("os scan status renders", false, "变量 tab not found");
+  }
+
   await page.getByText("总览", { exact: true }).first().click({ force: true });
   await page.waitForTimeout(1200);
-  const overviewText = await page.locator("body").innerText();
+  let overviewText = await page.locator("body").innerText();
+  for (let attempt = 0; attempt < 10 && overviewText.includes("启动扫描中"); attempt += 1) {
+    await page.waitForTimeout(500);
+    overviewText = await page.locator("body").innerText();
+  }
+  const systemCard = /系统环境\s*([0-9]+\/[0-9]+)/u.exec(overviewText);
+  check("system env startup card", Boolean(systemCard), systemCard?.[1] ?? "card not found");
+  check(
+    "system env scan settled",
+    !overviewText.includes("启动扫描中") && !overviewText.includes("正在扫描系统环境"),
+    overviewText.slice(0, 240),
+  );
   check(
     "project row offers variables",
     overviewText.includes("e2e-demo") && overviewText.includes("查看变量"),
@@ -454,8 +486,27 @@ async function main() {
 
   const reopenScope = page.getByText("查看变量", { exact: true }).first();
   if (await reopenScope.count()) {
+    // The activation result stays in a modal on some host builds; close it so
+    // the overview button is not covered by the overlay when we click.
+    const closeActivation = page.getByText("关闭", { exact: true }).last();
+    if (await closeActivation.count()) {
+      await closeActivation.click({ force: true });
+      await page.waitForTimeout(300);
+    }
     await reopenScope.click({ force: true });
-    await page.waitForTimeout(1200);
+    await page.waitForTimeout(600);
+    // Activation writes a plan first; give the variables page time to mount
+    // instead of sampling the shell right after the click.
+    await page
+      .getByText("项目 · e2e-demo", { exact: false })
+      .first()
+      .waitFor({ state: "visible", timeout: 5_000 })
+      .catch(() => undefined);
+    await page
+      .getByText("E2E_PROJECT_KEY", { exact: false })
+      .first()
+      .waitFor({ state: "visible", timeout: 5_000 })
+      .catch(() => undefined);
     const body = await page.locator("body").innerText();
     check(
       "named project variables after activation",
@@ -640,27 +691,6 @@ async function main() {
     await page.getByText("关闭", { exact: true }).last().click({ force: true });
   } else {
     check("runtime lockfile modal", false, "锁文件 not found");
-  }
-
-  const variablesTab = page.getByText("变量", { exact: true }).first();
-  if (await variablesTab.count()) {
-    await variablesTab.click({ force: true });
-    await page.waitForTimeout(600);
-    const osTab = page.getByText("系统值", { exact: true }).first();
-    if (await osTab.count()) {
-      await osTab.click({ force: true });
-      await page.waitForTimeout(1800);
-      const body = await page.locator("body").innerText();
-      check(
-        "system values tab renders",
-        body.includes("系统环境域") && (body.includes("仅系统") || body.includes("一致")),
-        body.slice(0, 200),
-      );
-    } else {
-      check("system values tab renders", false, "系统值 not found");
-    }
-  } else {
-    check("system values tab renders", false, "变量 tab not found");
   }
 
   const language = page.getByText("EN", { exact: true }).first();

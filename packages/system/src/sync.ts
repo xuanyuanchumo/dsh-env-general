@@ -17,6 +17,8 @@ export interface SystemTarget {
       unresolved?: string[];
     }>
   >;
+  /** Values-free inventory status for tool and panel consumers. */
+  scanStatus?(ids?: readonly string[]): Promise<unknown>;
 }
 
 /** One value that a scope wants the OS to carry. A missing value means remove. */

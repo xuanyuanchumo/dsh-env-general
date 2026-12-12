@@ -10,6 +10,7 @@ export type { BroadcastRunner, RegistryRunner, WindowsScope } from "./windows.js
 export { isSecretName, sanitizeEnv } from "./sanitize.js";
 export { OS_DOMAINS, OS_MERGE_ORDER, mergeDomains, parseShellProfile, readOsDomains, readShellProfiles, shellProfileFiles, } from "./domains.js";
 export type { OsDomain, OsDomainDeps, OsDomainRead, ShellProfileRead } from "./domains.js";
+export { OsInventoryCache, type OsInventory, type OsInventoryDeps, type OsInventoryOptions, type OsScanDomainView, type OsScanState, type OsScanTrigger, type OsScanView, } from "./inventory.js";
 export { syncSystemScope, syncUserScope } from "./sync.js";
 export type { ScopeChange, ScopeSyncResult, SystemScope, SystemTarget } from "./sync.js";
 /** Plugin name used in logs. */

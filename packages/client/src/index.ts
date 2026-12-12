@@ -152,9 +152,13 @@ export interface CoreFace {
 }
 
 /** Optional face of the system provider used for capability checks. */
-interface SystemFace {
+export interface SystemFace {
   isElevated?: () => Promise<boolean>;
   capabilities?: () => { platform?: string; writes?: string[] };
+  /** Values-free scan status; optional for older providers. */
+  scanStatus?: (ids?: readonly string[]) => Promise<unknown>;
+  /** Drop cached OS reads after a write or a sibling change. */
+  invalidate?: () => void;
 }
 
 /** Optional runtime control face used by the conflict resolver. */
@@ -779,13 +783,57 @@ export async function buildPaths(
   };
 }
 
+/** Domain names accepted by the status-only endpoint. */
+const OS_DOMAIN_IDS = new Set(["process", "user", "sys", "volatile", "shell"]);
+
+function statusDomainFilter(ids: string[] | undefined): {
+  domains?: string[];
+  rejected: string[];
+} {
+  if (!ids?.length) return { domains: undefined, rejected: [] };
+  const domains: string[] = [];
+  const rejected: string[] = [];
+  for (const id of ids) {
+    if (!OS_DOMAIN_IDS.has(id)) rejected.push(id);
+    else if (!domains.includes(id)) domains.push(id);
+  }
+  return { domains, rejected };
+}
+
 /** Build the OS-domain inventory payload: domains, drift rows and warnings. */
 export async function buildOsView(
   tools: ToolRegistry,
-  options: { scope?: string; domains?: string[] } = {},
+  options: {
+    scope?: string;
+    domains?: string[];
+    /** Return only the values-free scan projection for the overview card. */
+    statusOnly?: boolean;
+    system?: SystemFace;
+  } = {},
 ): Promise<Record<string, unknown>> {
   const warnings: string[] = [];
   const scope = scopeOf(options.scope ?? null);
+  const readScan = async (domains: readonly string[] | undefined): Promise<unknown> =>
+    options.system?.scanStatus === undefined
+      ? null
+      : await options.system.scanStatus(domains).catch((error: unknown) => {
+          warnings.push(`envSystem.scanStatus: ${errorBody(error).message}`);
+          return null;
+        });
+  if (options.statusOnly) {
+    const filtered = statusDomainFilter(options.domains);
+    if (filtered.rejected.length > 0) {
+      warnings.push(`ignored unknown OS domains: ${filtered.rejected.join(", ")}`);
+    }
+    return {
+      scope,
+      platform: process.platform,
+      // An explicitly empty/invalid selection must not silently fall back to
+      // every domain: that would scan more than the caller asked for.
+      scan: filtered.domains?.length === 0 ? null : await readScan(filtered.domains),
+      warnings,
+    };
+  }
   const args: Record<string, unknown> = { action: "read", scope };
   // Only send domains when the caller narrowed the set: an explicit `undefined`
   // property can trip host-side argument validation.
@@ -798,6 +846,7 @@ export async function buildOsView(
     rows: Array.isArray(data.rows) ? data.rows : [],
     summary: data.summary ?? null,
     osDuplicates: Array.isArray(data.osDuplicates) ? data.osDuplicates : [],
+    scan: await readScan(options.domains),
     warnings,
   };
 }
@@ -909,7 +958,12 @@ export function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSign
   };
   let offEnvChanged: (() => boolean) | undefined;
   try {
-    offEnvChanged = bus.on?.("env/changed", () => feed?.bump());
+    offEnvChanged = bus.on?.("env/changed", () => {
+      // A durable env commit can change a mirrored user/sys value; the system
+      // cache must not keep serving the pre-write registry snapshot.
+      systemOf(ctx)?.invalidate?.();
+      feed?.bump();
+    });
   } catch {
     // A foreign context may expose a different event bus; file watching works.
   }
@@ -1095,10 +1149,17 @@ export function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSign
             .split(",")
             .map((item) => item.trim())
             .filter(Boolean);
+          const statusOnly =
+            url.searchParams.get("status") === "1" || url.searchParams.get("status") === "true";
+          const force =
+            url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";
+          if (force) systemOf(ctx)?.invalidate?.();
           const data = await inSession(req, () =>
             buildOsView(tools, {
               scope: url.searchParams.get("scope") ?? undefined,
               domains,
+              statusOnly,
+              system: systemOf(ctx),
             }),
           );
           conditionalJson(req, res, data);

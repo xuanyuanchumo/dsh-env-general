@@ -81,6 +81,12 @@ export const MESSAGES: Record<Locale, Record<string, string>> = {
     "os.masked": "密钥已掩码",
     "os.duplicates": "系统域大小写重复：{keys}",
     "os.degraded": "部分系统域读取失败（{count} 条告警），下表可能不完整：{detail}",
+    "os.scan.ready": "扫描于 {time} · {available}/{total} 域 · {entries} 项",
+    "os.scan.degraded": "{available}/{total} 域可读 · {entries} 项 · 扫描于 {time}",
+    "os.scan.scanning": "正在扫描系统环境…",
+    "os.scan.stale": "缓存于 {time}，正在后台刷新…",
+    "os.scan.error": "扫描失败：{detail}",
+    "os.scan.unsupported": "当前宿主未提供扫描状态",
     "os.empty": "没有可读的系统环境域。",
     "os.emptyHint": "在管理员进程中重启 DSH 可读取机器级作用域；空结果也可能表示该平台没有对应域。",
     "os.footnote":
@@ -167,6 +173,12 @@ export const MESSAGES: Record<Locale, Record<string, string>> = {
     "os.duplicates": "Case-duplicate OS keys: {keys}",
     "os.degraded":
       "Some domains could not be read ({count} warnings), so the table may be incomplete: {detail}",
+    "os.scan.ready": "Scanned {time} · {available}/{total} domains · {entries} values",
+    "os.scan.degraded": "{available}/{total} domains readable · {entries} values · scanned {time}",
+    "os.scan.scanning": "Scanning the system environment…",
+    "os.scan.stale": "Cached {time}; refreshing in the background…",
+    "os.scan.error": "Scan failed: {detail}",
+    "os.scan.unsupported": "This host does not expose scan status",
     "os.empty": "No readable environment domain.",
     "os.emptyHint":
       "Restart DSH in an elevated process to read the machine scope; an empty result can also mean the platform has no such domain.",

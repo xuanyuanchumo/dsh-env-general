@@ -11,6 +11,12 @@ import {
   type WindowsWriteScope,
 } from "./windows.js";
 import { readOsDomains, readShellProfiles, type OsDomain, type OsDomainRead } from "./domains.js";
+import {
+  OsInventoryCache,
+  type OsInventory,
+  type OsInventoryOptions,
+  type OsScanView,
+} from "./inventory.js";
 import { sampleShellEnvironment } from "./shell-sample.js";
 
 /** Plugin configuration for system providers. */
@@ -31,6 +37,13 @@ export interface Config {
   sampleShell: boolean;
   /** `clean` skips user rc files; `login` preserves the old behavior. */
   shellSampleMode: "clean" | "login";
+  /**
+   * Warm the OS-domain inventory once after activation. The scan is deferred
+   * and unref'd, so it never blocks host startup or keeps the process alive.
+   */
+  inventoryWarmup?: boolean;
+  /** Reuse a completed inventory for this long; 0 disables reuse. */
+  inventoryCacheMs?: number;
 }
 
 /** Schemastery schema of {@link Config}. */
@@ -40,6 +53,8 @@ export const Config: Schema<Config> = Schema.object({
   sanitizeEnv: Schema.boolean().default(true),
   sampleShell: Schema.boolean().default(false),
   shellSampleMode: Schema.union(["clean", "login"]).default("clean"),
+  inventoryWarmup: Schema.boolean().default(true),
+  inventoryCacheMs: Schema.number().default(30_000),
 });
 
 /** Write request accepted by the provider. */
@@ -114,6 +129,7 @@ export interface EnvSystemDeps {
 export class EnvSystemService extends Service {
   readonly config: Config;
   private readonly deps: Required<EnvSystemDeps>;
+  private readonly inventoryCache: OsInventoryCache;
 
   constructor(ctx: Context, config: Config, deps: EnvSystemDeps = {}) {
     super(ctx, "envSystem");
@@ -125,6 +141,34 @@ export class EnvSystemService extends Service {
       readPosix: deps.readPosix ?? readPosix,
       writePosix: deps.writePosix ?? writePosix,
       isElevated: deps.isElevated ?? isElevatedWindows,
+    };
+    this.inventoryCache = new OsInventoryCache({
+      read: (ids) => this.readDomains(ids),
+      defaultDomains: () => this.capabilities().reads as OsDomain[],
+      cacheMs: config.inventoryCacheMs,
+    });
+  }
+
+  /**
+   * Kick the deferred startup scan and return a disposer. The timer is
+   * intentionally short but asynchronous: service registration must finish
+   * before the first registry query, and an unref'd timer cannot hold the host
+   * process open during shutdown.
+   */
+  start(): () => void {
+    // Schema default is true; treating an explicit `false` as the only opt-out
+    // also keeps embedders that construct the service directly consistent.
+    if (this.config.inventoryWarmup === false) return () => undefined;
+    let disposed = false;
+    const timer = setTimeout(() => {
+      if (disposed) return;
+      void this.inventory(undefined, { trigger: "startup" }).catch(() => undefined);
+    }, 50);
+    timer.unref?.();
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+      this.inventoryCache.dispose();
     };
   }
 
@@ -177,9 +221,40 @@ export class EnvSystemService extends Service {
   /**
    * Read the surrounding environment domains without writing anything. Each
    * row reports availability separately so one unreadable domain (an unelevated
-   * machine store, a missing profile) never hides the others.
+   * machine store, a missing profile) never hides the others. Public callers go
+   * through the inventory cache so a startup warm-up and a panel open share one
+   * scan; `readDomains` is the uncached primitive used by that cache.
    */
   async domains(ids?: readonly OsDomain[]): Promise<OsDomainRead[]> {
+    return (await this.inventory(ids)).domains;
+  }
+
+  /** Cached inventory with a values-free status projection. */
+  async inventory(
+    ids?: readonly OsDomain[],
+    options: OsInventoryOptions = {},
+  ): Promise<OsInventory> {
+    return this.inventoryCache.get(ids, options);
+  }
+
+  /** Last scan status, starting a background scan when none is in flight. */
+  async scanStatus(ids?: readonly OsDomain[]): Promise<OsScanView> {
+    const current = this.inventoryCache.status(ids);
+    if (current.state === "idle" || (current.stale && current.state !== "error")) {
+      // Never await here: the overview asks for a tiny status while the panel is
+      // still painting. The scan itself is single-flight and reports `scanning`
+      // on the next poll.
+      void this.inventory(ids, { trigger: "request" }).catch(() => undefined);
+    }
+    return this.inventoryCache.status(ids);
+  }
+
+  /** Drop cached OS values after a write or a cross-process change. */
+  invalidate(): void {
+    this.inventoryCache.invalidate();
+  }
+
+  private async readDomains(ids?: readonly OsDomain[]): Promise<OsDomainRead[]> {
     let elevated = false;
     try {
       elevated = await this.isElevated();
@@ -243,6 +318,10 @@ export class EnvSystemService extends Service {
       throw new EnvError(code, `${messageOf(error)}; previous values were restored`, {
         cause: error,
       });
+    } finally {
+      // A write (including a rollback) can change the registry or profile even
+      // when it reports failure. Never let a pre-write snapshot survive it.
+      this.inventoryCache.invalidate();
     }
   }
 

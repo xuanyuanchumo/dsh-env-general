@@ -85,6 +85,16 @@ async function harness(input: HarnessOptions = {}) {
     }),
     domains: async (ids?: readonly string[]) =>
       ids?.length ? rows.filter((row) => ids.includes(row.id)) : rows,
+    scanStatus: async () => ({
+      state: "ready",
+      stale: false,
+      refreshing: false,
+      revision: 1,
+      available: rows.filter((row) => row.available).length,
+      unavailable: rows.filter((row) => !row.available).length,
+      total: rows.length,
+      entries: rows.reduce((total, row) => total + Object.keys(row.values).length, 0),
+    }),
   });
   const tool = envTools(ctx, options).find((row) => row.name === "env_os");
   const run = (args: Record<string, unknown>, exec: unknown = {}) =>
@@ -97,6 +107,7 @@ describe("env_os read", () => {
     const { core, run } = await harness();
     const result = await run({ scope: "user", domains: ["user", "sys", "volatile"] });
     expect(result.platform).toBe("win32");
+    expect(result.scan).toMatchObject({ state: "ready", revision: 1, available: 3 });
     expect(result.domains.map((row: { id: string }) => row.id)).toEqual([
       "user",
       "sys",

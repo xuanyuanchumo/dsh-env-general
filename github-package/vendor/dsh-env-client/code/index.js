@@ -905,10 +905,46 @@ async function buildPaths(tools, options = {}) {
 		warnings: [...warnings, ...probeWarnings]
 	};
 }
+/** Domain names accepted by the status-only endpoint. */
+const OS_DOMAIN_IDS = /* @__PURE__ */ new Set([
+	"process",
+	"user",
+	"sys",
+	"volatile",
+	"shell"
+]);
+function statusDomainFilter(ids) {
+	if (!ids?.length) return {
+		domains: void 0,
+		rejected: []
+	};
+	const domains = [];
+	const rejected = [];
+	for (const id of ids) if (!OS_DOMAIN_IDS.has(id)) rejected.push(id);
+	else if (!domains.includes(id)) domains.push(id);
+	return {
+		domains,
+		rejected
+	};
+}
 /** Build the OS-domain inventory payload: domains, drift rows and warnings. */
 async function buildOsView(tools, options = {}) {
 	const warnings = [];
 	const scope = scopeOf(options.scope ?? null);
+	const readScan = async (domains) => options.system?.scanStatus === void 0 ? null : await options.system.scanStatus(domains).catch((error) => {
+		warnings.push(`envSystem.scanStatus: ${errorBody(error).message}`);
+		return null;
+	});
+	if (options.statusOnly) {
+		const filtered = statusDomainFilter(options.domains);
+		if (filtered.rejected.length > 0) warnings.push(`ignored unknown OS domains: ${filtered.rejected.join(", ")}`);
+		return {
+			scope,
+			platform: process.platform,
+			scan: filtered.domains?.length === 0 ? null : await readScan(filtered.domains),
+			warnings
+		};
+	}
 	const args = {
 		action: "read",
 		scope
@@ -922,6 +958,7 @@ async function buildOsView(tools, options = {}) {
 		rows: Array.isArray(data.rows) ? data.rows : [],
 		summary: data.summary ?? null,
 		osDuplicates: Array.isArray(data.osDuplicates) ? data.osDuplicates : [],
+		scan: await readScan(options.domains),
 		warnings
 	};
 }
@@ -1024,7 +1061,10 @@ function createRoutes(ctx, config, lifecycle) {
 	const bus = ctx;
 	let offEnvChanged;
 	try {
-		offEnvChanged = bus.on?.("env/changed", () => feed?.bump());
+		offEnvChanged = bus.on?.("env/changed", () => {
+			systemOf(ctx)?.invalidate?.();
+			feed?.bump();
+		});
 	} catch {}
 	if (offEnvChanged && lifecycle) {
 		if (lifecycle.aborted) offEnvChanged();
@@ -1213,9 +1253,13 @@ function createRoutes(ctx, config, lifecycle) {
 				try {
 					const url = new URL(req.url ?? "/", "http://localhost");
 					const domains = (url.searchParams.get("domains") ?? "").split(",").map((item) => item.trim()).filter(Boolean);
+					const statusOnly = url.searchParams.get("status") === "1" || url.searchParams.get("status") === "true";
+					if (url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true") systemOf(ctx)?.invalidate?.();
 					conditionalJson(req, res, await inSession(req, () => buildOsView(tools, {
 						scope: url.searchParams.get("scope") ?? void 0,
-						domains
+						domains,
+						statusOnly,
+						system: systemOf(ctx)
 					})));
 				} catch (error) {
 					json(res, 500, {

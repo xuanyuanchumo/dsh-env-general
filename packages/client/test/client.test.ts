@@ -47,7 +47,7 @@ const tools = {
     if (name === "env_journal") {
       return {
         execute: async () => ({
-          records: [{ seq: 1, op: "apply", scope: "project" }],
+          records: [{ seq: 1, op: "apply", scope: "project", keys: ["A", 42, "B"] }],
           total: 1,
         }),
       };
@@ -204,7 +204,9 @@ describe("client host bridge", () => {
     expect(overview.effective).toEqual([]);
     expect(overview.runtimes).toEqual([{ id: "node", adapter: "nvm", selected: true }]);
     expect(overview.snapshots).toEqual([{ ref: "snap-1", scope: "project" }]);
-    expect(overview.journal).toEqual([{ seq: 1, op: "apply", scope: "project", keyCount: 0 }]);
+    expect(overview.journal).toEqual([
+      { seq: 1, op: "apply", scope: "project", keys: ["A", "B"], keyCount: 2 },
+    ]);
     expect(overview.journalTotal).toBe(1);
     expect(overview.projects).toEqual([
       { id: "project:demo", origin: "D:/work/demo", globs: ["packages/**"] },

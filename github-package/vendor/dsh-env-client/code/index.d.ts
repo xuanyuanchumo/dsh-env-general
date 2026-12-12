@@ -72,6 +72,18 @@ export interface CoreFace {
      */
     runInSession?: <T>(id: string | undefined, run: () => T | Promise<T>) => Promise<T>;
 }
+/** Optional face of the system provider used for capability checks. */
+export interface SystemFace {
+    isElevated?: () => Promise<boolean>;
+    capabilities?: () => {
+        platform?: string;
+        writes?: string[];
+    };
+    /** Values-free scan status; optional for older providers. */
+    scanStatus?: (ids?: readonly string[]) => Promise<unknown>;
+    /** Drop cached OS reads after a write or a sibling change. */
+    invalidate?: () => void;
+}
 /** One exact HTTP route accepted by the host web server. */
 interface Route {
     kind: "exact";
@@ -154,6 +166,9 @@ export declare function buildPaths(tools: ToolRegistry, options?: {
 export declare function buildOsView(tools: ToolRegistry, options?: {
     scope?: string;
     domains?: string[];
+    /** Return only the values-free scan projection for the overview card. */
+    statusOnly?: boolean;
+    system?: SystemFace;
 }): Promise<Record<string, unknown>>;
 /** Create the exact routes this panel owns. Exported for contract tests. */
 export declare function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSignal): Route[];
