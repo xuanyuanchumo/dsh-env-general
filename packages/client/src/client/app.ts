@@ -81,7 +81,17 @@ export function createApp(ui: Ui, parts: ClientParts) {
     /** Bumped whenever a write settles so lazily loaded tabs re-read their own data. */
     const [refreshToken, setRefreshToken] = useState(0);
     const { toast, notify } = useToast(ui);
-    const { data, loading, detailLoading, error, setError, reload } = useOverview(ui, scope);
+    const {
+      data,
+      loading,
+      detailLoading,
+      pageBusy,
+      error,
+      setError,
+      reload,
+      loadMoreEntries,
+      loadEffective,
+    } = useOverview(ui, scope);
     const { audit, auditBusy, loadAudit } = useAudit(ui, scope, tab, auditScoped, setError);
     const { updateReport, setUpdateReport, updateBusy, runUpdateCheck } = useUpdateReport(
       ui,
@@ -535,6 +545,9 @@ export function createApp(ui: Ui, parts: ClientParts) {
     const model: PanelModel = {
       data,
       detailLoading,
+      pageBusy,
+      loadMoreEntries,
+      loadEffective,
       scopes,
       entries,
       effectiveEntries,

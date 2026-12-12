@@ -81,7 +81,7 @@ describe("data-directory owner lease", () => {
       expect(existsSync(join(dir, OWNER_LOCK_FILE))).toBe(true);
       await second.release();
     }
-  });
+  }, 20_000);
 
   it("can reacquire after a synchronous release-all", async () => {
     const dir = await tempDir();

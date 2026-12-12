@@ -9,9 +9,23 @@ import type { AdapterId, PathScanSettings, PathScope, RuntimeSpec } from "../src
 
 const temporary: string[] = [];
 
+async function removeTemporary(path: string): Promise<void> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await rm(path, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code ?? "";
+      if (attempt >= 5 || !["EBUSY", "EPERM", "ENOTEMPTY"].includes(code)) throw error;
+      // A copied node.exe can stay locked briefly by antivirus or the loader.
+      await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
+    }
+  }
+}
+
 afterEach(async () => {
   vi.restoreAllMocks();
-  await Promise.all(temporary.splice(0).map((path) => rm(path, { recursive: true, force: true })));
+  await Promise.all(temporary.splice(0).map((path) => removeTemporary(path)));
 });
 
 async function dataDir(prefix: string): Promise<string> {

@@ -82,6 +82,49 @@ describe("FileStateStore", () => {
     expect(normalizeState(null)).toMatchObject({ version: 1, seq: 0 });
   });
 
+  it("repairs hand-edited entries, nodes and ledgers instead of poisoning reads", () => {
+    const state = normalizeState({
+      scopes: {
+        user: { id: "user", kind: "user", parent: "missing" },
+        custom: "not-a-node",
+        "profile:desk": { id: "profile:desk", parent: "user" },
+      },
+      entries: {
+        user: {
+          FOO: { key: "FOO", value: "1", kind: "bogus", strategy: "bogus", priority: 1.5 },
+          BAD: { key: "BAD", value: "x", strategy: "prepend" },
+          "1BAD": { key: "1BAD", value: "x" },
+          NIL: null,
+          PASSTHROUGH: { key: "PATH", value: "/x", strategy: "append" },
+        },
+        "project:orphan": { A: { key: "A", value: "1" } },
+        "not a scope": { B: { key: "B", value: "2" } },
+      },
+      revisions: { user: -2, "project:orphan": 4.5 },
+      ledgers: { user: { managed: { node: 5, ok: "/v" }, order: ["ok", 3] } },
+      seq: 2,
+      journal: [{ seq: 5 }],
+    });
+    expect(state.scopes.user?.parent).toBe("sys");
+    expect(state.scopes.custom).toBeUndefined();
+    expect(state.entries.user?.FOO).toMatchObject({
+      kind: "string",
+      strategy: "replace",
+      priority: 0,
+    });
+    expect(state.entries.user?.BAD?.strategy).toBe("replace");
+    expect(state.entries.user?.["1BAD"]).toBeUndefined();
+    expect(state.entries.user?.NIL).toBeUndefined();
+    expect(state.entries.user?.PATH?.strategy).toBe("append");
+    expect(state.entries["project:orphan"]?.A?.value).toBe("1");
+    expect(state.scopes["project:orphan"]).toMatchObject({ kind: "project" });
+    expect(state.entries["not a scope"]).toBeUndefined();
+    expect(state.revisions.user).toBe(0);
+    expect(state.ledgers.user).toEqual({ managed: { ok: "/v" }, order: ["ok"] });
+    // The sequence pointer never moves behind the newest record.
+    expect(state.seq).toBe(5);
+  });
+
   it("keeps MemoryStateStore snapshots isolated from callers", async () => {
     const store = new MemoryStateStore();
     const state = await store.load();

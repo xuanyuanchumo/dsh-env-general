@@ -19,6 +19,7 @@ const env = { ...process.env, DSH_HOME: join(sandbox, "home") };
 const profileDir = join(sandbox, "home", "profiles", profile);
 const projectDir = join(sandbox, "demo-project");
 const checks = [];
+const errors = [];
 let server;
 let browser;
 
@@ -100,17 +101,42 @@ async function dismissOnboarding(page) {
     await page.waitForTimeout(200);
   }
   if (!(await onboarding.count())) return;
-  const proceed = page.getByRole("button", { name: /继续|开始使用|知道了/ }).first();
-  if (await proceed.count()) {
-    await proceed.click();
-  } else {
-    const dialog = page.locator('[role="dialog"]').last();
-    const box = await dialog.boundingBox();
-    if (box) await page.mouse.click(box.x + box.width - 24, box.y + 24);
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    const proceed = page.getByRole("button", { name: /继续|开始使用|知道了/ }).first();
+    if (!(await proceed.count())) break;
+    try {
+      await proceed.waitFor({ state: "visible", timeout: 2_000 });
+      if (!(await proceed.isEnabled())) {
+        // Some onboarding steps keep "继续" disabled until a choice is made.
+        // Escape closes the modal without waiting for a 30 s click timeout.
+        await page.keyboard.press("Escape");
+        break;
+      }
+      await proceed.click({ timeout: 5_000 });
+    } catch {
+      await page.keyboard.press("Escape");
+      break;
+    }
     await page.waitForTimeout(300);
-    if (await onboarding.count()) await page.keyboard.press("Escape");
   }
   await page.waitForTimeout(500);
+}
+
+async function openPanel(page) {
+  // The sidebar row and the collapsed rail can both carry this label; a
+  // force-click on the first match may hit a hidden copy and leave the panel
+  // unopened. Restrict the locator to visible buttons.
+  const opener = page
+    .locator("button:visible")
+    .filter({ hasText: /^环境(与运行时)?$/u })
+    .first();
+  await opener.waitFor({ state: "visible", timeout: 20_000 });
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    if ((await page.locator("body").innerText()).includes("DSH 全局")) return true;
+    await opener.click({ force: true });
+    await page.waitForTimeout(700);
+  }
+  return (await page.locator("body").innerText()).includes("DSH 全局");
 }
 
 async function main() {
@@ -173,7 +199,6 @@ async function main() {
     args: ["--no-sandbox", "--disable-gpu"],
   });
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-  const errors = [];
   page.on("console", (message) => {
     if (message.type() === "error") errors.push(`console: ${message.text()}`);
   });
@@ -181,14 +206,20 @@ async function main() {
   await page.goto(url, { waitUntil: "networkidle", timeout: 90_000 });
   await dismissOnboarding(page);
   for (let index = 0; index < 5; index += 1) {
-    const more = page.getByText("继续", { exact: true });
-    if (await more.count()) {
-      await more.first().click({ force: true });
-      await page.waitForTimeout(300);
-    } else {
+    const more = page.getByRole("button", { name: /^继续$/ }).first();
+    if (!(await more.count())) break;
+    try {
+      await more.waitFor({ state: "visible", timeout: 2_000 });
+      if (!(await more.isEnabled())) {
+        await page.keyboard.press("Escape");
+        break;
+      }
+      await more.click({ timeout: 5_000 });
+    } catch {
       await page.keyboard.press("Escape");
-      await page.waitForTimeout(250);
+      break;
     }
+    await page.waitForTimeout(300);
   }
 
   const api = async (name, args) =>
@@ -354,14 +385,16 @@ async function main() {
   const restore = await api("runtime_select", { runtimeIds: ids });
   check("runtime selection restored", restore.body.data?.selected?.length === ids.length);
 
-  await page
-    .getByText(/^环境(与运行时)?$/u)
-    .first()
-    .click({ force: true });
-  await page.waitForTimeout(5_000);
+  const opened = await openPanel(page);
+  check("panel opens", opened);
   const panel = await page.locator("body").innerText();
   check("panel title", panel.includes("环境与运行时"));
   check("default scopes rendered", panel.includes("DSH 全局"));
+  if (!panel.includes("DSH 全局")) {
+    await page.screenshot({ path: join(root, "dist", "e2e-sandbox-panel.png"), fullPage: false });
+    console.log(`panel body: ${panel.slice(0, 1200)}`);
+    console.log(`frames: ${page.frames().map((frame) => frame.url()).join(" | ")}`);
+  }
 
   for (const tab of ["总览", "变量", "运行时", "PATH", "快照", "体检", "审计"]) {
     const button = page.getByText(tab, { exact: true }).first();
@@ -670,6 +703,7 @@ try {
 } catch (error) {
   check("sandbox run", false, error.message);
   console.error(error);
+  if (errors.length > 0) console.error("browser errors:\n" + errors.join("\n"));
 } finally {
   if (browser) await browser.close().catch(() => {});
   await stopServer();

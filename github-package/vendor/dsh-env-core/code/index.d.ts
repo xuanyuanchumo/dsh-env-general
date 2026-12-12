@@ -20,7 +20,7 @@ export { watchProjectDirs } from "./project-watch.js";
 export type { ProjectFileInfo } from "./project-file.js";
 export type { ProjectWatchHandle, ProjectWatchOptions } from "./project-watch.js";
 export type { MergeLayer, MergeResult } from "./merge.js";
-export { applyOps, createEntry, createPlan, diffValues, validateKey, validateValue, } from "./plan.js";
+export { applyOps, createEntry, createPlan, diffValues, ENV_KINDS, isEnvKind, isStrategy, isValidKey, isValidValue, STRATEGIES, validateKey, validateValue, } from "./plan.js";
 export { diagnoseAll, diagnoseScope } from "./diagnose.js";
 export { comparableValue, diffScopeWithOs } from "./osdiff.js";
 export type { OsDiffResult, OsDiffRow, OsDiffStatus } from "./osdiff.js";

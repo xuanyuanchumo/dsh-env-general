@@ -33,7 +33,7 @@
     "engine:check": "node scripts/check-engines.mjs",
     "eol:check": "node scripts/check-line-endings.mjs",
     "docs:check": "node scripts/check-doc-numbers.mjs",
-    "gate": "node scripts/check-engines.mjs && node scripts/sync-version.mjs --check && node scripts/check-line-endings.mjs && pnpm -r run build && pnpm -r run check && pnpm run test:coverage && pnpm run docs:check && pnpm run package:github"
+    "gate": "node scripts/check-engines.mjs && node scripts/check-dsh-compat.mjs && node scripts/sync-version.mjs --check && node scripts/check-line-endings.mjs && pnpm -r run build && pnpm -r run check && pnpm run test:coverage && pnpm run docs:check && pnpm run package:github"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "^4.1.0",
@@ -45,6 +45,7 @@
     "@vitest/coverage-v8": "5.1.2",
     "fast-check": "^4.11.0",
     "playwright-core": "^1.65.2",
+    "semver": "^7.8.6",
     "typescript": "7.0.2",
     "vite": "^8.4.1",
     "vite-plus": "1.9.0",

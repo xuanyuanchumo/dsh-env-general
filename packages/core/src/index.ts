@@ -42,6 +42,12 @@ export {
   createEntry,
   createPlan,
   diffValues,
+  ENV_KINDS,
+  isEnvKind,
+  isStrategy,
+  isValidKey,
+  isValidValue,
+  STRATEGIES,
   validateKey,
   validateValue,
 } from "./plan.js";

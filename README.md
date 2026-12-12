@@ -6,7 +6,7 @@
 
 DeepSeek Harness（DSH）的统一环境与运行时管理器。用一个插件管理六层作用域的环境变量，以及 Node、npm、pnpm、Python、Java、Maven、Go、Rust 等运行时的版本安装与切换。
 
-> 当前状态：**v0.9.43 跨进程文件锁的自愈与释放归属**。在 v0.9.42 的掩码单调性之上，本轮修 `runtime.json.lock` 两个竞态：陈旧锁删不掉时不再忙等，而是有界失败为 `E_STATE_LOCKED`；释放带 `nonce` token，被接管后不会误删新属主的锁。剩余边界见审计 §97（B1–B10）与 §99.3。六个包通过 `pnpm gate`（831 个测试 + 五包覆盖率阈值，43 个工具）。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §15–§99](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
+> 当前状态：**v0.9.45 首屏分页、审计摘要与宿主 0.3 兼容**。`/overview` 支持明细/生效值窗口，首屏只取 500 条并关闭 effective，完整载荷由 1.10 MB 降到 83.8 KB（-92.4%）；概览审计记录不再携带完整 diff；六个包的 `engines.dsh` 同时覆盖 `0.2.3-alpha.4` 与桌面宿主 `0.3.0-rc.1`，两个宿主上的打包装配均为 4/4，并新增 `check-dsh-compat.mjs` 门禁；沙箱面板竞态定位到宿主 onboarding 残留遮罩并稳定 5 连跑。六个包通过 `pnpm gate`（851 个测试 + 五包覆盖率阈值，43 个工具）。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §15–§101](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
 
 ## 解决什么问题
 
@@ -65,7 +65,7 @@ packages/
 
 | 项         | 版本                            |
 | ---------- | ------------------------------- |
-| DSH 桌面版 | `>=0.2.3-alpha.2 <0.3.0`        |
+| DSH 桌面版 | `>=0.2.3-alpha.2 <0.3.0` 或 `>=0.3.0-rc.1 <0.3.1` |
 | Node       | `>=24.11.0`（宿主内置 24.22.3） |
 | pnpm       | 11.x（宿主随包 11.28.5）        |
 | TypeScript | 7.0.x                           |
@@ -77,8 +77,8 @@ packages/
 pnpm install
 pnpm engine:check     # Node >=24.11.0；gate 首步也会执行
 pnpm -r run check     # 每个包格式 + Lint + 类型
-pnpm -r run test      # 831 个测试
-pnpm test:coverage    # 831 个测试 + 分包含覆盖率阈值
+pnpm -r run test      # 851 个测试
+pnpm test:coverage    # 851 个测试 + 分包含覆盖率阈值
 pnpm eol:check        # 校验 LF；.bat/.cmd 允许 CRLF
 pnpm docs:check       # 对照覆盖率和测试数，校验文档硬数字
 pnpm -r run build     # vp pack + tsc 声明

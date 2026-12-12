@@ -19,6 +19,7 @@ import {
   type SetOptions,
 } from "dsh-env-core";
 import type { EnvRuntimeService } from "dsh-env-runtime";
+import { presentEnvCall } from "./present.js";
 import {
   OS_DOMAINS,
   isSecretName,
@@ -333,6 +334,17 @@ const scopeParam = {
   required: true as const,
 };
 
+/**
+ * Read tools accept an omitted scope and fall back to the plugin's
+ * `defaultScope`. Write tools keep the scope required so a missing field can
+ * never land a variable in an unexpected layer.
+ */
+const readScopeParam = {
+  type: "string" as const,
+  description:
+    "Scope id: sys, user, dshGlobal, profile, session or project. Defaults to the plugin defaultScope.",
+};
+
 function csvCell(value: unknown): string {
   const text = value === undefined || value === null ? "" : String(value);
   return /[",\n\r]/u.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
@@ -371,32 +383,40 @@ const dryRunParam = {
   description: "Stage a plan without writing (default depends on plugin config).",
 };
 
-/** Build the seventeen env_* tools. */
+/** Build the eighteen env_* tools. */
 export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[] {
   return [
     defineTool({
       name: "env_list",
       description: "List entries owned by one environment scope, with secrets masked by default.",
       parameters: {
-        scope: scopeParam,
+        scope: readScopeParam,
         prefix: { type: "string", description: "Only keys that start with this prefix." },
         limit: { type: "integer", description: "Maximum rows to return, default 200." },
         reveal: { type: "boolean", description: "Show secret values in clear text." },
+        confirmReveal: {
+          type: "boolean",
+          description: "Second confirmation required when the plugin protects secret reveal.",
+        },
       },
       output: { schema: OUT, render: renderJson },
       async execute(args, exec) {
         const core = coreOf(ctx);
+        const scope = args.scope ?? options.defaultScope;
         const approved =
           args.reveal !== true ||
           (await approveReveal(
             ctx,
             exec,
-            { revealRequiresApproval: options.revealRequiresApproval },
+            {
+              revealRequiresApproval: options.revealRequiresApproval,
+              confirmReveal: args.confirmReveal,
+            },
             "env_list",
-            `reveal secrets in ${args.scope}`,
+            `reveal secrets in ${scope}`,
           ));
         return asJson(
-          await core.list(args.scope, {
+          await core.list(scope, {
             prefix: args.prefix,
             limit: args.limit,
             reveal: args.reveal === true && approved,
@@ -412,7 +432,7 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
         "showing value, strategy, priority and whether it wins, is shadowed, composes PATH or is masked.",
       parameters: {
         key: { type: "string", description: "Variable name.", required: true },
-        scope: scopeParam,
+        scope: readScopeParam,
         reveal: { type: "boolean", description: "Show a secret value in clear text." },
         confirmReveal: {
           type: "boolean",
@@ -422,6 +442,7 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
       output: { schema: OUT, render: renderJson },
       async execute(args, exec) {
         const core = coreOf(ctx);
+        const scope = args.scope ?? options.defaultScope;
         const wantsReveal = args.reveal === true;
         const approved =
           wantsReveal &&
@@ -436,14 +457,13 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
             `reveal ${args.key}`,
           ));
         if (wantsReveal && !approved) {
+          const value = await core.get(args.key, scope, { reveal: false });
           return asJson({
-            key: args.key,
-            scope: args.scope,
-            masked: true,
+            ...value,
             hint: "Secret reveal was not approved. Use the approval prompt or confirmReveal.",
           });
         }
-        const value = await core.get(args.key, args.scope, { reveal: wantsReveal });
+        const value = await core.get(args.key, scope, { reveal: wantsReveal });
         if (value.kind === "ref" && wantsReveal) {
           const ref = value.value;
           if (!ref) return asJson({ ...value, secret: true, masked: true });
@@ -513,6 +533,13 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
       output: { schema: OUT, render: renderJson },
       async execute(args, exec) {
         const core = coreOf(ctx);
+        const action = args.action ?? "read";
+        if (action !== "read" && action !== "import") {
+          throw new EnvError(
+            ErrorCode.valueInvalid,
+            `unknown action ${JSON.stringify(String(action))}; use read or import`,
+          );
+        }
         const wantsReveal = args.reveal === true;
         const approved =
           wantsReveal &&
@@ -545,7 +572,7 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
         const windows = read.platform === "win32";
         const diff = diffScopeWithOs(entries, merged, { windows });
 
-        if (args.action === "import") {
+        if (action === "import") {
           const selected: string[] = args.keys?.length
             ? args.keys.map((key) => validateKey(key))
             : diff.rows.filter((row) => row.status === "os-only").map((row) => row.key);
@@ -692,6 +719,7 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
 
     defineTool({
       name: "env_set",
+      presentCall: (args) => presentEnvCall("env_set", args),
       description:
         "Set one environment variable. Returns a plan by default; apply it with env_apply. " +
         "strategy=mask hides every weaker definition of the key.",
@@ -737,6 +765,7 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
 
     defineTool({
       name: "env_import",
+      presentCall: (args) => presentEnvCall("env_import", args),
       description:
         "Parse a .env document and stage every KEY=VALUE record as one plan. " +
         "Supports comments, export prefixes and quoted values; values are never executed.",
@@ -777,6 +806,7 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
 
     defineTool({
       name: "env_unset",
+      presentCall: (args) => presentEnvCall("env_unset", args),
       description: "Remove environment variables. Returns a plan by default.",
       parameters: {
         scope: scopeParam,
@@ -810,7 +840,7 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
       description:
         "Preview the diff of a patch without writing anything. Use null to remove a key.",
       parameters: {
-        scope: scopeParam,
+        scope: readScopeParam,
         patch: {
           type: "object",
           additionalProperties: true,
@@ -821,19 +851,21 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
       output: { schema: OUT, render: renderJson },
       async execute(args) {
         const core = coreOf(ctx);
+        const scope = args.scope ?? options.defaultScope;
         const patch = Object.fromEntries(
           Object.entries(args.patch as Record<string, unknown>).map(([key, value]) => [
             key,
             value === null ? null : String(value),
           ]),
         );
-        const diff = await core.preview(args.scope, patch);
-        return asJson({ scope: args.scope, diff, changed: diff.length });
+        const diff = await core.preview(scope, patch);
+        return asJson({ scope, diff, changed: diff.length });
       },
     }),
 
     defineTool({
       name: "env_apply",
+      presentCall: (args) => presentEnvCall("env_apply", args),
       description: "Apply a staged plan by id.",
       parameters: {
         planId: {
@@ -851,6 +883,7 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
 
     defineTool({
       name: "env_rollback",
+      presentCall: (args) => presentEnvCall("env_rollback", args),
       description: "Restore a scope snapshot, or list available snapshots when no ref is given.",
       parameters: {
         snapshotRef: { type: "string", description: "Snapshot reference. Omit to list snapshots." },
@@ -1015,6 +1048,7 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
 
     defineTool({
       name: "env_export",
+      presentCall: (args) => presentEnvCall("env_export", args),
       description:
         "Export a resolved scope as json, dotenv or yaml. Secrets are masked unless explicitly included.",
       parameters: {
@@ -1024,21 +1058,48 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
           description: "json (default), dotenv or yaml.",
         },
         includeSecrets: { type: "boolean", description: "Write secret values in clear text." },
+        confirmReveal: {
+          type: "boolean",
+          description:
+            "Second confirmation for clear-text secrets, used when the host has no approval service.",
+        },
         inline: {
           type: "boolean",
           description: "Return the document text instead of writing only to disk.",
         },
       },
       output: { schema: OUT, render: renderJson },
-      async execute(args) {
+      async execute(args, exec) {
         const core = coreOf(ctx);
         const format = (args.format ?? "json") as EnvFileFormat;
         if (!["json", "dotenv", "yaml"].includes(format)) {
           throw new EnvError(ErrorCode.valueInvalid, `unsupported export format: ${args.format}`);
         }
-        const data = await core.export(args.scope, args.includeSecrets === true);
+        const wantsSecrets = args.includeSecrets === true;
+        // Clear-text export is the same disclosure as env_list/env_get reveal.
+        // Without this gate a model call could bypass the reveal approval by
+        // exporting to a file or inline text.
+        const approved =
+          wantsSecrets &&
+          (await approveReveal(
+            ctx,
+            exec,
+            {
+              revealRequiresApproval: options.revealRequiresApproval,
+              confirmReveal: args.confirmReveal,
+            },
+            "env_export",
+            `export secrets from ${args.scope}`,
+          ));
+        const includeSecrets = wantsSecrets && approved;
+        const data = await core.export(args.scope, includeSecrets);
         const warnings: string[] = [];
-        if (args.includeSecrets === true) {
+        if (wantsSecrets && !approved) {
+          warnings.push(
+            "secret export was not approved; values stay masked. Approve the prompt or pass confirmReveal.",
+          );
+        }
+        if (includeSecrets) {
           for (const [key, ref] of Object.entries(data.refs)) {
             const resolved = await resolveVaultRef(ctx, ref);
             if (resolved) data.values[key] = resolved.value;
@@ -1066,6 +1127,7 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
           format,
           scopes: data.scopes,
           redacted: data.redacted,
+          ...(wantsSecrets ? { approved } : {}),
           keys: Object.keys(data.values).length,
           ...(warnings.length > 0 ? { warnings } : {}),
           ...(inline ? { content: text } : {}),
@@ -1074,6 +1136,7 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
     }),
     defineTool({
       name: "env_bundle",
+      presentCall: (args) => presentEnvCall("env_bundle", args),
       description:
         "Apply one atomic change bundle: every key lands in a single plan/revision. " +
         "Use strategy=mask for tombstones; returns a plan when dryRun is true.",
@@ -1100,12 +1163,21 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
       output: { schema: OUT, render: renderJson },
       async execute(args) {
         const core = coreOf(ctx);
-        const ops = (args.changes as Array<Record<string, unknown>>).map((row) => {
+        const rows = args.changes as Array<Record<string, unknown>>;
+        if (!Array.isArray(rows) || rows.length === 0) {
+          throw new EnvError(ErrorCode.valueInvalid, "changes must contain at least one row");
+        }
+        const ops = rows.map((row) => {
           const key = String(row.key ?? "");
           if (row.strategy === "mask") {
             return {
               op: "set" as const,
-              entry: createEntry(key, "", { kind: row.kind as EnvEntry["kind"], strategy: "mask" }),
+              entry: createEntry(key, "", {
+                kind: row.kind as EnvEntry["kind"],
+                strategy: "mask",
+                priority: row.priority as number | undefined,
+                actor: "tool:env_bundle",
+              }),
             };
           }
           return {
@@ -1242,6 +1314,7 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
 
     defineTool({
       name: "env_vault_set",
+      presentCall: (args) => presentEnvCall("env_vault_set", args),
       description:
         "Store a secret in the host credential vault and reference it by a stable refId. " +
         "The vault value never enters plugin state; only the refId is planned. " +
@@ -1281,6 +1354,7 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
 
     defineTool({
       name: "env_vault_import",
+      presentCall: (args) => presentEnvCall("env_vault_import", args),
       description:
         "Move a plaintext secret variable into the host credential vault and replace it " +
         "in place with a ref entry. Already referenced entries are left untouched.",
@@ -1323,6 +1397,7 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
 
     defineTool({
       name: "env_vault_remove",
+      presentCall: (args) => presentEnvCall("env_vault_remove", args),
       description: "Delete a referenced variable and its stored vault secret.",
       parameters: {
         scope: scopeParam,

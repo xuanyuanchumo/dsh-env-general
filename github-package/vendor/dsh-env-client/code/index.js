@@ -727,6 +727,13 @@ async function buildEffectiveEntries(core, scope, lists, warnings) {
 /** Build the first-paint payload consumed by the side panel. */
 async function buildOverview(tools, requestedScope, core, options = {}) {
 	const summary = options.mode === "summary";
+	const pageOffset = (value) => typeof value === "number" && Number.isFinite(value) ? Math.min(Math.max(0, Math.trunc(value)), 1e6) : 0;
+	const pageLimit = (value) => typeof value === "number" && Number.isFinite(value) ? Math.min(Math.max(0, Math.trunc(value)), 2e3) : 2e3;
+	const entriesOffset = pageOffset(options.entriesOffset);
+	const entriesLimit = pageLimit(options.entriesLimit);
+	const effectiveOffset = pageOffset(options.effectiveOffset);
+	const effectiveLimit = pageLimit(options.effectiveLimit);
+	const includeEffective = options.includeEffective !== false;
 	let selectedScope = scopeOf(requestedScope);
 	const warnings = [];
 	let projectData = {};
@@ -774,7 +781,7 @@ async function buildOverview(tools, requestedScope, core, options = {}) {
 		});
 	}
 	const selected = lists.find((row) => row.id === selectedScope) ?? lists[lists.length - 1];
-	const cacheKey = `${summary ? "summary" : "full"}:${selectedScope}:${options.session ?? ""}`;
+	const cacheKey = `${summary ? "summary" : "full"}:${selectedScope}:${options.session ?? ""}:${entriesOffset}:${entriesLimit}:${effectiveOffset}:${effectiveLimit}:${includeEffective ? 1 : 0}`;
 	const signature = lists.map((row) => `${row.id}:${row.revision}:${row.count}`).join("|") + `|projects:${knownProjects.map((row) => String(row.id ?? "")).join(",")}|documents:${options.stamp ?? ""}`;
 	const cached = options.cache?.get(cacheKey);
 	if (cached && cached.signature === signature) return cached.data;
@@ -807,6 +814,23 @@ async function buildOverview(tools, requestedScope, core, options = {}) {
 	} catch (error) {
 		warnings.push(`envCore.listScopes: ${errorBody(error).message}`);
 	}
+	const effectivePage = summary ? [] : effective.slice(effectiveOffset, effectiveOffset + effectiveLimit);
+	const journalPage = summary ? [] : journal.map((row) => {
+		const record = row && typeof row === "object" ? row : {};
+		const keys = Array.isArray(record.keys) ? record.keys.filter((key) => typeof key === "string") : [];
+		return {
+			...record.seq !== void 0 ? { seq: record.seq } : {},
+			...record.ts !== void 0 ? { ts: record.ts } : {},
+			...record.op !== void 0 ? { op: record.op } : {},
+			...record.scope !== void 0 ? { scope: record.scope } : {},
+			...record.after !== void 0 ? { after: record.after } : {},
+			...record.actor !== void 0 ? { actor: record.actor } : {},
+			...record.result !== void 0 ? { result: record.result } : {},
+			...Array.isArray(record.warnings) && record.warnings.length > 0 ? { warnings: record.warnings } : {},
+			...keys.length > 0 ? { keys: keys.slice(0, 6) } : {},
+			keyCount: keys.length
+		};
+	});
 	const data = {
 		version: VERSION,
 		platform: process.platform,
@@ -820,10 +844,17 @@ async function buildOverview(tools, requestedScope, core, options = {}) {
 		selectedScope,
 		revision: selected.revision,
 		partial: summary,
-		entries: summary ? [] : selected.entries,
-		effective: summary ? void 0 : effective,
+		entries: summary ? [] : selected.entries.slice(entriesOffset, entriesOffset + entriesLimit),
+		entriesOffset,
+		entriesLimit,
+		entriesTotal: selected.count,
+		entriesCap: selected.entries.length,
+		effective: summary || !includeEffective ? void 0 : effectivePage,
+		effectiveOffset,
+		effectiveLimit,
 		effectiveCount: effective.length,
-		truncated: summary ? false : selected.truncated,
+		effectiveTotal: effective.length,
+		truncated: summary ? false : selected.truncated || entriesOffset + entriesLimit < selected.entries.length,
 		runtimes: Array.isArray(runtimeData.runtimes) ? runtimeData.runtimes : [],
 		jobs,
 		projects: Array.isArray(projectData.projects) ? projectData.projects : [],
@@ -831,7 +862,7 @@ async function buildOverview(tools, requestedScope, core, options = {}) {
 		projectFile: currentProject && typeof currentProject === "object" && "file" in currentProject ? currentProject.file : null,
 		snapshots: Array.isArray(snapshotData.snapshots) ? snapshotData.snapshots : [],
 		diagnostics: Array.isArray(diagnosticData.diagnostics) ? diagnosticData.diagnostics : [],
-		journal,
+		journal: journalPage,
 		journalTotal,
 		warnings
 	};
@@ -1125,8 +1156,18 @@ function createRoutes(ctx, config, lifecycle) {
 					const url = new URL(req.url ?? "/", "http://localhost");
 					const session = requestSession(req);
 					const stamp = await documentStamp(currentDataDir());
+					const rawEntriesLimit = url.searchParams.get("entriesLimit");
+					const rawEntriesOffset = url.searchParams.get("entriesOffset");
+					const rawEffective = url.searchParams.get("effective");
+					const rawEffectiveOffset = url.searchParams.get("effectiveOffset");
+					const rawEffectiveLimit = url.searchParams.get("effectiveLimit");
 					conditionalJson(req, res, await inSession(req, () => buildOverview(tools, url.searchParams.get("scope") ?? "project", liveCore(), {
 						mode: url.searchParams.get("mode") === "summary" ? "summary" : "full",
+						entriesLimit: rawEntriesLimit === null ? void 0 : Number(rawEntriesLimit),
+						entriesOffset: rawEntriesOffset === null ? void 0 : Number(rawEntriesOffset),
+						includeEffective: rawEffective !== "0" && rawEffective !== "false",
+						effectiveLimit: rawEffectiveLimit === null ? void 0 : Number(rawEffectiveLimit),
+						effectiveOffset: rawEffectiveOffset === null ? void 0 : Number(rawEffectiveOffset),
 						cache: overviewCache,
 						session,
 						stamp

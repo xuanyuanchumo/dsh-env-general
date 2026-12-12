@@ -91,13 +91,17 @@ export function createOverviewPage(ui: Ui) {
             String(
               Array.isArray(data?.effective)
                 ? effectiveEntries.length
-                : scopes.reduce((n: number, s) => n + (s.count || 0), 0),
+                : typeof data?.effectiveCount === "number"
+                  ? data.effectiveCount
+                  : scopes.reduce((n: number, s) => n + (s.count || 0), 0),
             ),
           ),
           h(
             "div",
             { className: "dsh-env-metric-hint" },
-            Array.isArray(data?.effective) ? "当前作用域跨层合并" : "六个作用域合计",
+            Array.isArray(data?.effective) || typeof data?.effectiveCount === "number"
+              ? "当前作用域跨层合并"
+              : "六个作用域合计",
           ),
         ),
         h(

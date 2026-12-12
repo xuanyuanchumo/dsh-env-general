@@ -121,6 +121,16 @@ interface OverviewCacheEntry {
 /** Build the first-paint payload consumed by the side panel. */
 export declare function buildOverview(tools: ToolRegistry, requestedScope: string, core?: CoreFace, options?: {
     mode?: "full" | "summary";
+    /** Zero-based row window of the selected scope's entries. */
+    entriesOffset?: number;
+    /** Maximum selected-scope entries in this response; defaults to the legacy 2000. */
+    entriesLimit?: number;
+    /** Zero-based window of the merged effective view. */
+    effectiveOffset?: number;
+    /** Maximum effective rows in this response; defaults to the legacy 2000. */
+    effectiveLimit?: number;
+    /** Set false to skip serializing the (potentially large) effective view. */
+    includeEffective?: boolean;
     /** Optional per-route cache; reuses the body when scope revisions are unchanged. */
     cache?: Map<string, OverviewCacheEntry>;
     /** Panel session id; keeps two sessions from sharing one cached body. */

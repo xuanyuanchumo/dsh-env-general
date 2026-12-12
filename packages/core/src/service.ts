@@ -1389,6 +1389,7 @@ export class EnvService extends Service {
       if (masks.length > 0) {
         const maskedBy = masks.map((row) => row.scope);
         return {
+          scope: id,
           key,
           kind: "string",
           masked: true,
@@ -1402,6 +1403,7 @@ export class EnvService extends Service {
     }
     const masked = found.secret && !reveal;
     return {
+      scope: id,
       key,
       kind: found.kind,
       value: masked ? undefined : found.value,

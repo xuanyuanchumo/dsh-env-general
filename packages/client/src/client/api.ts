@@ -102,7 +102,7 @@ function isWriteTool(name: string, args?: Record<string, unknown>): boolean {
   if (READ_TOOLS.has(name)) return false;
   if (name === "env_project") {
     const action = String(args?.action ?? "");
-    return ["bind", "activate", "deactivate"].includes(action);
+    return ["bind", "activate", "deactivate", "remove", "watch", "unwatch"].includes(action);
   }
   if (name === "runtime_job") {
     const action = String(args?.action ?? "list");

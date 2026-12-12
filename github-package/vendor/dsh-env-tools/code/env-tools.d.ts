@@ -15,5 +15,5 @@ export interface EnvToolOptions {
     /** Rotation warning threshold in days; 0 disables the hint. */
     vaultMaxAgeDays?: number;
 }
-/** Build the seventeen env_* tools. */
+/** Build the eighteen env_* tools. */
 export declare function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[];

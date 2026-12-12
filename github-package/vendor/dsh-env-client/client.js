@@ -94,6 +94,7 @@
         notify,
       };
     }
+    var OVERVIEW_EFFECTIVE_PAGE = 2e3;
     function useOverview(ui, scope) {
       const { React, useState, useEffect, useCallback, request } = ui;
       const sequence = React.useRef(0);
@@ -101,6 +102,7 @@
       const [data, setData] = useState(null);
       const [loading, setLoading] = useState(false);
       const [detailLoading, setDetailLoading] = useState(false);
+      const [pageBusy, setPageBusy] = useState(false);
       const [error, setError] = useState("");
       const reload = useCallback(async () => {
         const id = ++sequence.current;
@@ -119,9 +121,10 @@
           setData(summary);
           setLoading(false);
           setDetailLoading(true);
-          const full = await request(`api/dsh-env/overview?scope=${encodeURIComponent(scope)}`, {
-            signal: controller.signal,
-          });
+          const full = await request(
+            `api/dsh-env/overview?scope=${encodeURIComponent(scope)}&entriesLimit=500&effective=0`,
+            { signal: controller.signal },
+          );
           if (id !== sequence.current) return;
           setData(full);
           setDetailLoading(false);
@@ -134,6 +137,54 @@
           if (active.current === controller) active.current = null;
         }
       }, [scope]);
+      const loadMoreEntries = useCallback(async () => {
+        if (pageBusy) return;
+        setPageBusy(true);
+        try {
+          const current = data?.entries?.length ?? 0;
+          const page = await request(
+            `api/dsh-env/overview?scope=${encodeURIComponent(scope)}&entriesOffset=${current}&entriesLimit=500&effective=0`,
+          );
+          setData((previous) => {
+            if (!previous) return page;
+            const seen = new Set((previous.entries ?? []).map((row) => row.key));
+            const entries = [...(previous.entries ?? [])];
+            for (const row of page.entries ?? [])
+              if (!seen.has(row.key)) {
+                seen.add(row.key);
+                entries.push(row);
+              }
+            return {
+              ...previous,
+              entries,
+              entriesTotal: page.entriesTotal ?? previous.entriesTotal,
+            };
+          });
+        } finally {
+          setPageBusy(false);
+        }
+      }, [scope, data?.entries?.length, pageBusy]);
+      const loadEffective = useCallback(async () => {
+        if (pageBusy) return;
+        setPageBusy(true);
+        try {
+          const page = await request(
+            `api/dsh-env/overview?scope=${encodeURIComponent(scope)}&entriesLimit=0&effective=1&effectiveLimit=${OVERVIEW_EFFECTIVE_PAGE}`,
+          );
+          setData((previous) =>
+            previous
+              ? {
+                  ...previous,
+                  effective: page.effective ?? [],
+                  effectiveCount: page.effectiveCount ?? page.effective?.length ?? 0,
+                  effectiveTotal: page.effectiveTotal ?? page.effectiveCount ?? 0,
+                }
+              : page,
+          );
+        } finally {
+          setPageBusy(false);
+        }
+      }, [scope, pageBusy]);
       useEffect(() => {
         reload();
         return () => {
@@ -157,9 +208,12 @@
         data,
         loading,
         detailLoading,
+        pageBusy,
         error,
         setError,
         reload,
+        loadMoreEntries,
+        loadEffective,
       };
     }
     function useAudit(ui, scope, tab, auditScoped, onError) {
@@ -362,7 +416,17 @@
         /** Bumped whenever a write settles so lazily loaded tabs re-read their own data. */
         const [refreshToken, setRefreshToken] = useState(0);
         const { toast, notify } = useToast(ui);
-        const { data, loading, detailLoading, error, setError, reload } = useOverview(ui, scope);
+        const {
+          data,
+          loading,
+          detailLoading,
+          pageBusy,
+          error,
+          setError,
+          reload,
+          loadMoreEntries,
+          loadEffective,
+        } = useOverview(ui, scope);
         const { audit, auditBusy, loadAudit } = useAudit(ui, scope, tab, auditScoped, setError);
         const { updateReport, setUpdateReport, updateBusy, runUpdateCheck } = useUpdateReport(
           ui,
@@ -849,6 +913,9 @@
         const model = {
           data,
           detailLoading,
+          pageBusy,
+          loadMoreEntries,
+          loadEffective,
           scopes,
           entries,
           effectiveEntries,
@@ -5678,6 +5745,7 @@
                 scope,
                 format,
                 includeSecrets,
+                confirmReveal: includeSecrets,
                 inline: true,
               }),
             );
@@ -6806,13 +6874,17 @@
                 String(
                   Array.isArray(data?.effective)
                     ? effectiveEntries.length
-                    : scopes.reduce((n, s) => n + (s.count || 0), 0),
+                    : typeof data?.effectiveCount === "number"
+                      ? data.effectiveCount
+                      : scopes.reduce((n, s) => n + (s.count || 0), 0),
                 ),
               ),
               h(
                 "div",
                 { className: "dsh-env-metric-hint" },
-                Array.isArray(data?.effective) ? "当前作用域跨层合并" : "六个作用域合计",
+                Array.isArray(data?.effective) || typeof data?.effectiveCount === "number"
+                  ? "当前作用域跨层合并"
+                  : "六个作用域合计",
               ),
             ),
             h(
@@ -8080,6 +8152,9 @@
         const {
           data,
           detailLoading,
+          pageBusy,
+          loadMoreEntries,
+          loadEffective,
           scopeLabel,
           scope,
           variableMode,
@@ -8113,6 +8188,15 @@
         const viewport = 360;
         const [ownedScroll, setOwnedScroll] = React.useState(0);
         const [effectiveScroll, setEffectiveScroll] = React.useState(0);
+        React.useEffect(() => {
+          if (
+            !pageBusy &&
+            variableMode === "effective" &&
+            !Array.isArray(data?.effective) &&
+            (data?.effectiveCount ?? 0) > 0
+          )
+            loadEffective();
+        }, [variableMode, data?.effective, data?.effectiveCount, loadEffective, pageBusy]);
         const ownedWindow = virtualWindow(filtered.length, ownedScroll, rowHeight, viewport);
         const effectiveWindow = virtualWindow(
           filteredEffective.length,
@@ -8173,18 +8257,32 @@
                 {
                   type: "button",
                   className: variableMode === "effective" ? "active" : "",
-                  disabled: !Array.isArray(data?.effective),
+                  disabled:
+                    data?.partial === true ||
+                    (!Array.isArray(data?.effective) && (data?.effectiveCount ?? 0) === 0),
                   title: Array.isArray(data?.effective)
                     ? "按作用域链合并后的生效环境"
-                    : "当前宿主未提供合并视图",
+                    : (data?.effectiveCount ?? 0) > 0
+                      ? "按需加载合并视图"
+                      : "当前宿主未提供合并视图",
                   onClick: () => {
                     setVariableMode("effective");
                     setFilter("");
                     setKindFilter("all");
+                    if (!Array.isArray(data?.effective) && (data?.effectiveCount ?? 0) > 0)
+                      loadEffective();
                   },
                 },
                 "生效值",
-                h("span", { className: "dsh-env-count" }, String(effectiveEntries.length)),
+                h(
+                  "span",
+                  { className: "dsh-env-count" },
+                  String(
+                    Array.isArray(data?.effective)
+                      ? effectiveEntries.length
+                      : (data?.effectiveCount ?? 0),
+                  ),
+                ),
               ),
               h(
                 "button",
@@ -8276,6 +8374,26 @@
               "新增",
             ),
           ),
+          variableMode === "owned" &&
+            !data?.partial &&
+            (data?.entriesTotal ?? 0) > entries.length &&
+            entries.length < Math.min(data?.entriesTotal ?? 0, data?.entriesCap ?? 2e3)
+            ? h(
+                "div",
+                { className: "dsh-env-banner info" },
+                `已显示 ${entries.length} / ${data?.entriesTotal ?? 0} 条；列表按页加载。`,
+                h(
+                  "button",
+                  {
+                    className: "dsh-env-btn",
+                    style: { marginLeft: "8px" },
+                    disabled: pageBusy,
+                    onClick: () => void loadMoreEntries(),
+                  },
+                  pageBusy ? "加载中…" : "加载更多",
+                ),
+              )
+            : null,
           data?.partial
             ? h(
                 "div",
@@ -8493,7 +8611,15 @@
                       : null,
                   )
               : !Array.isArray(data?.effective)
-                ? h("div", { className: "dsh-env-empty" }, "当前宿主没有提供合并视图。")
+                ? h(
+                    "div",
+                    { className: "dsh-env-empty" },
+                    (data?.effectiveCount ?? 0) > 0
+                      ? pageBusy
+                        ? "正在加载合并视图…"
+                        : "合并视图按需加载，请点击「生效值」重试。"
+                      : "当前宿主没有提供合并视图。",
+                  )
                 : filteredEffective.length
                   ? h(
                       "div",
@@ -8882,7 +9008,7 @@
       if (READ_TOOLS.has(name)) return false;
       if (name === "env_project") {
         const action = String(args?.action ?? "");
-        return ["bind", "activate", "deactivate"].includes(action);
+        return ["bind", "activate", "deactivate", "remove", "watch", "unwatch"].includes(action);
       }
       if (name === "runtime_job") {
         const action = String(args?.action ?? "list");

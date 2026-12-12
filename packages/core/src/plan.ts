@@ -5,6 +5,7 @@ import type {
   ChangePlan,
   DiffItem,
   EnvEntry,
+  EnvKind,
   EnvOp,
   EnvState,
   PathLedger,
@@ -16,9 +17,39 @@ import type {
 const KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const MAX_VALUE_BYTES = 32_767;
 
+/** Strategies the merge model understands. */
+export const STRATEGIES: readonly Strategy[] = ["replace", "prepend", "append", "mask"];
+
+/** Entry kinds the merge model understands. */
+export const ENV_KINDS: readonly EnvKind[] = ["string", "path", "secret", "ref"];
+
+/** True when a stored value can be used as a merge strategy. */
+export function isStrategy(value: unknown): value is Strategy {
+  return typeof value === "string" && (STRATEGIES as readonly string[]).includes(value);
+}
+
+/** True when a stored value can be used as an entry kind. */
+export function isEnvKind(value: unknown): value is EnvKind {
+  return typeof value === "string" && (ENV_KINDS as readonly string[]).includes(value);
+}
+
+/** True when `key` is a portable environment variable name. */
+export function isValidKey(key: unknown): key is string {
+  return typeof key === "string" && KEY_RE.test(key);
+}
+
+/** True when `value` fits the single-line environment contract. */
+export function isValidValue(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    !value.includes("\0") &&
+    Buffer.byteLength(value, "utf8") <= MAX_VALUE_BYTES
+  );
+}
+
 /** Validate and normalize an entry key. */
 export function validateKey(key: string): string {
-  if (!KEY_RE.test(key)) {
+  if (!isValidKey(key)) {
     throw new EnvError(ErrorCode.valueInvalid, `invalid environment variable name: ${key}`);
   }
   return key;
@@ -26,6 +57,9 @@ export function validateKey(key: string): string {
 
 /** Validate a value against size and NUL constraints. */
 export function validateValue(value: string): string {
+  if (typeof value !== "string") {
+    throw new EnvError(ErrorCode.valueInvalid, "value must be a string");
+  }
   if (value.includes("\0")) {
     throw new EnvError(ErrorCode.valueInvalid, "value must not contain NUL");
   }
@@ -35,22 +69,46 @@ export function validateValue(value: string): string {
   return value;
 }
 
-/** Build one entry from user input. */
+/**
+ * Build one entry from user input.
+ *
+ * Validation happens here, at the single write boundary, so a malformed
+ * strategy/kind can never reach `resolveLayers`: an unknown strategy would
+ * otherwise make every read of that scope throw and poison the whole scope.
+ */
 export function createEntry(key: string, value: string, options: SetOptions = {}): EnvEntry {
-  const strategy: Strategy = options.strategy ?? "replace";
+  const normalizedKey = validateKey(key);
+  const normalizedValue = validateValue(value);
+  const strategy = options.strategy ?? "replace";
   const kind = options.kind ?? "string";
-  if ((strategy === "prepend" || strategy === "append") && keyId(key) !== "PATH") {
+  if (!isStrategy(strategy)) {
     throw new EnvError(
       ErrorCode.strategyInvalid,
-      `strategy ${strategy} is only valid for PATH; use replace or mask for ${key}`,
+      `unknown strategy ${JSON.stringify(String(strategy))}; use ${STRATEGIES.join(", ")}`,
     );
   }
+  if (!isEnvKind(kind)) {
+    throw new EnvError(
+      ErrorCode.valueInvalid,
+      `unknown entry kind ${JSON.stringify(String(kind))}; use ${ENV_KINDS.join(", ")}`,
+    );
+  }
+  if ((strategy === "prepend" || strategy === "append") && keyId(normalizedKey) !== "PATH") {
+    throw new EnvError(
+      ErrorCode.strategyInvalid,
+      `strategy ${strategy} is only valid for PATH; use replace or mask for ${normalizedKey}`,
+    );
+  }
+  const priority = options.priority ?? 0;
+  if (!Number.isSafeInteger(priority)) {
+    throw new EnvError(ErrorCode.valueInvalid, `priority must be a safe integer, got ${priority}`);
+  }
   return {
-    key: validateKey(key),
-    value: validateValue(value),
+    key: normalizedKey,
+    value: normalizedValue,
     kind,
     strategy,
-    priority: options.priority ?? 0,
+    priority,
     updatedAt: new Date().toISOString(),
     updatedBy: options.actor ?? "tool",
   };

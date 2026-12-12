@@ -54,6 +54,9 @@ export interface ModalState {
 export interface PanelModel {
   data: OverviewData | null;
   detailLoading: boolean;
+  pageBusy: boolean;
+  loadMoreEntries: Handler;
+  loadEffective: Handler;
   /** Increments after a write settles; lazy tabs use it to re-read their own data. */
   refreshToken: number;
   scopes: ScopeView[];
@@ -155,6 +158,9 @@ export type VariablesPageProps = Pick<
   PanelModel,
   | "data"
   | "detailLoading"
+  | "pageBusy"
+  | "loadMoreEntries"
+  | "loadEffective"
   | "refreshToken"
   | "scope"
   | "scopeLabel"

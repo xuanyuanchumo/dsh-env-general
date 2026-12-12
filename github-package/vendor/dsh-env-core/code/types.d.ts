@@ -109,6 +109,8 @@ export interface LayerValue {
 }
 /** A resolved value with its full layer-by-layer provenance. */
 export interface EntryDetail {
+    /** Scope whose chain answered the query (after alias and session resolution). */
+    scope: ScopeId;
     key: string;
     kind: EnvKind;
     value?: string;

@@ -717,6 +717,33 @@ describe("panel HTTP routes", () => {
     expect(data.scopes[0]).not.toHaveProperty("entries");
   });
 
+  it("wires the overview page window and effective switch from the query", async () => {
+    const res = await call(
+      overview,
+      request({
+        url: "/api/dsh-env/overview?scope=user&entriesOffset=0&entriesLimit=0&effective=0",
+        headers: { host: "127.0.0.1" },
+      }),
+    );
+    const data = jsonBody(res).data as {
+      entries: unknown[];
+      entriesOffset: number;
+      entriesLimit: number;
+      entriesTotal: number;
+      entriesCap: number;
+      effective?: unknown[];
+      effectiveTotal: number;
+    };
+    expect(res.statusCode).toBe(200);
+    expect(data.entries).toEqual([]);
+    expect(data.entriesOffset).toBe(0);
+    expect(data.entriesLimit).toBe(0);
+    expect(data.entriesTotal).toBe(1);
+    expect(data.entriesCap).toBe(1);
+    expect(data.effective).toBeUndefined();
+    expect(data.effectiveTotal).toBe(0);
+  });
+
   it("serves a lightweight first-paint summary", async () => {
     journalCalls = 0;
     runtimeCalls = 0;

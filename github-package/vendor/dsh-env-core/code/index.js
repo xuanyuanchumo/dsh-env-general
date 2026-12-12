@@ -394,28 +394,71 @@ function diagnoseAll(state, active = {}, windows = process.platform === "win32")
 // src/plan.ts
 const KEY_RE$1 = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const MAX_VALUE_BYTES = 32767;
+/** Strategies the merge model understands. */
+const STRATEGIES = [
+	"replace",
+	"prepend",
+	"append",
+	"mask"
+];
+/** Entry kinds the merge model understands. */
+const ENV_KINDS = [
+	"string",
+	"path",
+	"secret",
+	"ref"
+];
+/** True when a stored value can be used as a merge strategy. */
+function isStrategy(value) {
+	return typeof value === "string" && STRATEGIES.includes(value);
+}
+/** True when a stored value can be used as an entry kind. */
+function isEnvKind(value) {
+	return typeof value === "string" && ENV_KINDS.includes(value);
+}
+/** True when `key` is a portable environment variable name. */
+function isValidKey(key) {
+	return typeof key === "string" && KEY_RE$1.test(key);
+}
+/** True when `value` fits the single-line environment contract. */
+function isValidValue(value) {
+	return typeof value === "string" && !value.includes("\0") && Buffer.byteLength(value, "utf8") <= MAX_VALUE_BYTES;
+}
 /** Validate and normalize an entry key. */
 function validateKey(key) {
-	if (!KEY_RE$1.test(key)) throw new EnvError(ErrorCode.valueInvalid, `invalid environment variable name: ${key}`);
+	if (!isValidKey(key)) throw new EnvError(ErrorCode.valueInvalid, `invalid environment variable name: ${key}`);
 	return key;
 }
 /** Validate a value against size and NUL constraints. */
 function validateValue(value) {
+	if (typeof value !== "string") throw new EnvError(ErrorCode.valueInvalid, "value must be a string");
 	if (value.includes("\0")) throw new EnvError(ErrorCode.valueInvalid, "value must not contain NUL");
 	if (Buffer.byteLength(value, "utf8") > MAX_VALUE_BYTES) throw new EnvError(ErrorCode.valueInvalid, `value exceeds ${MAX_VALUE_BYTES} bytes`);
 	return value;
 }
-/** Build one entry from user input. */
+/**
+* Build one entry from user input.
+*
+* Validation happens here, at the single write boundary, so a malformed
+* strategy/kind can never reach `resolveLayers`: an unknown strategy would
+* otherwise make every read of that scope throw and poison the whole scope.
+*/
 function createEntry(key, value, options = {}) {
+	const normalizedKey = validateKey(key);
+	const normalizedValue = validateValue(value);
 	const strategy = options.strategy ?? "replace";
 	const kind = options.kind ?? "string";
-	if ((strategy === "prepend" || strategy === "append") && keyId(key) !== "PATH") throw new EnvError(ErrorCode.strategyInvalid, `strategy ${strategy} is only valid for PATH; use replace or mask for ${key}`);
+	if (!isStrategy(strategy)) throw new EnvError(ErrorCode.strategyInvalid, `unknown strategy ${JSON.stringify(String(strategy))}; use ${STRATEGIES.join(", ")}`);
+	if (!isEnvKind(kind)) throw new EnvError(ErrorCode.valueInvalid, `unknown entry kind ${JSON.stringify(String(kind))}; use ${ENV_KINDS.join(", ")}`);
+	if ((strategy === "prepend" || strategy === "append") && keyId(normalizedKey) !== "PATH") throw new EnvError(ErrorCode.strategyInvalid, `strategy ${strategy} is only valid for PATH; use replace or mask for ${normalizedKey}`);
+	const priority = options.priority ?? 0;
+	if (!Number.isSafeInteger(priority)) throw new EnvError(ErrorCode.valueInvalid, `priority must be a safe integer, got ${priority}`);
 	return {
-		key: validateKey(key),
-		value: validateValue(value),
+		key: normalizedKey,
+		value: normalizedValue,
 		kind,
 		strategy,
-		priority: options.priority ?? 0,
+		priority,
 		updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
 		updatedBy: options.actor ?? "tool"
 	};
@@ -1201,6 +1244,8 @@ async function acquireDataDirOwner(dataDir) {
 	}
 }
 // src/store.ts
+/** Stable timestamp for repaired entries; avoids allocating a Date per entry. */
+const EPOCH = (/* @__PURE__ */ new Date(0)).toISOString();
 /**
 * Flush one file with `fsync`. Directory handles are not syncable on Windows,
 * so callers skip that half there and keep the file flush.
@@ -1307,44 +1352,260 @@ var FileBlobStore = class {
 		}
 	}
 };
+function isRecord(value) {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+/**
+* Lenient counterpart of `createEntry` for documents written by older versions
+* or edited by hand. Unknown enum values are coerced instead of rejected so a
+* single bad field cannot make every read of the scope throw; the write path
+* stays strict.
+*/
+function sanitizeEntry(raw, fallbackKey) {
+	if (!isRecord(raw)) return void 0;
+	const key = isValidKey(raw.key) ? raw.key : isValidKey(fallbackKey) ? fallbackKey : void 0;
+	if (!key) return void 0;
+	let value;
+	if (typeof raw.value === "string") value = raw.value;
+	else if (raw.value === void 0 || raw.value === null) value = "";
+	else value = String(raw.value);
+	if (!isValidValue(value)) return void 0;
+	const kind = isEnvKind(raw.kind) ? raw.kind : "string";
+	let strategy = isStrategy(raw.strategy) ? raw.strategy : "replace";
+	if ((strategy === "prepend" || strategy === "append") && keyId(key) !== "PATH") strategy = "replace";
+	const priority = typeof raw.priority === "number" && Number.isSafeInteger(raw.priority) ? raw.priority : 0;
+	if (raw.key === key && raw.value === value && raw.kind === kind && raw.strategy === strategy && raw.priority === priority && typeof raw.updatedAt === "string" && (raw.updatedBy === void 0 || typeof raw.updatedBy === "string")) return raw;
+	const updatedAt = typeof raw.updatedAt === "string" ? raw.updatedAt : EPOCH;
+	const updatedBy = typeof raw.updatedBy === "string" ? raw.updatedBy : void 0;
+	return {
+		key,
+		value,
+		kind,
+		strategy,
+		priority,
+		updatedAt,
+		...updatedBy === void 0 ? {} : { updatedBy }
+	};
+}
+function sanitizeEntries(raw, fallback) {
+	const result = { ...fallback };
+	if (!isRecord(raw)) return result;
+	for (const [scopeId, bucket] of Object.entries(raw)) {
+		if (!isRecord(bucket)) continue;
+		const entries = {};
+		for (const [mapKey, value] of Object.entries(bucket)) {
+			const entry = sanitizeEntry(value, mapKey);
+			if (entry) entries[entry.key] = entry;
+		}
+		result[scopeId] = entries;
+	}
+	return result;
+}
+function stringArray(value) {
+	return Array.isArray(value) ? value.filter((item) => typeof item === "string") : [];
+}
+/** Nearest existing weaker root of one scope kind. */
+function nearestParent(kind, id, nodes) {
+	for (let index = scopeRank(kind) - 1; index >= 0; index -= 1) {
+		const candidate = SCOPE_ORDER[index];
+		if (candidate && candidate !== id && nodes[candidate]) return candidate;
+	}
+}
+/** Build a scope node from its id when the document omitted the node. */
+function defaultNode(id, nodes) {
+	let parsed;
+	try {
+		parsed = parseScopeId(id);
+	} catch {
+		return;
+	}
+	const parent = nearestParent(parsed.kind, id, nodes);
+	return {
+		id,
+		kind: parsed.kind,
+		label: parsed.name ?? parsed.kind,
+		...parent === void 0 ? {} : { parent },
+		readOnly: parsed.kind === "sys"
+	};
+}
+function sanitizeNode(id, raw, fallback, nodes) {
+	const base = fallback ?? defaultNode(id, nodes);
+	if (!base) return void 0;
+	if (!isRecord(raw)) return { ...base };
+	const label = typeof raw.label === "string" && raw.label.length > 0 ? raw.label : base.label;
+	const parent = typeof raw.parent === "string" && raw.parent !== id ? raw.parent : base.parent;
+	const origin = typeof raw.origin === "string" ? raw.origin : base.origin;
+	const globs = raw.globs === void 0 ? base.globs : stringArray(raw.globs);
+	const managed = raw.managed === void 0 ? base.managed : stringArray(raw.managed);
+	return {
+		id,
+		kind: base.kind,
+		...label === void 0 ? {} : { label },
+		...parent === void 0 ? {} : { parent },
+		readOnly: base.kind === "sys" ? true : raw.readOnly === true,
+		...origin === void 0 ? {} : { origin },
+		...globs === void 0 ? {} : { globs },
+		...managed === void 0 ? {} : { managed }
+	};
+}
+function sanitizeLedger(raw, fallback) {
+	if (!isRecord(raw)) return fallback;
+	const managed = {};
+	if (isRecord(raw.managed)) {
+		for (const [id, segment] of Object.entries(raw.managed)) if (typeof segment === "string") managed[id] = segment;
+	}
+	return {
+		managed,
+		order: stringArray(raw.order)
+	};
+}
+function sanitizeSnapshot(raw) {
+	if (!isRecord(raw)) return void 0;
+	if (typeof raw.ref !== "string" || typeof raw.scope !== "string") return void 0;
+	if (typeof raw.createdAt !== "string") return void 0;
+	const revision = typeof raw.revision === "number" && Number.isSafeInteger(raw.revision) ? raw.revision : 0;
+	let entries;
+	if (isRecord(raw.entries)) {
+		entries = {};
+		for (const [key, value] of Object.entries(raw.entries)) {
+			const entry = sanitizeEntry(value, key);
+			if (entry) entries[entry.key] = entry;
+		}
+	}
+	const reason = raw.reason === "apply" || raw.reason === "rollback" || raw.reason === "external" ? raw.reason : void 0;
+	return {
+		ref: raw.ref,
+		scope: raw.scope,
+		revision,
+		createdAt: raw.createdAt,
+		...typeof raw.digest === "string" ? { digest: raw.digest } : {},
+		...typeof raw.keyCount === "number" && Number.isSafeInteger(raw.keyCount) ? { keyCount: raw.keyCount } : {},
+		...entries === void 0 ? {} : { entries },
+		...isRecord(raw.ledger) ? { ledger: sanitizeLedger(raw.ledger, {
+			managed: {},
+			order: []
+		}) } : {},
+		...reason === void 0 ? {} : { reason }
+	};
+}
+function sanitizeSegments(raw) {
+	const result = {};
+	if (!isRecord(raw)) return result;
+	for (const [id, value] of Object.entries(raw)) {
+		if (!isRecord(value)) continue;
+		if (typeof value.from !== "number" || typeof value.to !== "number") continue;
+		result[id] = {
+			id: typeof value.id === "string" ? value.id : id,
+			from: value.from,
+			to: value.to,
+			...typeof value.count === "number" && Number.isSafeInteger(value.count) ? { count: value.count } : {},
+			...typeof value.file === "string" ? { file: value.file } : {},
+			...Array.isArray(value.records) ? { records: value.records.filter((row) => isRecord(row) && typeof row.seq === "number" && Number.isSafeInteger(row.seq)) } : {}
+		};
+	}
+	return result;
+}
+/**
+* Keep only plans that still have the fields `prunePlans` and `apply` read.
+* A hand-edited or partially written plan must not crash the first load.
+*/
+function sanitizePlans(raw) {
+	const result = {};
+	if (!isRecord(raw)) return result;
+	for (const [id, plan] of Object.entries(raw)) {
+		if (!isRecord(plan)) continue;
+		if (typeof plan.id !== "string" || typeof plan.scope !== "string" || typeof plan.createdAt !== "string" || typeof plan.expiresAt !== "string" || !Array.isArray(plan.ops) || !Array.isArray(plan.diff)) continue;
+		result[id] = {
+			...plan,
+			id: plan.id,
+			scope: plan.scope,
+			baseRevision: typeof plan.baseRevision === "number" && Number.isSafeInteger(plan.baseRevision) ? plan.baseRevision : 0,
+			createdAt: plan.createdAt,
+			expiresAt: plan.expiresAt,
+			ops: plan.ops,
+			diff: plan.diff,
+			actor: typeof plan.actor === "string" ? plan.actor : "unknown"
+		};
+	}
+	return result;
+}
 /** Normalize a parsed state so older documents keep loading. */
 function normalizeState(raw) {
 	const base = createState();
 	if (!raw || typeof raw !== "object") return base;
 	const input = raw;
-	const scopes = { ...base.scopes };
-	if (input.scopes && typeof input.scopes === "object") for (const [id, node] of Object.entries(input.scopes)) {
-		const fallback = base.scopes[id];
-		scopes[id] = fallback ? {
-			...fallback,
-			...node,
-			parent: node.parent ?? fallback.parent
-		} : node;
+	const scopes = {};
+	const inputScopes = isRecord(input.scopes) ? input.scopes : {};
+	for (const id of Object.keys({
+		...base.scopes,
+		...inputScopes
+	})) {
+		const sanitized = sanitizeNode(id, inputScopes[id], base.scopes[id], scopes);
+		if (sanitized) scopes[id] = sanitized;
+	}
+	const inputEntries = isRecord(input.entries) ? input.entries : {};
+	for (const id of Object.keys(inputEntries)) if (!scopes[id]) {
+		const created = defaultNode(id, scopes);
+		if (created) scopes[id] = created;
+	}
+	for (const node of Object.values(scopes)) {
+		if (node.parent && !scopes[node.parent]) {
+			const parent = nearestParent(node.kind, node.id, scopes);
+			if (parent) node.parent = parent;
+			else delete node.parent;
+		}
+		if (node.parent === node.id) delete node.parent;
 	}
 	if (scopes.sys) scopes.sys = {
 		...scopes.sys,
 		readOnly: true
 	};
+	const entries = sanitizeEntries(inputEntries, base.entries);
+	const revisions = { ...base.revisions };
+	if (isRecord(input.revisions)) for (const [id, revision] of Object.entries(input.revisions)) revisions[id] = typeof revision === "number" && Number.isSafeInteger(revision) && revision >= 0 ? revision : 0;
+	const ledgers = { ...base.ledgers };
+	if (isRecord(input.ledgers)) for (const [id, ledger] of Object.entries(input.ledgers)) ledgers[id] = sanitizeLedger(ledger, {
+		managed: {},
+		order: []
+	});
+	for (const id of Object.keys(scopes)) {
+		entries[id] ??= {};
+		revisions[id] ??= 0;
+		ledgers[id] ??= {
+			managed: {},
+			order: []
+		};
+	}
+	for (const id of Object.keys(entries)) {
+		if (!scopes[id]) {
+			delete entries[id];
+			continue;
+		}
+		revisions[id] ??= 0;
+		ledgers[id] ??= {
+			managed: {},
+			order: []
+		};
+	}
+	const snapshots = {};
+	if (isRecord(input.snapshots)) for (const [ref, snapshot] of Object.entries(input.snapshots)) {
+		const sanitized = sanitizeSnapshot(snapshot);
+		if (sanitized) snapshots[sanitized.ref || ref] = sanitized;
+	}
+	const journal = Array.isArray(input.journal) ? input.journal.filter(isRecord) : [];
+	const highestSeq = journal.reduce((max, record) => isRecord(record) && typeof record.seq === "number" && Number.isSafeInteger(record.seq) ? Math.max(max, record.seq) : max, 0);
+	const seq = typeof input.seq === "number" && Number.isSafeInteger(input.seq) && input.seq >= highestSeq ? input.seq : highestSeq;
 	return {
 		version: 1,
 		scopes,
-		entries: input.entries && typeof input.entries === "object" ? {
-			...base.entries,
-			...input.entries
-		} : base.entries,
-		revisions: input.revisions && typeof input.revisions === "object" ? {
-			...base.revisions,
-			...input.revisions
-		} : base.revisions,
-		ledgers: input.ledgers && typeof input.ledgers === "object" ? {
-			...base.ledgers,
-			...input.ledgers
-		} : base.ledgers,
-		snapshots: input.snapshots ?? {},
-		plans: input.plans ?? {},
-		journal: Array.isArray(input.journal) ? input.journal : [],
-		journalSegments: input.journalSegments && typeof input.journalSegments === "object" ? input.journalSegments : {},
-		seq: typeof input.seq === "number" ? input.seq : 0,
+		entries,
+		revisions,
+		ledgers,
+		snapshots,
+		plans: sanitizePlans(input.plans),
+		journal,
+		journalSegments: sanitizeSegments(input.journalSegments),
+		seq,
 		activeProject: input.activeProject && typeof input.activeProject === "object" && typeof input.activeProject.scope === "string" && typeof input.activeProject.file === "string" && typeof input.activeProject.cwd === "string" && typeof input.activeProject.activatedAt === "string" ? {
 			scope: input.activeProject.scope,
 			file: input.activeProject.file,
@@ -2417,6 +2678,7 @@ var EnvService = class extends Service {
 			if (masks.length > 0) {
 				const maskedBy = masks.map((row) => row.scope);
 				return {
+					scope: id,
 					key,
 					kind: "string",
 					masked: true,
@@ -2430,6 +2692,7 @@ var EnvService = class extends Service {
 		}
 		const masked = found.secret && !reveal;
 		return {
+			scope: id,
 			key,
 			kind: found.kind,
 			value: masked ? void 0 : found.value,
@@ -3465,4 +3728,4 @@ function apply(ctx, config) {
 	});
 	return service.ready();
 }
-export { CHANGE_MARKER, Config, DIAGNOSTIC_CODES, EnvError, EnvService, ErrorCode, FileBlobStore, FileStateStore, KvStateStore, MemoryBlobStore, MemoryStateStore, SCOPE_ORDER, apply, applyOps, comparableValue, createEntry, createPlan, createState, currentSession, defaultDataDir, diagnoseAll, diagnoseScope, diffScopeWithOs, diffValues, discoverProjectFile, ensureScope, formatEnvExport, globToRegExp, interpolateValues, isEnvError, isPathKey, isWindowsPlatform, joinPath, keyId, matchProjectScope, mergeLayers, mountProjectAutoActivation, mountProjectDisposal, name, normalizeScopeId, normalizeSegment, normalizeState, openKvStore, parseEnvFile, parseProjectFile, parseScopeId, previewPath, projectMatches, reconcilePath, resolveLayers, resolveScopeId, runWithSession, scopeChain, scopeRank, splitPath, toDotenv, toYaml, validateKey, validateValue, watchProjectDirs };
+export { CHANGE_MARKER, Config, DIAGNOSTIC_CODES, ENV_KINDS, EnvError, EnvService, ErrorCode, FileBlobStore, FileStateStore, KvStateStore, MemoryBlobStore, MemoryStateStore, SCOPE_ORDER, STRATEGIES, apply, applyOps, comparableValue, createEntry, createPlan, createState, currentSession, defaultDataDir, diagnoseAll, diagnoseScope, diffScopeWithOs, diffValues, discoverProjectFile, ensureScope, formatEnvExport, globToRegExp, interpolateValues, isEnvError, isEnvKind, isPathKey, isStrategy, isValidKey, isValidValue, isWindowsPlatform, joinPath, keyId, matchProjectScope, mergeLayers, mountProjectAutoActivation, mountProjectDisposal, name, normalizeScopeId, normalizeSegment, normalizeState, openKvStore, parseEnvFile, parseProjectFile, parseScopeId, previewPath, projectMatches, reconcilePath, resolveLayers, resolveScopeId, runWithSession, scopeChain, scopeRank, splitPath, toDotenv, toYaml, validateKey, validateValue, watchProjectDirs };

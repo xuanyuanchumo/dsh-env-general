@@ -155,6 +155,11 @@ for (const file of readdirSync(join(root, "packages", "tools", "src"))) {
   }
 }
 toolNames.sort();
+const toolFamilies = {
+  env: toolNames.filter((name) => name.startsWith("env_")).length,
+  runtime: toolNames.filter((name) => name.startsWith("runtime_")).length,
+  source: toolNames.filter((name) => name.startsWith("source_")).length,
+};
 const diagnosticCodes = constArray(join(root, "packages", "core", "src", "types.ts"), "DIAGNOSTIC_CODES");
 const sourceFormats = constArray(
   join(root, "packages", "runtime", "src", "types.ts"),
@@ -183,6 +188,20 @@ for (const code of diagnosticCodes) {
   }
 }
 const contracts = read(join(root, "docs", "design", "06-接口契约.md"));
+const contractTools =
+  /工具共\s*(\d+)\s*个：环境\s*(\d+)\s*个、运行时\s*(\d+)\s*个、版本源\s*(\d+)\s*个/u.exec(contracts);
+if (!contractTools) {
+  fail("cannot find the tool family count sentence in design/06");
+} else {
+  const stated = contractTools.slice(1).map(Number);
+  const actual = [toolNames.length, toolFamilies.env, toolFamilies.runtime, toolFamilies.source];
+  if (stated.some((value, index) => value !== actual[index])) {
+    fail(
+      `design/06 states ${stated.join("/")} tools but the source has ${actual.join("/")} ` +
+        "(total/env/runtime/source)",
+    );
+  }
+}
 for (const format of sourceFormats) {
   if (!contracts.includes(format)) {
     fail(`source format ${format} is not documented in design/06`);

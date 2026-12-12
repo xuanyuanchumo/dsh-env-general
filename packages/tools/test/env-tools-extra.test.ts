@@ -20,7 +20,7 @@ afterEach(async () => {
   await Promise.all(temporary.splice(0).map((path) => rm(path, { recursive: true, force: true })));
 });
 
-async function setup() {
+async function setup(overrides: Partial<EnvToolOptions> = {}) {
   const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-tools-"));
   temporary.push(dataDir);
   const ctx = new Context();
@@ -65,7 +65,7 @@ async function setup() {
       secrets.delete(String(ref));
     },
   });
-  const tools = envTools(ctx, options);
+  const tools = envTools(ctx, { ...options, ...overrides });
   return {
     ctx,
     core,
@@ -154,6 +154,7 @@ describe("env tool workflows", () => {
       scope: "project",
       format: "dotenv",
       includeSecrets: true,
+      confirmReveal: true,
     });
     expect(exported.path).toBeTruthy();
     expect(exported.content).toBeUndefined();
@@ -566,8 +567,17 @@ describe("env tool workflows", () => {
     expect(masked.value).toBeUndefined();
 
     const denied = await run("env_get", { scope: "project", key: "TOKEN", reveal: true });
-    expect(denied.masked).toBe(true);
+    expect(denied).toMatchObject({
+      scope: "project",
+      key: "TOKEN",
+      kind: "secret",
+      masked: true,
+    });
     expect(denied.value).toBeUndefined();
+    expect(denied.sources).toEqual(["project"]);
+    expect(denied.layers).toEqual(
+      expect.arrayContaining([expect.objectContaining({ scope: "project" })]),
+    );
 
     const confirmed = await run("env_get", {
       scope: "project",
@@ -702,6 +712,7 @@ describe("env tool export and audit branches", () => {
       scope: "project",
       format: "yaml",
       includeSecrets: true,
+      confirmReveal: true,
       inline: true,
     });
     expect(yaml.content).toContain('TOKEN: "s"');
@@ -709,6 +720,7 @@ describe("env tool export and audit branches", () => {
       scope: "project",
       format: "dotenv",
       includeSecrets: true,
+      confirmReveal: true,
     });
     expect(fileOnly.path).toBeTruthy();
     expect(fileOnly.content).toBeUndefined();
@@ -722,6 +734,7 @@ describe("env tool export and audit branches", () => {
       scope: "project",
       format: "dotenv",
       includeSecrets: true,
+      confirmReveal: true,
       inline: true,
     });
     expect(withRef.content).toContain("REF=vaulted");
@@ -733,6 +746,7 @@ describe("env tool export and audit branches", () => {
       scope: "project",
       format: "dotenv",
       includeSecrets: true,
+      confirmReveal: true,
       inline: true,
     });
     expect(missing.warnings).toEqual(expect.arrayContaining([expect.stringContaining("BOGUS")]));
@@ -798,5 +812,91 @@ describe("env tool edge branches", () => {
     const json = await run("env_export", { scope: "project" });
     expect(json.format).toBe("json");
     expect(json.path).toMatch(/\.json$/u);
+  });
+});
+
+describe("input contract boundaries", () => {
+  it("keeps clear-text export masked until reveal is approved", async () => {
+    const { run } = await setup();
+    await run("env_set", {
+      scope: "project",
+      key: "TOKEN",
+      value: "s3cret",
+      secret: true,
+      dryRun: false,
+    });
+    const denied = await run("env_export", {
+      scope: "project",
+      format: "dotenv",
+      includeSecrets: true,
+      inline: true,
+    });
+    expect(denied).toMatchObject({ approved: false, redacted: true });
+    expect(denied.content).toContain("TOKEN=");
+    expect(denied.content).not.toContain("s3cret");
+    expect(denied.warnings).toEqual(
+      expect.arrayContaining([expect.stringContaining("not approved")]),
+    );
+    const approved = await run("env_export", {
+      scope: "project",
+      format: "dotenv",
+      includeSecrets: true,
+      confirmReveal: true,
+      inline: true,
+    });
+    expect(approved).toMatchObject({ approved: true, redacted: false });
+    expect(approved.content).toContain("TOKEN=s3cret");
+  });
+
+  it("uses defaultScope for omitted read scopes and honors confirmReveal on env_list", async () => {
+    const { run } = await setup({ defaultScope: "user" });
+    await run("env_set", {
+      scope: "user",
+      key: "TOKEN",
+      value: "s3cret",
+      secret: true,
+      dryRun: false,
+    });
+    const masked = await run("env_list", {});
+    expect(masked.scope).toBe("user");
+    expect(masked.entries).toEqual([
+      expect.objectContaining({ key: "TOKEN", masked: true, value: "****" }),
+    ]);
+    const revealed = await run("env_list", { reveal: true, confirmReveal: true });
+    expect(revealed.entries).toEqual([
+      expect.objectContaining({ key: "TOKEN", masked: false, value: "s3cret" }),
+    ]);
+    const got = await run("env_get", { key: "TOKEN" });
+    expect(got).toMatchObject({ key: "TOKEN", scope: "user", masked: true });
+    const diff = await run("env_diff", { patch: { TOKEN: "next" } });
+    expect(diff).toMatchObject({ scope: "user", changed: 1 });
+  });
+
+  it("rejects empty bundles and unknown entry fields at the write boundary", async () => {
+    const { run, core } = await setup();
+    await expect(run("env_bundle", { scope: "project", changes: [] })).rejects.toMatchObject({
+      code: "E_VALUE_INVALID",
+    });
+    await expect(
+      run("env_bundle", {
+        scope: "project",
+        changes: [{ key: "FOO", value: "1", kind: "bogus" }],
+      }),
+    ).rejects.toMatchObject({ code: "E_VALUE_INVALID" });
+    await expect(
+      run("env_bundle", {
+        scope: "project",
+        changes: [{ key: "FOO", value: "1", strategy: "bogus" }],
+      }),
+    ).rejects.toMatchObject({ code: "E_STRATEGY_INVALID" });
+    // The rejected rows never reached state, so reads stay healthy.
+    expect(await core.list("project")).toMatchObject({ total: 0 });
+  });
+
+  it("rejects unknown env_os actions instead of treating them as a read", async () => {
+    const { run } = await setup();
+    await expect(run("env_os", { action: "write" })).rejects.toMatchObject({
+      code: "E_VALUE_INVALID",
+    });
   });
 });

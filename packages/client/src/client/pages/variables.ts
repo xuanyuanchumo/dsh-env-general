@@ -9,6 +9,9 @@ export function createVariablesPage(ui: Ui) {
     const {
       data,
       detailLoading,
+      pageBusy,
+      loadMoreEntries,
+      loadEffective,
       scopeLabel,
       scope,
       variableMode,
@@ -42,6 +45,16 @@ export function createVariablesPage(ui: Ui) {
     const viewport = 360;
     const [ownedScroll, setOwnedScroll] = React.useState(0);
     const [effectiveScroll, setEffectiveScroll] = React.useState(0);
+    React.useEffect(() => {
+      if (
+        !pageBusy &&
+        variableMode === "effective" &&
+        !Array.isArray(data?.effective) &&
+        (data?.effectiveCount ?? 0) > 0
+      ) {
+        void loadEffective();
+      }
+    }, [variableMode, data?.effective, data?.effectiveCount, loadEffective, pageBusy]);
     const ownedWindow = virtualWindow(filtered.length, ownedScroll, rowHeight, viewport);
     const effectiveWindow = virtualWindow(
       filteredEffective.length,
@@ -88,18 +101,33 @@ export function createVariablesPage(ui: Ui) {
             {
               type: "button",
               className: variableMode === "effective" ? "active" : "",
-              disabled: !Array.isArray(data?.effective),
+              disabled:
+                data?.partial === true ||
+                (!Array.isArray(data?.effective) && (data?.effectiveCount ?? 0) === 0),
               title: Array.isArray(data?.effective)
                 ? "按作用域链合并后的生效环境"
-                : "当前宿主未提供合并视图",
+                : (data?.effectiveCount ?? 0) > 0
+                  ? "按需加载合并视图"
+                  : "当前宿主未提供合并视图",
               onClick: () => {
                 setVariableMode("effective");
                 setFilter("");
                 setKindFilter("all");
+                if (!Array.isArray(data?.effective) && (data?.effectiveCount ?? 0) > 0) {
+                  void loadEffective();
+                }
               },
             },
             "生效值",
-            h("span", { className: "dsh-env-count" }, String(effectiveEntries.length)),
+            h(
+              "span",
+              { className: "dsh-env-count" },
+              String(
+                Array.isArray(data?.effective)
+                  ? effectiveEntries.length
+                  : (data?.effectiveCount ?? 0),
+              ),
+            ),
           ),
           h(
             "button",
@@ -179,6 +207,26 @@ export function createVariablesPage(ui: Ui) {
           "新增",
         ),
       ),
+      variableMode === "owned" &&
+        !data?.partial &&
+        (data?.entriesTotal ?? 0) > entries.length &&
+        entries.length < Math.min(data?.entriesTotal ?? 0, data?.entriesCap ?? 2_000)
+        ? h(
+            "div",
+            { className: "dsh-env-banner info" },
+            `已显示 ${entries.length} / ${data?.entriesTotal ?? 0} 条；列表按页加载。`,
+            h(
+              "button",
+              {
+                className: "dsh-env-btn",
+                style: { marginLeft: "8px" },
+                disabled: pageBusy,
+                onClick: () => void loadMoreEntries(),
+              },
+              pageBusy ? "加载中…" : "加载更多",
+            ),
+          )
+        : null,
       data?.partial
         ? h(
             "div",
@@ -380,7 +428,15 @@ export function createVariablesPage(ui: Ui) {
                   : null,
               )
           : !Array.isArray(data?.effective)
-            ? h("div", { className: "dsh-env-empty" }, "当前宿主没有提供合并视图。")
+            ? h(
+                "div",
+                { className: "dsh-env-empty" },
+                (data?.effectiveCount ?? 0) > 0
+                  ? pageBusy
+                    ? "正在加载合并视图…"
+                    : "合并视图按需加载，请点击「生效值」重试。"
+                  : "当前宿主没有提供合并视图。",
+              )
             : filteredEffective.length
               ? h(
                   "div",

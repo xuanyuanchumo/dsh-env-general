@@ -516,6 +516,16 @@ export async function buildOverview(
   core?: CoreFace,
   options: {
     mode?: "full" | "summary";
+    /** Zero-based row window of the selected scope's entries. */
+    entriesOffset?: number;
+    /** Maximum selected-scope entries in this response; defaults to the legacy 2000. */
+    entriesLimit?: number;
+    /** Zero-based window of the merged effective view. */
+    effectiveOffset?: number;
+    /** Maximum effective rows in this response; defaults to the legacy 2000. */
+    effectiveLimit?: number;
+    /** Set false to skip serializing the (potentially large) effective view. */
+    includeEffective?: boolean;
     /** Optional per-route cache; reuses the body when scope revisions are unchanged. */
     cache?: Map<string, OverviewCacheEntry>;
     /** Panel session id; keeps two sessions from sharing one cached body. */
@@ -530,6 +540,19 @@ export async function buildOverview(
   } = {},
 ): Promise<Record<string, unknown>> {
   const summary = options.mode === "summary";
+  const pageOffset = (value: number | undefined): number =>
+    typeof value === "number" && Number.isFinite(value)
+      ? Math.min(Math.max(0, Math.trunc(value)), 1_000_000)
+      : 0;
+  const pageLimit = (value: number | undefined): number =>
+    typeof value === "number" && Number.isFinite(value)
+      ? Math.min(Math.max(0, Math.trunc(value)), 2_000)
+      : 2_000;
+  const entriesOffset = pageOffset(options.entriesOffset);
+  const entriesLimit = pageLimit(options.entriesLimit);
+  const effectiveOffset = pageOffset(options.effectiveOffset);
+  const effectiveLimit = pageLimit(options.effectiveLimit);
+  const includeEffective = options.includeEffective !== false;
   let selectedScope = scopeOf(requestedScope);
   const warnings: string[] = [];
   let projectData: Record<string, unknown> = {};
@@ -600,7 +623,7 @@ export async function buildOverview(
     });
   }
   const selected = lists.find((row) => row.id === selectedScope) ?? lists[lists.length - 1]!;
-  const cacheKey = `${summary ? "summary" : "full"}:${selectedScope}:${options.session ?? ""}`;
+  const cacheKey = `${summary ? "summary" : "full"}:${selectedScope}:${options.session ?? ""}:${entriesOffset}:${entriesLimit}:${effectiveOffset}:${effectiveLimit}:${includeEffective ? 1 : 0}`;
   const signature =
     lists.map((row) => `${row.id}:${row.revision}:${row.count}`).join("|") +
     `|projects:${knownProjects.map((row) => String(row.id ?? "")).join(",")}` +
@@ -641,6 +664,34 @@ export async function buildOverview(
     warnings.push(`envCore.listScopes: ${errorBody(error).message}`);
   }
 
+  const effectivePage = summary
+    ? []
+    : effective.slice(effectiveOffset, effectiveOffset + effectiveLimit);
+  const journalPage = summary
+    ? []
+    : journal.map((row) => {
+        const record = (row && typeof row === "object" ? row : {}) as Record<string, unknown>;
+        const keys = Array.isArray(record.keys)
+          ? record.keys.filter((key) => typeof key === "string")
+          : [];
+        return {
+          ...(record.seq !== undefined ? { seq: record.seq } : {}),
+          ...(record.ts !== undefined ? { ts: record.ts } : {}),
+          ...(record.op !== undefined ? { op: record.op } : {}),
+          ...(record.scope !== undefined ? { scope: record.scope } : {}),
+          ...(record.after !== undefined ? { after: record.after } : {}),
+          ...(record.actor !== undefined ? { actor: record.actor } : {}),
+          ...(record.result !== undefined ? { result: record.result } : {}),
+          ...(Array.isArray(record.warnings) && record.warnings.length > 0
+            ? { warnings: record.warnings }
+            : {}),
+          // The overview never needs the complete diff: a 2000-key import would
+          // add hundreds of kilobytes to first paint. Keep a readable preview and
+          // an explicit count; the audit tab reads the full records on demand.
+          ...(keys.length > 0 ? { keys: keys.slice(0, 6) } : {}),
+          keyCount: keys.length,
+        };
+      });
   const data: Record<string, unknown> = {
     version: VERSION,
     platform: process.platform,
@@ -651,10 +702,19 @@ export async function buildOverview(
     selectedScope,
     revision: selected.revision,
     partial: summary,
-    entries: summary ? [] : selected.entries,
-    effective: summary ? undefined : effective,
+    entries: summary ? [] : selected.entries.slice(entriesOffset, entriesOffset + entriesLimit),
+    entriesOffset,
+    entriesLimit,
+    entriesTotal: selected.count,
+    entriesCap: selected.entries.length,
+    effective: summary || !includeEffective ? undefined : effectivePage,
+    effectiveOffset,
+    effectiveLimit,
     effectiveCount: effective.length,
-    truncated: summary ? false : selected.truncated,
+    effectiveTotal: effective.length,
+    truncated: summary
+      ? false
+      : selected.truncated || entriesOffset + entriesLimit < selected.entries.length,
     runtimes: Array.isArray(runtimeData.runtimes) ? runtimeData.runtimes : [],
     jobs,
     projects: Array.isArray(projectData.projects) ? projectData.projects : [],
@@ -668,7 +728,7 @@ export async function buildOverview(
         : null,
     snapshots: Array.isArray(snapshotData.snapshots) ? snapshotData.snapshots : [],
     diagnostics: Array.isArray(diagnosticData.diagnostics) ? diagnosticData.diagnostics : [],
-    journal,
+    journal: journalPage,
     journalTotal,
     warnings,
   };
@@ -971,9 +1031,19 @@ export function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSign
           const url = new URL(req.url ?? "/", "http://localhost");
           const session = requestSession(req);
           const stamp = await documentStamp(currentDataDir());
+          const rawEntriesLimit = url.searchParams.get("entriesLimit");
+          const rawEntriesOffset = url.searchParams.get("entriesOffset");
+          const rawEffective = url.searchParams.get("effective");
+          const rawEffectiveOffset = url.searchParams.get("effectiveOffset");
+          const rawEffectiveLimit = url.searchParams.get("effectiveLimit");
           const data = await inSession(req, () =>
             buildOverview(tools, url.searchParams.get("scope") ?? "project", liveCore(), {
               mode: url.searchParams.get("mode") === "summary" ? "summary" : "full",
+              entriesLimit: rawEntriesLimit === null ? undefined : Number(rawEntriesLimit),
+              entriesOffset: rawEntriesOffset === null ? undefined : Number(rawEntriesOffset),
+              includeEffective: rawEffective !== "0" && rawEffective !== "false",
+              effectiveLimit: rawEffectiveLimit === null ? undefined : Number(rawEffectiveLimit),
+              effectiveOffset: rawEffectiveOffset === null ? undefined : Number(rawEffectiveOffset),
               cache: overviewCache,
               session,
               stamp,

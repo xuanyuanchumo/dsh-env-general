@@ -144,8 +144,15 @@ export interface OverviewData {
   revision?: number;
   partial?: boolean;
   entries?: EnvEntryView[];
+  entriesOffset?: number;
+  entriesLimit?: number;
+  entriesTotal?: number;
+  entriesCap?: number;
   effective?: EffectiveEntryView[];
+  effectiveOffset?: number;
+  effectiveLimit?: number;
   effectiveCount?: number;
+  effectiveTotal?: number;
   truncated?: boolean;
   runtimes?: RuntimeView[];
   jobs?: JobView[];

@@ -274,6 +274,7 @@ export function createVariablesModals(ui: Ui) {
             scope,
             format,
             includeSecrets,
+            confirmReveal: includeSecrets,
             inline: true,
           }),
         );

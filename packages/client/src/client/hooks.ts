@@ -26,6 +26,9 @@ export function useToast(ui: Ui) {
   return { toast, notify };
 }
 
+export const OVERVIEW_ENTRY_PAGE = 500;
+export const OVERVIEW_EFFECTIVE_PAGE = 2_000;
+
 export function useOverview(ui: Ui, scope: string) {
   const { React, useState, useEffect, useCallback, request } = ui;
   const sequence = React.useRef(0);
@@ -33,6 +36,7 @@ export function useOverview(ui: Ui, scope: string) {
   const [data, setData] = useState<OverviewData | null>(null);
   const [loading, setLoading] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [pageBusy, setPageBusy] = useState(false);
   const [error, setError] = useState("");
   const reload = useCallback(async () => {
     const id = ++sequence.current;
@@ -52,7 +56,7 @@ export function useOverview(ui: Ui, scope: string) {
       setLoading(false);
       setDetailLoading(true);
       const full = await request<OverviewData>(
-        `api/dsh-env/overview?scope=${encodeURIComponent(scope)}`,
+        `api/dsh-env/overview?scope=${encodeURIComponent(scope)}&entriesLimit=${OVERVIEW_ENTRY_PAGE}&effective=0`,
         { signal: controller.signal },
       );
       if (id !== sequence.current) return;
@@ -67,6 +71,53 @@ export function useOverview(ui: Ui, scope: string) {
       if (active.current === controller) active.current = null;
     }
   }, [scope]);
+  const loadMoreEntries = useCallback(async () => {
+    if (pageBusy) return;
+    setPageBusy(true);
+    try {
+      const current = data?.entries?.length ?? 0;
+      const page = await request<OverviewData>(
+        `api/dsh-env/overview?scope=${encodeURIComponent(scope)}` +
+          `&entriesOffset=${current}&entriesLimit=${OVERVIEW_ENTRY_PAGE}&effective=0`,
+      );
+      setData((previous) => {
+        if (!previous) return page;
+        const seen = new Set((previous.entries ?? []).map((row) => row.key));
+        const entries = [...(previous.entries ?? [])];
+        for (const row of page.entries ?? []) {
+          if (!seen.has(row.key)) {
+            seen.add(row.key);
+            entries.push(row);
+          }
+        }
+        return { ...previous, entries, entriesTotal: page.entriesTotal ?? previous.entriesTotal };
+      });
+    } finally {
+      setPageBusy(false);
+    }
+  }, [scope, data?.entries?.length, pageBusy]);
+  const loadEffective = useCallback(async () => {
+    if (pageBusy) return;
+    setPageBusy(true);
+    try {
+      const page = await request<OverviewData>(
+        `api/dsh-env/overview?scope=${encodeURIComponent(scope)}` +
+          `&entriesLimit=0&effective=1&effectiveLimit=${OVERVIEW_EFFECTIVE_PAGE}`,
+      );
+      setData((previous) =>
+        previous
+          ? {
+              ...previous,
+              effective: page.effective ?? [],
+              effectiveCount: page.effectiveCount ?? page.effective?.length ?? 0,
+              effectiveTotal: page.effectiveTotal ?? page.effectiveCount ?? 0,
+            }
+          : page,
+      );
+    } finally {
+      setPageBusy(false);
+    }
+  }, [scope, pageBusy]);
   useEffect(() => {
     reload();
     return () => {
@@ -88,7 +139,17 @@ export function useOverview(ui: Ui, scope: string) {
       unsubscribe();
     };
   }, [reload]);
-  return { data, loading, detailLoading, error, setError, reload };
+  return {
+    data,
+    loading,
+    detailLoading,
+    pageBusy,
+    error,
+    setError,
+    reload,
+    loadMoreEntries,
+    loadEffective,
+  };
 }
 
 export function useAudit(

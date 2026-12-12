@@ -6,6 +6,7 @@ import {
   EnvService,
   MemoryStateStore,
   createState,
+  createEntry,
   ensureScope,
   formatEnvExport,
   isEnvError,
@@ -725,5 +726,32 @@ describe("env file quote errors", () => {
     expect(() => parseEnvFile("A='open")).toThrow(/unterminated quote/u);
     expect(() => parseEnvFile('B="open')).toThrow(/unterminated quote/u);
     expect(parseEnvFile('C="a\\r\\t\\\\b"')).toEqual([{ key: "C", value: "a\r\t\\b" }]);
+  });
+});
+
+describe("entry contract", () => {
+  it("rejects unknown strategies, kinds and unsafe priorities", () => {
+    expect(() => createEntry("FOO", "1", { strategy: "bogus" as never })).toThrow(
+      expect.objectContaining({ code: "E_STRATEGY_INVALID" }),
+    );
+    expect(() => createEntry("FOO", "1", { kind: "bogus" as never })).toThrow(
+      expect.objectContaining({ code: "E_VALUE_INVALID" }),
+    );
+    expect(() => createEntry("FOO", "1", { priority: 1.5 })).toThrow(
+      expect.objectContaining({ code: "E_VALUE_INVALID" }),
+    );
+    expect(() => createEntry("FOO", "1", { priority: Number.NaN })).toThrow(
+      expect.objectContaining({ code: "E_VALUE_INVALID" }),
+    );
+  });
+
+  it("keeps the documented strategies working, including PATH composition", () => {
+    expect(createEntry("PATH", "/bin", { strategy: "append" }).strategy).toBe("append");
+    expect(createEntry("FOO", "1", { kind: "secret" }).kind).toBe("secret");
+    expect(createEntry("BAR", "", { strategy: "mask", kind: "path" })).toMatchObject({
+      key: "BAR",
+      strategy: "mask",
+      kind: "path",
+    });
   });
 });

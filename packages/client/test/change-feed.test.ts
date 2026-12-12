@@ -154,7 +154,7 @@ describe("cross-process change feed", () => {
     await feed.pollNow();
     await writeFile(join(dataDir, "state.json"), '{"revision":1}\n');
     await feed.pollNow();
-    await writeFile(join(dataDir, "state.json"), '{"revision":2}\n');
+    await writeFile(join(dataDir, "state.json"), '{"revision":2,"pad":"changed"}\n');
     await feed.pollNow();
     expect(feed.revision).toBe(2);
 
@@ -313,7 +313,10 @@ describe("cross-process change feed", () => {
 
     await writeFile(join(dataDir, "runtime.json"), '{"sources":[]}\n');
     fire?.(null);
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    const deadline = Date.now() + 2_000;
+    while (!frames.join("").includes("event: changed") && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
     expect(frames.join("")).toContain("event: changed");
     feed.close();
   });

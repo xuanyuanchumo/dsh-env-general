@@ -204,7 +204,7 @@ describe("client host bridge", () => {
     expect(overview.effective).toEqual([]);
     expect(overview.runtimes).toEqual([{ id: "node", adapter: "nvm", selected: true }]);
     expect(overview.snapshots).toEqual([{ ref: "snap-1", scope: "project" }]);
-    expect(overview.journal).toEqual([{ seq: 1, op: "apply", scope: "project" }]);
+    expect(overview.journal).toEqual([{ seq: 1, op: "apply", scope: "project", keyCount: 0 }]);
     expect(overview.journalTotal).toBe(1);
     expect(overview.projects).toEqual([
       { id: "project:demo", origin: "D:/work/demo", globs: ["packages/**"] },
@@ -222,6 +222,34 @@ describe("client host bridge", () => {
       .filter((call) => call.name === "env_list")
       .findLast((call) => (call.args as { scope?: string }).scope === "project");
     expect((projectList?.args as { limit?: number } | undefined)?.limit).toBe(2000);
+  });
+
+  it("pages the selected entries and omits the effective payload on request", async () => {
+    const overview = await buildOverview(tools, "project", undefined, {
+      entriesOffset: 0,
+      entriesLimit: 0,
+      includeEffective: false,
+    });
+    expect(overview.entries).toEqual([]);
+    expect(overview.entriesOffset).toBe(0);
+    expect(overview.entriesLimit).toBe(0);
+    expect(overview.entriesTotal).toBe(1);
+    expect(overview.entriesCap).toBe(1);
+    expect(overview.effective).toBeUndefined();
+    expect(overview.effectiveTotal).toBe(0);
+  });
+
+  it("caps oversized page requests instead of trusting the query string", async () => {
+    const overview = await buildOverview(tools, "project", undefined, {
+      entriesOffset: -3,
+      entriesLimit: 99_999,
+      effectiveOffset: -1,
+      effectiveLimit: 99_999,
+    });
+    expect(overview.entriesOffset).toBe(0);
+    expect(overview.entriesLimit).toBe(2_000);
+    expect(overview.effectiveOffset).toBe(0);
+    expect(overview.effectiveLimit).toBe(2_000);
   });
 
   it("counts summary scopes through the core fast path", async () => {

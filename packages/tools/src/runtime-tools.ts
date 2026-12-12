@@ -10,6 +10,7 @@ import type {
   SourceSignatureFormat,
   SourceSignatureKey,
 } from "dsh-env-runtime";
+import { presentRuntimeCall } from "./present.js";
 import { OUT, asJson, coreOf, runtimeOf, renderJson } from "./helpers.js";
 
 const runtimeIdParam = {
@@ -175,6 +176,7 @@ export function runtimeTools(ctx: Context): ToolDefinition[] {
 
     defineTool({
       name: "runtime_update",
+      presentCall: (args) => presentRuntimeCall("runtime_update", args),
       description:
         "Preview or apply a same-major runtime update. The current version stays installed for " +
         "rollback; a newer major is reported as major-available instead of being installed. " +
@@ -228,6 +230,7 @@ export function runtimeTools(ctx: Context): ToolDefinition[] {
 
     defineTool({
       name: "runtime_install",
+      presentCall: (args) => presentRuntimeCall("runtime_install", args),
       description:
         "Install one runtime version through its adapter: native download, nvm, sdkman, pyenv, gvm or rustup. " +
         "Native accepts exact versions, major/minor prefixes such as 18.x, comparator ranges such as " +
@@ -291,6 +294,7 @@ export function runtimeTools(ctx: Context): ToolDefinition[] {
 
     defineTool({
       name: "runtime_use",
+      presentCall: (args) => presentRuntimeCall("runtime_use", args),
       description:
         "Point a scope at an installed version by rewriting PATH and the runtime home variable.",
       parameters: {
@@ -467,6 +471,7 @@ export function runtimeTools(ctx: Context): ToolDefinition[] {
 
     defineTool({
       name: "runtime_use_path",
+      presentCall: (args) => presentRuntimeCall("runtime_use_path", args),
       description:
         "Make a directory that PATH or a manual probe found the active version: prepend it to " +
         "PATH, write the home variable, read back the result and roll back on mismatch. " +
@@ -535,6 +540,7 @@ export function runtimeTools(ctx: Context): ToolDefinition[] {
 
     defineTool({
       name: "runtime_lockfile",
+      presentCall: (args) => presentRuntimeCall("runtime_lockfile", args),
       description:
         "Export, verify or apply a portable dsh-env.runtime.lock.json with exact versions, " +
         "source ids and archive checksums. Export and verify are read-only by default; apply " +
