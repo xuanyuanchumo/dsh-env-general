@@ -97,9 +97,24 @@ function normalizeOsDomains(
 async function readDomainRows(
   ctx: Context,
   domains: readonly OsDomain[],
+  options: { force?: boolean } = {},
 ): Promise<{ rows: OsDomainRead[]; platform: NodeJS.Platform; scan?: unknown } | undefined> {
   const system = systemOf(ctx);
+  if (system?.inventory && options.force === true) {
+    const inventory = await system.inventory(domains, { force: true, trigger: "refresh" });
+    const scan =
+      inventory.scan ??
+      (system.scanStatus ? await system.scanStatus(domains).catch(() => undefined) : undefined);
+    return {
+      rows: inventory.domains as OsDomainRead[],
+      platform: process.platform,
+      ...(scan ? { scan } : {}),
+    };
+  }
   if (system?.domains) {
+    // Older providers expose domains() without inventory(); invalidating is the
+    // best available way to make an explicit refresh see the current OS state.
+    if (options.force === true) system.invalidate?.();
     const rows = (await system.domains(domains)) as OsDomainRead[];
     const scan = system.scanStatus
       ? await system.scanStatus(domains).catch(() => undefined)
@@ -514,6 +529,12 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
             "Domains to read: process, user, sys, volatile, shell. Defaults per platform: " +
             "user+sys+volatile on Windows, user+shell elsewhere.",
         },
+        refresh: {
+          type: "boolean",
+          description:
+            "Read the OS now instead of reusing the 30-second inventory cache. " +
+            "Best effort on hosts that expose only domains().",
+        },
         keys: {
           type: "array",
           items: { type: "string" },
@@ -559,7 +580,9 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
           throw new EnvError(ErrorCode.valueInvalid, requested.message);
         }
         const scope = args.scope ?? "user";
-        const read = await readDomainRows(ctx, requested.domains);
+        const read = await readDomainRows(ctx, requested.domains, {
+          force: args.refresh === true,
+        });
         if (!read) {
           throw new EnvError(
             ErrorCode.providerFailed,

@@ -168,6 +168,8 @@ export declare function buildOsView(tools: ToolRegistry, options?: {
     domains?: string[];
     /** Return only the values-free scan projection for the overview card. */
     statusOnly?: boolean;
+    /** Force the tool read past the inventory cache. */
+    refresh?: boolean;
     system?: SystemFace;
 }): Promise<Record<string, unknown>>;
 /** Create the exact routes this panel owns. Exported for contract tests. */

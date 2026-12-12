@@ -1138,7 +1138,7 @@ var EnvSystemService = class extends Service {
 	/** Last scan status, starting a background scan when none is in flight. */
 	async scanStatus(ids) {
 		const current = this.inventoryCache.status(ids);
-		if (current.state === "idle" || current.stale && current.state !== "error") this.inventory(ids, { trigger: "request" }).catch(() => void 0);
+		if (current.state === "idle" || current.stale) this.inventory(ids, { trigger: "request" }).catch(() => void 0);
 		return this.inventoryCache.status(ids);
 	}
 	/** Drop cached OS values after a write or a cross-process change. */

@@ -228,9 +228,22 @@ function normalizeOsDomains(input, fallback) {
 		domains
 	};
 }
-async function readDomainRows(ctx, domains) {
+async function readDomainRows(ctx, domains, options = {}) {
 	const system = systemOf(ctx);
+	if (system?.inventory && options.force === true) {
+		const inventory = await system.inventory(domains, {
+			force: true,
+			trigger: "refresh"
+		});
+		const scan = inventory.scan ?? (system.scanStatus ? await system.scanStatus(domains).catch(() => void 0) : void 0);
+		return {
+			rows: inventory.domains,
+			platform: process.platform,
+			...scan ? { scan } : {}
+		};
+	}
 	if (system?.domains) {
+		if (options.force === true) system.invalidate?.();
 		const rows = await system.domains(domains);
 		const scan = system.scanStatus ? await system.scanStatus(domains).catch(() => void 0) : void 0;
 		return {
@@ -539,6 +552,10 @@ function envTools(ctx, options) {
 					items: { type: "string" },
 					description: "Domains to read: process, user, sys, volatile, shell. Defaults per platform: user+sys+volatile on Windows, user+shell elsewhere."
 				},
+				refresh: {
+					type: "boolean",
+					description: "Read the OS now instead of reusing the 30-second inventory cache. Best effort on hosts that expose only domains()."
+				},
 				keys: {
 					type: "array",
 					items: { type: "string" },
@@ -574,7 +591,7 @@ function envTools(ctx, options) {
 				const requested = normalizeOsDomains(args.domains, defaultOsDomains(ctx));
 				if (!requested.ok) throw new EnvError(ErrorCode.valueInvalid, requested.message);
 				const scope = args.scope ?? "user";
-				const read = await readDomainRows(ctx, requested.domains);
+				const read = await readDomainRows(ctx, requested.domains, { force: args.refresh === true });
 				if (!read) throw new EnvError(ErrorCode.providerFailed, "the host does not expose an environment-domain reader");
 				const merged = mergeDomains(read.rows);
 				const entries = await core.rawEntries(scope);

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { Context } from "@deepseek-ai/cordis";
 import { EnvService, MemoryStateStore } from "dsh-env-core";
 import type { OsDomainRead } from "dsh-env-system";
@@ -53,11 +53,17 @@ interface HarnessOptions {
   platform?: NodeJS.Platform;
   rows?: OsDomainRead[];
   seed?: boolean;
+  withInventory?: boolean;
 }
 
 async function harness(input: HarnessOptions = {}) {
   const platform = input.platform ?? "win32";
   const rows = input.rows ?? defaultDomains(platform);
+  const inventory = vi.fn(async (ids?: readonly string[], opts?: { trigger?: string }) => ({
+    domains: ids?.length ? rows.filter((row) => ids.includes(row.id)) : rows,
+    scan: { state: "ready", revision: 2, trigger: opts?.trigger ?? "request" },
+  }));
+  const invalidate = vi.fn();
   const ctx = new Context();
   const core = new EnvService(
     ctx,
@@ -85,6 +91,8 @@ async function harness(input: HarnessOptions = {}) {
     }),
     domains: async (ids?: readonly string[]) =>
       ids?.length ? rows.filter((row) => ids.includes(row.id)) : rows,
+    invalidate,
+    ...(input.withInventory === false ? {} : { inventory }),
     scanStatus: async () => ({
       state: "ready",
       stale: false,
@@ -99,7 +107,7 @@ async function harness(input: HarnessOptions = {}) {
   const tool = envTools(ctx, options).find((row) => row.name === "env_os");
   const run = (args: Record<string, unknown>, exec: unknown = {}) =>
     tool!.execute!(args, exec as never) as Promise<Record<string, any>>;
-  return { ctx, core, run };
+  return { ctx, core, run, inventory, invalidate };
 }
 
 describe("env_os read", () => {
@@ -137,6 +145,24 @@ describe("env_os read", () => {
       "sys",
       "volatile",
     ]);
+    await core.dispose();
+  });
+
+  it("forces a fresh inventory read when refresh is requested", async () => {
+    const { core, run, inventory } = await harness();
+    const result = await run({ domains: ["user"], refresh: true });
+    expect(inventory).toHaveBeenCalledWith(["user"], { force: true, trigger: "refresh" });
+    expect(result.scan).toMatchObject({ revision: 2, trigger: "refresh" });
+    expect(result.domains.map((row: { id: string }) => row.id)).toEqual(["user"]);
+    await core.dispose();
+  });
+
+  it("invalidates before a forced read on providers without inventory", async () => {
+    const { core, run, invalidate } = await harness({ withInventory: false });
+    const result = await run({ domains: ["user"], refresh: true });
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    expect(result.scan).toMatchObject({ revision: 1 });
+    expect(result.domains.map((row: { id: string }) => row.id)).toEqual(["user"]);
     await core.dispose();
   });
 

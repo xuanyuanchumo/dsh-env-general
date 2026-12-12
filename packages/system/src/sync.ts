@@ -1,22 +1,30 @@
 import type { SystemWrite } from "./service.js";
 
+/** Structural view of one OS environment domain. */
+export interface SystemDomainRead {
+  id: string;
+  available: boolean;
+  reason?: string;
+  writable: boolean;
+  values: Record<string, string>;
+  source?: string;
+  unresolved?: string[];
+}
+
 /** Structural view of the system provider used by consumers. */
 export interface SystemTarget {
   read(scope: "user" | "sys"): Promise<Record<string, string>>;
   write(scope: "user" | "sys", changes: SystemWrite): Promise<void>;
   capabilities?(): { platform?: NodeJS.Platform; reads?: string[]; writes: string[] };
   /** Optional read-only inventory of the surrounding environment domains. */
-  domains?(ids?: readonly string[]): Promise<
-    Array<{
-      id: string;
-      available: boolean;
-      reason?: string;
-      writable: boolean;
-      values: Record<string, string>;
-      source?: string;
-      unresolved?: string[];
-    }>
-  >;
+  domains?(ids?: readonly string[]): Promise<SystemDomainRead[]>;
+  /** Optional inventory with a values-free status projection. */
+  inventory?(
+    ids?: readonly string[],
+    options?: { force?: boolean; trigger?: string },
+  ): Promise<{ domains: SystemDomainRead[]; scan?: unknown }>;
+  /** Drop cached OS values before a forced read. */
+  invalidate?(): void;
   /** Values-free inventory status for tool and panel consumers. */
   scanStatus?(ids?: readonly string[]): Promise<unknown>;
 }

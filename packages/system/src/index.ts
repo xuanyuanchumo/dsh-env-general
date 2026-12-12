@@ -49,7 +49,13 @@ export {
   type OsScanView,
 } from "./inventory.js";
 export { syncSystemScope, syncUserScope } from "./sync.js";
-export type { ScopeChange, ScopeSyncResult, SystemScope, SystemTarget } from "./sync.js";
+export type {
+  ScopeChange,
+  ScopeSyncResult,
+  SystemDomainRead,
+  SystemScope,
+  SystemTarget,
+} from "./sync.js";
 
 /** Plugin name used in logs. */
 export const name = "dsh-env-system";

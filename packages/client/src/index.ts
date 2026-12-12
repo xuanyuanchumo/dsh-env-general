@@ -808,6 +808,8 @@ export async function buildOsView(
     domains?: string[];
     /** Return only the values-free scan projection for the overview card. */
     statusOnly?: boolean;
+    /** Force the tool read past the inventory cache. */
+    refresh?: boolean;
     system?: SystemFace;
   } = {},
 ): Promise<Record<string, unknown>> {
@@ -835,6 +837,7 @@ export async function buildOsView(
     };
   }
   const args: Record<string, unknown> = { action: "read", scope };
+  if (options.refresh === true) args.refresh = true;
   // Only send domains when the caller narrowed the set: an explicit `undefined`
   // property can trip host-side argument validation.
   if (options.domains && options.domains.length > 0) args.domains = options.domains;
@@ -1159,6 +1162,7 @@ export function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSign
               scope: url.searchParams.get("scope") ?? undefined,
               domains,
               statusOnly,
+              refresh: force,
               system: systemOf(ctx),
             }),
           );

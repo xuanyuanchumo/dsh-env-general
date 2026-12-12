@@ -1,6 +1,6 @@
 {
   "name": "dsh-env-runtime",
-  "version": "0.9.46",
+  "version": "0.9.47",
   "description": "Runtime version manager for dsh-env-general.",
   "homepage": "https://github.com/xuanyuanchumo/dsh-env-general#readme",
   "bugs": {
@@ -45,7 +45,7 @@
     "@deepseek-ai/schemastery": "^3.18.5"
   },
   "engines": {
-    "dsh": ">=0.2.3-alpha.2 <0.3.0 || >=0.3.0-rc.1 <0.3.1",
+    "dsh": ">=0.2.3-alpha.2 <0.3.0 || >=0.3.0-rc.1 <0.4.0",
     "node": ">=24.11.0"
   }
 }

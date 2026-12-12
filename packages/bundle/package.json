@@ -1,6 +1,6 @@
 {
   "name": "dsh-env-general",
-  "version": "0.9.46",
+  "version": "0.9.47",
   "description": "Unified environment and runtime manager for DeepSeek Harness",
   "homepage": "https://github.com/xuanyuanchumo/dsh-env-general#readme",
   "bugs": {
@@ -30,8 +30,8 @@
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.0",
-    "@deepseek-ai/dsh-llm": "^0.2.3-alpha.2 || >=0.3.0-rc.1 <0.3.1",
-    "@deepseek-ai/dsh-tools": "^0.2.3-alpha.2 || >=0.3.0-rc.1 <0.3.1",
+    "@deepseek-ai/dsh-llm": "^0.2.3-alpha.2 || >=0.3.0-rc.1 <0.4.0",
+    "@deepseek-ai/dsh-tools": "^0.2.3-alpha.2 || >=0.3.0-rc.1 <0.4.0",
     "@deepseek-ai/schemastery": "^3.18.5"
   },
   "peerDependenciesMeta": {
@@ -40,7 +40,7 @@
     }
   },
   "engines": {
-    "dsh": ">=0.2.3-alpha.2 <0.3.0 || >=0.3.0-rc.1 <0.3.1",
+    "dsh": ">=0.2.3-alpha.2 <0.3.0 || >=0.3.0-rc.1 <0.4.0",
     "node": ">=24.11.0"
   },
   "dsh": {

@@ -949,6 +949,7 @@ async function buildOsView(tools, options = {}) {
 		action: "read",
 		scope
 	};
+	if (options.refresh === true) args.refresh = true;
 	if (options.domains && options.domains.length > 0) args.domains = options.domains;
 	const data = await safeInvoke(tools, "env_os", args, warnings);
 	return {
@@ -1254,11 +1255,13 @@ function createRoutes(ctx, config, lifecycle) {
 					const url = new URL(req.url ?? "/", "http://localhost");
 					const domains = (url.searchParams.get("domains") ?? "").split(",").map((item) => item.trim()).filter(Boolean);
 					const statusOnly = url.searchParams.get("status") === "1" || url.searchParams.get("status") === "true";
-					if (url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true") systemOf(ctx)?.invalidate?.();
+					const force = url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";
+					if (force) systemOf(ctx)?.invalidate?.();
 					conditionalJson(req, res, await inSession(req, () => buildOsView(tools, {
 						scope: url.searchParams.get("scope") ?? void 0,
 						domains,
 						statusOnly,
+						refresh: force,
 						system: systemOf(ctx)
 					})));
 				} catch (error) {

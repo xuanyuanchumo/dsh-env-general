@@ -227,6 +227,30 @@ describe("EnvSystemService", () => {
     }
   });
 
+  it("retries a failed inventory from the next status request", async () => {
+    const service = new EnvSystemService(new Context(), config, fakeDeps("win32"));
+    const inventory = vi.spyOn(service, "inventory").mockResolvedValue({} as never);
+    // Keep the test at the service seam: a cached failure is represented by a
+    // stale error projection, and scanStatus must start exactly one retry.
+    (service as unknown as { inventoryCache: unknown }).inventoryCache = {
+      status: () => ({
+        state: "error",
+        stale: true,
+        refreshing: false,
+        revision: 0,
+        available: 0,
+        unavailable: 3,
+        total: 3,
+        entries: 0,
+        domains: [],
+        error: "registry probe failed",
+      }),
+    };
+    const view = await service.scanStatus(["user"]);
+    expect(view.state).toBe("error");
+    expect(inventory).toHaveBeenCalledWith(["user"], { trigger: "request" });
+  });
+
   it("cancels the deferred scan when the plugin effect is disposed", async () => {
     vi.useFakeTimers();
     try {

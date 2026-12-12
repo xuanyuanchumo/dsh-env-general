@@ -240,7 +240,10 @@ export class EnvSystemService extends Service {
   /** Last scan status, starting a background scan when none is in flight. */
   async scanStatus(ids?: readonly OsDomain[]): Promise<OsScanView> {
     const current = this.inventoryCache.status(ids);
-    if (current.state === "idle" || (current.stale && current.state !== "error")) {
+    // `stale` also covers a failed scan. A later status request (a page reload,
+    // for example) gets one background retry instead of pinning the error
+    // forever; single-flight keeps concurrent callers from stampeding the OS.
+    if (current.state === "idle" || current.stale) {
       // Never await here: the overview asks for a tiny status while the panel is
       // still painting. The scan itself is single-flight and reports `scanning`
       // on the next poll.
