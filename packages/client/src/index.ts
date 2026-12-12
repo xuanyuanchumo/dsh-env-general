@@ -20,6 +20,12 @@ export interface Config {
   timeoutMs: number;
   /** Cross-process metadata poll interval for the SSE feed. */
   eventPollMs?: number;
+  /** Poll interval while the filesystem watcher is unavailable. */
+  eventFallbackPollMs?: number;
+  /** First watcher retry delay; doubles up to 5 minutes. */
+  eventWatchRetryMs?: number;
+  /** Set false on filesystems where `fs.watch` is unreliable or costly. */
+  eventWatch?: boolean;
   /** Idle SSE keep-alive interval. */
   eventHeartbeatMs?: number;
   /** Default long-poll window for hosts without `EventSource`. */
@@ -32,6 +38,9 @@ export const Config: Schema<Config> = Schema.object({
   maxBodyBytes: Schema.number().default(262_144),
   timeoutMs: Schema.number().default(60_000),
   eventPollMs: Schema.natural().default(750),
+  eventFallbackPollMs: Schema.natural().default(250),
+  eventWatchRetryMs: Schema.natural().default(30_000),
+  eventWatch: Schema.boolean().default(true),
   eventHeartbeatMs: Schema.natural().default(15_000),
   eventWaitMs: Schema.natural().default(25_000),
 });
@@ -808,6 +817,9 @@ export function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSign
       feed = createChangeFeed({
         dataDir: dir,
         pollMs: config.eventPollMs,
+        fallbackPollMs: config.eventFallbackPollMs,
+        watchRetryMs: config.eventWatchRetryMs,
+        watch: config.eventWatch,
         heartbeatMs: config.eventHeartbeatMs,
       });
       const created = feed;
@@ -1071,11 +1083,19 @@ export function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSign
         );
         const abort = requestAbortSignal(req, res, waitMs + 5_000);
         try {
-          const result = await changeFeed().waitForChange(cursor, waitMs, abort.signal);
+          const feed = changeFeed();
+          const result = await feed.waitForChange(cursor, waitMs, abort.signal);
           if (!res.destroyed) {
             json(res, 200, {
               ok: true,
-              data: { ...result, cursor: result.revision, at: new Date().toISOString() },
+              data: {
+                ...result,
+                cursor: result.revision,
+                at: new Date().toISOString(),
+                watch: feed.watchMode,
+                watchRetries: feed.watchRetries,
+                watchNextRetryAt: feed.watchRetryAt || null,
+              },
             });
           }
         } finally {

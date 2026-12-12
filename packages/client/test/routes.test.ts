@@ -1127,12 +1127,25 @@ describe("panel mounting", () => {
     const res = await pending;
     const body = jsonBody(res) as {
       ok: boolean;
-      data: { changed: boolean; cursor: number; revision: number; reset: boolean };
+      data: {
+        changed: boolean;
+        cursor: number;
+        revision: number;
+        reset: boolean;
+        watch: string;
+        watchRetries: number;
+        watchNextRetryAt: number | null;
+      };
     };
     expect(body.ok).toBe(true);
     expect(body.data.changed).toBe(true);
     expect(body.data.reset).toBe(false);
     expect(body.data.cursor).toBeGreaterThan(0);
+    expect(["watch", "poll"]).toContain(body.data.watch);
+    expect(typeof body.data.watchRetries).toBe("number");
+    expect(
+      body.data.watchNextRetryAt === null || typeof body.data.watchNextRetryAt === "number",
+    ).toBe(true);
     lifecycle.abort();
     await rm(dataDir, { recursive: true, force: true });
   });

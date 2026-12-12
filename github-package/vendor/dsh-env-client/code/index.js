@@ -126,6 +126,7 @@ function createChangeFeed(options = {}) {
 			created.unref?.();
 			watcher = created;
 			watchRetries = 0;
+			watchRetryAt = 0;
 			watchMisses = 0;
 			lastWatchEventAt = now();
 		} catch {
@@ -341,6 +342,15 @@ function createChangeFeed(options = {}) {
 		get revision() {
 			return revision;
 		},
+		get watchMode() {
+			return watcher ? "watch" : "poll";
+		},
+		get watchRetries() {
+			return watchRetries;
+		},
+		get watchRetryAt() {
+			return watchRetryAt;
+		},
 		get clients() {
 			return clients.size;
 		},
@@ -360,6 +370,9 @@ const Config = Schema.object({
 	maxBodyBytes: Schema.number().default(262144),
 	timeoutMs: Schema.number().default(6e4),
 	eventPollMs: Schema.natural().default(750),
+	eventFallbackPollMs: Schema.natural().default(250),
+	eventWatchRetryMs: Schema.natural().default(3e4),
+	eventWatch: Schema.boolean().default(true),
 	eventHeartbeatMs: Schema.natural().default(15e3),
 	eventWaitMs: Schema.natural().default(25e3)
 });
@@ -930,6 +943,9 @@ function createRoutes(ctx, config, lifecycle) {
 			feed = createChangeFeed({
 				dataDir: dir,
 				pollMs: config.eventPollMs,
+				fallbackPollMs: config.eventFallbackPollMs,
+				watchRetryMs: config.eventWatchRetryMs,
+				watch: config.eventWatch,
 				heartbeatMs: config.eventHeartbeatMs
 			});
 			const created = feed;
@@ -1191,13 +1207,17 @@ function createRoutes(ctx, config, lifecycle) {
 				const waitMs = Math.min(Math.max(Number.isFinite(requested) ? requested : defaultWait, 1e3), 55e3);
 				const abort = requestAbortSignal(req, res, waitMs + 5e3);
 				try {
-					const result = await changeFeed().waitForChange(cursor, waitMs, abort.signal);
+					const feed = changeFeed();
+					const result = await feed.waitForChange(cursor, waitMs, abort.signal);
 					if (!res.destroyed) json(res, 200, {
 						ok: true,
 						data: {
 							...result,
 							cursor: result.revision,
-							at: (/* @__PURE__ */ new Date()).toISOString()
+							at: (/* @__PURE__ */ new Date()).toISOString(),
+							watch: feed.watchMode,
+							watchRetries: feed.watchRetries,
+							watchNextRetryAt: feed.watchRetryAt || null
 						}
 					});
 				} finally {

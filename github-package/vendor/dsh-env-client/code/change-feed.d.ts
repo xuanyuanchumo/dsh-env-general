@@ -71,6 +71,12 @@ export interface ChangeFeed {
     close(): void;
     /** Monotonic change count; resets to 0 when the host process restarts. */
     readonly revision: number;
+    /** `watch` when a live handle exists, `poll` while degraded or disabled. */
+    readonly watchMode: "watch" | "poll";
+    /** Consecutive watcher rebuilds; resets on a successful handle. */
+    readonly watchRetries: number;
+    /** Epoch milliseconds of the next rebuild attempt, 0 when healthy. */
+    readonly watchRetryAt: number;
     readonly clients: number;
     readonly waiters: number;
 }

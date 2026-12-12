@@ -420,6 +420,9 @@ describe("cross-process change feed", () => {
     });
     const { res } = response();
     feed.subscribe(res);
+    expect(feed.watchMode).toBe("poll");
+    expect(feed.watchRetries).toBeGreaterThanOrEqual(1);
+    expect(feed.watchRetryAt).toBeGreaterThan(0);
     await new Promise((resolve) => setTimeout(resolve, 280));
     expect(attempts).toBeGreaterThanOrEqual(2);
     feed.close();

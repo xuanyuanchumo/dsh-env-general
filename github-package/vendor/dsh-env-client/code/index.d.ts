@@ -12,6 +12,12 @@ export interface Config {
     timeoutMs: number;
     /** Cross-process metadata poll interval for the SSE feed. */
     eventPollMs?: number;
+    /** Poll interval while the filesystem watcher is unavailable. */
+    eventFallbackPollMs?: number;
+    /** First watcher retry delay; doubles up to 5 minutes. */
+    eventWatchRetryMs?: number;
+    /** Set false on filesystems where `fs.watch` is unreliable or costly. */
+    eventWatch?: boolean;
     /** Idle SSE keep-alive interval. */
     eventHeartbeatMs?: number;
     /** Default long-poll window for hosts without `EventSource`. */
