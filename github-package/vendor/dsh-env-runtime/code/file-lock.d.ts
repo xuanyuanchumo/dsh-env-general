@@ -26,5 +26,9 @@ export declare function isProcessAlive(pid: number): boolean;
 export declare function isLockStale(path: string, staleMs?: number): Promise<boolean>;
 /** Acquire the lock or throw `stateLocked` after `timeoutMs`. */
 export declare function acquireFileLock(path: string, options?: FileLockOptions): Promise<FileLockHandle>;
-/** Remove a lock file; a missing file is success. */
-export declare function releaseFileLock(path: string): Promise<void>;
+/**
+ * Remove a lock file; a missing file is success. When `token` is given, the
+ * file is removed only if it still carries that token, so a stale takeover by
+ * another process is not undone.
+ */
+export declare function releaseFileLock(path: string, token?: string): Promise<void>;

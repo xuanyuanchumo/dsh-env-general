@@ -9,6 +9,7 @@
  */
 
 import { open, readFile, stat, unlink } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { EnvError, ErrorCode } from "dsh-env-core";
 
 /** Tuning for {@link acquireFileLock}. */
@@ -26,6 +27,13 @@ export interface FileLockHandle {
   release(): Promise<void>;
 }
 
+/** Payload written by the owner; `nonce` disambiguates two holders of one path. */
+interface LockOwner {
+  pid?: number;
+  at?: number;
+  nonce?: string;
+}
+
 const DEFAULTS = { timeoutMs: 5_000, staleMs: 30_000, retryMs: 25 };
 
 /** True when a process with `pid` exists; EPERM still means alive. */
@@ -39,17 +47,29 @@ export function isProcessAlive(pid: number): boolean {
   }
 }
 
-async function readOwner(path: string): Promise<{ pid?: number; at?: number } | undefined> {
+/**
+ * Read the lock payload. `undefined` means the file is gone; `{}` means it
+ * exists but cannot be read or parsed, which must never be claimed as own.
+ */
+async function readOwner(path: string): Promise<LockOwner | undefined> {
+  let raw: string;
   try {
-    const raw = await readFile(path, "utf8");
-    const parsed = JSON.parse(raw) as { pid?: unknown; at?: unknown };
-    return {
-      pid: typeof parsed.pid === "number" ? parsed.pid : undefined,
-      at: typeof parsed.at === "number" ? parsed.at : undefined,
-    };
-  } catch {
-    return undefined;
+    raw = await readFile(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    return {};
   }
+  let parsed: { pid?: unknown; at?: unknown; nonce?: unknown };
+  try {
+    parsed = JSON.parse(raw) as { pid?: unknown; at?: unknown; nonce?: unknown };
+  } catch {
+    return {};
+  }
+  return {
+    pid: typeof parsed.pid === "number" ? parsed.pid : undefined,
+    at: typeof parsed.at === "number" ? parsed.at : undefined,
+    nonce: typeof parsed.nonce === "string" ? parsed.nonce : undefined,
+  };
 }
 
 /** A lock is stale when its owner is gone or the file is older than `staleMs`. */
@@ -88,18 +108,28 @@ export async function acquireFileLock(
   for (;;) {
     try {
       const handle = await open(path, "wx", 0o600);
+      const nonce = randomUUID();
       try {
-        await handle.writeFile(JSON.stringify({ pid: process.pid, at: Date.now() }));
+        await handle.writeFile(JSON.stringify({ pid: process.pid, at: Date.now(), nonce }));
       } finally {
         await handle.close();
       }
-      return { release: () => releaseFileLock(path) };
+      // The token keeps a late release from deleting a lock that another
+      // process acquired after this one was considered stale.
+      return { release: () => releaseFileLock(path, nonce) };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     }
     if (await isLockStale(path, staleMs)) {
-      await unlink(path).catch(() => undefined);
-      continue;
+      try {
+        await unlink(path);
+        continue;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+        // A stale lock we cannot delete (permissions, delete sharing) must not
+        // turn the retry loop into a busy spin: fall through to the bounded
+        // wait and eventually report `stateLocked`.
+      }
     }
     if (Date.now() >= deadline) {
       throw new EnvError(
@@ -111,8 +141,16 @@ export async function acquireFileLock(
   }
 }
 
-/** Remove a lock file; a missing file is success. */
-export async function releaseFileLock(path: string): Promise<void> {
+/**
+ * Remove a lock file; a missing file is success. When `token` is given, the
+ * file is removed only if it still carries that token, so a stale takeover by
+ * another process is not undone.
+ */
+export async function releaseFileLock(path: string, token?: string): Promise<void> {
+  if (token !== undefined) {
+    const owner = await readOwner(path);
+    if (owner !== undefined && owner.nonce !== token) return;
+  }
   await unlink(path).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error;
   });

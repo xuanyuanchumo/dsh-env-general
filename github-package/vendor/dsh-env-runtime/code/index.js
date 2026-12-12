@@ -1910,17 +1910,29 @@ function isProcessAlive(pid) {
 		return error.code === "EPERM";
 	}
 }
+/**
+* Read the lock payload. `undefined` means the file is gone; `{}` means it
+* exists but cannot be read or parsed, which must never be claimed as own.
+*/
 async function readOwner(path) {
+	let raw;
 	try {
-		const raw = await readFile(path, "utf8");
-		const parsed = JSON.parse(raw);
-		return {
-			pid: typeof parsed.pid === "number" ? parsed.pid : void 0,
-			at: typeof parsed.at === "number" ? parsed.at : void 0
-		};
-	} catch {
-		return;
+		raw = await readFile(path, "utf8");
+	} catch (error) {
+		if (error.code === "ENOENT") return void 0;
+		return {};
 	}
+	let parsed;
+	try {
+		parsed = JSON.parse(raw);
+	} catch {
+		return {};
+	}
+	return {
+		pid: typeof parsed.pid === "number" ? parsed.pid : void 0,
+		at: typeof parsed.at === "number" ? parsed.at : void 0,
+		nonce: typeof parsed.nonce === "string" ? parsed.nonce : void 0
+	};
 }
 /** A lock is stale when its owner is gone or the file is older than `staleMs`. */
 async function isLockStale(path, staleMs = DEFAULTS.staleMs) {
@@ -1948,28 +1960,40 @@ async function acquireFileLock(path, options = {}) {
 	for (;;) {
 		try {
 			const handle = await open(path, "wx", 384);
+			const nonce = randomUUID();
 			try {
 				await handle.writeFile(JSON.stringify({
 					pid: process.pid,
-					at: Date.now()
+					at: Date.now(),
+					nonce
 				}));
 			} finally {
 				await handle.close();
 			}
-			return { release: () => releaseFileLock(path) };
+			return { release: () => releaseFileLock(path, nonce) };
 		} catch (error) {
 			if (error.code !== "EEXIST") throw error;
 		}
-		if (await isLockStale(path, staleMs)) {
-			await unlink(path).catch(() => void 0);
+		if (await isLockStale(path, staleMs)) try {
+			await unlink(path);
 			continue;
+		} catch (error) {
+			if (error.code === "ENOENT") continue;
 		}
 		if (Date.now() >= deadline) throw new EnvError(ErrorCode.stateLocked, `timed out after ${timeoutMs}ms waiting for lock ${path}`);
 		await delay(retryMs);
 	}
 }
-/** Remove a lock file; a missing file is success. */
-async function releaseFileLock(path) {
+/**
+* Remove a lock file; a missing file is success. When `token` is given, the
+* file is removed only if it still carries that token, so a stale takeover by
+* another process is not undone.
+*/
+async function releaseFileLock(path, token) {
+	if (token !== void 0) {
+		const owner = await readOwner(path);
+		if (owner !== void 0 && owner.nonce !== token) return;
+	}
 	await unlink(path).catch((error) => {
 		if (error.code !== "ENOENT") throw error;
 	});
