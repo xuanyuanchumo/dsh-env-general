@@ -252,7 +252,13 @@ function createChangeFeed(options = {}) {
 		startTimer(effectivePollMs());
 	}
 	function subscribe(res) {
-		if (closed || !writable(res)) return () => void 0;
+		if (closed) {
+			if (writable(res)) try {
+				res.end();
+			} catch {}
+			return () => void 0;
+		}
+		if (!writable(res)) return () => void 0;
 		clients.set(res, {
 			res,
 			lastWrite: now()

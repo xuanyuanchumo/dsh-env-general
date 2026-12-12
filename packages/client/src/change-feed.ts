@@ -385,7 +385,19 @@ export function createChangeFeed(options: ChangeFeedOptions = {}): ChangeFeed {
   }
 
   function subscribe(res: ServerResponse): () => void {
-    if (closed || !writable(res)) return () => undefined;
+    if (closed) {
+      // The route already sent SSE headers; end the stream instead of leaving
+      // the connection open forever. EventSource will retry on its own.
+      if (writable(res)) {
+        try {
+          res.end();
+        } catch {
+          // The host may already have torn down the socket.
+        }
+      }
+      return () => undefined;
+    }
+    if (!writable(res)) return () => undefined;
     clients.set(res, { res, lastWrite: now() });
     ensureTimer();
     // EventSource reconnects in 5 s; start with a named ready event so the

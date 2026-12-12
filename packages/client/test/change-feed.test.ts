@@ -497,6 +497,15 @@ describe("cross-process change feed", () => {
     feed.close();
   });
 
+  it("ends an SSE response when the feed is already closed", () => {
+    const feed = createChangeFeed({ pollMs: 60_000 });
+    const { res } = response();
+    feed.close();
+    const off = feed.subscribe(res);
+    expect(res.writableEnded).toBe(true);
+    off();
+  });
+
   it("skips overlapping ticks while a filesystem stat is still pending", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-feed-slow-stat-"));
     temporary.push(dataDir);

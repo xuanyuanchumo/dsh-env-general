@@ -6,7 +6,7 @@
 
 DeepSeek Harness（DSH）的统一环境与运行时管理器。用一个插件管理六层作用域的环境变量，以及 Node、npm、pnpm、Python、Java、Maven、Go、Rust 等运行时的版本安装与切换。
 
-> 当前状态：**v0.9.39 watcher 存活判定与临时文件名**。在 v0.9.38 的关闭态退避之上，本轮修复 Windows 原子保存只报告 `state.json.tmp-*` 时的误重建：任何目录事件都先刷新 watcher 存活时间，再按文件名决定是否快轮询；临时名不再让健康句柄被计为静默失效。六个包通过 `pnpm gate`（821 个测试 + 五包覆盖率阈值，43 个工具）。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §15–§94](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
+> 当前状态：**v0.9.40 关闭态 SSE 订阅收尾**。在 v0.9.39 的 watcher 存活判定之上，本轮修复 feed 已关闭时的悬挂流：`/events` 已发出 SSE 头后，`subscribe()` 原先只返回空清理函数，既不结束也不发帧；现在主动 `res.end()`，EventSource 按既有 5 s 间隔重连，不再永久等待。六个包通过 `pnpm gate`（822 个测试 + 五包覆盖率阈值，43 个工具）。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §15–§95](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
 
 ## 解决什么问题
 
@@ -77,8 +77,8 @@ packages/
 pnpm install
 pnpm engine:check     # Node >=24.11.0；gate 首步也会执行
 pnpm -r run check     # 每个包格式 + Lint + 类型
-pnpm -r run test      # 821 个测试
-pnpm test:coverage    # 821 个测试 + 分包含覆盖率阈值
+pnpm -r run test      # 822 个测试
+pnpm test:coverage    # 822 个测试 + 分包含覆盖率阈值
 pnpm eol:check        # 校验 LF；.bat/.cmd 允许 CRLF
 pnpm docs:check       # 对照覆盖率和测试数，校验文档硬数字
 pnpm -r run build     # vp pack + tsc 声明
