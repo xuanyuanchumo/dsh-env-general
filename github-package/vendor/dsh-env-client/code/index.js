@@ -116,8 +116,8 @@ function createChangeFeed(options = {}) {
 		if (watcher || closed || !watchEnabled || watchBroken) return;
 		try {
 			const created = watchFactory(watchDir, (_event, fileName) => {
-				if (fileName !== null && !WATCHED_FILES.includes(String(fileName))) return;
 				noteWatchEvent();
+				if (fileName !== null && !WATCHED_FILES.includes(String(fileName))) return;
 				schedulePoll();
 			});
 			created.on("error", () => {

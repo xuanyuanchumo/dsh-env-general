@@ -222,12 +222,15 @@ export function createChangeFeed(options: ChangeFeedOptions = {}): ChangeFeed {
     if (watcher || closed || !watchEnabled || watchBroken) return;
     try {
       const created = watchFactory(watchDir!, (_event, fileName) => {
+        // Any event proves the handle is alive, including temp names emitted
+        // by an atomic save. Only relevant names need an immediate poll; a
+        // temp-only rename must not make a healthy watcher look silent.
+        noteWatchEvent();
         // Atomic saves on Windows can surface a temporary name; a null name
         // means the platform did not report one, so treat it as relevant.
         if (fileName !== null && !(WATCHED_FILES as readonly string[]).includes(String(fileName))) {
           return;
         }
-        noteWatchEvent();
         schedulePoll();
       });
       created.on("error", () => {

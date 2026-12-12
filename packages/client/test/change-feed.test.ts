@@ -460,6 +460,43 @@ describe("cross-process change feed", () => {
     feed.close();
   });
 
+  it("keeps a watcher healthy when atomic saves only report temp names", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-feed-temp-name-"));
+    temporary.push(dataDir);
+    let clock = 0;
+    let stamp = 0;
+    let attempts = 0;
+    let notify: ((event: string, file: string | Buffer | null) => void) | undefined;
+    const feed = createChangeFeed({
+      dataDir,
+      pollMs: 100,
+      now: () => clock,
+      statFile: async () => ({ mtimeMs: stamp, size: 1 }),
+      watchFactory: (_dir, listener) => {
+        attempts += 1;
+        notify = listener;
+        return {
+          on: () => undefined,
+          close: () => undefined,
+          unref: () => undefined,
+        } as unknown as FSWatcher;
+      },
+    });
+    const { res } = response();
+    feed.subscribe(res);
+    await feed.pollNow();
+    for (const next of [1, 2]) {
+      clock += 1_000;
+      stamp = next;
+      // Windows may report only the temp file that was renamed into place.
+      notify?.("rename", "state.json.tmp-123");
+      await feed.pollNow();
+      expect(feed.watchMode).toBe("watch");
+    }
+    expect(attempts).toBe(1);
+    feed.close();
+  });
+
   it("skips overlapping ticks while a filesystem stat is still pending", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-feed-slow-stat-"));
     temporary.push(dataDir);
