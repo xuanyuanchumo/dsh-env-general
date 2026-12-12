@@ -23,6 +23,10 @@ export interface ChangeFeedOptions {
     heartbeatMs?: number;
     /** Coalesce filesystem watcher bursts; default 80 ms. */
     watchDebounceMs?: number;
+    /** Poll interval while the watcher is unavailable; default 250 ms. */
+    fallbackPollMs?: number;
+    /** First retry delay after a watcher failure; doubles to 5 min. */
+    watchRetryMs?: number;
     /** Disable the watcher fast path; polling alone still detects changes. */
     watch?: boolean;
     /** Testing seam for `node:fs.watch`. */

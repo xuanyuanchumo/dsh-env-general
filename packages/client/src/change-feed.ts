@@ -35,6 +35,10 @@ export interface ChangeFeedOptions {
   heartbeatMs?: number;
   /** Coalesce filesystem watcher bursts; default 80 ms. */
   watchDebounceMs?: number;
+  /** Poll interval while the watcher is unavailable; default 250 ms. */
+  fallbackPollMs?: number;
+  /** First retry delay after a watcher failure; doubles to 5 min. */
+  watchRetryMs?: number;
   /** Disable the watcher fast path; polling alone still detects changes. */
   watch?: boolean;
   /** Testing seam for `node:fs.watch`. */
@@ -133,6 +137,8 @@ export function createChangeFeed(options: ChangeFeedOptions = {}): ChangeFeed {
   const watchDir = options.dataDir;
   const watchEnabled = options.watch !== false && Boolean(watchDir);
   const watchDebounceMs = Math.max(0, options.watchDebounceMs ?? 80);
+  const fallbackPollMs = Math.max(100, options.fallbackPollMs ?? 250);
+  const watchRetryMs = Math.max(100, options.watchRetryMs ?? 30_000);
   const watchFactory =
     options.watchFactory ??
     ((dir: string, listener: (event: string, file: string | Buffer | null) => void) =>
@@ -140,6 +146,8 @@ export function createChangeFeed(options: ChangeFeedOptions = {}): ChangeFeed {
   let watcher: FSWatcher | undefined;
   let watchTimer: ReturnType<typeof setTimeout> | undefined;
   let watchBroken = false;
+  let watchRetries = 0;
+  let watchRetryAt = 0;
 
   function clearTimer(): void {
     if (timer) clearInterval(timer);
@@ -172,6 +180,15 @@ export function createChangeFeed(options: ChangeFeedOptions = {}): ChangeFeed {
     watchTimer.unref?.();
   }
 
+  function markWatchBroken(): void {
+    watchBroken = true;
+    const delay = Math.min(watchRetryMs * 2 ** watchRetries, 300_000);
+    watchRetries = Math.min(watchRetries + 1, 4);
+    watchRetryAt = now() + delay;
+    // Poll faster while blind, then return to the normal interval on recovery.
+    if (timer && (clients.size > 0 || waiters.size > 0)) startTimer(effectivePollMs());
+  }
+
   function ensureWatcher(): void {
     if (watcher || closed || !watchEnabled || watchBroken) return;
     try {
@@ -184,15 +201,25 @@ export function createChangeFeed(options: ChangeFeedOptions = {}): ChangeFeed {
         schedulePoll();
       });
       created.on("error", () => {
-        // Stop retrying in a tight loop; polling still delivers every change.
-        watchBroken = true;
+        // Polling still delivers every change; retry later with a growing delay.
         if (watcher === created) closeWatcher();
+        markWatchBroken();
       });
       created.unref?.();
       watcher = created;
+      watchRetries = 0;
     } catch {
-      watchBroken = true;
+      markWatchBroken();
     }
+  }
+
+  /** Rebuild a failed watcher after its backoff has elapsed. */
+  function retryWatcherIfDue(): void {
+    if (!watchBroken || watcher || closed || now() < watchRetryAt) return;
+    watchBroken = false;
+    ensureWatcher();
+    // Recovery restores the normal interval; keep the fast one after a throw.
+    if (!watchBroken) startTimer(effectivePollMs());
   }
 
   /** Keep polling while at least one SSE client or long-poll waiter exists. */
@@ -281,14 +308,25 @@ export function createChangeFeed(options: ChangeFeedOptions = {}): ChangeFeed {
     }
   }
 
+  function effectivePollMs(): number {
+    return watchBroken ? Math.min(pollMs, fallbackPollMs) : pollMs;
+  }
+
+  function startTimer(interval: number): void {
+    clearTimer();
+    if (closed || (clients.size === 0 && waiters.size === 0)) return;
+    timer = setInterval(() => {
+      retryWatcherIfDue();
+      void pollNow().catch(() => undefined);
+    }, interval);
+    timer.unref?.();
+  }
+
   function ensureTimer(): void {
     if (closed) return;
     ensureWatcher();
     if (timer) return;
-    timer = setInterval(() => {
-      void pollNow().catch(() => undefined);
-    }, pollMs);
-    timer.unref?.();
+    startTimer(effectivePollMs());
   }
 
   function subscribe(res: ServerResponse): () => void {

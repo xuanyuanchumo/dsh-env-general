@@ -378,4 +378,50 @@ describe("cross-process change feed", () => {
     feed.bump();
     expect(feed.revision).toBe(0);
   });
+
+  it("polls faster while the watcher is unavailable", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-feed-fast-poll-"));
+    temporary.push(dataDir);
+    const feed = createChangeFeed({
+      dataDir,
+      pollMs: 60_000,
+      fallbackPollMs: 100,
+      watchFactory: () => {
+        throw new Error("EMFILE");
+      },
+    });
+    const { res, frames } = response();
+    feed.subscribe(res);
+    await feed.pollNow();
+    await writeFile(join(dataDir, "state.json"), '{"revision":4}\n');
+    await new Promise((resolve) => setTimeout(resolve, 260));
+    expect(frames.join("")).toContain("event: changed");
+    feed.close();
+  });
+
+  it("retries a failed watcher after the backoff elapses", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-feed-watch-retry-"));
+    temporary.push(dataDir);
+    let attempts = 0;
+    const feed = createChangeFeed({
+      dataDir,
+      pollMs: 60_000,
+      fallbackPollMs: 100,
+      watchRetryMs: 100,
+      watchFactory: () => {
+        attempts += 1;
+        if (attempts === 1) throw new Error("EMFILE");
+        return {
+          on: () => undefined,
+          close: () => undefined,
+          unref: () => undefined,
+        } as unknown as FSWatcher;
+      },
+    });
+    const { res } = response();
+    feed.subscribe(res);
+    await new Promise((resolve) => setTimeout(resolve, 280));
+    expect(attempts).toBeGreaterThanOrEqual(2);
+    feed.close();
+  });
 });

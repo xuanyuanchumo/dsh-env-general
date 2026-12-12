@@ -732,16 +732,18 @@ export async function buildOsView(
  */
 async function documentStamp(dataDir: string | undefined): Promise<string> {
   if (!dataDir) return "";
-  const parts: string[] = [];
-  for (const name of ["state.json", "runtime.json", ".dsh-env-change.json"]) {
-    try {
-      const info = await stat(join(dataDir, name));
-      parts.push(`${name}:${info.mtimeMs}:${info.size}`);
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      parts.push(`${name}:${code === "ENOENT" ? "-" : "error"}`);
-    }
-  }
+  const names = ["state.json", "runtime.json", ".dsh-env-change.json"];
+  const parts = await Promise.all(
+    names.map(async (name) => {
+      try {
+        const info = await stat(join(dataDir, name));
+        return `${name}:${info.mtimeMs}:${info.size}`;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        return `${name}:${code === "ENOENT" ? "-" : "error"}`;
+      }
+    }),
+  );
   return parts.join("|");
 }
 

@@ -51,10 +51,14 @@ function createChangeFeed(options = {}) {
 	const watchDir = options.dataDir;
 	const watchEnabled = options.watch !== false && Boolean(watchDir);
 	const watchDebounceMs = Math.max(0, options.watchDebounceMs ?? 80);
+	const fallbackPollMs = Math.max(100, options.fallbackPollMs ?? 250);
+	const watchRetryMs = Math.max(100, options.watchRetryMs ?? 3e4);
 	const watchFactory = options.watchFactory ?? ((dir, listener) => watch(dir, { persistent: false }, listener));
 	let watcher;
 	let watchTimer;
 	let watchBroken = false;
+	let watchRetries = 0;
+	let watchRetryAt = 0;
 	function clearTimer() {
 		if (timer) clearInterval(timer);
 		timer = void 0;
@@ -80,6 +84,13 @@ function createChangeFeed(options = {}) {
 		}, watchDebounceMs);
 		watchTimer.unref?.();
 	}
+	function markWatchBroken() {
+		watchBroken = true;
+		const delay = Math.min(watchRetryMs * 2 ** watchRetries, 3e5);
+		watchRetries = Math.min(watchRetries + 1, 4);
+		watchRetryAt = now() + delay;
+		if (timer && (clients.size > 0 || waiters.size > 0)) startTimer(effectivePollMs());
+	}
 	function ensureWatcher() {
 		if (watcher || closed || !watchEnabled || watchBroken) return;
 		try {
@@ -88,14 +99,22 @@ function createChangeFeed(options = {}) {
 				schedulePoll();
 			});
 			created.on("error", () => {
-				watchBroken = true;
 				if (watcher === created) closeWatcher();
+				markWatchBroken();
 			});
 			created.unref?.();
 			watcher = created;
+			watchRetries = 0;
 		} catch {
-			watchBroken = true;
+			markWatchBroken();
 		}
+	}
+	/** Rebuild a failed watcher after its backoff has elapsed. */
+	function retryWatcherIfDue() {
+		if (!watchBroken || watcher || closed || now() < watchRetryAt) return;
+		watchBroken = false;
+		ensureWatcher();
+		if (!watchBroken) startTimer(effectivePollMs());
 	}
 	/** Keep polling while at least one SSE client or long-poll waiter exists. */
 	function maybeClearTimer() {
@@ -172,14 +191,23 @@ function createChangeFeed(options = {}) {
 		if (clients.size === 0) return;
 		for (const client of clients.values()) if (now() - client.lastWrite >= heartbeatMs) write(client.res, ": ping\n\n");
 	}
+	function effectivePollMs() {
+		return watchBroken ? Math.min(pollMs, fallbackPollMs) : pollMs;
+	}
+	function startTimer(interval) {
+		clearTimer();
+		if (closed || clients.size === 0 && waiters.size === 0) return;
+		timer = setInterval(() => {
+			retryWatcherIfDue();
+			pollNow().catch(() => void 0);
+		}, interval);
+		timer.unref?.();
+	}
 	function ensureTimer() {
 		if (closed) return;
 		ensureWatcher();
 		if (timer) return;
-		timer = setInterval(() => {
-			pollNow().catch(() => void 0);
-		}, pollMs);
-		timer.unref?.();
+		startTimer(effectivePollMs());
 	}
 	function subscribe(res) {
 		if (closed || !writable(res)) return () => void 0;
@@ -804,19 +832,18 @@ async function buildOsView(tools, options = {}) {
 */
 async function documentStamp(dataDir) {
 	if (!dataDir) return "";
-	const parts = [];
-	for (const name of [
+	return (await Promise.all([
 		"state.json",
 		"runtime.json",
 		".dsh-env-change.json"
-	]) try {
-		const info = await stat(join(dataDir, name));
-		parts.push(`${name}:${info.mtimeMs}:${info.size}`);
-	} catch (error) {
-		const code = error.code;
-		parts.push(`${name}:${code === "ENOENT" ? "-" : "error"}`);
-	}
-	return parts.join("|");
+	].map(async (name) => {
+		try {
+			const info = await stat(join(dataDir, name));
+			return `${name}:${info.mtimeMs}:${info.size}`;
+		} catch (error) {
+			return `${name}:${error.code === "ENOENT" ? "-" : "error"}`;
+		}
+	}))).join("|");
 }
 /** Human-only machine-write status. The opt-in lives in the current process. */
 async function buildMachineStatus(ctx) {
