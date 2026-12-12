@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Context } from "@deepseek-ai/cordis";
 import { buildOverview, createRoutes, invokeTool, type ToolFace } from "../src/index.js";
-import { apiUrl, createApiClient, sessionIdFromBase } from "../src/client/api.js";
+import { abortableDelay, apiUrl, createApiClient, sessionIdFromBase } from "../src/client/api.js";
 import { runtimeUseArgs } from "../src/client/runtime-use.js";
 
 const calls: Array<{ name: string; args: unknown }> = [];
@@ -474,6 +474,32 @@ describe("api client", () => {
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(calls).toBe(1);
     unsubscribe();
+  });
+
+  it("removes retry delay listeners on timeout and abort", async () => {
+    const added: Array<() => void> = [];
+    const removed: Array<() => void> = [];
+    const signal = {
+      aborted: false,
+      addEventListener: (_event: string, listener: () => void) => added.push(listener),
+      removeEventListener: (_event: string, listener: () => void) => removed.push(listener),
+    } as unknown as AbortSignal;
+    await abortableDelay(5, signal);
+    expect(added).toHaveLength(1);
+    expect(removed).toHaveLength(1);
+
+    added.length = 0;
+    removed.length = 0;
+    const pending = abortableDelay(60_000, signal);
+    expect(added).toHaveLength(1);
+    added[0]!();
+    await pending;
+    expect(removed).toHaveLength(1);
+
+    added.length = 0;
+    const already = { ...signal, aborted: true };
+    await abortableDelay(60_000, already as unknown as AbortSignal);
+    expect(added).toHaveLength(0);
   });
 
   it("surfaces the server error message and non-object payloads", async () => {

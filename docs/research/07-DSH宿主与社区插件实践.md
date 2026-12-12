@@ -1,6 +1,6 @@
 # DSH 宿主与社区插件实践
 
-> 状态：v0.9.35 调研稿。宿主基线 `@deepseek-ai/dsh-* 0.2.3-alpha.4`、`@deepseek-ai/cordis 4.1.0`；本项目为 pnpm workspace 六包插件。本文只记录可核对的宿主契约、本项目现状和可落地差距，不把宿主内部实现当作稳定 API。
+> 状态：v0.9.36 调研稿。宿主基线 `@deepseek-ai/dsh-* 0.2.3-alpha.4`、`@deepseek-ai/cordis 4.1.0`；本项目为 pnpm workspace 六包插件。本文只记录可核对的宿主契约、本项目现状和可落地差距，不把宿主内部实现当作稳定 API。
 
 ## 1. 宿主能力基线
 
@@ -157,4 +157,4 @@ dsh --profile pkgprobe --no-open --port 0
 
 ## 7. 结论
 
-本项目已经具备“作用域语义核心 + 运行时管理 + 工具/面板双入口 + 计划/回滚/审计”的完整闭环，宿主适配遵循“探测能力、明确降级、稳定错误码”。v0.9.7 把项目级可移植 lock 落地后，跨机器复现从人工抄版本变成可校验文件；v0.9.8 补 Ruby 与 Volta/engines；v0.9.9 再补 `mise.toml`、Corepack `packageManager` 与 lock 缺源回退；v0.9.21–v0.9.30 依次补齐多宿主写协调、锁忙语义、配置并发保护、shell 采样、保存退避、跨宿主作业同步、客户端传输分层、配置三方合并与端到端取消。剩余高价值缺口是发布者签名的信任根轮换、shell 自动激活的宿主边界，以及更大数据量下的增量刷新；跨进程变更订阅与字段级冲突选择已在 v0.9.30 落地；v0.9.31 补齐通知后的新鲜取数与无 `EventSource` 时的长轮询通道；v0.9.32 再补 watcher 快路径、同进程 `env/changed` 兜底与长轮询退避；v0.9.33 把 watcher 失败从永久降级改为 250 ms 快轮询加退避自愈，并并行比较文档戳；v0.9.34 增加静默 watcher 探测，连续两次轮询漏报后重建句柄；v0.9.35 开放 `eventWatch`/`eventFallbackPollMs`/`eventWatchRetryMs` 配置，并在 `/changes` 暴露 watcher 降级诊断。
+本项目已经具备“作用域语义核心 + 运行时管理 + 工具/面板双入口 + 计划/回滚/审计”的完整闭环，宿主适配遵循“探测能力、明确降级、稳定错误码”。v0.9.7 把项目级可移植 lock 落地后，跨机器复现从人工抄版本变成可校验文件；v0.9.8 补 Ruby 与 Volta/engines；v0.9.9 再补 `mise.toml`、Corepack `packageManager` 与 lock 缺源回退；v0.9.21–v0.9.30 依次补齐多宿主写协调、锁忙语义、配置并发保护、shell 采样、保存退避、跨宿主作业同步、客户端传输分层、配置三方合并与端到端取消。剩余高价值缺口是发布者签名的信任根轮换、shell 自动激活的宿主边界，以及更大数据量下的增量刷新；跨进程变更订阅与字段级冲突选择已在 v0.9.30 落地；v0.9.31 补齐通知后的新鲜取数与无 `EventSource` 时的长轮询通道；v0.9.32 再补 watcher 快路径、同进程 `env/changed` 兜底与长轮询退避；v0.9.33 把 watcher 失败从永久降级改为 250 ms 快轮询加退避自愈，并并行比较文档戳；v0.9.34 增加静默 watcher 探测，连续两次轮询漏报后重建句柄；v0.9.35 开放 `eventWatch`/`eventFallbackPollMs`/`eventWatchRetryMs` 配置，并在 `/changes` 暴露 watcher 降级诊断；v0.9.36 修复退避 `AbortSignal` 监听器在定时器到期后残留的问题。

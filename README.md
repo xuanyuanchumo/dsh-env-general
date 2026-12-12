@@ -6,7 +6,7 @@
 
 DeepSeek Harness（DSH）的统一环境与运行时管理器。用一个插件管理六层作用域的环境变量，以及 Node、npm、pnpm、Python、Java、Maven、Go、Rust 等运行时的版本安装与切换。
 
-> 当前状态：**v0.9.35 变更订阅可调与降级可观测**。在 v0.9.34 的静默 watcher 探测之上，本轮把内部策略开放为可运维能力：①新增 `eventWatch`、`eventFallbackPollMs`、`eventWatchRetryMs`，网络盘可按延迟与元数据成本关闭 watcher 或调整快轮询/退避；②`/api/dsh-env/changes` 返回 `watch`、`watchRetries`、`watchNextRetryAt`，无需日志即可判断是否降级；③watcher 恢复时清零待重试时间。六个包通过 `pnpm gate`（817 个测试 + 五包覆盖率阈值，43 个工具）。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §15–§90](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
+> 当前状态：**v0.9.36 长轮询退避监听器回收**。在 v0.9.35 的订阅配置与降级诊断之上，本轮修复一个长期运行才暴露的泄漏：`/changes` 失败退避的 `AbortSignal` 监听器只在 abort 时移除，定时器正常到期后仍残留，长时间断网会累积并触发 `MaxListenersExceededWarning`；现由 `abortableDelay()` 在到期、abort、已 aborted 三条路径统一清理 timer 与监听器。六个包通过 `pnpm gate`（818 个测试 + 五包覆盖率阈值，43 个工具）。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §15–§91](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
 
 ## 解决什么问题
 
@@ -45,7 +45,7 @@ DSH 的 profile、项目与会话各自有环境需求，但环境变量和运�
 - [数据与存储设计](./docs/design/05-数据与存储设计.md)
 - [接口契约](./docs/design/06-接口契约.md)
 - [测试与验收](./docs/design/07-测试与验收.md) ｜ [实施计划](./docs/design/08-实施计划.md)
-- [实现说明（v0.9.35）](./docs/implementation/00-实现说明.md)
+- [实现说明（v0.9.36）](./docs/implementation/00-实现说明.md)
 - [一致性审计与优化建议](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)
 - 参考项目研究：[XuanSysEnv 研究](./docs/research/00-项目研究总览.md)
 
@@ -77,8 +77,8 @@ packages/
 pnpm install
 pnpm engine:check     # Node >=24.11.0；gate 首步也会执行
 pnpm -r run check     # 每个包格式 + Lint + 类型
-pnpm -r run test      # 817 个测试
-pnpm test:coverage    # 817 个测试 + 分包含覆盖率阈值
+pnpm -r run test      # 818 个测试
+pnpm test:coverage    # 818 个测试 + 分包含覆盖率阈值
 pnpm eol:check        # 校验 LF；.bat/.cmd 允许 CRLF
 pnpm docs:check       # 对照覆盖率和测试数，校验文档硬数字
 pnpm -r run build     # vp pack + tsc 声明

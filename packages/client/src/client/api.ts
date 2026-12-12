@@ -115,6 +115,29 @@ function isWriteTool(name: string, args?: Record<string, unknown>): boolean {
 }
 
 /**
+ * Resolve after `ms` or on abort, whichever comes first. The abort listener
+ * is removed on every exit so a long-lived polling controller does not
+ * accumulate listeners across retries.
+ */
+export function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const done = () => {
+      if (timer) clearTimeout(timer);
+      timer = undefined;
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    if (signal.aborted) {
+      done();
+      return;
+    }
+    timer = setTimeout(done, ms);
+    signal.addEventListener("abort", done, { once: true });
+  });
+}
+
+/**
  * Build a transport client with a per-instance response cache. GET responses
  * with an ETag are revalidated by the next request; any successful write
  * clears the cache because it may change any read model.
@@ -215,20 +238,6 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
     pollAbort = undefined;
   }
 
-  function wait(ms: number, signal: AbortSignal): Promise<void> {
-    return new Promise((resolve) => {
-      const timer = setTimeout(resolve, ms);
-      signal.addEventListener(
-        "abort",
-        () => {
-          clearTimeout(timer);
-          resolve();
-        },
-        { once: true },
-      );
-    });
-  }
-
   /**
    * Transport fallback used when `EventSource` cannot open. One request is held
    * open server-side for up to 25 s and answers only when the shared documents
@@ -271,7 +280,7 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
           // 3 s to at most 10 s, then reset on the next successful response.
           const delay = Math.min(POLL_RETRY_MS * 2 ** pollFailures, POLL_RETRY_MAX_MS);
           pollFailures = Math.min(pollFailures + 1, 4);
-          await wait(delay, controller.signal);
+          await abortableDelay(delay, controller.signal);
         }
       }
     })();
