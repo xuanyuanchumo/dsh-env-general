@@ -279,6 +279,14 @@ export function requestAbortSignal(
   const onAbort = () => controller.abort();
   req.once("aborted", onAbort);
   res.once("close", onAbort);
+  // A request can already be aborted before the handler runs; the events above
+  // fired earlier and would never fire again, so check the current state.
+  if (
+    (req as { aborted?: boolean }).aborted === true ||
+    (res as { destroyed?: boolean }).destroyed === true
+  ) {
+    controller.abort();
+  }
   const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)]);
   return {
     signal,
@@ -1068,7 +1076,7 @@ export function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSign
         if (!guard(req, res, "GET", config)) return;
         const url = new URL(req.url ?? "/", "http://localhost");
         const cursor = Number(url.searchParams.get("cursor") ?? "0");
-        if (!Number.isFinite(cursor) || cursor < 0) {
+        if (!Number.isSafeInteger(cursor) || cursor < 0) {
           json(res, 400, {
             ok: false,
             error: { code: "E_VALUE_INVALID", message: "cursor must be a non-negative integer" },

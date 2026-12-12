@@ -319,6 +319,13 @@ function createChangeFeed(options = {}) {
 			timeout: false,
 			closed: false
 		});
+		if (signal?.aborted) return Promise.resolve({
+			revision,
+			changed: false,
+			reset: false,
+			timeout: true,
+			closed: false
+		});
 		return new Promise((resolve) => {
 			const waiter = {
 				settled: false,
@@ -552,6 +559,7 @@ function requestAbortSignal(req, res, timeoutMs) {
 	const onAbort = () => controller.abort();
 	req.once("aborted", onAbort);
 	res.once("close", onAbort);
+	if (req.aborted === true || res.destroyed === true) controller.abort();
 	return {
 		signal: AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)]),
 		dispose() {
@@ -1212,7 +1220,7 @@ function createRoutes(ctx, config, lifecycle) {
 				if (!guard(req, res, "GET", config)) return;
 				const url = new URL(req.url ?? "/", "http://localhost");
 				const cursor = Number(url.searchParams.get("cursor") ?? "0");
-				if (!Number.isFinite(cursor) || cursor < 0) {
+				if (!Number.isSafeInteger(cursor) || cursor < 0) {
 					json(res, 400, {
 						ok: false,
 						error: {

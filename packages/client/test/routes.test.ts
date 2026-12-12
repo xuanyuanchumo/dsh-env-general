@@ -1258,6 +1258,8 @@ describe("panel mounting", () => {
     });
     const invalid = await call(changes, request({ url: "/api/dsh-env/changes?cursor=-1" }));
     expect(invalid.statusCode).toBe(400);
+    const fractional = await call(changes, request({ url: "/api/dsh-env/changes?cursor=1.5" }));
+    expect(fractional.statusCode).toBe(400);
   });
 
   it("invalidates the overview cache when runtime.json changes", async () => {
@@ -1397,6 +1399,14 @@ describe("panel mounting", () => {
     const bridge = requestAbortSignal(req as never, res as never, 60_000);
     expect(bridge.signal.aborted).toBe(false);
     res.emit("close");
+    expect(bridge.signal.aborted).toBe(true);
+    bridge.dispose();
+  });
+
+  it("aborts immediately when the request was already aborted", () => {
+    const req = Object.assign(new EventEmitter(), { aborted: true });
+    const res = new EventEmitter();
+    const bridge = requestAbortSignal(req as never, res as never, 60_000);
     expect(bridge.signal.aborted).toBe(true);
     bridge.dispose();
   });

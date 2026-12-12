@@ -476,6 +476,17 @@ export function createChangeFeed(options: ChangeFeedOptions = {}): ChangeFeed {
         closed: false,
       });
     }
+    if (signal?.aborted) {
+      // The abort already fired; adding another listener would park the waiter
+      // until the full window elapses with no client left to answer.
+      return Promise.resolve({
+        revision,
+        changed: false,
+        reset: false,
+        timeout: true,
+        closed: false,
+      });
+    }
     return new Promise<ChangeWaitResult>((resolve) => {
       const waiter: Waiter = {
         settled: false,

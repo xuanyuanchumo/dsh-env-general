@@ -497,6 +497,19 @@ describe("cross-process change feed", () => {
     feed.close();
   });
 
+  it("does not park a waiter when the abort signal already fired", async () => {
+    const feed = createChangeFeed({ pollMs: 60_000 });
+    const controller = new AbortController();
+    controller.abort();
+    const pending = feed.waitForChange(0, 60_000, controller.signal);
+    try {
+      expect(feed.waiters).toBe(0);
+    } finally {
+      feed.close();
+      await pending;
+    }
+  });
+
   it("ends an SSE response when the feed is already closed", () => {
     const feed = createChangeFeed({ pollMs: 60_000 });
     const { res } = response();
