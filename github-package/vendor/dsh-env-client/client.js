@@ -9026,8 +9026,9 @@
               if (!response.ok) throw new Error(`change poll failed: ${response.status}`);
               const body = await response.json();
               if (!body || body.ok === false) throw new Error("change poll rejected");
-              pollFailures = 0;
               const data = body.data;
+              if (data?.closed === true) throw new Error("change feed closed");
+              pollFailures = 0;
               const next = Number(data?.cursor);
               if (Number.isFinite(next) && next >= 0) pollCursor = next;
               if (

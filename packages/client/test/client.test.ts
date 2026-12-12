@@ -476,6 +476,28 @@ describe("api client", () => {
     unsubscribe();
   });
 
+  it("treats a cleanly closed change feed as retryable, not a tight loop", async () => {
+    let calls = 0;
+    const api = createApiClient({
+      base: () => "https://host.example/",
+      pollFallback: true,
+      eventSource: () => {
+        throw new Error("no EventSource");
+      },
+      fetch: async () => {
+        calls += 1;
+        return new Response(
+          JSON.stringify({ ok: true, data: { changed: false, closed: true, cursor: 0 } }),
+          { status: 200 },
+        );
+      },
+    });
+    const unsubscribe = api.subscribeChanges(() => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(calls).toBe(1);
+    unsubscribe();
+  });
+
   it("removes retry delay listeners on timeout and abort", async () => {
     const added: Array<() => void> = [];
     const removed: Array<() => void> = [];

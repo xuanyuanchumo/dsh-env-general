@@ -262,10 +262,14 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
           if (!response.ok) throw new Error(`change poll failed: ${response.status}`);
           const body = (await response.json()) as ApiEnvelope;
           if (!body || body.ok === false) throw new Error("change poll rejected");
-          pollFailures = 0;
           const data = body.data as
-            | { cursor?: unknown; changed?: unknown; reset?: unknown }
+            | { cursor?: unknown; changed?: unknown; reset?: unknown; closed?: unknown }
             | undefined;
+          // A closed feed answers 200 so the waiter is released cleanly. Treat
+          // it as a retryable failure: the plugin may still be unloading, and
+          // looping immediately would spin until the listener is torn down.
+          if (data?.closed === true) throw new Error("change feed closed");
+          pollFailures = 0;
           const next = Number(data?.cursor);
           if (Number.isFinite(next) && next >= 0) pollCursor = next;
           if (
