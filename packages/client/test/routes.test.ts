@@ -1137,6 +1137,101 @@ describe("panel mounting", () => {
     await rm(dataDir, { recursive: true, force: true });
   });
 
+  it("wakes a long poll from the in-process env/changed bus", async () => {
+    let handler: (() => void) | undefined;
+    let off: (() => boolean) | undefined;
+    const context = {
+      tools,
+      get: () => undefined,
+      on: (name: string, listener: () => void) => {
+        if (name === "env/changed") handler = listener;
+        off = () => true;
+        return off;
+      },
+    };
+    const routes = createRoutes(context as unknown as Context, {
+      ...config,
+      eventWaitMs: 2_000,
+    });
+    const changes = routes.find((route) => route.path === "/api/dsh-env/changes")!;
+    const pending = call(changes, request({ url: "/api/dsh-env/changes?cursor=0&timeoutMs=600" }));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    handler?.();
+    const body = jsonBody(await pending) as {
+      data: { changed: boolean; cursor: number; revision: number };
+    };
+    expect(body.data).toMatchObject({ changed: true, cursor: 1, revision: 1 });
+    expect(typeof off).toBe("function");
+  });
+
+  it("rebuilds the feed when the effective data directory changes", async () => {
+    let dir = join(tmpdir(), "dsh-env-dir-a");
+    const context = {
+      tools,
+      get: (name: string) => (name === "envRuntime" ? { dataDir: dir } : undefined),
+    };
+    const routes = createRoutes(context as unknown as Context, config);
+    const changes = routes.find((route) => route.path === "/api/dsh-env/changes")!;
+    const first = await call(
+      changes,
+      request({ url: "/api/dsh-env/changes?cursor=9&timeoutMs=200" }),
+    );
+    expect(jsonBody(first)).toMatchObject({ ok: true, data: { reset: true } });
+    dir = join(tmpdir(), "dsh-env-dir-b");
+    const second = await call(
+      changes,
+      request({ url: "/api/dsh-env/changes?cursor=9&timeoutMs=200" }),
+    );
+    expect(jsonBody(second)).toMatchObject({ ok: true, data: { reset: true } });
+  });
+
+  it("closes a feed created after its lifecycle already aborted", async () => {
+    let disposed = 0;
+    const context = {
+      tools,
+      get: () => undefined,
+      on: () => () => {
+        disposed += 1;
+        return true;
+      },
+    };
+    const lifecycle = new AbortController();
+    lifecycle.abort();
+    const routes = createRoutes(context as unknown as Context, config, lifecycle.signal);
+    const changes = routes.find((route) => route.path === "/api/dsh-env/changes")!;
+    const res = await call(
+      changes,
+      request({ url: "/api/dsh-env/changes?cursor=9&timeoutMs=200" }),
+    );
+    expect(jsonBody(res)).toMatchObject({ ok: true, data: { closed: true } });
+    expect(disposed).toBe(1);
+  });
+
+  it("disposes the env/changed listener when the lifecycle aborts later", async () => {
+    let handler: (() => void) | undefined;
+    let disposed = 0;
+    const context = {
+      tools,
+      get: () => undefined,
+      on: (name: string, listener: () => void) => {
+        if (name === "env/changed") handler = listener;
+        return () => {
+          disposed += 1;
+          return true;
+        };
+      },
+    };
+    const lifecycle = new AbortController();
+    const routes = createRoutes(context as unknown as Context, config, lifecycle.signal);
+    const changes = routes.find((route) => route.path === "/api/dsh-env/changes")!;
+    await call(changes, request({ url: "/api/dsh-env/changes?cursor=9&timeoutMs=200" }));
+    expect(disposed).toBe(0);
+    lifecycle.abort();
+    expect(disposed).toBe(1);
+    expect(typeof handler).toBe("function");
+    handler?.();
+  });
+
   it("resets a cursor ahead of this process and rejects a negative cursor", async () => {
     const routes = createRoutes({ tools } as unknown as Context, config);
     const changes = routes.find((route) => route.path === "/api/dsh-env/changes")!;

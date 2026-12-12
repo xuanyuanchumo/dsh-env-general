@@ -817,6 +817,25 @@ export function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSign
     return feed;
   };
   /**
+   * Core emits `env/changed` after a durable commit. Listening on the host bus
+   * makes a same-process panel independent of the marker file, so a read-only
+   * data directory still refreshes the UI. Cross-process changes keep using the
+   * marker and the polling/watcher path.
+   */
+  const bus = ctx as unknown as {
+    on?: (name: string, listener: () => void) => (() => boolean) | undefined;
+  };
+  let offEnvChanged: (() => boolean) | undefined;
+  try {
+    offEnvChanged = bus.on?.("env/changed", () => feed?.bump());
+  } catch {
+    // A foreign context may expose a different event bus; file watching works.
+  }
+  if (offEnvChanged && lifecycle) {
+    if (lifecycle.aborted) offEnvChanged();
+    else lifecycle.addEventListener("abort", () => offEnvChanged?.(), { once: true });
+  }
+  /**
    * Read the panel's session marker. It is only a lookup key into core's
    * session table, so a forged or stale value yields an empty session rather
    * than another session's project.

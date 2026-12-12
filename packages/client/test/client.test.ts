@@ -457,6 +457,25 @@ describe("api client", () => {
     release?.();
   });
 
+  it("backs off after a failed change poll instead of spinning", async () => {
+    let calls = 0;
+    const api = createApiClient({
+      base: () => "https://host.example/",
+      pollFallback: true,
+      eventSource: () => {
+        throw new Error("no EventSource");
+      },
+      fetch: async () => {
+        calls += 1;
+        throw new Error("offline");
+      },
+    });
+    const unsubscribe = api.subscribeChanges(() => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(calls).toBe(1);
+    unsubscribe();
+  });
+
   it("surfaces the server error message and non-object payloads", async () => {
     const errorApi = createApiClient({
       base: () => "https://host.example/",

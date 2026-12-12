@@ -9,6 +9,7 @@
  * @module dsh-env-client/change-feed
  */
 
+import { watch, type FSWatcher } from "node:fs";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import type { ServerResponse } from "node:http";
@@ -28,10 +29,19 @@ interface FileStamp {
 export interface ChangeFeedOptions {
   /** Directory shared by core (`state.json`) and runtime (`runtime.json`). */
   dataDir?: string;
-  /** Metadata poll interval. */
+  /** Metadata poll interval; the safety net when the watcher is unavailable. */
   pollMs?: number;
   /** Keep-alive interval for idle SSE clients. */
   heartbeatMs?: number;
+  /** Coalesce filesystem watcher bursts; default 80 ms. */
+  watchDebounceMs?: number;
+  /** Disable the watcher fast path; polling alone still detects changes. */
+  watch?: boolean;
+  /** Testing seam for `node:fs.watch`. */
+  watchFactory?: (
+    dir: string,
+    listener: (event: string, fileName: string | Buffer | null) => void,
+  ) => FSWatcher;
   /** Injectable clock for deterministic tests. */
   now?: () => number;
   /** Injectable stat for tests or alternate storage. */
@@ -64,6 +74,12 @@ export interface ChangeFeed {
   waitForChange(cursor: number, timeoutMs: number, signal?: AbortSignal): Promise<ChangeWaitResult>;
   /** Poll once; exported so tests do not wait for a timer. */
   pollNow(): Promise<void>;
+  /**
+   * Announce a change observed inside this host process, such as core's
+   * `env/changed` event. This path does not depend on the marker file, so a
+   * read-only data directory still wakes local panels.
+   */
+  bump(): void;
   /** Stop timers and close every attached response and waiter. */
   close(): void;
   /** Monotonic change count; resets to 0 when the host process restarts. */
@@ -78,7 +94,6 @@ interface Client {
 }
 
 interface Waiter {
-  cursor: number;
   settled: boolean;
   timer: ReturnType<typeof setTimeout>;
   signal?: AbortSignal;
@@ -112,14 +127,80 @@ export function createChangeFeed(options: ChangeFeedOptions = {}): ChangeFeed {
   let closed = false;
   let revision = 0;
 
+  // Watcher fast path. The polling interval stays as the correctness safety
+  // net: watchers are unavailable on some network shares and can be exhausted
+  // under low `EMFILE` limits, while a missed poll only costs latency.
+  const watchDir = options.dataDir;
+  const watchEnabled = options.watch !== false && Boolean(watchDir);
+  const watchDebounceMs = Math.max(0, options.watchDebounceMs ?? 80);
+  const watchFactory =
+    options.watchFactory ??
+    ((dir: string, listener: (event: string, file: string | Buffer | null) => void) =>
+      watch(dir, { persistent: false }, listener));
+  let watcher: FSWatcher | undefined;
+  let watchTimer: ReturnType<typeof setTimeout> | undefined;
+  let watchBroken = false;
+
   function clearTimer(): void {
     if (timer) clearInterval(timer);
     timer = undefined;
   }
 
+  function clearWatchTimer(): void {
+    if (watchTimer) clearTimeout(watchTimer);
+    watchTimer = undefined;
+  }
+
+  function closeWatcher(): void {
+    clearWatchTimer();
+    if (!watcher) return;
+    const current = watcher;
+    watcher = undefined;
+    try {
+      current.close();
+    } catch {
+      // Already closed by the filesystem.
+    }
+  }
+
+  function schedulePoll(): void {
+    if (closed || watchTimer) return;
+    watchTimer = setTimeout(() => {
+      watchTimer = undefined;
+      void pollNow().catch(() => undefined);
+    }, watchDebounceMs);
+    watchTimer.unref?.();
+  }
+
+  function ensureWatcher(): void {
+    if (watcher || closed || !watchEnabled || watchBroken) return;
+    try {
+      const created = watchFactory(watchDir!, (_event, fileName) => {
+        // Atomic saves on Windows can surface a temporary name; a null name
+        // means the platform did not report one, so treat it as relevant.
+        if (fileName !== null && !(WATCHED_FILES as readonly string[]).includes(String(fileName))) {
+          return;
+        }
+        schedulePoll();
+      });
+      created.on("error", () => {
+        // Stop retrying in a tight loop; polling still delivers every change.
+        watchBroken = true;
+        if (watcher === created) closeWatcher();
+      });
+      created.unref?.();
+      watcher = created;
+    } catch {
+      watchBroken = true;
+    }
+  }
+
   /** Keep polling while at least one SSE client or long-poll waiter exists. */
   function maybeClearTimer(): void {
-    if (clients.size === 0 && waiters.size === 0) clearTimer();
+    if (clients.size === 0 && waiters.size === 0) {
+      clearTimer();
+      closeWatcher();
+    }
   }
 
   function remove(res: ServerResponse): void {
@@ -148,11 +229,9 @@ export function createChangeFeed(options: ChangeFeedOptions = {}): ChangeFeed {
     settleWaiters();
   }
 
-  /** Resolve every waiter whose cursor predates the new revision. */
+  /** Resolve every waiter on the new revision. */
   function settleWaiters(): void {
-    // Removing the current entry from a Set during iteration is safe.
     for (const waiter of waiters) {
-      if (waiter.cursor >= revision) continue;
       settle(waiter, { revision, changed: true, reset: false, timeout: false, closed: false });
     }
   }
@@ -203,7 +282,9 @@ export function createChangeFeed(options: ChangeFeedOptions = {}): ChangeFeed {
   }
 
   function ensureTimer(): void {
-    if (timer || closed) return;
+    if (closed) return;
+    ensureWatcher();
+    if (timer) return;
     timer = setInterval(() => {
       void pollNow().catch(() => undefined);
     }, pollMs);
@@ -222,9 +303,21 @@ export function createChangeFeed(options: ChangeFeedOptions = {}): ChangeFeed {
     return () => remove(res);
   }
 
+  /**
+   * Announce an in-process change without touching the filesystem. Duplicate
+   * notifications are harmless: the panel re-reads and the overview cache
+   * answers with the same body when scope revisions did not move.
+   */
+  function bump(): void {
+    if (closed) return;
+    if (clients.size === 0 && waiters.size === 0) return;
+    broadcast();
+  }
+
   function close(): void {
     closed = true;
     clearTimer();
+    closeWatcher();
     for (const waiter of waiters) {
       settle(waiter, { revision, changed: false, reset: false, timeout: false, closed: true });
     }
@@ -277,7 +370,6 @@ export function createChangeFeed(options: ChangeFeedOptions = {}): ChangeFeed {
     }
     return new Promise<ChangeWaitResult>((resolve) => {
       const waiter: Waiter = {
-        cursor: at,
         settled: false,
         timer: undefined as unknown as ReturnType<typeof setTimeout>,
         signal,
@@ -315,6 +407,7 @@ export function createChangeFeed(options: ChangeFeedOptions = {}): ChangeFeed {
     subscribe,
     waitForChange,
     pollNow,
+    bump,
     close,
     get revision() {
       return revision;

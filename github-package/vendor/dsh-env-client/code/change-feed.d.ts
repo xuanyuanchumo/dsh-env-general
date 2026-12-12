@@ -8,6 +8,7 @@
  * boundary.
  * @module dsh-env-client/change-feed
  */
+import { type FSWatcher } from "node:fs";
 import type { ServerResponse } from "node:http";
 interface FileStamp {
     mtimeMs: number;
@@ -16,10 +17,16 @@ interface FileStamp {
 export interface ChangeFeedOptions {
     /** Directory shared by core (`state.json`) and runtime (`runtime.json`). */
     dataDir?: string;
-    /** Metadata poll interval. */
+    /** Metadata poll interval; the safety net when the watcher is unavailable. */
     pollMs?: number;
     /** Keep-alive interval for idle SSE clients. */
     heartbeatMs?: number;
+    /** Coalesce filesystem watcher bursts; default 80 ms. */
+    watchDebounceMs?: number;
+    /** Disable the watcher fast path; polling alone still detects changes. */
+    watch?: boolean;
+    /** Testing seam for `node:fs.watch`. */
+    watchFactory?: (dir: string, listener: (event: string, fileName: string | Buffer | null) => void) => FSWatcher;
     /** Injectable clock for deterministic tests. */
     now?: () => number;
     /** Injectable stat for tests or alternate storage. */
@@ -50,6 +57,12 @@ export interface ChangeFeed {
     waitForChange(cursor: number, timeoutMs: number, signal?: AbortSignal): Promise<ChangeWaitResult>;
     /** Poll once; exported so tests do not wait for a timer. */
     pollNow(): Promise<void>;
+    /**
+     * Announce a change observed inside this host process, such as core's
+     * `env/changed` event. This path does not depend on the marker file, so a
+     * read-only data directory still wakes local panels.
+     */
+    bump(): void;
     /** Stop timers and close every attached response and waiter. */
     close(): void;
     /** Monotonic change count; resets to 0 when the host process restarts. */

@@ -6,7 +6,7 @@
 
 DeepSeek Harness（DSH）的统一环境与运行时管理器。用一个插件管理六层作用域的环境变量，以及 Node、npm、pnpm、Python、Java、Maven、Go、Rust 等运行时的版本安装与切换。
 
-> 当前状态：**v0.9.31 跨进程变更的取数与传输兜底**。在 v0.9.30 的 SSE 与字段级冲突之上，本轮补三条取数/传输边界：①core 每次成功持久化后写 `<dataDir>/.dsh-env-change.json`；宿主走 KV 存储时磁盘上没有 `state.json`，该标记成为文件/KV 后端共用的变更信号；②`/overview` 缓存签名纳入 `state.json`、`runtime.json` 与变更标记的元数据戳，另一进程修改 runtime 配置、作业或日志后不会继续返回旧 body 或 304；③新增 `GET /api/dsh-env/changes` 长轮询与单调 revision，`EventSource` 不可用或进入 `CLOSED` 时客户端自动切换到 fetch 通道，25 s/轮、错误退避 3 s，`cursor` 超前返回 `reset` 触发重读。同时公开服务的有效 `dataDir`，服务晚注册时按请求重解析。六个包通过 `pnpm gate`（801 个测试 + 五包覆盖率阈值，43 个工具）。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §15–§86](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
+> 当前状态：**v0.9.32 变更信号的低延迟与本地兜底**。在 v0.9.31 的取数/传输兜底之上，本轮处理四条剩余边界：①`ChangeFeed` 在首个订阅者出现时对 `dataDir` 建 `fs.watch`，只接受三个文档名，80 ms 去抖后立即比较元数据；watcher 失败自动降级为原轮询；②`createRoutes` 订阅宿主 `env/changed` 并调用 `bump()`，同进程面板不再依赖标记文件，只读数据目录也能刷新；③`/changes` 连续失败按 3→6→10 s 退避，成功归零；④复核确认长轮询只走回环、不经企业代理。六个包通过 `pnpm gate`（814 个测试 + 五包覆盖率阈值，43 个工具）。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §15–§87](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
 
 ## 解决什么问题
 
@@ -45,7 +45,7 @@ DSH 的 profile、项目与会话各自有环境需求，但环境变量和运�
 - [数据与存储设计](./docs/design/05-数据与存储设计.md)
 - [接口契约](./docs/design/06-接口契约.md)
 - [测试与验收](./docs/design/07-测试与验收.md) ｜ [实施计划](./docs/design/08-实施计划.md)
-- [实现说明（v0.9.31）](./docs/implementation/00-实现说明.md)
+- [实现说明（v0.9.32）](./docs/implementation/00-实现说明.md)
 - [一致性审计与优化建议](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)
 - 参考项目研究：[XuanSysEnv 研究](./docs/research/00-项目研究总览.md)
 
@@ -77,8 +77,8 @@ packages/
 pnpm install
 pnpm engine:check     # Node >=24.11.0；gate 首步也会执行
 pnpm -r run check     # 每个包格式 + Lint + 类型
-pnpm -r run test      # 801 个测试
-pnpm test:coverage    # 801 个测试 + 分包含覆盖率阈值
+pnpm -r run test      # 814 个测试
+pnpm test:coverage    # 814 个测试 + 分包含覆盖率阈值
 pnpm eol:check        # 校验 LF；.bat/.cmd 允许 CRLF
 pnpm docs:check       # 对照覆盖率和测试数，校验文档硬数字
 pnpm -r run build     # vp pack + tsc 声明

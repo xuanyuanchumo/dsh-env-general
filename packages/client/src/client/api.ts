@@ -131,9 +131,11 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
   let polling = false;
   let pollAbort: AbortController | undefined;
   let pollCursor = 0;
+  let pollFailures = 0;
   const channelName = "dsh-env-panel-changes";
   const POLL_WAIT_MS = 25_000;
   const POLL_RETRY_MS = 3_000;
+  const POLL_RETRY_MAX_MS = 10_000;
   const LOCAL_WRITE_QUIET_MS = 1_500;
 
   function emitChange(): void {
@@ -251,6 +253,7 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
           if (!response.ok) throw new Error(`change poll failed: ${response.status}`);
           const body = (await response.json()) as ApiEnvelope;
           if (!body || body.ok === false) throw new Error("change poll rejected");
+          pollFailures = 0;
           const data = body.data as
             | { cursor?: unknown; changed?: unknown; reset?: unknown }
             | undefined;
@@ -264,7 +267,11 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
           }
         } catch {
           if (controller.signal.aborted || !polling) return;
-          await wait(POLL_RETRY_MS, controller.signal);
+          // A host restart or a refused request should not spin: back off from
+          // 3 s to at most 10 s, then reset on the next successful response.
+          const delay = Math.min(POLL_RETRY_MS * 2 ** pollFailures, POLL_RETRY_MAX_MS);
+          pollFailures = Math.min(pollFailures + 1, 4);
+          await wait(delay, controller.signal);
         }
       }
     })();

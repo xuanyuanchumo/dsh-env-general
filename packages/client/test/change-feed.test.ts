@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ServerResponse } from "node:http";
+import type { FSWatcher } from "node:fs";
 import { createChangeFeed } from "../src/change-feed.js";
 
 const temporary: string[] = [];
@@ -193,5 +194,188 @@ describe("cross-process change feed", () => {
     await expect(pending).resolves.toMatchObject({ changed: false, closed: false });
     expect(feed.waiters).toBe(0);
     feed.close();
+  });
+
+  it("broadcasts a watcher event without waiting for the poll interval", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-feed-watch-"));
+    temporary.push(dataDir);
+    let fire: (() => void) | undefined;
+    const closed = vi.fn();
+    const feed = createChangeFeed({
+      dataDir,
+      pollMs: 60_000,
+      watchDebounceMs: 5,
+      watchFactory: (_dir, listener) => {
+        fire = () => listener("change", "runtime.json");
+        return {
+          on: () => undefined,
+          close: closed,
+          unref: () => undefined,
+        } as unknown as FSWatcher;
+      },
+    });
+    const { res, frames } = response();
+    const off = feed.subscribe(res);
+    await feed.pollNow();
+    await writeFile(join(dataDir, "runtime.json"), '{"sources":[]}\n');
+    fire?.();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(frames.join("")).toContain("event: changed");
+    off();
+    expect(closed).toHaveBeenCalled();
+    feed.close();
+  });
+
+  it("falls back to polling after the watcher errors", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-feed-watch-error-"));
+    temporary.push(dataDir);
+    let fail: (() => void) | undefined;
+    const feed = createChangeFeed({
+      dataDir,
+      pollMs: 60_000,
+      watchFactory: () =>
+        ({
+          on: (event: string, listener: () => void) => {
+            if (event === "error") fail = listener;
+            return undefined;
+          },
+          close: () => undefined,
+          unref: () => undefined,
+        }) as unknown as FSWatcher,
+    });
+    const { res, frames } = response();
+    feed.subscribe(res);
+    await feed.pollNow();
+    fail?.();
+    await writeFile(join(dataDir, "state.json"), '{"revision":1}\n');
+    await feed.pollNow();
+    expect(frames.join("")).toContain("event: changed");
+    feed.close();
+  });
+
+  it("wakes a waiter on an in-process bump without a file change", async () => {
+    const feed = createChangeFeed({ pollMs: 60_000 });
+    feed.bump();
+    expect(feed.revision).toBe(0);
+    const pending = feed.waitForChange(0, 30_000);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    feed.bump();
+    await expect(pending).resolves.toMatchObject({
+      revision: 1,
+      changed: true,
+      reset: false,
+    });
+    feed.close();
+  });
+
+  it("keeps polling when the watcher cannot be created", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-feed-watch-missing-"));
+    temporary.push(dataDir);
+    const feed = createChangeFeed({
+      dataDir,
+      pollMs: 60_000,
+      watchFactory: () => {
+        throw new Error("EMFILE");
+      },
+    });
+    const { res, frames } = response();
+    feed.subscribe(res);
+    await feed.pollNow();
+    await writeFile(join(dataDir, "state.json"), '{"revision":3}\n');
+    await feed.pollNow();
+    expect(frames.join("")).toContain("event: changed");
+    feed.close();
+  });
+
+  it("ignores unrelated watcher entries and accepts an unnamed event", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-feed-watch-filter-"));
+    temporary.push(dataDir);
+    let fire: ((fileName: string | null) => void) | undefined;
+    const feed = createChangeFeed({
+      dataDir,
+      pollMs: 60_000,
+      watchDebounceMs: 5,
+      watchFactory: (_dir, listener) => {
+        fire = (fileName) => listener("change", fileName);
+        return {
+          on: () => undefined,
+          close: () => undefined,
+          unref: () => undefined,
+        } as unknown as FSWatcher;
+      },
+    });
+    const { res, frames } = response();
+    feed.subscribe(res);
+    await feed.pollNow();
+    fire?.("unrelated.tmp");
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(frames.join("")).not.toContain("event: changed");
+
+    await writeFile(join(dataDir, "runtime.json"), '{"sources":[]}\n');
+    fire?.(null);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(frames.join("")).toContain("event: changed");
+    feed.close();
+  });
+
+  it("tolerates a watcher that throws while closing", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-feed-watch-close-"));
+    temporary.push(dataDir);
+    const feed = createChangeFeed({
+      dataDir,
+      pollMs: 60_000,
+      watchFactory: () =>
+        ({
+          on: () => undefined,
+          close: () => {
+            throw new Error("already closed");
+          },
+          unref: () => undefined,
+        }) as unknown as FSWatcher,
+    });
+    const { res } = response();
+    const off = feed.subscribe(res);
+    await feed.pollNow();
+    off();
+    feed.close();
+  });
+
+  it("keeps one timer and one watcher for multiple subscribers", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-feed-multi-"));
+    temporary.push(dataDir);
+    let created = 0;
+    const feed = createChangeFeed({
+      dataDir,
+      pollMs: 60_000,
+      watchFactory: () => {
+        created += 1;
+        return {
+          on: () => undefined,
+          close: () => undefined,
+          unref: () => undefined,
+        } as unknown as FSWatcher;
+      },
+    });
+    const first = response();
+    const second = response();
+    const offFirst = feed.subscribe(first.res);
+    const offSecond = feed.subscribe(second.res);
+    expect(feed.clients).toBe(2);
+    expect(created).toBe(1);
+    offFirst();
+    offSecond();
+    feed.close();
+  });
+
+  it("returns a closed wait result after shutdown and ignores later polls", async () => {
+    const feed = createChangeFeed({ pollMs: 60_000 });
+    feed.close();
+    await expect(feed.waitForChange(0, 100)).resolves.toMatchObject({
+      changed: false,
+      closed: true,
+    });
+    await feed.pollNow();
+    feed.bump();
+    expect(feed.revision).toBe(0);
   });
 });

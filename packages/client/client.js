@@ -8909,9 +8909,11 @@
       let polling = false;
       let pollAbort;
       let pollCursor = 0;
+      let pollFailures = 0;
       const channelName = "dsh-env-panel-changes";
       const POLL_WAIT_MS = 25e3;
       const POLL_RETRY_MS = 3e3;
+      const POLL_RETRY_MAX_MS = 1e4;
       const LOCAL_WRITE_QUIET_MS = 1500;
       function emitChange() {
         for (const listener of listeners) listener();
@@ -9015,6 +9017,7 @@
               if (!response.ok) throw new Error(`change poll failed: ${response.status}`);
               const body = await response.json();
               if (!body || body.ok === false) throw new Error("change poll rejected");
+              pollFailures = 0;
               const data = body.data;
               const next = Number(data?.cursor);
               if (Number.isFinite(next) && next >= 0) pollCursor = next;
@@ -9025,7 +9028,9 @@
                 emitChange();
             } catch {
               if (controller.signal.aborted || !polling) return;
-              await wait(POLL_RETRY_MS, controller.signal);
+              const delay = Math.min(POLL_RETRY_MS * 2 ** pollFailures, POLL_RETRY_MAX_MS);
+              pollFailures = Math.min(pollFailures + 1, 4);
+              await wait(delay, controller.signal);
             }
         })();
       }

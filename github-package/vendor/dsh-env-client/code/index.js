@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, watch } from "node:fs";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import Schema from "@deepseek-ai/schemastery";
@@ -48,13 +48,61 @@ function createChangeFeed(options = {}) {
 	let baseline;
 	let closed = false;
 	let revision = 0;
+	const watchDir = options.dataDir;
+	const watchEnabled = options.watch !== false && Boolean(watchDir);
+	const watchDebounceMs = Math.max(0, options.watchDebounceMs ?? 80);
+	const watchFactory = options.watchFactory ?? ((dir, listener) => watch(dir, { persistent: false }, listener));
+	let watcher;
+	let watchTimer;
+	let watchBroken = false;
 	function clearTimer() {
 		if (timer) clearInterval(timer);
 		timer = void 0;
 	}
+	function clearWatchTimer() {
+		if (watchTimer) clearTimeout(watchTimer);
+		watchTimer = void 0;
+	}
+	function closeWatcher() {
+		clearWatchTimer();
+		if (!watcher) return;
+		const current = watcher;
+		watcher = void 0;
+		try {
+			current.close();
+		} catch {}
+	}
+	function schedulePoll() {
+		if (closed || watchTimer) return;
+		watchTimer = setTimeout(() => {
+			watchTimer = void 0;
+			pollNow().catch(() => void 0);
+		}, watchDebounceMs);
+		watchTimer.unref?.();
+	}
+	function ensureWatcher() {
+		if (watcher || closed || !watchEnabled || watchBroken) return;
+		try {
+			const created = watchFactory(watchDir, (_event, fileName) => {
+				if (fileName !== null && !WATCHED_FILES.includes(String(fileName))) return;
+				schedulePoll();
+			});
+			created.on("error", () => {
+				watchBroken = true;
+				if (watcher === created) closeWatcher();
+			});
+			created.unref?.();
+			watcher = created;
+		} catch {
+			watchBroken = true;
+		}
+	}
 	/** Keep polling while at least one SSE client or long-poll waiter exists. */
 	function maybeClearTimer() {
-		if (clients.size === 0 && waiters.size === 0) clearTimer();
+		if (clients.size === 0 && waiters.size === 0) {
+			clearTimer();
+			closeWatcher();
+		}
 	}
 	function remove(res) {
 		clients.delete(res);
@@ -78,18 +126,15 @@ function createChangeFeed(options = {}) {
 		for (const res of clients.keys()) write(res, frame("changed", { at: new Date(now()).toISOString() }));
 		settleWaiters();
 	}
-	/** Resolve every waiter whose cursor predates the new revision. */
+	/** Resolve every waiter on the new revision. */
 	function settleWaiters() {
-		for (const waiter of waiters) {
-			if (waiter.cursor >= revision) continue;
-			settle(waiter, {
-				revision,
-				changed: true,
-				reset: false,
-				timeout: false,
-				closed: false
-			});
-		}
+		for (const waiter of waiters) settle(waiter, {
+			revision,
+			changed: true,
+			reset: false,
+			timeout: false,
+			closed: false
+		});
 	}
 	function settle(waiter, result) {
 		if (waiter.settled) return;
@@ -128,7 +173,9 @@ function createChangeFeed(options = {}) {
 		for (const client of clients.values()) if (now() - client.lastWrite >= heartbeatMs) write(client.res, ": ping\n\n");
 	}
 	function ensureTimer() {
-		if (timer || closed) return;
+		if (closed) return;
+		ensureWatcher();
+		if (timer) return;
 		timer = setInterval(() => {
 			pollNow().catch(() => void 0);
 		}, pollMs);
@@ -146,9 +193,20 @@ function createChangeFeed(options = {}) {
 		if (baseline === void 0) pollNow().catch(() => void 0);
 		return () => remove(res);
 	}
+	/**
+	* Announce an in-process change without touching the filesystem. Duplicate
+	* notifications are harmless: the panel re-reads and the overview cache
+	* answers with the same body when scope revisions did not move.
+	*/
+	function bump() {
+		if (closed) return;
+		if (clients.size === 0 && waiters.size === 0) return;
+		broadcast();
+	}
 	function close() {
 		closed = true;
 		clearTimer();
+		closeWatcher();
 		for (const waiter of waiters) settle(waiter, {
 			revision,
 			changed: false,
@@ -186,7 +244,6 @@ function createChangeFeed(options = {}) {
 		});
 		return new Promise((resolve) => {
 			const waiter = {
-				cursor: at,
 				settled: false,
 				timer: void 0,
 				signal,
@@ -223,6 +280,7 @@ function createChangeFeed(options = {}) {
 		subscribe,
 		waitForChange,
 		pollNow,
+		bump,
 		close,
 		get revision() {
 			return revision;
@@ -827,6 +885,21 @@ function createRoutes(ctx, config, lifecycle) {
 		}
 		return feed;
 	};
+	/**
+	* Core emits `env/changed` after a durable commit. Listening on the host bus
+	* makes a same-process panel independent of the marker file, so a read-only
+	* data directory still refreshes the UI. Cross-process changes keep using the
+	* marker and the polling/watcher path.
+	*/
+	const bus = ctx;
+	let offEnvChanged;
+	try {
+		offEnvChanged = bus.on?.("env/changed", () => feed?.bump());
+	} catch {}
+	if (offEnvChanged && lifecycle) {
+		if (lifecycle.aborted) offEnvChanged();
+		else lifecycle.addEventListener("abort", () => offEnvChanged?.(), { once: true });
+	}
 	/**
 	* Read the panel's session marker. It is only a lookup key into core's
 	* session table, so a forged or stale value yields an empty session rather
