@@ -15,5 +15,14 @@ export { syncSystemScope, syncUserScope } from "./sync.js";
 export type { ScopeChange, ScopeSyncResult, SystemDomainRead, SystemScope, SystemTarget, } from "./sync.js";
 /** Plugin name used in logs. */
 export declare const name = "dsh-env-system";
+/**
+ * Write adapter used by the mounted plugin. Kept as a named export so the
+ * wiring can be exercised without constructing a full host context; the
+ * library default stays silent for embedders and unit tests.
+ */
+export declare function writeWindowsWithBroadcast(scope: "user" | "sys", changes: {
+    set: Record<string, string>;
+    unset: readonly string[];
+}): Promise<void>;
 /** Mount the system provider service. */
 export declare function apply(ctx: Context, config: Config): void;

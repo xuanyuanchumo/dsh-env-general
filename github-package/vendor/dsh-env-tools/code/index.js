@@ -249,6 +249,17 @@ function defaultOsDomains(ctx) {
 		"volatile"
 	] : ["user", "shell"];
 }
+/**
+* Windows variable names are case-insensitive: importing two spellings of the
+* same key, or a spelling that already exists in the scope, would overwrite
+* one of them. POSIX keeps them distinct. Extracted so both branches stay
+* testable on either host platform.
+*/
+function importCaseConflict(windows, key, twin, clash) {
+	if (!windows) return void 0;
+	if (twin) return `${key}: 与 ${twin} 大小写重复，导入会互相覆盖`;
+	if (clash && clash !== key) return `${key}: 作用域已有 ${clash}，Windows 下视为同一变量`;
+}
 function normalizeOsDomains(input, fallback) {
 	if (!input || input.length === 0) return {
 		ok: true,
@@ -649,14 +660,9 @@ function envTools(ctx, options) {
 					const unresolved = new Set(read.rows.flatMap((row) => row.available ? row.unresolved ?? [] : []));
 					for (const key of selected) {
 						const lower = key.toLowerCase();
-						const twin = seen.get(lower);
-						if (windows && twin) {
-							skipped.push(`${key}: 与 ${twin} 大小写重复，导入会互相覆盖`);
-							continue;
-						}
-						const clash = existing.get(lower);
-						if (windows && clash && clash !== key) {
-							skipped.push(`${key}: 作用域已有 ${clash}，Windows 下视为同一变量`);
+						const conflict = importCaseConflict(windows, key, seen.get(lower), existing.get(lower));
+						if (conflict) {
+							skipped.push(conflict);
 							continue;
 						}
 						seen.set(lower, key);

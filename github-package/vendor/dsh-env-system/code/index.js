@@ -1271,9 +1271,17 @@ async function syncUserScope(system, scope, changes) {
 // src/index.ts
 /** Plugin name used in logs. */
 const name = "dsh-env-system";
+/**
+* Write adapter used by the mounted plugin. Kept as a named export so the
+* wiring can be exercised without constructing a full host context; the
+* library default stays silent for embedders and unit tests.
+*/
+function writeWindowsWithBroadcast(scope, changes) {
+	return writeWindows(scope, changes, void 0, broadcastWindowsEnvironment);
+}
 /** Mount the system provider service. */
 function apply(ctx, config) {
-	const service = new EnvSystemService(ctx, config, { writeWindows: (scope, changes) => writeWindows(scope, changes, void 0, broadcastWindowsEnvironment) });
+	const service = new EnvSystemService(ctx, config, { writeWindows: writeWindowsWithBroadcast });
 	ctx.effect(() => service.start(), "dsh-env-system: inventory warmup");
 }
-export { Config, ENVIRONMENT_BROADCAST_CHANNEL, EnvSystemService, OS_DOMAINS, OS_MERGE_ORDER, OsInventoryCache, REGISTRY_PATHS, SHELL_SAMPLE_CANDIDATES, SHELL_SAMPLE_COMMAND, SHELL_SAMPLE_DEFAULTS, apply, broadcastWindowsEnvironment, classifyRegistryError, isElevatedWindows, isSecretName, mergeDomains, name, parseRegQuery, parseShellProfile, parseShellSample, posixProfilePath, readOsDomains, readPosix, readShellProfiles, readWindows, registryValueType, runShellCommand, sampleShellEnvironment, sanitizeEnv, shellProfileFiles, shellSampleArgs, syncSystemScope, syncUserScope, writePosix, writeWindows };
+export { Config, ENVIRONMENT_BROADCAST_CHANNEL, EnvSystemService, OS_DOMAINS, OS_MERGE_ORDER, OsInventoryCache, REGISTRY_PATHS, SHELL_SAMPLE_CANDIDATES, SHELL_SAMPLE_COMMAND, SHELL_SAMPLE_DEFAULTS, apply, broadcastWindowsEnvironment, classifyRegistryError, isElevatedWindows, isSecretName, mergeDomains, name, parseRegQuery, parseShellProfile, parseShellSample, posixProfilePath, readOsDomains, readPosix, readShellProfiles, readWindows, registryValueType, runShellCommand, sampleShellEnvironment, sanitizeEnv, shellProfileFiles, shellSampleArgs, syncSystemScope, syncUserScope, writePosix, writeWindows, writeWindowsWithBroadcast };

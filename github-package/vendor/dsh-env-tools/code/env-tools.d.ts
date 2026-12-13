@@ -15,5 +15,12 @@ export interface EnvToolOptions {
     /** Rotation warning threshold in days; 0 disables the hint. */
     vaultMaxAgeDays?: number;
 }
+/**
+ * Windows variable names are case-insensitive: importing two spellings of the
+ * same key, or a spelling that already exists in the scope, would overwrite
+ * one of them. POSIX keeps them distinct. Extracted so both branches stay
+ * testable on either host platform.
+ */
+export declare function importCaseConflict(windows: boolean, key: string, twin: string | undefined, clash: string | undefined): string | undefined;
 /** Build the eighteen env_* tools. */
 export declare function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[];

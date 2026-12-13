@@ -6,7 +6,7 @@
 
 DeepSeek Harness（DSH）的统一环境与运行时管理器。用一个插件管理六层作用域的环境变量，以及 Node、npm、pnpm、Python、Java、Maven、Go、Rust 等运行时的版本安装与切换。
 
-> 当前状态：**v0.9.50 宿主 lossless JSON 边界与真实工具卡片 E2E**。在 v0.9.49 卡片基础上，工具输出在边界统一归一化为宿主可接受的 lossless JSON：省略对象 `undefined`、数组洞补 `null`、`Date` 转 ISO，并拒绝 `NaN`/`bigint`/非 plain object/循环引用；修复真实 `0.3.0-rc.1` 会话中 `env_os` 返回 `INVALID_TOOL_OUTPUT` 的缺陷。新增真实 Web 会话卡片 E2E，展开宿主双层折叠后断言 `env_os` 卡片可见、只显示计数且无原始值泄漏。随后补齐 Linux CI 的跨平台断言与 Windows 宿主桥接注入测试（906 个测试 / 69 文件），六个包通过 `pnpm gate`（+ 五包覆盖率阈值，43 个工具）；沙箱 52/52、Web 卡片 17/17、真机只读 17/17；打包装配在 `0.2.3-alpha.4` 与 `0.3.0-rc.1` 各 4/4，npm 单包 4/4。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §106](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
+> 当前状态：**v0.9.51 跨平台门禁与 Linux CI 收口**。在 v0.9.50 的宿主 lossless JSON 修复与真实工具卡片 E2E 基础上，把发布前 `pnpm gate` 真正放到 Ubuntu runner 上执行，逐层修复 Windows-only 测试假设：system 的 PATH 大小写与 shell 采样、runtime 的路径分隔符/变量语法/fnm 布局、tools 的 `env_os` 平台与大小写冲突、vault key 大小写；新增 Windows 宿主桥接注入测试，并把写适配器与大小写判定提取为可测函数。GitHub Actions run `49077918559` 的 Gate + Pack 已全绿；本地 906 个测试 / 69 文件通过，沙箱 52/52、Web 卡片 17/17、真机只读 17/17、双宿主打包装配各 4/4、npm 单包 4/4。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §107](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
 
 ## 解决什么问题
 
