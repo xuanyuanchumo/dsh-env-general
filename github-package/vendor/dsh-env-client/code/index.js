@@ -3,6 +3,7 @@ import { readFileSync, watch } from "node:fs";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import Schema from "@deepseek-ai/schemastery";
+import { configureSettings, liveConfig } from "dsh-env-core";
 // src/change-feed.ts
 /**
 * Cross-process change feed for the panel.
@@ -394,8 +395,8 @@ const inject = ["tools"];
 /** Schemastery schema of {@link Config}. */
 const Config = Schema.object({
 	enabled: Schema.boolean().default(true),
-	maxBodyBytes: Schema.number().default(262144),
-	timeoutMs: Schema.number().default(6e4),
+	maxBodyBytes: Schema.number().default(262144).volatile().description("Maximum JSON request body accepted by the panel bridge"),
+	timeoutMs: Schema.number().default(6e4).volatile().description("Abort a panel request after this many milliseconds"),
 	eventPollMs: Schema.natural().default(750),
 	eventFallbackPollMs: Schema.natural().default(250),
 	eventWatchRetryMs: Schema.natural().default(3e4),
@@ -1411,12 +1412,14 @@ function createRoutes(ctx, config, lifecycle) {
 }
 /** Mount the browser bridge when a web server is part of this host. */
 function apply(ctx, config) {
-	if (!config.enabled) return;
+	configureSettings(ctx, "dsh-env-client: settings page");
+	const live = liveConfig(config);
+	if (!live.enabled) return;
 	const webServer = webServerOf(ctx);
 	if (!webServer?.register) return;
 	ctx.effect(() => {
 		const lifecycle = new AbortController();
-		const disposers = createRoutes(ctx, config, lifecycle.signal).map((route) => webServer.register(route));
+		const disposers = createRoutes(ctx, live, lifecycle.signal).map((route) => webServer.register(route));
 		return () => {
 			lifecycle.abort();
 			for (const dispose of disposers) dispose();

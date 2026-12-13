@@ -1,6 +1,6 @@
 import { Service, type Context } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
-import { EnvError, ErrorCode } from "dsh-env-core";
+import { EnvError, ErrorCode, liveConfig } from "dsh-env-core";
 import { readPosix, writePosix } from "./posix.js";
 import { sanitizeEnv } from "./sanitize.js";
 import {
@@ -49,13 +49,22 @@ export interface Config {
 /** Schemastery schema of {@link Config}. */
 export const Config: Schema<Config> = Schema.object({
   allowSystemWrite: Schema.boolean().default(false),
-  pathLedger: Schema.boolean().default(true),
-  sanitizeEnv: Schema.boolean().default(true),
-  sampleShell: Schema.boolean().default(false),
+  pathLedger: Schema.boolean().default(true).volatile().description("Reconcile PATH while writing"),
+  sanitizeEnv: Schema.boolean()
+    .default(true)
+    .volatile()
+    .description("Strip credentials from child-process environments"),
+  sampleShell: Schema.boolean()
+    .default(false)
+    .volatile()
+    .description("Resolve profile expansions through a fixed shell sample"),
   shellSampleMode: Schema.union(["clean", "login"]).default("clean"),
   inventoryWarmup: Schema.boolean().default(true),
-  inventoryCacheMs: Schema.number().default(30_000),
-});
+  inventoryCacheMs: Schema.natural()
+    .default(30_000)
+    .volatile()
+    .description("Reuse a completed inventory for this many milliseconds"),
+}) as unknown as Schema<Config>;
 
 /** Write request accepted by the provider. */
 export interface SystemWrite {
@@ -133,7 +142,7 @@ export class EnvSystemService extends Service {
 
   constructor(ctx: Context, config: Config, deps: EnvSystemDeps = {}) {
     super(ctx, "envSystem");
-    this.config = config;
+    this.config = liveConfig(config);
     this.deps = {
       platform: deps.platform ?? process.platform,
       readWindows: deps.readWindows ?? readWindows,

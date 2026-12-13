@@ -6,7 +6,7 @@
 
 DeepSeek Harness（DSH）的统一环境与运行时管理器。用一个插件管理六层作用域的环境变量，以及 Node、npm、pnpm、Python、Java、Maven、Go、Rust 等运行时的版本安装与切换。
 
-> 当前状态：**v0.9.51 跨平台门禁与 Linux CI 收口**。在 v0.9.50 的宿主 lossless JSON 修复与真实工具卡片 E2E 基础上，把发布前 `pnpm gate` 真正放到 Ubuntu runner 上执行，逐层修复 Windows-only 测试假设：system 的 PATH 大小写与 shell 采样、runtime 的路径分隔符/变量语法/fnm 布局、tools 的 `env_os` 平台与大小写冲突、vault key 大小写；新增 Windows 宿主桥接注入测试，并把写适配器与大小写判定提取为可测函数。GitHub Actions run `49077918559` 的 Gate + Pack 已全绿；本地 906 个测试 / 69 文件通过，沙箱 52/52、Web 卡片 17/17、真机只读 17/17、双宿主打包装配各 4/4、npm 单包 4/4。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §107](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
+> 当前状态：**v0.9.52 DSH 设置页接入与配置热更新**。五个能力包的运行期可调字段以 schemastery `.volatile()` 投影到宿主设置页，`liveConfig` 递归解引用 volatile 叶子，`configureSettings` 在 `ctx.effect` 内注册并在热重载时释放；设置服务缺失、effect 签名不兼容或重复注册时自动降级，不阻断插件挂载。启动期字段、联合类型与数组不标记 volatile，避免把“需重启”伪装成热更新。本地 914 个测试 / 70 文件通过，沙箱 52/52、Web 卡片 17/17、真机只读 17/17、双宿主打包装配各 4/4、npm 单包 4/4。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §108](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
 
 ## 解决什么问题
 
@@ -30,7 +30,7 @@ DSH 的 profile、项目与会话各自有环境需求，但环境变量和运�
 | 运行时   | 适配器模式：native / nvm / sdkman / pyenv / gvm / rustup，统一 `list / install / remove / use / detect`；一个主安装根加多个只读附加根、每版本安装路径可见，切换写 home + 辅助变量 + PATH，PATH 分段探测、版本识别与冲突标记、读回校验与自动回滚 |
 | 密钥     | `ref` 值只存 vault refId，明文由 `ctx.credentials` 在写入/导出/显示时短暂解析                                                                                                               |
 | 前端     | 左侧边栏「环境与运行时」入口；同源回环 API，只转发已注册工具；PATH 页签可勾选探测来源                                                                                                               |
-| 测试     | 906 个单元/集成测试 + 五包覆盖率阈值；真实 Chrome 首屏基准 + 沙箱 E2E + 真实 Web 工具卡片 E2E + 真机只读校验 + 打包产物装配                                                                                                                        |
+| 测试     | 914 个单元/集成测试 + 五包覆盖率阈值；真实 Chrome 首屏基准 + 沙箱 E2E + 真实 Web 工具卡片 E2E + 真机只读校验 + 打包产物装配                                                                                                                        |
 | 版本     | 根目录 `VERSION` 单一来源，`pnpm version:check` 校验全部包                                                                                                                                  |
 | 技术栈   | Vite+ 单链 + Node 24 + TypeScript 7 + Vitest 5                                                                                                                                              |
 
@@ -77,8 +77,8 @@ packages/
 pnpm install
 pnpm engine:check     # Node >=24.11.0；gate 首步也会执行
 pnpm -r run check     # 每个包格式 + Lint + 类型
-pnpm -r run test      # 906 个测试
-pnpm test:coverage    # 906 个测试 + 分包含覆盖率阈值
+pnpm -r run test      # 914 个测试
+pnpm test:coverage    # 914 个测试 + 分包含覆盖率阈值
 pnpm eol:check        # 校验 LF；.bat/.cmd 允许 CRLF
 pnpm docs:check       # 对照覆盖率和测试数，校验文档硬数字
 pnpm -r run build     # vp pack + tsc 声明

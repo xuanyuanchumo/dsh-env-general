@@ -1,5 +1,6 @@
 import type { Context } from "@deepseek-ai/cordis";
 import { runWithSession } from "./session.js";
+import { configureSettings } from "./live-config.js";
 import { Config, EnvService } from "./service.js";
 
 declare module "@deepseek-ai/cordis" {
@@ -9,6 +10,8 @@ declare module "@deepseek-ai/cordis" {
 }
 
 export { Config, EnvService, CHANGE_MARKER } from "./service.js";
+export { configureSettings, liveConfig } from "./live-config.js";
+export type { SettingsFace, VolatileValue } from "./live-config.js";
 export { currentSession, runWithSession } from "./session.js";
 export type {
   Config as EnvConfig,
@@ -210,6 +213,7 @@ export function mountProjectDisposal(
 
 /** Mount the engine service. */
 export function apply(ctx: Context, config: Config): Promise<void> {
+  configureSettings(ctx, "dsh-env-core: settings page");
   const service = new EnvService(ctx, config);
   mountProjectAutoActivation(ctx, service, { enabled: config.autoProjectActivation !== false });
   mountProjectDisposal(ctx, service);

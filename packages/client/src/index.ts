@@ -5,6 +5,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { join } from "node:path";
 import type { Context } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
+import { configureSettings, liveConfig } from "dsh-env-core";
 import { createChangeFeed, type ChangeFeed } from "./change-feed.js";
 
 /** Plugin name used in logs. */
@@ -35,15 +36,21 @@ export interface Config {
 /** Schemastery schema of {@link Config}. */
 export const Config: Schema<Config> = Schema.object({
   enabled: Schema.boolean().default(true),
-  maxBodyBytes: Schema.number().default(262_144),
-  timeoutMs: Schema.number().default(60_000),
+  maxBodyBytes: Schema.number()
+    .default(262_144)
+    .volatile()
+    .description("Maximum JSON request body accepted by the panel bridge"),
+  timeoutMs: Schema.number()
+    .default(60_000)
+    .volatile()
+    .description("Abort a panel request after this many milliseconds"),
   eventPollMs: Schema.natural().default(750),
   eventFallbackPollMs: Schema.natural().default(250),
   eventWatchRetryMs: Schema.natural().default(30_000),
   eventWatch: Schema.boolean().default(true),
   eventHeartbeatMs: Schema.natural().default(15_000),
   eventWaitMs: Schema.natural().default(25_000),
-});
+}) as unknown as Schema<Config>;
 
 const VERSION = (() => {
   try {
@@ -1320,12 +1327,14 @@ export function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSign
 
 /** Mount the browser bridge when a web server is part of this host. */
 export function apply(ctx: Context, config: Config): void {
-  if (!config.enabled) return;
+  configureSettings(ctx, "dsh-env-client: settings page");
+  const live = liveConfig(config);
+  if (!live.enabled) return;
   const webServer = webServerOf(ctx);
   if (!webServer?.register) return;
   ctx.effect(() => {
     const lifecycle = new AbortController();
-    const disposers = createRoutes(ctx, config, lifecycle.signal).map((route) =>
+    const disposers = createRoutes(ctx, live, lifecycle.signal).map((route) =>
       webServer.register!(route),
     );
     return () => {

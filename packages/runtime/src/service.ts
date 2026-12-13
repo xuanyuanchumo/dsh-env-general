@@ -11,6 +11,7 @@ import {
   defaultDataDir,
   joinPath,
   keyId,
+  liveConfig,
   normalizeSegment,
   splitPath,
   type ApplyResult,
@@ -434,21 +435,54 @@ const RuntimeSchema: Schema<RuntimeSpec> = Schema.object({
 export const Config: Schema<Config> = Schema.object({
   runtimes: Schema.array(RuntimeSchema).default([]),
   defaultMirror: Schema.union(["official", "custom"]).default("official"),
-  offline: Schema.boolean().default(false),
+  offline: Schema.boolean().default(false).volatile().description("Refuse all network access"),
   dataDir: Schema.string(),
-  downloadTimeoutMs: Schema.natural().default(180_000),
-  partialMaxAgeMs: Schema.natural().default(24 * 60 * 60 * 1000),
-  partialMaxBytes: Schema.natural().default(1024 * 1024 * 1024),
-  indexTimeoutMs: Schema.natural().default(30_000),
-  probeTimeoutMs: Schema.natural().default(10_000),
-  probeBudgetMs: Schema.natural().default(15_000),
+  downloadTimeoutMs: Schema.natural()
+    .default(180_000)
+    .volatile()
+    .description("Archive download timeout in milliseconds"),
+  partialMaxAgeMs: Schema.natural()
+    .default(24 * 60 * 60 * 1000)
+    .volatile()
+    .description("Discard a .part file older than this (0 disables)"),
+  partialMaxBytes: Schema.natural()
+    .default(1024 * 1024 * 1024)
+    .volatile()
+    .description("Discard a .part file larger than this (0 disables)"),
+  indexTimeoutMs: Schema.natural()
+    .default(30_000)
+    .volatile()
+    .description("Version index request timeout in milliseconds"),
+  probeTimeoutMs: Schema.natural()
+    .default(10_000)
+    .volatile()
+    .description("One version probe timeout in milliseconds"),
+  probeBudgetMs: Schema.natural()
+    .default(15_000)
+    .volatile()
+    .description("Wall-clock budget of one PATH probe in milliseconds"),
   checksumPolicy: Schema.union(["off", "warn", "require"]).default("warn"),
-  runtimeCacheMs: Schema.natural().default(60_000),
-  lockTimeoutMs: Schema.natural().default(5_000),
-  lockStaleMs: Schema.natural().default(30_000),
-  lockRetryMs: Schema.natural().default(25),
-  indexCacheMs: Schema.natural().default(600_000),
-});
+  runtimeCacheMs: Schema.natural()
+    .default(60_000)
+    .volatile()
+    .description("Installed-version cache TTL in milliseconds"),
+  lockTimeoutMs: Schema.natural()
+    .default(5_000)
+    .volatile()
+    .description("runtime.json lock wait in milliseconds"),
+  lockStaleMs: Schema.natural()
+    .default(30_000)
+    .volatile()
+    .description("Age after which an abandoned runtime.json lock may be removed"),
+  lockRetryMs: Schema.natural()
+    .default(25)
+    .volatile()
+    .description("Poll interval while another process holds the runtime.json lock"),
+  indexCacheMs: Schema.natural()
+    .default(600_000)
+    .volatile()
+    .description("Remote index cache TTL in milliseconds"),
+}) as unknown as Schema<Config>;
 
 /** What importing one pin would do to a scope. */
 export type VersionFileAction =
@@ -755,9 +789,10 @@ export class EnvRuntimeService extends Service {
 
   constructor(ctx: Context, config: Config) {
     super(ctx, "envRuntime");
-    this.config = config;
-    this.specs = config.runtimes.length > 0 ? config.runtimes : defaultRuntimes(config.dataDir);
-    this.docPath = join(config.dataDir ?? defaultDataDir(), "runtime.json");
+    this.config = liveConfig(config);
+    this.specs =
+      this.config.runtimes.length > 0 ? this.config.runtimes : defaultRuntimes(this.config.dataDir);
+    this.docPath = join(this.config.dataDir ?? defaultDataDir(), "runtime.json");
     this.jobs = new RuntimeJobs(20, {
       // Persist a projection on every transition. Wait for the document to
       // load first, otherwise an early job would save the empty defaults over

@@ -23,6 +23,58 @@ function runWithSession(session, run) {
 function currentSession() {
 	return sessions.getStore();
 }
+// src/live-config.ts
+function isVolatile(value) {
+	return value !== null && typeof value === "object" && !Array.isArray(value) && typeof value.get === "function";
+}
+/**
+* Return a read-through view of a plugin config.
+*
+* Every property access resolves volatile leaves to their current snapshot.
+* The proxy is cached per source object, so nested objects keep identity while
+* the values below them remain live. Config objects contain only data; class
+* instances and functions are intentionally not re-wrapped.
+*/
+function liveConfig(config) {
+	const wrapped = /* @__PURE__ */ new WeakMap();
+	const wrap = (value) => {
+		if (isVolatile(value)) return wrap(value.get());
+		if (value === null || typeof value !== "object") return value;
+		const known = wrapped.get(value);
+		if (known) return known;
+		const proxy = new Proxy(value, { get(target, key, receiver) {
+			return wrap(Reflect.get(target, key, receiver));
+		} });
+		wrapped.set(value, proxy);
+		return proxy;
+	};
+	return wrap(config);
+}
+/**
+* Ask the host to project this plugin's volatile config fields into a settings
+* page. Registration is optional: CLI/headless hosts and older DSH builds do
+* not expose `ctx.settings`, and a missing settings page must never prevent
+* the plugin from loading. The effect owns the registration so hot reload
+* releases the namespace before the next mount claims it.
+*/
+function configureSettings(ctx, label) {
+	const host = ctx;
+	const settings = host?.get?.("settings", false);
+	if (typeof settings?.configure !== "function") return;
+	const register = () => {
+		try {
+			const dispose = settings.configure({ auto: true });
+			return typeof dispose === "function" ? dispose : () => {};
+		} catch {
+			return () => {};
+		}
+	};
+	if (typeof host?.effect === "function") try {
+		host.effect(register, label);
+		return;
+	} catch {}
+	register();
+}
 // src/errors.ts
 /** Stable failure codes of dsh-env-general. */
 const ErrorCode = {
@@ -1764,15 +1816,15 @@ const Config = Schema.object({
 	dataDir: Schema.string(),
 	storageBackend: Schema.string().default("json"),
 	defaultProjectFile: Schema.string().default(".dshenv.toml"),
-	planTtlMs: Schema.natural().default(6e5),
-	maxSnapshots: Schema.natural().default(5),
-	journalLimit: Schema.natural().default(1e3),
-	journalMaxSegments: Schema.natural().default(50),
-	journalRetentionDays: Schema.natural().default(30),
+	planTtlMs: Schema.natural().default(6e5).volatile().description("Plan lifetime in milliseconds"),
+	maxSnapshots: Schema.natural().default(5).volatile().description("Snapshot files kept per scope"),
+	journalLimit: Schema.natural().default(1e3).volatile().description("Journal records kept in memory"),
+	journalMaxSegments: Schema.natural().default(50).volatile().description("Archived journal segments kept on disk"),
+	journalRetentionDays: Schema.natural().default(30).volatile().description("Journal archive retention in days (0 disables the age check)"),
 	journalFsync: Schema.boolean().default(false),
 	allowSystemWrite: Schema.boolean().default(false),
-	activeProfile: Schema.string(),
-	activeSession: Schema.string(),
+	activeProfile: Schema.string().volatile().description("Named profile inserted into scope chains"),
+	activeSession: Schema.string().volatile().description("Named session inserted into project chains"),
 	autoProjectActivation: Schema.boolean().default(true),
 	singleWriter: Schema.boolean().default(true)
 });
@@ -1820,7 +1872,7 @@ var EnvService = class extends Service {
 	ownsStore;
 	constructor(ctx, config, deps = {}) {
 		super(ctx, "envCore");
-		this.config = config;
+		this.config = liveConfig(config);
 		this.now = deps.now ?? (() => /* @__PURE__ */ new Date());
 		this.ownsStore = deps.store === void 0;
 		const dataDir = config.dataDir ?? defaultDataDir();
@@ -3720,6 +3772,7 @@ function mountProjectDisposal(ctx, service, options = {}) {
 }
 /** Mount the engine service. */
 function apply(ctx, config) {
+	configureSettings(ctx, "dsh-env-core: settings page");
 	const service = new EnvService(ctx, config);
 	mountProjectAutoActivation(ctx, service, { enabled: config.autoProjectActivation !== false });
 	mountProjectDisposal(ctx, service);
@@ -3728,4 +3781,4 @@ function apply(ctx, config) {
 	});
 	return service.ready();
 }
-export { CHANGE_MARKER, Config, DIAGNOSTIC_CODES, ENV_KINDS, EnvError, EnvService, ErrorCode, FileBlobStore, FileStateStore, KvStateStore, MemoryBlobStore, MemoryStateStore, SCOPE_ORDER, STRATEGIES, apply, applyOps, comparableValue, createEntry, createPlan, createState, currentSession, defaultDataDir, diagnoseAll, diagnoseScope, diffScopeWithOs, diffValues, discoverProjectFile, ensureScope, formatEnvExport, globToRegExp, interpolateValues, isEnvError, isEnvKind, isPathKey, isStrategy, isValidKey, isValidValue, isWindowsPlatform, joinPath, keyId, matchProjectScope, mergeLayers, mountProjectAutoActivation, mountProjectDisposal, name, normalizeScopeId, normalizeSegment, normalizeState, openKvStore, parseEnvFile, parseProjectFile, parseScopeId, previewPath, projectMatches, reconcilePath, resolveLayers, resolveScopeId, runWithSession, scopeChain, scopeRank, splitPath, toDotenv, toYaml, validateKey, validateValue, watchProjectDirs };
+export { CHANGE_MARKER, Config, DIAGNOSTIC_CODES, ENV_KINDS, EnvError, EnvService, ErrorCode, FileBlobStore, FileStateStore, KvStateStore, MemoryBlobStore, MemoryStateStore, SCOPE_ORDER, STRATEGIES, apply, applyOps, comparableValue, configureSettings, createEntry, createPlan, createState, currentSession, defaultDataDir, diagnoseAll, diagnoseScope, diffScopeWithOs, diffValues, discoverProjectFile, ensureScope, formatEnvExport, globToRegExp, interpolateValues, isEnvError, isEnvKind, isPathKey, isStrategy, isValidKey, isValidValue, isWindowsPlatform, joinPath, keyId, liveConfig, matchProjectScope, mergeLayers, mountProjectAutoActivation, mountProjectDisposal, name, normalizeScopeId, normalizeSegment, normalizeState, openKvStore, parseEnvFile, parseProjectFile, parseScopeId, previewPath, projectMatches, reconcilePath, resolveLayers, resolveScopeId, runWithSession, scopeChain, scopeRank, splitPath, toDotenv, toYaml, validateKey, validateValue, watchProjectDirs };

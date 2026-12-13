@@ -1,4 +1,5 @@
 import type { Context } from "@deepseek-ai/cordis";
+import { configureSettings } from "dsh-env-core";
 import { Config, EnvRuntimeService } from "./service.js";
 
 declare module "@deepseek-ai/cordis" {
@@ -167,5 +168,6 @@ export const inject = ["envCore"];
 
 /** Mount the runtime manager service. */
 export function apply(ctx: Context, config: Config): void {
+  configureSettings(ctx, "dsh-env-runtime: settings page");
   new EnvRuntimeService(ctx, config);
 }

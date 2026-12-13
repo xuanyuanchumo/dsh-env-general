@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Context } from "@deepseek-ai/cordis";
-import { currentSession } from "dsh-env-core";
+import { currentSession, liveConfig } from "dsh-env-core";
 import { apply, Config, inject, name } from "../src/index.js";
 import { coreOf, renderJson, runtimeOf } from "../src/helpers.js";
 
@@ -72,7 +72,7 @@ describe("tools plugin", () => {
     expect(name).toBe("dsh-env-tools");
     expect(inject).toContain("envCore");
     expect(inject).toContain("envRuntime");
-    expect(Config({})).toMatchObject({
+    expect(liveConfig(Config({}))).toMatchObject({
       dryRunByDefault: true,
       revealRequiresApproval: true,
       defaultScope: "project",

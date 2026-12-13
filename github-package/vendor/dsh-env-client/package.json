@@ -1,6 +1,6 @@
 {
   "name": "dsh-env-client",
-  "version": "0.9.51",
+  "version": "0.9.52",
   "description": "Web client panel for dsh-env-general: environment, runtimes, snapshots and diagnostics.",
   "homepage": "https://github.com/xuanyuanchumo/dsh-env-general#readme",
   "bugs": {
@@ -34,6 +34,9 @@
     "./package.json": "./package.json",
     "./icon": "./icon.svg",
     "./locale/*.json": "./locale/*.json"
+  },
+  "dependencies": {
+    "dsh-env-core": "file:../dsh-env-core"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.0",

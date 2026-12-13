@@ -1,6 +1,6 @@
+import { EnvError, ErrorCode, configureSettings, liveConfig } from "dsh-env-core";
 import { Service } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
-import { EnvError, ErrorCode } from "dsh-env-core";
 import { access, chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -997,12 +997,12 @@ async function sampleShellEnvironment(options = {}) {
 /** Schemastery schema of {@link Config}. */
 const Config = Schema.object({
 	allowSystemWrite: Schema.boolean().default(false),
-	pathLedger: Schema.boolean().default(true),
-	sanitizeEnv: Schema.boolean().default(true),
-	sampleShell: Schema.boolean().default(false),
+	pathLedger: Schema.boolean().default(true).volatile().description("Reconcile PATH while writing"),
+	sanitizeEnv: Schema.boolean().default(true).volatile().description("Strip credentials from child-process environments"),
+	sampleShell: Schema.boolean().default(false).volatile().description("Resolve profile expansions through a fixed shell sample"),
 	shellSampleMode: Schema.union(["clean", "login"]).default("clean"),
 	inventoryWarmup: Schema.boolean().default(true),
-	inventoryCacheMs: Schema.number().default(3e4)
+	inventoryCacheMs: Schema.natural().default(3e4).volatile().description("Reuse a completed inventory for this many milliseconds")
 });
 /**
 * Invert a failed write against the pre-write snapshot. Keys that existed
@@ -1054,7 +1054,7 @@ var EnvSystemService = class extends Service {
 	inventoryCache;
 	constructor(ctx, config, deps = {}) {
 		super(ctx, "envSystem");
-		this.config = config;
+		this.config = liveConfig(config);
 		this.deps = {
 			platform: deps.platform ?? process.platform,
 			readWindows: deps.readWindows ?? readWindows,
@@ -1281,6 +1281,7 @@ function writeWindowsWithBroadcast(scope, changes) {
 }
 /** Mount the system provider service. */
 function apply(ctx, config) {
+	configureSettings(ctx, "dsh-env-system: settings page");
 	const service = new EnvSystemService(ctx, config, { writeWindows: writeWindowsWithBroadcast });
 	ctx.effect(() => service.start(), "dsh-env-system: inventory warmup");
 }

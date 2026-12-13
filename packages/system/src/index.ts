@@ -1,4 +1,5 @@
 import type { Context } from "@deepseek-ai/cordis";
+import { configureSettings } from "dsh-env-core";
 import { Config, EnvSystemService } from "./service.js";
 import { broadcastWindowsEnvironment, writeWindows } from "./windows.js";
 
@@ -74,6 +75,7 @@ export function writeWindowsWithBroadcast(
 
 /** Mount the system provider service. */
 export function apply(ctx: Context, config: Config): void {
+  configureSettings(ctx, "dsh-env-system: settings page");
   const service = new EnvSystemService(ctx, config, {
     writeWindows: writeWindowsWithBroadcast,
   });

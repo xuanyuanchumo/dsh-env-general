@@ -1,3 +1,4 @@
+import { EnvError, ErrorCode, configureSettings, defaultDataDir, joinPath, keyId, liveConfig, normalizeSegment, splitPath } from "dsh-env-core";
 import { execFile } from "node:child_process";
 import { chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
@@ -5,7 +6,6 @@ import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
 import { promisify } from "node:util";
 import { Service } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
-import { EnvError, ErrorCode, defaultDataDir, joinPath, keyId, normalizeSegment, splitPath } from "dsh-env-core";
 import { sanitizeEnv, syncSystemScope } from "dsh-env-system";
 import { createReadStream, createWriteStream } from "node:fs";
 import { Readable, Transform } from "node:stream";
@@ -3549,24 +3549,24 @@ const RuntimeSchema = Schema.object({
 const Config = Schema.object({
 	runtimes: Schema.array(RuntimeSchema).default([]),
 	defaultMirror: Schema.union(["official", "custom"]).default("official"),
-	offline: Schema.boolean().default(false),
+	offline: Schema.boolean().default(false).volatile().description("Refuse all network access"),
 	dataDir: Schema.string(),
-	downloadTimeoutMs: Schema.natural().default(18e4),
-	partialMaxAgeMs: Schema.natural().default(864e5),
-	partialMaxBytes: Schema.natural().default(0x40000000),
-	indexTimeoutMs: Schema.natural().default(3e4),
-	probeTimeoutMs: Schema.natural().default(1e4),
-	probeBudgetMs: Schema.natural().default(15e3),
+	downloadTimeoutMs: Schema.natural().default(18e4).volatile().description("Archive download timeout in milliseconds"),
+	partialMaxAgeMs: Schema.natural().default(864e5).volatile().description("Discard a .part file older than this (0 disables)"),
+	partialMaxBytes: Schema.natural().default(0x40000000).volatile().description("Discard a .part file larger than this (0 disables)"),
+	indexTimeoutMs: Schema.natural().default(3e4).volatile().description("Version index request timeout in milliseconds"),
+	probeTimeoutMs: Schema.natural().default(1e4).volatile().description("One version probe timeout in milliseconds"),
+	probeBudgetMs: Schema.natural().default(15e3).volatile().description("Wall-clock budget of one PATH probe in milliseconds"),
 	checksumPolicy: Schema.union([
 		"off",
 		"warn",
 		"require"
 	]).default("warn"),
-	runtimeCacheMs: Schema.natural().default(6e4),
-	lockTimeoutMs: Schema.natural().default(5e3),
-	lockStaleMs: Schema.natural().default(3e4),
-	lockRetryMs: Schema.natural().default(25),
-	indexCacheMs: Schema.natural().default(6e5)
+	runtimeCacheMs: Schema.natural().default(6e4).volatile().description("Installed-version cache TTL in milliseconds"),
+	lockTimeoutMs: Schema.natural().default(5e3).volatile().description("runtime.json lock wait in milliseconds"),
+	lockStaleMs: Schema.natural().default(3e4).volatile().description("Age after which an abandoned runtime.json lock may be removed"),
+	lockRetryMs: Schema.natural().default(25).volatile().description("Poll interval while another process holds the runtime.json lock"),
+	indexCacheMs: Schema.natural().default(6e5).volatile().description("Remote index cache TTL in milliseconds")
 });
 /** Bounded backoff for a failed `runtime.json` save; exhausted stays visible. */
 const SAVE_RETRY_DELAYS = [
@@ -3751,9 +3751,9 @@ var EnvRuntimeService = class extends Service {
 	}
 	constructor(ctx, config) {
 		super(ctx, "envRuntime");
-		this.config = config;
-		this.specs = config.runtimes.length > 0 ? config.runtimes : defaultRuntimes(config.dataDir);
-		this.docPath = join(config.dataDir ?? defaultDataDir(), "runtime.json");
+		this.config = liveConfig(config);
+		this.specs = this.config.runtimes.length > 0 ? this.config.runtimes : defaultRuntimes(this.config.dataDir);
+		this.docPath = join(this.config.dataDir ?? defaultDataDir(), "runtime.json");
 		this.jobs = new RuntimeJobs(20, { save: (views) => {
 			this.loaded.then(() => {
 				this.doc.jobs = [...views];
@@ -6568,6 +6568,7 @@ const name = "dsh-env-runtime";
 const inject = ["envCore"];
 /** Mount the runtime manager service. */
 function apply(ctx, config) {
+	configureSettings(ctx, "dsh-env-runtime: settings page");
 	new EnvRuntimeService(ctx, config);
 }
 export { Config, EnvRuntimeService, INDEX_MANIFEST_SCHEMA, INDEX_MANIFEST_VERSION, MANIFEST_MAX_VALIDITY_MS, MAX_HTML_INDEX_ANCHORS, MAX_SIGNATURE_KEYS, MAX_SOURCE_INDEX_BYTES, MAX_SOURCE_INDEX_ROWS, MAX_SOURCE_SIGNATURE_BYTES, METRIC_NAMES, PATH_SCOPES, RUNTIME_LOCK_FILE, RUNTIME_LOCK_SCHEMA, RUNTIME_LOCK_VERSION, RuntimeJobs, SOURCE_FORMATS, SOURCE_SIGNATURE_ALGORITHMS, SOURCE_SIGNATURE_FORMATS, VERSION_FILE_FORMATS, VERSION_FILE_PREVIEW_BYTES, activeSignatureKeys, apply, assertSafeEntryName, cleanPathSegment, compareVersions, download, exeDirOf, exeNames, exeSubdirOf, expandPathValue, extractArchive, fetchIndex, folderVersion, indexManifestMessage, inject, isSourceFormat, matchExecutables, metricsAuditRows, metricsSnapshot, name, parseIndex, parseRuntimeLock, parseSignaturePublicKey, parseVersion, parseVersionFile, parseVersionName, partialPath, probeDirectory, probePath, recordMetric, renderPathSegment, resetMetrics, runVersionCommand, scanVersionFiles, selectVersion, serializeRuntimeLock, sha256File, signatureKeyList, signatureUrlFor, sortVersions, sweepPartials, verifySourceSignature, verifySourceSignatureBytes };

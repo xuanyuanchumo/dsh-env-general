@@ -89,6 +89,9 @@ importers:
       '@deepseek-ai/schemastery':
         specifier: ^3.18.5
         version: 3.19.0
+      dsh-env-core:
+        specifier: workspace:*
+        version: link:../core
       react:
         specifier: ^18.2.0
         version: 18.3.1

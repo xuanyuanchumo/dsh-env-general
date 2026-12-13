@@ -17,6 +17,7 @@ import { ensureScope, normalizeScopeId, resolveScopeId, scopeChain } from "./sco
 import { SerialQueue } from "./serial.js";
 import { acquireDataDirOwner, type OwnerLease } from "./owner.js";
 import { currentSession, runWithSession } from "./session.js";
+import { liveConfig } from "./live-config.js";
 import {
   FileStateStore,
   defaultDataDir,
@@ -170,18 +171,32 @@ export const Config: Schema<Config> = Schema.object({
   dataDir: Schema.string(),
   storageBackend: Schema.string().default("json"),
   defaultProjectFile: Schema.string().default(".dshenv.toml"),
-  planTtlMs: Schema.natural().default(600_000),
-  maxSnapshots: Schema.natural().default(5),
-  journalLimit: Schema.natural().default(1000),
-  journalMaxSegments: Schema.natural().default(50),
-  journalRetentionDays: Schema.natural().default(30),
+  planTtlMs: Schema.natural()
+    .default(600_000)
+    .volatile()
+    .description("Plan lifetime in milliseconds"),
+  maxSnapshots: Schema.natural().default(5).volatile().description("Snapshot files kept per scope"),
+  journalLimit: Schema.natural()
+    .default(1000)
+    .volatile()
+    .description("Journal records kept in memory"),
+  journalMaxSegments: Schema.natural()
+    .default(50)
+    .volatile()
+    .description("Archived journal segments kept on disk"),
+  journalRetentionDays: Schema.natural()
+    .default(30)
+    .volatile()
+    .description("Journal archive retention in days (0 disables the age check)"),
   journalFsync: Schema.boolean().default(false),
   allowSystemWrite: Schema.boolean().default(false),
-  activeProfile: Schema.string(),
-  activeSession: Schema.string(),
+  activeProfile: Schema.string().volatile().description("Named profile inserted into scope chains"),
+  activeSession: Schema.string()
+    .volatile()
+    .description("Named session inserted into project chains"),
   autoProjectActivation: Schema.boolean().default(true),
   singleWriter: Schema.boolean().default(true),
-});
+}) as unknown as Schema<Config>;
 
 /** Where the engine keeps state. */
 export interface EnvServiceDeps {
@@ -264,7 +279,7 @@ export class EnvService extends Service {
 
   constructor(ctx: Context, config: Config, deps: EnvServiceDeps = {}) {
     super(ctx, "envCore");
-    this.config = config;
+    this.config = liveConfig(config);
     this.now = deps.now ?? (() => new Date());
     this.ownsStore = deps.store === undefined;
     const dataDir = config.dataDir ?? defaultDataDir();

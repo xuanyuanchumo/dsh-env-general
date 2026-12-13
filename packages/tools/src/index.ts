@@ -1,7 +1,7 @@
 import type { Context } from "@deepseek-ai/cordis";
 import type { ToolDefinition, ToolRunContext } from "@deepseek-ai/dsh-tools";
 import Schema from "@deepseek-ai/schemastery";
-import { runWithSession } from "dsh-env-core";
+import { runWithSession, configureSettings, liveConfig } from "dsh-env-core";
 import { envTools } from "./env-tools.js";
 import { runtimeTools } from "./runtime-tools.js";
 
@@ -19,13 +19,28 @@ export interface Config {
 
 /** Schemastery schema of {@link Config}. */
 export const Config: Schema<Config> = Schema.object({
-  dryRunByDefault: Schema.boolean().default(true),
-  revealRequiresApproval: Schema.boolean().default(true),
-  defaultScope: Schema.string().default("project"),
-  syncUserScope: Schema.boolean().default(true),
+  dryRunByDefault: Schema.boolean()
+    .default(true)
+    .volatile()
+    .description("Default tools to a preview unless the caller passes dryRun:false"),
+  revealRequiresApproval: Schema.boolean()
+    .default(true)
+    .volatile()
+    .description("Require approval before revealing secret values"),
+  defaultScope: Schema.string()
+    .default("project")
+    .volatile()
+    .description("Scope used when a tool call omits one"),
+  syncUserScope: Schema.boolean()
+    .default(true)
+    .volatile()
+    .description("Mirror user-scope changes into the OS environment"),
   allowSystemWrite: Schema.boolean().default(false),
-  vaultMaxAgeDays: Schema.natural().default(90),
-});
+  vaultMaxAgeDays: Schema.natural()
+    .default(90)
+    .volatile()
+    .description("Warn when a vault secret is older than this many days (0 disables)"),
+}) as unknown as Schema<Config>;
 
 /** Plugin name used in logs. */
 export const name = "dsh-env-tools";
@@ -35,6 +50,8 @@ export const inject = ["tools", "envCore", "envRuntime"];
 
 /** Register the 43 model-facing tools. */
 export function apply(ctx: Context, config: Config): void {
+  configureSettings(ctx, "dsh-env-tools: settings page");
+  const live = liveConfig(config);
   const bindSession = (definition: ToolDefinition): ToolDefinition => {
     const execute = definition.execute.bind(definition);
     return {
@@ -47,17 +64,7 @@ export function apply(ctx: Context, config: Config): void {
       },
     };
   };
-  const definitions = [
-    ...envTools(ctx, {
-      dryRunByDefault: config.dryRunByDefault,
-      revealRequiresApproval: config.revealRequiresApproval,
-      defaultScope: config.defaultScope,
-      syncUserScope: config.syncUserScope,
-      allowSystemWrite: config.allowSystemWrite,
-      vaultMaxAgeDays: config.vaultMaxAgeDays,
-    }),
-    ...runtimeTools(ctx),
-  ].map(bindSession);
+  const definitions = [...envTools(ctx, live), ...runtimeTools(ctx)].map(bindSession);
   ctx.effect(() => {
     const disposers = definitions.map((definition) => ctx.tools.register(definition));
     return () => {

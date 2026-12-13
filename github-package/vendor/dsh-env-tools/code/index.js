@@ -1,5 +1,5 @@
 import Schema from "@deepseek-ai/schemastery";
-import { EnvError, ErrorCode, createEntry, defaultDataDir, diffScopeWithOs, formatEnvExport, keyId, runWithSession, toDotenv, validateKey } from "dsh-env-core";
+import { EnvError, ErrorCode, configureSettings, createEntry, defaultDataDir, diffScopeWithOs, formatEnvExport, keyId, liveConfig, runWithSession, toDotenv, validateKey } from "dsh-env-core";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { defineTool } from "@deepseek-ai/dsh-tools";
@@ -2557,12 +2557,12 @@ function runtimeTools(ctx) {
 // src/index.ts
 /** Schemastery schema of {@link Config}. */
 const Config = Schema.object({
-	dryRunByDefault: Schema.boolean().default(true),
-	revealRequiresApproval: Schema.boolean().default(true),
-	defaultScope: Schema.string().default("project"),
-	syncUserScope: Schema.boolean().default(true),
+	dryRunByDefault: Schema.boolean().default(true).volatile().description("Default tools to a preview unless the caller passes dryRun:false"),
+	revealRequiresApproval: Schema.boolean().default(true).volatile().description("Require approval before revealing secret values"),
+	defaultScope: Schema.string().default("project").volatile().description("Scope used when a tool call omits one"),
+	syncUserScope: Schema.boolean().default(true).volatile().description("Mirror user-scope changes into the OS environment"),
 	allowSystemWrite: Schema.boolean().default(false),
-	vaultMaxAgeDays: Schema.natural().default(90)
+	vaultMaxAgeDays: Schema.natural().default(90).volatile().description("Warn when a vault secret is older than this many days (0 disables)")
 });
 /** Plugin name used in logs. */
 const name = "dsh-env-tools";
@@ -2574,6 +2574,8 @@ const inject = [
 ];
 /** Register the 43 model-facing tools. */
 function apply(ctx, config) {
+	configureSettings(ctx, "dsh-env-tools: settings page");
+	const live = liveConfig(config);
 	const bindSession = (definition) => {
 		const execute = definition.execute.bind(definition);
 		return {
@@ -2584,14 +2586,7 @@ function apply(ctx, config) {
 			}
 		};
 	};
-	const definitions = [...envTools(ctx, {
-		dryRunByDefault: config.dryRunByDefault,
-		revealRequiresApproval: config.revealRequiresApproval,
-		defaultScope: config.defaultScope,
-		syncUserScope: config.syncUserScope,
-		allowSystemWrite: config.allowSystemWrite,
-		vaultMaxAgeDays: config.vaultMaxAgeDays
-	}), ...runtimeTools(ctx)].map(bindSession);
+	const definitions = [...envTools(ctx, live), ...runtimeTools(ctx)].map(bindSession);
 	ctx.effect(() => {
 		const disposers = definitions.map((definition) => ctx.tools.register(definition));
 		return () => {
