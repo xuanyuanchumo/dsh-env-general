@@ -39,7 +39,7 @@ function presentEnvCall(tool, raw) {
 			strategy: text(args.strategy) || "replace",
 			secret: args.secret === true
 		});
-		case "env_unset": return card(`Remove ${size(args.keys)} variable(s) from ${scope}`, "delete", { keys: args.keys });
+		case "env_unset": return card(`Remove ${size(args.keys)} variable(s) from ${scope}`, "delete", { keys: Array.isArray(args.keys) ? args.keys : [] });
 		case "env_bundle": return card(`Apply ${size(args.changes)} change(s) to ${scope}`, "edit");
 		case "env_import": return card(`Import .env into ${scope}`, "edit");
 		case "env_apply": return card(`Apply plan ${short(args.planId)}`, "edit");
@@ -79,7 +79,47 @@ function renderJson(_args, value) {
 }
 /** Cast a typed result into the canonical output type declared by {@link OUT}. */
 function asJson(value) {
-	return value;
+	const normalized = losslessJson(value);
+	if (normalized === void 0) throw new TypeError("tool output must be a JSON value");
+	return normalized;
+}
+/**
+* The host snapshots every tool result with its lossless-JSON predicate.
+* Plain `JSON.stringify` drops `undefined` object fields and turns array holes
+* into null, so a value that looks fine over HTTP can fail inside a real chat
+* tool call. Normalize once at the tool boundary: omit undefined object fields,
+* null-fill undefined array slots, and reject values JSON cannot represent.
+*/
+function losslessJson(value, seen = /* @__PURE__ */ new Set()) {
+	if (value === null) return null;
+	if (value === void 0) return void 0;
+	if (typeof value === "string" || typeof value === "boolean") return value;
+	if (typeof value === "number") {
+		if (!Number.isFinite(value)) throw new TypeError("tool output contains a non-finite number");
+		return Object.is(value, -0) ? 0 : value;
+	}
+	if (typeof value === "bigint" || typeof value === "function" || typeof value === "symbol") throw new TypeError(`tool output contains a non-JSON ${typeof value}`);
+	if (value instanceof Date) return value.toISOString();
+	if (Array.isArray(value)) {
+		if (seen.has(value)) throw new TypeError("tool output contains a circular array");
+		seen.add(value);
+		const out = Array.from(value, (item) => losslessJson(item, seen) ?? null);
+		seen.delete(value);
+		return out;
+	}
+	if (typeof value === "object") {
+		const prototype = Object.getPrototypeOf(value);
+		if (prototype !== Object.prototype && prototype !== null) throw new TypeError("tool output contains a non-plain object");
+		if (seen.has(value)) throw new TypeError("tool output contains a circular object");
+		seen.add(value);
+		const out = {};
+		for (const [key, item] of Object.entries(value)) {
+			const normalized = losslessJson(item, seen);
+			if (normalized !== void 0) out[key] = normalized;
+		}
+		seen.delete(value);
+		return out;
+	}
 }
 /** Engine service or a loud failure. */
 function coreOf(ctx) {

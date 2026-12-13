@@ -23,6 +23,7 @@ describe("tool call cards", () => {
       kind: "delete",
       title: "Remove 2 variable(s) from user",
     });
+    expect(presentEnvCall("env_unset", { scope: "user" })?.rawInput).toEqual({ keys: [] });
     expect(
       presentEnvCall("env_bundle", { scope: "project", changes: [{ key: "A" }] }),
     ).toMatchObject({ title: "Apply 1 change(s) to project" });

@@ -131,7 +131,8 @@ describe("env_os read", () => {
       plugin: { value: "nano", masked: false },
       os: { value: "vim", masked: false, domains: ["user"] },
     });
-    expect(byKey.get("PLUGIN_ONLY")).toMatchObject({ status: "plugin-only", os: undefined });
+    expect(byKey.get("PLUGIN_ONLY")).toMatchObject({ status: "plugin-only" });
+    expect(byKey.get("PLUGIN_ONLY")).not.toHaveProperty("os");
     expect(byKey.get("SystemOnly")).toMatchObject({ status: "os-only" });
     expect(byKey.get("Shared")).toMatchObject({
       status: "os-only",

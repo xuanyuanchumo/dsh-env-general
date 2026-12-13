@@ -9490,7 +9490,7 @@
 .dsh-env-toolview-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .dsh-env-toolview-title{display:inline-flex;align-items:center;gap:6px;font-weight:650}
 .dsh-env-toolview-domains{display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:7px}
-.dsh-env-toolview-meta{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-top:6px;color:var(--dsw-alias-label-tertiary,var(--dsh-env-faint));font-size:11.5px}
+.dsh-env-toolview-meta{display:flex;flex-direction:column;align-items:flex-start;gap:2px;margin-top:6px;color:var(--dsw-alias-label-tertiary,var(--dsh-env-faint));font-size:11.5px}
 .dsh-env-toolview-error{margin-top:6px;color:var(--dsh-env-danger-ink);font-size:11.5px}
 .dsh-env-toolview-raw{margin-top:7px}
 .dsh-env-toolview-raw .dsh-env-codeblock{margin:5px 0 0;max-height:180px}

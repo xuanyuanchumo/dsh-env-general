@@ -57,7 +57,7 @@ export function presentEnvCall(tool: string, raw: unknown): ToolCallView | undef
       });
     case "env_unset":
       return card(`Remove ${size(args.keys)} variable(s) from ${scope}`, "delete", {
-        keys: args.keys,
+        keys: Array.isArray(args.keys) ? args.keys : [],
       });
     case "env_bundle":
       return card(`Apply ${size(args.changes)} change(s) to ${scope}`, "edit");

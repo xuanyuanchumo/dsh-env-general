@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { Context } from "@deepseek-ai/cordis";
 import { EnvError, EnvService, MemoryStateStore } from "dsh-env-core";
 import { envTools } from "../src/env-tools.js";
+import { asJson } from "../src/helpers.js";
 import { runtimeTools } from "../src/runtime-tools.js";
 
 const ctx = {} as Context;
@@ -21,6 +22,32 @@ describe("tool surface", () => {
     const names = [...envTools(ctx, options), ...runtimeTools(ctx)].map((tool) => tool.name);
     expect(names).toHaveLength(43);
     expect(new Set(names).size).toBe(43);
+  });
+
+  it("normalizes output to the host's lossless JSON boundary", () => {
+    const sparse: unknown[] = [];
+    sparse[0] = 1;
+    sparse[2] = 3;
+    expect(
+      asJson({
+        keep: 1,
+        drop: undefined,
+        nested: { drop: undefined, keep: "x" },
+        list: [1, undefined, { drop: undefined, keep: true }],
+        sparse,
+        date: new Date("2026-12-13T00:00:00.000Z"),
+      }),
+    ).toEqual({
+      keep: 1,
+      nested: { keep: "x" },
+      list: [1, null, { keep: true }],
+      sparse: [1, null, 3],
+      date: "2026-12-13T00:00:00.000Z",
+    });
+    expect(() => asJson({ value: Number.NaN })).toThrow(/non-finite/u);
+    expect(() => asJson({ value: 1n })).toThrow(/bigint/u);
+    expect(() => asJson(new Map([["a", 1]]))).toThrow(/non-plain/u);
+    expect(() => asJson(undefined)).toThrow(/JSON value/u);
   });
 
   it("covers the documented env and runtime prefixes", () => {
@@ -313,11 +340,11 @@ describe("env tools against a live service", () => {
         ref: "DSH_ENV_PROJECT_TOKEN",
         configured: true,
         source: "file",
-        masked: undefined,
         rotationDue: false,
         ageDays: 0,
       }),
     ]);
+    expect(refs.refs[0]).not.toHaveProperty("masked");
   });
 
   it("writes the machine scope through the system provider when the panel opt-in is active", async () => {

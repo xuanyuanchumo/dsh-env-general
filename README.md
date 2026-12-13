@@ -6,7 +6,7 @@
 
 DeepSeek Harness（DSH）的统一环境与运行时管理器。用一个插件管理六层作用域的环境变量，以及 Node、npm、pnpm、Python、Java、Maven、Go、Rust 等运行时的版本安装与切换。
 
-> 当前状态：**v0.9.49 工具卡片向前兼容与注册韧性**。在 v0.9.48 卡片基础上，`env_os` 卡片优先读取宿主 `block.args` 的 lazy 参数视图，`argsRaw` 仅作旧宿主回退；宿主 `inject` 回调内的注册异常被局部隔离，未知域保留 wire id 而不是误标为 Shell，重复域行去重。六个包通过 `pnpm gate`（898 个测试 / 68 文件 + 五包覆盖率阈值，43 个工具）；沙箱 52/52，真机只读 17/17；打包装配在 `0.2.3-alpha.4` 与 `0.3.0-rc.1` 各 4/4。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §105](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
+> 当前状态：**v0.9.50 宿主 lossless JSON 边界与真实工具卡片 E2E**。在 v0.9.49 卡片基础上，工具输出在边界统一归一化为宿主可接受的 lossless JSON：省略对象 `undefined`、数组洞补 `null`、`Date` 转 ISO，并拒绝 `NaN`/`bigint`/非 plain object/循环引用；修复真实 `0.3.0-rc.1` 会话中 `env_os` 返回 `INVALID_TOOL_OUTPUT` 的缺陷。新增真实 Web 会话卡片 E2E，展开宿主双层折叠后断言 `env_os` 卡片可见、只显示计数且无原始值泄漏。六个包通过 `pnpm gate`（899 个测试 / 68 文件 + 五包覆盖率阈值，43 个工具）；沙箱 52/52、Web 卡片 17/17、真机只读 17/17；打包装配在 `0.2.3-alpha.4` 与 `0.3.0-rc.1` 各 4/4，npm 单包 4/4。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §106](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
 
 ## 解决什么问题
 
@@ -30,7 +30,7 @@ DSH 的 profile、项目与会话各自有环境需求，但环境变量和运�
 | 运行时   | 适配器模式：native / nvm / sdkman / pyenv / gvm / rustup，统一 `list / install / remove / use / detect`；一个主安装根加多个只读附加根、每版本安装路径可见，切换写 home + 辅助变量 + PATH，PATH 分段探测、版本识别与冲突标记、读回校验与自动回滚 |
 | 密钥     | `ref` 值只存 vault refId，明文由 `ctx.credentials` 在写入/导出/显示时短暂解析                                                                                                               |
 | 前端     | 左侧边栏「环境与运行时」入口；同源回环 API，只转发已注册工具；PATH 页签可勾选探测来源                                                                                                               |
-| 测试     | 792 个单元/集成测试 + 五包覆盖率阈值；真实 Chrome 首屏基准 + 沙箱 E2E + 真机只读校验 + 打包产物装配                                                                                                                        |
+| 测试     | 899 个单元/集成测试 + 五包覆盖率阈值；真实 Chrome 首屏基准 + 沙箱 E2E + 真实 Web 工具卡片 E2E + 真机只读校验 + 打包产物装配                                                                                                                        |
 | 版本     | 根目录 `VERSION` 单一来源，`pnpm version:check` 校验全部包                                                                                                                                  |
 | 技术栈   | Vite+ 单链 + Node 24 + TypeScript 7 + Vitest 5                                                                                                                                              |
 
@@ -45,7 +45,7 @@ DSH 的 profile、项目与会话各自有环境需求，但环境变量和运�
 - [数据与存储设计](./docs/design/05-数据与存储设计.md)
 - [接口契约](./docs/design/06-接口契约.md)
 - [测试与验收](./docs/design/07-测试与验收.md) ｜ [实施计划](./docs/design/08-实施计划.md)
-- [实现说明（v0.9.36）](./docs/implementation/00-实现说明.md)
+- [实现说明（v0.9.50）](./docs/implementation/00-实现说明.md)
 - [一致性审计与优化建议](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)
 - 参考项目研究：[XuanSysEnv 研究](./docs/research/00-项目研究总览.md)
 
@@ -77,18 +77,19 @@ packages/
 pnpm install
 pnpm engine:check     # Node >=24.11.0；gate 首步也会执行
 pnpm -r run check     # 每个包格式 + Lint + 类型
-pnpm -r run test      # 898 个测试
-pnpm test:coverage    # 898 个测试 + 分包含覆盖率阈值
+pnpm -r run test      # 899 个测试
+pnpm test:coverage    # 899 个测试 + 分包含覆盖率阈值
 pnpm eol:check        # 校验 LF；.bat/.cmd 允许 CRLF
 pnpm docs:check       # 对照覆盖率和测试数，校验文档硬数字
 pnpm -r run build     # vp pack + tsc 声明
 pnpm package:github   # 生成可直装的 github-package/（需先 build）
 pnpm e2e:sandbox      # 临时 DSH_HOME/profile + 真实 Chrome 冒烟
+pnpm e2e:tool-card    # 真实 DSH Web 会话 + mock provider 的 env_os 卡片 E2E
 pnpm e2e:package      # 临时 DSH_HOME 装配 github-package 并启动 Web
 pnpm e2e:dsh-package  # 用 dsh plugin add 安装单包 tarball（走 pnpm）并启动 Web
 pnpm e2e:first-screen # 真实 Chrome 首屏基准（4 作用域×2000 条）
 pnpm verify:real      # 真机只读：注册表、shell profile、运行时探测
-pnpm verify           # gate + 沙箱 E2E + 首屏基准 + 真机校验
+pnpm verify           # gate + 沙箱 E2E + 工具卡片 E2E + 首屏基准 + 真机校验
 pnpm version:check    # 校验 VERSION 与六个 package.json 一致
 pnpm --filter dsh-env-general pack --pack-destination dist
 ```
