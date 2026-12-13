@@ -6,7 +6,7 @@
 
 DeepSeek Harness（DSH）的统一环境与运行时管理器。用一个插件管理六层作用域的环境变量，以及 Node、npm、pnpm、Python、Java、Maven、Go、Rust 等运行时的版本安装与切换。
 
-> 当前状态：**v0.9.47 向前兼容与强刷闭环**。在 v0.9.46 启动扫描基础上，`engines.dsh`/peer 扩展到后续 `0.3.x`（0.4 需重新审计），`check-dsh-compat` 同时校验实测点、前向点与拒绝点；`env_os` 新增 `refresh:true` 强刷，`/os?refresh=1` 同路径；启动扫描失败后下一次状态请求会单飞重试。六个包通过 `pnpm gate`（875 个测试 / 66 文件 + 五包覆盖率阈值，43 个工具）；沙箱 52/52，真机只读 17/17；打包装配在 `0.2.3-alpha.4` 与 `0.3.0-rc.1` 各 4/4。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §103](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
+> 当前状态：**v0.9.48 工具卡片与轮询耗尽重试**。在 v0.9.47 向前兼容/强刷基础上，`env_os` 通过宿主 `tool.call.toolview` keyed slot 渲染只读紧凑卡片（缺失 Tool 包的宿主自动回退 generic），卡片只显示计数/域状态/扫描元数据、不读取变量值；扫描轮询耗尽后总览提供显式重试并重置预算；`inventory(force)` 失败会降级到普通域路径。六个包通过 `pnpm gate`（896 个测试 / 68 文件 + 五包覆盖率阈值，43 个工具）；沙箱 52/52，真机只读 17/17；打包装配在 `0.2.3-alpha.4` 与 `0.3.0-rc.1` 各 4/4。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §104](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
 
 ## 解决什么问题
 
@@ -77,8 +77,8 @@ packages/
 pnpm install
 pnpm engine:check     # Node >=24.11.0；gate 首步也会执行
 pnpm -r run check     # 每个包格式 + Lint + 类型
-pnpm -r run test      # 875 个测试
-pnpm test:coverage    # 875 个测试 + 分包含覆盖率阈值
+pnpm -r run test      # 896 个测试
+pnpm test:coverage    # 896 个测试 + 分包含覆盖率阈值
 pnpm eol:check        # 校验 LF；.bat/.cmd 允许 CRLF
 pnpm docs:check       # 对照覆盖率和测试数，校验文档硬数字
 pnpm -r run build     # vp pack + tsc 声明

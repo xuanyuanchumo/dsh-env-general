@@ -54,15 +54,19 @@ interface HarnessOptions {
   rows?: OsDomainRead[];
   seed?: boolean;
   withInventory?: boolean;
+  inventoryError?: Error;
 }
 
 async function harness(input: HarnessOptions = {}) {
   const platform = input.platform ?? "win32";
   const rows = input.rows ?? defaultDomains(platform);
-  const inventory = vi.fn(async (ids?: readonly string[], opts?: { trigger?: string }) => ({
-    domains: ids?.length ? rows.filter((row) => ids.includes(row.id)) : rows,
-    scan: { state: "ready", revision: 2, trigger: opts?.trigger ?? "request" },
-  }));
+  const inventory = vi.fn(async (ids?: readonly string[], opts?: { trigger?: string }) => {
+    if (input.inventoryError) throw input.inventoryError;
+    return {
+      domains: ids?.length ? rows.filter((row) => ids.includes(row.id)) : rows,
+      scan: { state: "ready", revision: 2, trigger: opts?.trigger ?? "request" },
+    };
+  });
   const invalidate = vi.fn();
   const ctx = new Context();
   const core = new EnvService(
@@ -163,6 +167,17 @@ describe("env_os read", () => {
     expect(invalidate).toHaveBeenCalledTimes(1);
     expect(result.scan).toMatchObject({ revision: 1 });
     expect(result.domains.map((row: { id: string }) => row.id)).toEqual(["user"]);
+    await core.dispose();
+  });
+
+  it("falls back to domains when a forced inventory read rejects", async () => {
+    const { core, run, invalidate } = await harness({
+      inventoryError: new Error("transient registry failure"),
+    });
+    const result = await run({ domains: ["user"], refresh: true });
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    expect(result.domains.map((row: { id: string }) => row.id)).toEqual(["user"]);
+    expect(result.scan).toMatchObject({ revision: 1 });
     await core.dispose();
   });
 

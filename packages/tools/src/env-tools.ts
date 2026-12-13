@@ -101,15 +101,22 @@ async function readDomainRows(
 ): Promise<{ rows: OsDomainRead[]; platform: NodeJS.Platform; scan?: unknown } | undefined> {
   const system = systemOf(ctx);
   if (system?.inventory && options.force === true) {
-    const inventory = await system.inventory(domains, { force: true, trigger: "refresh" });
-    const scan =
-      inventory.scan ??
-      (system.scanStatus ? await system.scanStatus(domains).catch(() => undefined) : undefined);
-    return {
-      rows: inventory.domains as OsDomainRead[],
-      platform: process.platform,
-      ...(scan ? { scan } : {}),
-    };
+    try {
+      const inventory = await system.inventory(domains, { force: true, trigger: "refresh" });
+      const scan =
+        inventory.scan ??
+        (system.scanStatus ? await system.scanStatus(domains).catch(() => undefined) : undefined);
+      return {
+        rows: inventory.domains as OsDomainRead[],
+        platform: process.platform,
+        ...(scan ? { scan } : {}),
+      };
+    } catch {
+      // A provider may expose inventory() but reject a forced read (for
+      // example, a transient registry error). Drop its cache and use the
+      // ordinary domain path below; a second failure is surfaced there.
+      if (!system.domains) system.invalidate?.();
+    }
   }
   if (system?.domains) {
     // Older providers expose domains() without inventory(); invalidating is the

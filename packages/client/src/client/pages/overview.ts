@@ -3,7 +3,7 @@ import type { OverviewPageProps, Ui } from "../types.js";
 import { errorText } from "../types.js";
 
 export function createOverviewPage(ui: Ui) {
-  const { React, h, icon, badge, formatTime, useState } = ui;
+  const { React, h, icon, badge, formatTime, t, useState } = ui;
   return function OverviewPage(props: OverviewPageProps) {
     const {
       data,
@@ -26,6 +26,8 @@ export function createOverviewPage(ui: Ui) {
       load,
       osStatus,
       osStatusError,
+      osStatusExhausted,
+      reloadOsStatus,
     } = props;
     const [projectBusy, setProjectBusy] = useState("");
     const [pendingDelete, setPendingDelete] = useState("");
@@ -82,19 +84,21 @@ export function createOverviewPage(ui: Ui) {
       !osScan || osScan.state === "idle" || osScan.state === "scanning" || osScan.refreshing;
     const osHint = osStatusError
       ? `状态不可用：${osStatusError}`
-      : !osScan
-        ? osStatus
-          ? "当前宿主未提供扫描状态"
-          : "启动扫描中…"
-        : osScan.state === "error"
-          ? `扫描失败：${osScan.error || "部分系统域不可读"}`
-          : osScan.state === "idle" || osScan.state === "scanning"
-            ? "正在扫描系统环境…"
-            : osScan.state === "degraded"
-              ? `${osScan.unavailable} 个域不可读 · 已读取 ${osScan.entries} 项`
-              : osScan.stale
-                ? `缓存于 ${osScan.finishedAt ? formatTime(osScan.finishedAt) : "较早时间"}，正在刷新…`
-                : `${osScan.entries} 项 · ${osScan.finishedAt ? formatTime(osScan.finishedAt) : "已扫描"}`;
+      : osStatusExhausted
+        ? t("overview.os.polling")
+        : !osScan
+          ? osStatus
+            ? "当前宿主未提供扫描状态"
+            : "启动扫描中…"
+          : osScan.state === "error"
+            ? `扫描失败：${osScan.error || "部分系统域不可读"}`
+            : osScan.state === "idle" || osScan.state === "scanning"
+              ? "正在扫描系统环境…"
+              : osScan.state === "degraded"
+                ? `${osScan.unavailable} 个域不可读 · 已读取 ${osScan.entries} 项`
+                : osScan.stale
+                  ? `缓存于 ${osScan.finishedAt ? formatTime(osScan.finishedAt) : "较早时间"}，正在刷新…`
+                  : `${osScan.entries} 项 · ${osScan.finishedAt ? formatTime(osScan.finishedAt) : "已扫描"}`;
     return h(
       React.Fragment,
       null,
@@ -158,6 +162,16 @@ export function createOverviewPage(ui: Ui) {
               : osScan?.state === "error"
                 ? "扫描失败"
                 : osHint,
+            (osStatusError || osStatusExhausted || osScan?.state === "error") &&
+              h(
+                "button",
+                {
+                  className: "dsh-env-link",
+                  style: { marginLeft: "6px" },
+                  onClick: () => void reloadOsStatus(),
+                },
+                t("overview.os.retry"),
+              ),
           ),
         ),
         h(

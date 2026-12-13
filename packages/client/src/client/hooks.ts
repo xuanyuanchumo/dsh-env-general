@@ -6,6 +6,7 @@ import type {
   OverviewData,
   UpdateReportView,
 } from "./contracts.js";
+import { osScanPending } from "./os-model.js";
 import type { ToastState, Ui } from "./types.js";
 import { errorText } from "./types.js";
 
@@ -166,7 +167,8 @@ export function useOsStatus(ui: Ui, scope: string, refreshToken = 0) {
   const attempts = React.useRef(0);
   const [data, setData] = useState<OsStatusData | null>(null);
   const [error, setError] = useState("");
-  const reload = useCallback(async () => {
+  const [exhausted, setExhausted] = useState(false);
+  const load = useCallback(async () => {
     const id = ++sequence.current;
     active.current?.abort();
     const controller = new AbortController();
@@ -185,31 +187,45 @@ export function useOsStatus(ui: Ui, scope: string, refreshToken = 0) {
       if (active.current === controller) active.current = null;
     }
   }, [scope]);
+  /** A user-visible retry gets a fresh polling budget even after the cap. */
+  const reloadOsStatus = useCallback(async () => {
+    attempts.current = 0;
+    setExhausted(false);
+    await load();
+  }, [load]);
   useEffect(() => {
     attempts.current = 0;
-    void reload();
+    setExhausted(false);
+    void load();
     return () => {
       sequence.current += 1;
       active.current?.abort();
     };
-  }, [reload, refreshToken]);
+  }, [load, refreshToken]);
   useEffect(() => {
     const scan = data?.scan;
-    if (!scan) return;
-    const pending =
-      scan.state === "idle" || scan.state === "scanning" || scan.stale || scan.refreshing;
-    if (!pending) {
-      attempts.current = 0;
+    if (!scan) {
+      setExhausted(false);
       return;
     }
-    if (attempts.current >= 12) return;
+    if (!osScanPending(scan)) {
+      attempts.current = 0;
+      setExhausted(false);
+      return;
+    }
+    if (attempts.current >= 12) {
+      // The server may still be scanning, but the panel must stop hammering
+      // the status endpoint; the overview exposes an explicit retry instead.
+      setExhausted(true);
+      return;
+    }
     const timer = setTimeout(() => {
       attempts.current += 1;
-      void reload();
+      void load();
     }, 1_200);
     return () => clearTimeout(timer);
-  }, [data?.scan, reload]);
-  return { data, error, reloadOsStatus: reload };
+  }, [data?.scan, load]);
+  return { data, error, exhausted, reloadOsStatus };
 }
 
 export function useAudit(

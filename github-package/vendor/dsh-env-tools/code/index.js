@@ -230,7 +230,7 @@ function normalizeOsDomains(input, fallback) {
 }
 async function readDomainRows(ctx, domains, options = {}) {
 	const system = systemOf(ctx);
-	if (system?.inventory && options.force === true) {
+	if (system?.inventory && options.force === true) try {
 		const inventory = await system.inventory(domains, {
 			force: true,
 			trigger: "refresh"
@@ -241,6 +241,8 @@ async function readDomainRows(ctx, domains, options = {}) {
 			platform: process.platform,
 			...scan ? { scan } : {}
 		};
+	} catch {
+		if (!system.domains) system.invalidate?.();
 	}
 	if (system?.domains) {
 		if (options.force === true) system.invalidate?.();

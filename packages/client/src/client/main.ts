@@ -13,6 +13,7 @@ import { createRuntimeEditor } from "./components/runtime-editor.js";
 import { createRuntimeSources } from "./components/runtime-sources.js";
 import { createRuntimeImport } from "./components/runtime-import.js";
 import { createRuntimeLockfile } from "./components/runtime-lockfile.js";
+import { registerEnvOsToolview } from "./components/toolview.js";
 import { createVariablesModals } from "./components/variables-modals.js";
 import { createVersionsModal } from "./components/versions-modal.js";
 import { MESSAGES, normalizeLocale } from "./i18n.js";
@@ -145,6 +146,9 @@ export function createClient(React: typeof ReactNS) {
       );
       disposers.push(dispose);
     });
+    // The tool presentation package is an optional peer: a host without the
+    // keyed Tool slot must keep the generic row and still load this panel.
+    const toolview = registerEnvOsToolview(ctx.slots, ui, disposers);
     const main = ctx.slots.inject("main", () => {
       const dispose = ctx.slots.register(
         {
@@ -157,6 +161,7 @@ export function createClient(React: typeof ReactNS) {
     });
     return () => {
       try {
+        toolview?.();
         sidebar?.();
         main?.();
       } finally {

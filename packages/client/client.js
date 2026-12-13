@@ -70,6 +70,177 @@
         body: bodyFor(kind, context),
       }).toString()}`;
     }
+    // src/client/os-model.ts
+    /** Human label for one OS environment domain. */
+    function osDomainLabel(id) {
+      if (id === "process") return "进程";
+      if (id === "user") return "用户";
+      if (id === "sys") return "系统";
+      if (id === "volatile") return "会话";
+      return "Shell";
+    }
+    function asRecord(value) {
+      return value !== null && typeof value === "object" && !Array.isArray(value) ? value : void 0;
+    }
+    function text(value) {
+      return typeof value === "string" ? value : "";
+    }
+    function positiveNumber(value) {
+      return typeof value === "number" && Number.isFinite(value) && value > 0
+        ? Math.trunc(value)
+        : 0;
+    }
+    function count(value) {
+      return typeof value === "number" && Number.isFinite(value) && value >= 0
+        ? Math.trunc(value)
+        : 0;
+    }
+    function parsedObject(value) {
+      if (!value.trimStart().startsWith("{")) return void 0;
+      try {
+        return asRecord(JSON.parse(value));
+      } catch {
+        return;
+      }
+    }
+    function argumentsOf(block) {
+      if (typeof block.argsRaw === "string") return parsedObject(block.argsRaw);
+      const call = asRecord(block.call);
+      return typeof call?.argsRaw === "string" ? parsedObject(call.argsRaw) : void 0;
+    }
+    function textBlocks(block) {
+      if (!Array.isArray(block.content)) return [];
+      const out = [];
+      for (const item of block.content) {
+        const content = asRecord(item);
+        if (content?.type === "text" && typeof content.text === "string") out.push(content.text);
+      }
+      return out;
+    }
+    function payloadOf(block) {
+      for (const textBlock of textBlocks(block)) {
+        const parsed = parsedObject(textBlock);
+        if (parsed) return parsed;
+      }
+    }
+    function isEnvOsPayload(payload) {
+      return (
+        "platform" in payload ||
+        "domains" in payload ||
+        "scan" in payload ||
+        "summary" in payload ||
+        "rows" in payload ||
+        "planId" in payload ||
+        "applied" in payload ||
+        "diff" in payload
+      );
+    }
+    function domainsOf(payload) {
+      if (!Array.isArray(payload?.domains)) return [];
+      const out = [];
+      for (const item of payload.domains) {
+        const row = asRecord(item);
+        const id = text(row?.id);
+        if (!id) continue;
+        out.push({
+          id,
+          available: row?.available === true,
+          count: count(row?.count),
+          writable: row?.writable === true,
+          ...(text(row?.source) ? { source: text(row?.source) } : {}),
+          ...(text(row?.reason) ? { reason: text(row?.reason) } : {}),
+        });
+      }
+      return out;
+    }
+    function summaryCount(summary, key) {
+      return count(summary?.[key]);
+    }
+    function scanOf(payload) {
+      const row = asRecord(payload?.scan);
+      const state = text(row?.state);
+      if (!state) return void 0;
+      return {
+        state,
+        ...(text(row?.finishedAt) ? { finishedAt: text(row?.finishedAt) } : {}),
+        stale: row?.stale === true,
+        refreshing: row?.refreshing === true,
+        available: count(row?.available),
+        total: count(row?.total),
+        entries: count(row?.entries),
+        ...(text(row?.error) ? { error: text(row?.error) } : {}),
+      };
+    }
+    /** True while the server reports that a background scan still needs polling. */
+    function osScanPending(scan) {
+      const row = asRecord(scan);
+      if (!row) return false;
+      return (
+        row.state === "idle" ||
+        row.state === "scanning" ||
+        row.stale === true ||
+        row.refreshing === true
+      );
+    }
+    /** Build the compact card model from one toolview owner's stage props. */
+    function envOsCardModel(props) {
+      const root = asRecord(props) ?? {};
+      const block = asRecord(root.block) ?? {};
+      const phase =
+        root.phase === "preparing" || root.phase === "start" || root.phase === "result"
+          ? root.phase
+          : block.kind === "tool-result"
+            ? "result"
+            : block.phase === "start"
+              ? "start"
+              : "preparing";
+      const args = argumentsOf(block);
+      const parsed = phase === "result" ? payloadOf(block) : void 0;
+      const payload = parsed && isEnvOsPayload(parsed) ? parsed : void 0;
+      const summary = asRecord(payload?.summary);
+      const diff = Array.isArray(payload?.diff) ? payload.diff : [];
+      const domains = domainsOf(payload);
+      const values = domains.reduce((total, domain) => total + domain.count, 0);
+      const available = domains.filter((domain) => domain.available).length;
+      const isError = block.isError === true;
+      const errorRow = asRecord(block.error);
+      const raw = payload === void 0 ? textBlocks(block).join("\n") : "";
+      const error =
+        text(errorRow?.reason) ||
+        text(errorRow?.code) ||
+        text(errorRow?.name) ||
+        (isError ? (raw.split("\n", 1)[0] ?? "") : "");
+      return {
+        phase,
+        action:
+          args?.action === "import" ||
+          payload?.planId !== void 0 ||
+          count(payload?.applied) > 0 ||
+          diff.length > 0
+            ? "import"
+            : "read",
+        scope: text(payload?.scope) || text(args?.scope) || "user",
+        platform: text(payload?.platform),
+        domains,
+        counts: {
+          values,
+          domains: domains.length,
+          available,
+          same: summaryCount(summary, "same"),
+          differs: summaryCount(summary, "differs"),
+          osOnly: summaryCount(summary, "os-only"),
+          pluginOnly: summaryCount(summary, "plugin-only"),
+          changes: positiveNumber(payload?.count) || count(payload?.applied) || diff.length,
+          applied: count(payload?.applied),
+          duplicates: Array.isArray(payload?.osDuplicates) ? payload.osDuplicates.length : 0,
+        },
+        ...(scanOf(payload) ? { scan: scanOf(payload) } : {}),
+        planId: text(payload?.planId),
+        error,
+        raw,
+        malformed: phase === "result" && payload === void 0 && !isError,
+      };
+    }
     // src/client/hooks.ts
     function useToast(ui) {
       const { React, useState, useCallback } = ui;
@@ -229,7 +400,8 @@
       const attempts = React.useRef(0);
       const [data, setData] = useState(null);
       const [error, setError] = useState("");
-      const reload = useCallback(async () => {
+      const [exhausted, setExhausted] = useState(false);
+      const load = useCallback(async () => {
         const id = ++sequence.current;
         active.current?.abort();
         const controller = new AbortController();
@@ -247,37 +419,47 @@
           if (active.current === controller) active.current = null;
         }
       }, [scope]);
+      /** A user-visible retry gets a fresh polling budget even after the cap. */
+      const reloadOsStatus = useCallback(async () => {
+        attempts.current = 0;
+        setExhausted(false);
+        await load();
+      }, [load]);
       useEffect(() => {
         attempts.current = 0;
-        reload();
+        setExhausted(false);
+        load();
         return () => {
           sequence.current += 1;
           active.current?.abort();
         };
-      }, [reload, refreshToken]);
+      }, [load, refreshToken]);
       useEffect(() => {
         const scan = data?.scan;
-        if (!scan) return;
-        if (!(
-          scan.state === "idle" ||
-          scan.state === "scanning" ||
-          scan.stale ||
-          scan.refreshing
-        )) {
-          attempts.current = 0;
+        if (!scan) {
+          setExhausted(false);
           return;
         }
-        if (attempts.current >= 12) return;
+        if (!osScanPending(scan)) {
+          attempts.current = 0;
+          setExhausted(false);
+          return;
+        }
+        if (attempts.current >= 12) {
+          setExhausted(true);
+          return;
+        }
         const timer = setTimeout(() => {
           attempts.current += 1;
-          reload();
+          load();
         }, 1200);
         return () => clearTimeout(timer);
-      }, [data?.scan, reload]);
+      }, [data?.scan, load]);
       return {
         data,
         error,
-        reloadOsStatus: reload,
+        exhausted,
+        reloadOsStatus,
       };
     }
     function useAudit(ui, scope, tab, auditScoped, onError) {
@@ -494,6 +676,7 @@
         const {
           data: osStatus,
           error: osStatusError,
+          exhausted: osStatusExhausted,
           reloadOsStatus,
         } = useOsStatus(ui, scope, refreshToken);
         const { audit, auditBusy, loadAudit } = useAudit(ui, scope, tab, auditScoped, setError);
@@ -985,6 +1168,7 @@
           data,
           osStatus,
           osStatusError,
+          osStatusExhausted,
           reloadOsStatus,
           detailLoading,
           pageBusy,
@@ -5495,6 +5679,158 @@
       }
       return { RuntimeLockfileModal };
     }
+    // src/client/components/toolview.ts
+    /**
+     * Register the `env_os` row without making the whole panel depend on the Tool
+     * presentation package. A host without the keyed slot keeps its generic row.
+     */
+    function registerEnvOsToolview(slots, ui, disposers) {
+      try {
+        return slots.inject("tool.call.toolview", () => {
+          const dispose = slots.register(
+            {
+              name: "tool.call.toolview",
+              key: "env_os",
+            },
+            createEnvOsToolView(ui),
+          );
+          disposers.push(dispose);
+        });
+      } catch {
+        return;
+      }
+    }
+    /**
+     * Compact read-only card for the `env_os` wire tool. It renders only counts,
+     * domain availability and scan metadata: the model never extracts a value from
+     * the result. A missing or malformed payload degrades to the recorded text
+     * instead of inventing a status.
+     */
+    function createEnvOsToolView(ui) {
+      const { h, icon, badge, t, formatTime, scopeLabelOf } = ui;
+      return function EnvOsToolView(props) {
+        const card = envOsCardModel(props);
+        const title = t("tool.os.title");
+        const stateBadge =
+          card.phase === "preparing"
+            ? badge(t("tool.os.preparing"), "warn")
+            : card.phase === "start"
+              ? badge(t("tool.os.running"), "path")
+              : card.error
+                ? badge(t("tool.os.failed"), "error")
+                : null;
+        const actionBadge = badge(
+          t(card.action === "import" ? "tool.os.import" : "tool.os.read"),
+          "path",
+        );
+        const scopeBadge = card.scope ? badge(scopeLabelOf(card.scope)) : null;
+        const meta = [];
+        if (card.action === "import")
+          meta.push(
+            card.counts.applied > 0
+              ? t("tool.os.appliedSummary", { applied: card.counts.applied })
+              : card.planId
+                ? t("tool.os.importSummary", {
+                    plan: card.planId,
+                    changes: card.counts.changes,
+                  })
+                : card.phase === "start"
+                  ? t("tool.os.running")
+                  : t("tool.os.importPending"),
+          );
+        else if (card.phase === "result")
+          meta.push(
+            t("tool.os.readSummary", {
+              values: card.counts.values,
+              differs: card.counts.differs,
+              osOnly: card.counts.osOnly,
+            }),
+          );
+        if (card.counts.duplicates > 0)
+          meta.push(t("tool.os.duplicates", { count: card.counts.duplicates }));
+        if (card.scan) {
+          const scan = card.scan;
+          if (scan.state === "error")
+            meta.push(t("tool.os.scanError", { detail: scan.error || "—" }));
+          else if (scan.state === "idle" || scan.state === "scanning" || scan.refreshing)
+            meta.push(t("tool.os.scanRun"));
+          else
+            meta.push(
+              t("tool.os.scan", {
+                available: scan.available,
+                total: scan.total,
+                entries: scan.entries,
+                time: scan.finishedAt ? formatTime(scan.finishedAt) : "—",
+              }),
+            );
+        }
+        const domains = card.domains.length
+          ? h(
+              "div",
+              { className: "dsh-env-toolview-domains" },
+              card.domains.map((domain) =>
+                h(
+                  "span",
+                  {
+                    key: domain.id,
+                    className: `dsh-env-badge ${domain.available ? "path" : "warn"}`,
+                    title: domain.available
+                      ? `${domain.source ?? ""} · ${t(domain.writable ? "tool.os.writable" : "tool.os.readOnly")}`
+                      : domain.reason,
+                  },
+                  `${osDomainLabel(domain.id)} ${domain.available ? domain.count : "—"}`,
+                ),
+              ),
+            )
+          : card.phase === "result"
+            ? h("div", { className: "dsh-env-muted" }, t("tool.os.empty"))
+            : null;
+        return h(
+          "div",
+          {
+            className: "dsh-env-toolview",
+            "data-phase": card.phase,
+            "data-tool": "env_os",
+            role: "group",
+            "aria-label": title,
+          },
+          h(
+            "div",
+            { className: "dsh-env-toolview-head" },
+            h("span", { className: "dsh-env-toolview-title" }, icon("terminal", 15), title),
+            actionBadge,
+            scopeBadge,
+            stateBadge,
+          ),
+          domains,
+          meta.length > 0
+            ? h(
+                "div",
+                { className: "dsh-env-toolview-meta" },
+                meta.map((line, index) =>
+                  h(
+                    "span",
+                    {
+                      key: `${index}:${line}`,
+                      className: "dsh-env-toolview-meta-item",
+                    },
+                    line,
+                  ),
+                ),
+              )
+            : null,
+          card.error ? h("div", { className: "dsh-env-toolview-error" }, card.error) : null,
+          card.malformed && card.raw
+            ? h(
+                "div",
+                { className: "dsh-env-toolview-raw" },
+                h("div", { className: "dsh-env-muted" }, t("tool.os.malformed")),
+                h("pre", { className: "dsh-env-codeblock" }, card.raw.slice(0, 4e3)),
+              )
+            : null,
+        );
+      };
+    }
     // src/client/components/variables-modals.ts
     function createVariablesModals(ui) {
       const {
@@ -6495,6 +6831,28 @@
           "在管理员进程中重启 DSH 可读取机器级作用域；空结果也可能表示该平台没有对应域。",
         "os.footnote":
           "系统值只读展示；导入会走计划与差异确认，疑似密钥需要按密钥导入。会话（volatile）与 Shell 域永不由插件写入。",
+        "overview.os.retry": "重试",
+        "overview.os.polling": "扫描仍在后台进行，点击重试",
+        "tool.os.title": "系统环境",
+        "tool.os.read": "读取",
+        "tool.os.import": "导入",
+        "tool.os.preparing": "准备中",
+        "tool.os.running": "执行中…",
+        "tool.os.failed": "失败",
+        "tool.os.readSummary": "各域 {values} 项 · 不一致 {differs} · 仅系统 {osOnly}",
+        "tool.os.importSummary": "计划 {plan} · {changes} 项变更",
+        "tool.os.appliedSummary": "已应用 {applied} 项变更",
+        "tool.os.importPending": "已生成导入计划，等待应用",
+        "tool.os.scan": "{available}/{total} 域 · {entries} 项 · {time}",
+        "tool.os.scanRun": "系统环境扫描中…",
+        "tool.os.scanError": "扫描失败：{detail}",
+        "tool.os.malformed": "结果格式无法识别，已显示原始文本",
+        "tool.os.empty": "没有可用的系统域",
+        "tool.os.writable": "可写",
+        "tool.os.readOnly": "只读",
+        "tool.os.duplicates": "大小写重复 {count} 项",
+        "tool.os.retry": "重试",
+        "tool.os.polling": "扫描仍在后台进行，点击重试",
       },
       en: {
         "app.title": "Environment & runtimes",
@@ -6590,6 +6948,29 @@
           "Restart DSH in an elevated process to read the machine scope; an empty result can also mean the platform has no such domain.",
         "os.footnote":
           "OS values are read-only here; import stages a reviewed plan. Volatile and shell domains are never written by this plugin.",
+        "overview.os.retry": "Retry",
+        "overview.os.polling": "The scan is still running in the background; click to retry",
+        "tool.os.title": "System environment",
+        "tool.os.read": "Read",
+        "tool.os.import": "Import",
+        "tool.os.preparing": "Preparing",
+        "tool.os.running": "Running…",
+        "tool.os.failed": "Failed",
+        "tool.os.readSummary":
+          "{values} values across domains · {differs} differ · {osOnly} OS-only",
+        "tool.os.importSummary": "Plan {plan} · {changes} changes",
+        "tool.os.appliedSummary": "Applied {applied} changes",
+        "tool.os.importPending": "Import plan staged; waiting for apply",
+        "tool.os.scan": "{available}/{total} domains · {entries} values · {time}",
+        "tool.os.scanRun": "Scanning the system environment…",
+        "tool.os.scanError": "Scan failed: {detail}",
+        "tool.os.malformed": "Unrecognized result shape; showing raw text",
+        "tool.os.empty": "No system domain is available",
+        "tool.os.writable": "writable",
+        "tool.os.readOnly": "read-only",
+        "tool.os.duplicates": "{count} case-duplicate keys",
+        "tool.os.retry": "Retry",
+        "tool.os.polling": "The scan is still running in the background; click to retry",
       },
     };
     /** Accept a browser language tag or a saved preference. */
@@ -6869,7 +7250,7 @@
     }
     // src/client/pages/overview.ts
     function createOverviewPage(ui) {
-      const { React, h, icon, badge, formatTime, useState } = ui;
+      const { React, h, icon, badge, formatTime, t, useState } = ui;
       return function OverviewPage(props) {
         const {
           data,
@@ -6892,6 +7273,8 @@
           load,
           osStatus,
           osStatusError,
+          osStatusExhausted,
+          reloadOsStatus,
         } = props;
         const [projectBusy, setProjectBusy] = useState("");
         const [pendingDelete, setPendingDelete] = useState("");
@@ -6952,19 +7335,21 @@
           !osScan || osScan.state === "idle" || osScan.state === "scanning" || osScan.refreshing;
         const osHint = osStatusError
           ? `状态不可用：${osStatusError}`
-          : !osScan
-            ? osStatus
-              ? "当前宿主未提供扫描状态"
-              : "启动扫描中…"
-            : osScan.state === "error"
-              ? `扫描失败：${osScan.error || "部分系统域不可读"}`
-              : osScan.state === "idle" || osScan.state === "scanning"
-                ? "正在扫描系统环境…"
-                : osScan.state === "degraded"
-                  ? `${osScan.unavailable} 个域不可读 · 已读取 ${osScan.entries} 项`
-                  : osScan.stale
-                    ? `缓存于 ${osScan.finishedAt ? formatTime(osScan.finishedAt) : "较早时间"}，正在刷新…`
-                    : `${osScan.entries} 项 · ${osScan.finishedAt ? formatTime(osScan.finishedAt) : "已扫描"}`;
+          : osStatusExhausted
+            ? t("overview.os.polling")
+            : !osScan
+              ? osStatus
+                ? "当前宿主未提供扫描状态"
+                : "启动扫描中…"
+              : osScan.state === "error"
+                ? `扫描失败：${osScan.error || "部分系统域不可读"}`
+                : osScan.state === "idle" || osScan.state === "scanning"
+                  ? "正在扫描系统环境…"
+                  : osScan.state === "degraded"
+                    ? `${osScan.unavailable} 个域不可读 · 已读取 ${osScan.entries} 项`
+                    : osScan.stale
+                      ? `缓存于 ${osScan.finishedAt ? formatTime(osScan.finishedAt) : "较早时间"}，正在刷新…`
+                      : `${osScan.entries} 项 · ${osScan.finishedAt ? formatTime(osScan.finishedAt) : "已扫描"}`;
         return h(
           React.Fragment,
           null,
@@ -7031,6 +7416,16 @@
                   : osScan?.state === "error"
                     ? "扫描失败"
                     : osHint,
+                (osStatusError || osStatusExhausted || osScan?.state === "error") &&
+                  h(
+                    "button",
+                    {
+                      className: "dsh-env-link",
+                      style: { marginLeft: "6px" },
+                      onClick: () => void reloadOsStatus(),
+                    },
+                    t("overview.os.retry"),
+                  ),
               ),
             ),
             h(
@@ -7913,13 +8308,6 @@
       if (status === "plugin-only") return badge("仅插件", "secret");
       return badge("一致");
     }
-    function domainLabel(id) {
-      if (id === "process") return "进程";
-      if (id === "user") return "用户";
-      if (id === "sys") return "系统";
-      if (id === "volatile") return "会话";
-      return "Shell";
-    }
     /**
      * Read-only inventory of the surrounding environment domains with a drift
      * view and an import path. The value table is still fetched when the tab
@@ -8186,7 +8574,7 @@
                     ? `${domain.source ?? ""} · ${domain.writable ? "可写" : "只读"}`
                     : domain.reason,
                 },
-                `${domainLabel(domain.id)} ${domain.available ? domain.count : "不可读"}`,
+                `${osDomainLabel(domain.id)} ${domain.available ? domain.count : "不可读"}`,
               ),
             ),
             (data?.osDuplicates || []).length > 0
@@ -8305,7 +8693,7 @@
                                   key: id,
                                   className: "dsh-env-badge path",
                                 },
-                                domainLabel(id),
+                                osDomainLabel(id),
                               ),
                             ),
                           ),
@@ -9080,6 +9468,14 @@
 .dsh-env-badge.error{background:rgba(211,58,58,.1);color:var(--dsh-env-danger-ink)}
 .dsh-env-badge.mask{background:rgba(124,92,255,.12);color:#5b3fc4}
 .dsh-env-badge.lock{background:rgba(214,158,46,.15);color:#7a5200}
+.dsh-env-toolview{border:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line));border-radius:10px;padding:9px 11px;background:var(--dsw-alias-bg-base,#fff);color:var(--dsw-alias-label-primary,#1f2329);font-size:12px;line-height:1.5;margin:4px 0}
+.dsh-env-toolview-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.dsh-env-toolview-title{display:inline-flex;align-items:center;gap:6px;font-weight:650}
+.dsh-env-toolview-domains{display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:7px}
+.dsh-env-toolview-meta{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-top:6px;color:var(--dsw-alias-label-tertiary,var(--dsh-env-faint));font-size:11.5px}
+.dsh-env-toolview-error{margin-top:6px;color:var(--dsh-env-danger-ink);font-size:11.5px}
+.dsh-env-toolview-raw{margin-top:7px}
+.dsh-env-toolview-raw .dsh-env-codeblock{margin:5px 0 0;max-height:180px}
 .dsh-env-codeblock{font-family:var(--ds-font-family-code,"SFMono-Regular",Consolas,monospace);font-size:11.5px;line-height:1.6;white-space:pre;overflow:auto;max-height:260px;border:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line));border-radius:9px;padding:9px 10px;background:rgba(31,35,41,.025);color:var(--dsw-alias-label-secondary,var(--dsh-env-muted))}
 .dsh-env-toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:9px}
 .dsh-env-segment{display:inline-flex;border:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line));border-radius:8px;padding:2px;background:rgba(31,35,41,.025)}
@@ -10628,6 +11024,7 @@
           );
           disposers.push(dispose);
         });
+        const toolview = registerEnvOsToolview(ctx.slots, ui, disposers);
         const main = ctx.slots.inject("main", () => {
           const dispose = ctx.slots.register(
             {
@@ -10640,6 +11037,7 @@
         });
         return () => {
           try {
+            toolview?.();
             sidebar?.();
             main?.();
           } finally {

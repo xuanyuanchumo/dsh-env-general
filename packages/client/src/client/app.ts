@@ -102,6 +102,7 @@ export function createApp(ui: Ui, parts: ClientParts) {
     const {
       data: osStatus,
       error: osStatusError,
+      exhausted: osStatusExhausted,
       reloadOsStatus,
     } = useOsStatus(ui, scope, refreshToken);
     const { audit, auditBusy, loadAudit } = useAudit(ui, scope, tab, auditScoped, setError);
@@ -562,6 +563,7 @@ export function createApp(ui: Ui, parts: ClientParts) {
       data,
       osStatus,
       osStatusError,
+      osStatusExhausted,
       reloadOsStatus,
       detailLoading,
       pageBusy,

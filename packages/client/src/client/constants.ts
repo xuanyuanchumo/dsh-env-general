@@ -85,6 +85,14 @@ export const CSS = `
 .dsh-env-badge.error{background:rgba(211,58,58,.1);color:var(--dsh-env-danger-ink)}
 .dsh-env-badge.mask{background:rgba(124,92,255,.12);color:#5b3fc4}
 .dsh-env-badge.lock{background:rgba(214,158,46,.15);color:#7a5200}
+.dsh-env-toolview{border:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line));border-radius:10px;padding:9px 11px;background:var(--dsw-alias-bg-base,#fff);color:var(--dsw-alias-label-primary,#1f2329);font-size:12px;line-height:1.5;margin:4px 0}
+.dsh-env-toolview-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.dsh-env-toolview-title{display:inline-flex;align-items:center;gap:6px;font-weight:650}
+.dsh-env-toolview-domains{display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:7px}
+.dsh-env-toolview-meta{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-top:6px;color:var(--dsw-alias-label-tertiary,var(--dsh-env-faint));font-size:11.5px}
+.dsh-env-toolview-error{margin-top:6px;color:var(--dsh-env-danger-ink);font-size:11.5px}
+.dsh-env-toolview-raw{margin-top:7px}
+.dsh-env-toolview-raw .dsh-env-codeblock{margin:5px 0 0;max-height:180px}
 .dsh-env-codeblock{font-family:var(--ds-font-family-code,"SFMono-Regular",Consolas,monospace);font-size:11.5px;line-height:1.6;white-space:pre;overflow:auto;max-height:260px;border:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line));border-radius:9px;padding:9px 10px;background:rgba(31,35,41,.025);color:var(--dsw-alias-label-secondary,var(--dsh-env-muted))}
 .dsh-env-toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:9px}
 .dsh-env-segment{display:inline-flex;border:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line));border-radius:8px;padding:2px;background:rgba(31,35,41,.025)}

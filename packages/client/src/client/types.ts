@@ -57,6 +57,7 @@ export interface PanelModel {
   /** Weakly-consistent OS scan projection for the overview card. */
   osStatus: OsStatusData | null;
   osStatusError: string;
+  osStatusExhausted: boolean;
   reloadOsStatus: Handler;
   detailLoading: boolean;
   pageBusy: boolean;
@@ -159,6 +160,7 @@ export type OverviewPageProps = Pick<
   | "load"
   | "osStatus"
   | "osStatusError"
+  | "osStatusExhausted"
   | "reloadOsStatus"
 >;
 

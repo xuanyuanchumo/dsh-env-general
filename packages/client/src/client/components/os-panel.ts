@@ -1,5 +1,6 @@
 import type * as ReactNS from "react";
 import type { AnyProps, AnyRecord, Ui } from "../types.js";
+import { osDomainLabel } from "../os-model.js";
 import { errorText } from "../types.js";
 import { virtualWindow } from "../virtual.js";
 
@@ -10,14 +11,6 @@ function statusBadge(ui: Ui, status: string): ReactNS.ReactNode {
   if (status === "os-only") return badge("仅系统", "path");
   if (status === "plugin-only") return badge("仅插件", "secret");
   return badge("一致");
-}
-
-function domainLabel(id: string): string {
-  if (id === "process") return "进程";
-  if (id === "user") return "用户";
-  if (id === "sys") return "系统";
-  if (id === "volatile") return "会话";
-  return "Shell";
 }
 
 /**
@@ -249,7 +242,7 @@ export function createOsPanel(ui: Ui) {
                 ? `${domain.source ?? ""} · ${domain.writable ? "可写" : "只读"}`
                 : domain.reason,
             },
-            `${domainLabel(domain.id)} ${domain.available ? domain.count : "不可读"}`,
+            `${osDomainLabel(domain.id)} ${domain.available ? domain.count : "不可读"}`,
           ),
         ),
         (data?.osDuplicates || []).length > 0
@@ -351,7 +344,11 @@ export function createOsPanel(ui: Ui) {
                         "div",
                         { className: "dsh-env-sourcechain" },
                         (row.os?.domains || []).map((id: string) =>
-                          h("span", { key: id, className: "dsh-env-badge path" }, domainLabel(id)),
+                          h(
+                            "span",
+                            { key: id, className: "dsh-env-badge path" },
+                            osDomainLabel(id),
+                          ),
                         ),
                       ),
                     ),
