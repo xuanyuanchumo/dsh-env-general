@@ -185,4 +185,23 @@ describe("env_os tool view", () => {
     expect(registerEnvOsToolview(slots as never, ui, disposers)).toBeUndefined();
     expect(disposers).toHaveLength(0);
   });
+
+  it("contains a failure raised from the host's inject callback", () => {
+    const cleanup = vi.fn();
+    let injected: (() => void) | undefined;
+    const slots = {
+      inject: vi.fn((_name: string, callback: () => void) => {
+        injected = callback;
+        return cleanup;
+      }),
+      register: vi.fn(() => {
+        throw new Error("slot registration rejected");
+      }),
+    };
+    const disposers: Handler[] = [];
+
+    expect(() => registerEnvOsToolview(slots as never, ui, disposers)).not.toThrow();
+    expect(() => injected?.()).not.toThrow();
+    expect(disposers).toHaveLength(0);
+  });
 });

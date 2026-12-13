@@ -21,7 +21,8 @@ describe("env_os tool card model", () => {
     expect(osDomainLabel("sys")).toBe("系统");
     expect(osDomainLabel("volatile")).toBe("会话");
     expect(osDomainLabel("shell")).toBe("Shell");
-    expect(osDomainLabel("future")).toBe("Shell");
+    expect(osDomainLabel("future")).toBe("future");
+    expect(osDomainLabel("")).toBe("域");
   });
 
   it("projects a read result without exposing values", () => {
@@ -121,6 +122,38 @@ describe("env_os tool card model", () => {
     expect(model.malformed).toBe(false);
   });
 
+  it("prefers the host's lazy argument reader and tolerates reader errors", () => {
+    const lazy = envOsCardModel({
+      phase: "start",
+      block: {
+        phase: "start",
+        name: "env_os",
+        args: {
+          text: (key: string) =>
+            key === "action" ? "import" : key === "scope" ? "project" : undefined,
+        },
+      },
+    });
+    expect(lazy.action).toBe("import");
+    expect(lazy.scope).toBe("project");
+
+    const throwing = envOsCardModel({
+      phase: "start",
+      block: {
+        phase: "start",
+        name: "env_os",
+        argsRaw: '{"action":"import","scope":"user"}',
+        args: {
+          text: () => {
+            throw new Error("partial reader failed");
+          },
+        },
+      },
+    });
+    expect(throwing.action).toBe("import");
+    expect(throwing.scope).toBe("user");
+  });
+
   it("renders a preparing stage without inventing a result", () => {
     const model = envOsCardModel({
       phase: "preparing",
@@ -209,6 +242,7 @@ describe("env_os tool card model", () => {
           null,
           { id: "", count: 4 },
           { id: "user", available: true, count: 2, writable: false },
+          { id: "user", available: false, count: 99, writable: true },
         ],
         summary: "not-an-object",
         osDuplicates: "not-an-array",

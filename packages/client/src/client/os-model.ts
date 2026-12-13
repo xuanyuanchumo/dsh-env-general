@@ -6,7 +6,9 @@ export function osDomainLabel(id: string): string {
   if (id === "user") return "用户";
   if (id === "sys") return "系统";
   if (id === "volatile") return "会话";
-  return "Shell";
+  if (id === "shell") return "Shell";
+  // An unknown future domain keeps its wire id instead of masquerading as Shell.
+  return id || "域";
 }
 
 /** Values-free scan projection carried by an `env_os` result. */
@@ -98,6 +100,23 @@ function argumentsOf(block: AnyRecord): AnyRecord | undefined {
   return typeof call?.argsRaw === "string" ? parsedObject(call.argsRaw) : undefined;
 }
 
+/** Read one string argument from either the legacy raw text or the host's lazy view. */
+function argumentText(block: AnyRecord, key: string): string {
+  const call = asRecord(block.call);
+  for (const source of [block.args, call?.args]) {
+    const args = asRecord(source);
+    const read = args?.text;
+    if (typeof read !== "function") continue;
+    try {
+      const value = read.call(args, key);
+      if (typeof value === "string") return value;
+    } catch {
+      // A host-side lazy reader must never make the card fail to render.
+    }
+  }
+  return text(argumentsOf(block)?.[key]);
+}
+
 function textBlocks(block: AnyRecord): string[] {
   if (!Array.isArray(block.content)) return [];
   const out: string[] = [];
@@ -132,10 +151,12 @@ function isEnvOsPayload(payload: AnyRecord): boolean {
 function domainsOf(payload: AnyRecord | undefined): EnvOsCardDomain[] {
   if (!Array.isArray(payload?.domains)) return [];
   const out: EnvOsCardDomain[] = [];
+  const seen = new Set<string>();
   for (const item of payload.domains) {
     const row = asRecord(item);
     const id = text(row?.id);
-    if (!id) continue;
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
     out.push({
       id,
       available: row?.available === true,
@@ -192,7 +213,6 @@ export function envOsCardModel(props: unknown): EnvOsCardView {
         : block.phase === "start"
           ? "start"
           : "preparing";
-  const args = argumentsOf(block);
   const parsed = phase === "result" ? payloadOf(block) : undefined;
   const payload = parsed && isEnvOsPayload(parsed) ? parsed : undefined;
   const summary = asRecord(payload?.summary);
@@ -211,7 +231,7 @@ export function envOsCardModel(props: unknown): EnvOsCardView {
     text(errorRow?.name) ||
     (isError ? (raw.split("\n", 1)[0] ?? "") : "");
   const action =
-    args?.action === "import" ||
+    argumentText(block, "action") === "import" ||
     payload?.planId !== undefined ||
     count(payload?.applied) > 0 ||
     diff.length > 0
@@ -221,7 +241,7 @@ export function envOsCardModel(props: unknown): EnvOsCardView {
   return {
     phase,
     action,
-    scope: text(payload?.scope) || text(args?.scope) || "user",
+    scope: text(payload?.scope) || argumentText(block, "scope") || "user",
     platform: text(payload?.platform),
     domains,
     counts: {

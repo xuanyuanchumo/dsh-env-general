@@ -77,7 +77,8 @@
       if (id === "user") return "用户";
       if (id === "sys") return "系统";
       if (id === "volatile") return "会话";
-      return "Shell";
+      if (id === "shell") return "Shell";
+      return id || "域";
     }
     function asRecord(value) {
       return value !== null && typeof value === "object" && !Array.isArray(value) ? value : void 0;
@@ -107,6 +108,20 @@
       if (typeof block.argsRaw === "string") return parsedObject(block.argsRaw);
       const call = asRecord(block.call);
       return typeof call?.argsRaw === "string" ? parsedObject(call.argsRaw) : void 0;
+    }
+    /** Read one string argument from either the legacy raw text or the host's lazy view. */
+    function argumentText(block, key) {
+      const call = asRecord(block.call);
+      for (const source of [block.args, call?.args]) {
+        const args = asRecord(source);
+        const read = args?.text;
+        if (typeof read !== "function") continue;
+        try {
+          const value = read.call(args, key);
+          if (typeof value === "string") return value;
+        } catch {}
+      }
+      return text(argumentsOf(block)?.[key]);
     }
     function textBlocks(block) {
       if (!Array.isArray(block.content)) return [];
@@ -138,10 +153,12 @@
     function domainsOf(payload) {
       if (!Array.isArray(payload?.domains)) return [];
       const out = [];
+      const seen = /* @__PURE__ */ new Set();
       for (const item of payload.domains) {
         const row = asRecord(item);
         const id = text(row?.id);
-        if (!id) continue;
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
         out.push({
           id,
           available: row?.available === true,
@@ -194,7 +211,6 @@
             : block.phase === "start"
               ? "start"
               : "preparing";
-      const args = argumentsOf(block);
       const parsed = phase === "result" ? payloadOf(block) : void 0;
       const payload = parsed && isEnvOsPayload(parsed) ? parsed : void 0;
       const summary = asRecord(payload?.summary);
@@ -213,13 +229,13 @@
       return {
         phase,
         action:
-          args?.action === "import" ||
+          argumentText(block, "action") === "import" ||
           payload?.planId !== void 0 ||
           count(payload?.applied) > 0 ||
           diff.length > 0
             ? "import"
             : "read",
-        scope: text(payload?.scope) || text(args?.scope) || "user",
+        scope: text(payload?.scope) || argumentText(block, "scope") || "user",
         platform: text(payload?.platform),
         domains,
         counts: {
@@ -5687,14 +5703,16 @@
     function registerEnvOsToolview(slots, ui, disposers) {
       try {
         return slots.inject("tool.call.toolview", () => {
-          const dispose = slots.register(
-            {
-              name: "tool.call.toolview",
-              key: "env_os",
-            },
-            createEnvOsToolView(ui),
-          );
-          disposers.push(dispose);
+          try {
+            const dispose = slots.register(
+              {
+                name: "tool.call.toolview",
+                key: "env_os",
+              },
+              createEnvOsToolView(ui),
+            );
+            if (typeof dispose === "function") disposers.push(dispose);
+          } catch {}
         });
       } catch {
         return;

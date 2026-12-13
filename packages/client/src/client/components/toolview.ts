@@ -18,11 +18,16 @@ export function registerEnvOsToolview(
 ): Handler | undefined {
   try {
     return slots.inject("tool.call.toolview", () => {
-      const dispose = slots.register(
-        { name: "tool.call.toolview", key: "env_os" },
-        createEnvOsToolView(ui),
-      );
-      disposers.push(dispose);
+      try {
+        const dispose = slots.register(
+          { name: "tool.call.toolview", key: "env_os" },
+          createEnvOsToolView(ui),
+        );
+        if (typeof dispose === "function") disposers.push(dispose);
+      } catch {
+        // Registration runs inside the host's inject callback; a late failure
+        // must still leave the sidebar and main panel usable.
+      }
     });
   } catch {
     return undefined;
