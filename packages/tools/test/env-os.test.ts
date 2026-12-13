@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { Context } from "@deepseek-ai/cordis";
 import { EnvService, MemoryStateStore } from "dsh-env-core";
 import type { OsDomainRead } from "dsh-env-system";
-import { envTools } from "../src/env-tools.js";
+import { envTools, importCaseConflict } from "../src/env-tools.js";
 
 const options = {
   dryRunByDefault: true,
@@ -387,6 +387,13 @@ describe("env_os import", () => {
       expect(staged.skipped).toEqual([]);
     }
     await core.dispose();
+  });
+
+  it("explains case conflicts only where the OS treats names as equal", () => {
+    expect(importCaseConflict(true, "PATH", "Path", undefined)).toContain("大小写重复");
+    expect(importCaseConflict(true, "PATH", undefined, "Path")).toContain("作用域已有 Path");
+    expect(importCaseConflict(true, "PATH", undefined, "PATH")).toBeUndefined();
+    expect(importCaseConflict(false, "PATH", "Path", "Path")).toBeUndefined();
   });
 
   it("fails loudly when the host has no envSystem service", async () => {
