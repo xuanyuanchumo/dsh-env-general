@@ -34,9 +34,20 @@ function coverageClose(documented, actual) {
 }
 
 function hasCoverage(text, name, metric) {
-  const pattern = new RegExp(`${name}\\s+(\\d+(?:\\.\\d+)?)/(\\d+(?:\\.\\d+)?)`, "gu");
+  // Accept both `name 95.12/96.58` and the four-metric
+  // `name 95.12/88.32/95.51/96.58` form. The first number is statements and
+  // the last is lines, so a branch/function column inserted in the middle
+  // does not shift the comparison.
+  const pattern = new RegExp(
+    `${name}\\s+((?:\\d+(?:\\.\\d+)?\\s*/\\s*){1,3}\\d+(?:\\.\\d+)?)`,
+    "gu",
+  );
   for (const match of text.matchAll(pattern)) {
-    if (coverageClose(match[1], metric.statements) && coverageClose(match[2], metric.lines)) {
+    const values = match[1].split("/").map((value) => value.trim());
+    if (
+      coverageClose(values[0], metric.statements) &&
+      coverageClose(values[values.length - 1], metric.lines)
+    ) {
       return true;
     }
   }

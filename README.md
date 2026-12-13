@@ -6,7 +6,7 @@
 
 DeepSeek Harness（DSH）的统一环境与运行时管理器。用一个插件管理六层作用域的环境变量，以及 Node、npm、pnpm、Python、Java、Maven、Go、Rust 等运行时的版本安装与切换。
 
-> 当前状态：**v0.9.55 桌面管理员切换改为“精确引导，不自动提权”**。宿主桌面单实例锁 + Windows 令牌模型 + Electron job object 决定了插件不能原地把 DSH 切成管理员；面板现在区分 desktop/CLI，桌面端给出 exe 路径与可复制的 `Start-Process -FilePath '<exe>' -Verb RunAs`，用户退出 DSH 后自行重启，`/machine` 的“已提权才能开启”门禁不变。六个包的 `engines.dsh` 仍只声明下限 `>=0.2.3-alpha.2`，挂载时探测七项结构能力，宿主小版本更新无需重发插件。本地 957 个测试 / 74 文件通过，沙箱 53/53、Web 卡片 17/17、真机只读 19/19、双宿主打包装配各 4/4、npm 单包 4/4。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §110](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
+> 当前状态：**v0.9.56 文档覆盖率门禁支持“语句/分支/函数/行”四指标**（v0.9.55 起桌面管理员切换为“精确引导，不自动提权”）。宿主桌面单实例锁 + Windows 令牌模型 + Electron job object 决定了插件不能原地把 DSH 切成管理员；面板区分 desktop/CLI，桌面端给出 exe 路径与可复制的 `Start-Process -FilePath '<exe>' -Verb RunAs`，用户退出 DSH 后自行重启，`/machine` 的“已提权才能开启”门禁不变。六个包的 `engines.dsh` 仍只声明下限 `>=0.2.3-alpha.2`，挂载时探测七项结构能力，宿主小版本更新无需重发插件。本地 957 个测试 / 74 文件通过，沙箱 53/53、Web 卡片 17/17、真机只读 19/19、双宿主打包装配各 4/4、npm 单包 4/4。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §111](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
 
 ## 解决什么问题
 
