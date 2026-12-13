@@ -97,7 +97,8 @@ describe("adapter parsers", () => {
     expect(adapterBinSubdir("fnm", "win32")).toBe("");
     expect(adapterBinSubdir("fnm", "linux")).toBe("bin");
     expect(adapterBinSubdir("volta", "linux")).toBe("bin");
-    expect(adapterBinSubdir("pyenv-win")).toBe("");
+    expect(adapterBinSubdir("pyenv-win", "win32")).toBe("");
+    expect(adapterBinSubdir("pyenv-win", "linux")).toBe("bin");
     expect(adapterBinSubdir("pyenv")).toBe("bin");
     expect(adapterBinSubdir("sdkman")).toBe("bin");
     expect(adapterBinSubdir("gvm")).toBe("bin");
