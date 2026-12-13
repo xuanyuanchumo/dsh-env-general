@@ -5,6 +5,7 @@ const mocks = vi.hoisted(() => ({ execFile: vi.fn() }));
 vi.mock("node:child_process", () => ({ execFile: mocks.execFile }));
 
 import { EnvError, ErrorCode } from "dsh-env-core";
+import { writeWindowsWithBroadcast } from "../src/index.js";
 import { broadcastWindowsEnvironment, isElevatedWindows, readWindows } from "../src/windows.js";
 
 const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
@@ -87,5 +88,13 @@ describe("Windows host bridge", () => {
   it("maps a missing registry binary to a provider failure", async () => {
     fail(new EnvError(ErrorCode.providerFailed, "spawn reg.exe ENOENT"));
     await expect(readWindows("user")).rejects.toMatchObject({ code: ErrorCode.providerFailed });
+  });
+
+  it("mounts the broadcast-enabled write adapter without changing values", async () => {
+    reply("HKEY_CURRENT_USER\\Environment\r\n    Path    REG_SZ    C:\\bin\r\n");
+    await expect(
+      writeWindowsWithBroadcast("user", { set: {}, unset: [] }),
+    ).resolves.toBeUndefined();
+    expect(mocks.execFile).toHaveBeenCalledTimes(1);
   });
 });

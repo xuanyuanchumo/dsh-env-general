@@ -60,13 +60,22 @@ export type {
 /** Plugin name used in logs. */
 export const name = "dsh-env-system";
 
+/**
+ * Write adapter used by the mounted plugin. Kept as a named export so the
+ * wiring can be exercised without constructing a full host context; the
+ * library default stays silent for embedders and unit tests.
+ */
+export function writeWindowsWithBroadcast(
+  scope: "user" | "sys",
+  changes: { set: Record<string, string>; unset: readonly string[] },
+): Promise<void> {
+  return writeWindows(scope, changes, undefined, broadcastWindowsEnvironment);
+}
+
 /** Mount the system provider service. */
 export function apply(ctx: Context, config: Config): void {
   const service = new EnvSystemService(ctx, config, {
-    // Plugin wiring opts into the post-write broadcast; the library default
-    // stays silent so unit tests and embedders never spawn PowerShell.
-    writeWindows: (scope, changes) =>
-      writeWindows(scope, changes, undefined, broadcastWindowsEnvironment),
+    writeWindows: writeWindowsWithBroadcast,
   });
   // Deferred and unref'd: registration returns before any registry query, and
   // an idle host can still exit without waiting for the inventory.
