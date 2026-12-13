@@ -71,12 +71,18 @@ describe("shell sampling", () => {
     ).rejects.toMatchObject({ code: ErrorCode.providerFailed });
   });
 
-  it("returns a provider error when the host has no allowlisted shell", async () => {
-    // On Windows none of the absolute POSIX candidates exist, so the default
-    // resolver returns undefined without invoking any process.
-    await expect(sampleShellEnvironment({ platform: "linux" })).rejects.toMatchObject({
-      code: ErrorCode.providerFailed,
-    });
+  it("samples the host shell when available, otherwise reports a provider error", async () => {
+    if (process.platform === "win32") {
+      // On Windows none of the absolute POSIX candidates exist, so the default
+      // resolver returns undefined without invoking any process.
+      await expect(sampleShellEnvironment({ platform: "linux" })).rejects.toMatchObject({
+        code: ErrorCode.providerFailed,
+      });
+      return;
+    }
+    const sampled = await sampleShellEnvironment({ platform: "linux" });
+    expect(typeof sampled.PATH).toBe("string");
+    expect(sampled.PATH).toBeTruthy();
   });
 
   it("runs one real bounded child process", async () => {

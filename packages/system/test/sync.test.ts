@@ -18,13 +18,13 @@ function fakeSystem(
 
 describe("syncUserScope", () => {
   it("writes changed keys and removes missing ones", async () => {
-    const system = fakeSystem({ Path: "C:\\Windows", OLD: "1" });
+    const system = fakeSystem({ PATH: "C:\\Windows", OLD: "1" });
     const result = await syncUserScope(system, "user", [
       { key: "PATH", value: "D:\\bin" },
       { key: "OLD" },
     ]);
     expect(result?.written).toBe(true);
-    expect(system.writes).toEqual([{ set: { Path: "D:\\bin" }, unset: ["OLD"] }]);
+    expect(system.writes).toEqual([{ set: { PATH: "D:\\bin" }, unset: ["OLD"] }]);
   });
 
   it("does not write identical values twice", async () => {
