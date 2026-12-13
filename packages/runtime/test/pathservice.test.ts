@@ -98,10 +98,11 @@ describe("manual PATH selection", () => {
     const placeholder = WINDOWS
       ? "%DSH_TEST_ROOT%\\user\\v24.11.0"
       : "$DSH_TEST_ROOT/user/v24.11.0";
+    const pathKey = WINDOWS ? "Path" : "PATH";
     ctx.provide("envSystem", {
       read: async (scope: "user" | "sys") =>
         scope === "user"
-          ? { Path: `${placeholder}${SEP}${join(base, "gone")}`, DSH_TEST_ROOT: base }
+          ? { [pathKey]: `${placeholder}${SEP}${join(base, "gone")}`, DSH_TEST_ROOT: base }
           : { PATH: sysBin },
     } as never);
 

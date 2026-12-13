@@ -8,6 +8,17 @@ import { Config, EnvRuntimeService } from "../src/index.js";
 import type { AdapterId, PathScanSettings, PathScope, RuntimeSpec } from "../src/types.js";
 
 const temporary: string[] = [];
+const WINDOWS = process.platform === "win32";
+const SEP = WINDOWS ? ";" : ":";
+
+/** Render a variable reference plus subdirectory in the host syntax. */
+function ref(key: string): string {
+  return WINDOWS ? `%${key}%` : `$${key}`;
+}
+
+function pathRef(key: string, sub: string): string {
+  return `${ref(key)}${WINDOWS ? "\\" : "/"}${sub}`;
+}
 
 async function removeTemporary(path: string): Promise<void> {
   for (let attempt = 0; ; attempt += 1) {
@@ -411,14 +422,16 @@ describe("PATH composition helpers", () => {
     const api = internals(internalsService(spec, dir));
     const segment = join(home, "bin");
     const env = { JAVA_HOME: home, OTHER: dir };
+    const javaBin = pathRef("JAVA_HOME", "bin");
+    const scripts = pathRef("JAVA_HOME", "Scripts");
 
     expect(await api.pathSegmentsFor(spec, "native", home, segment, env)).toEqual({
-      segments: ["%JAVA_HOME%\\bin"],
+      segments: [javaBin],
       warnings: [],
     });
     expect(
       await api.pathSegmentsFor(
-        { ...spec, pathTemplate: "%OTHER%\\bin" },
+        { ...spec, pathTemplate: pathRef("OTHER", "bin") },
         "native",
         home,
         segment,
@@ -427,36 +440,36 @@ describe("PATH composition helpers", () => {
     ).toEqual({ segments: [segment], warnings: [expect.stringContaining("不一致")] });
 
     const unresolved = await api.pathSegmentsFor(
-      { ...spec, pathSegments: ["%MISSING%\\bin", "%JAVA_HOME%\\Scripts"] },
+      { ...spec, pathSegments: [pathRef("MISSING", "bin"), scripts] },
       "native",
       home,
       segment,
       env,
     );
-    expect(unresolved.segments).toEqual([segment, "%JAVA_HOME%\\Scripts"]);
+    expect(unresolved.segments).toEqual([segment, scripts]);
     expect(unresolved.warnings.join(" ")).toContain("不一致");
 
     const secondaryMissing = await api.pathSegmentsFor(
-      { ...spec, pathSegments: ["%JAVA_HOME%\\bin", "%MISSING%\\bin"] },
+      { ...spec, pathSegments: [javaBin, pathRef("MISSING", "bin")] },
       "native",
       home,
       segment,
       env,
     );
-    expect(secondaryMissing.segments).toEqual(["%JAVA_HOME%\\bin"]);
+    expect(secondaryMissing.segments).toEqual([javaBin]);
     expect(secondaryMissing.warnings.join(" ")).toContain("未定义");
 
     const duplicate = await api.pathSegmentsFor(
-      { ...spec, pathSegments: ["%JAVA_HOME%\\bin", "%JAVA_HOME%\\bin"] },
+      { ...spec, pathSegments: [javaBin, javaBin] },
       "native",
       home,
       segment,
       env,
     );
-    expect(duplicate.segments).toEqual(["%JAVA_HOME%\\bin"]);
+    expect(duplicate.segments).toEqual([javaBin]);
 
     const wrongPrimary = await api.pathSegmentsFor(
-      { ...spec, pathSegments: ["%OTHER%\\bin"] },
+      { ...spec, pathSegments: [pathRef("OTHER", "bin")] },
       "native",
       home,
       segment,
@@ -466,7 +479,7 @@ describe("PATH composition helpers", () => {
     expect(wrongPrimary.warnings.join(" ")).toContain("不一致");
 
     const missingSecondary = await api.pathSegmentsFor(
-      { ...spec, pathSegments: ["%JAVA_HOME%\\bin", "%JAVA_HOME%\\missing"] },
+      { ...spec, pathSegments: [javaBin, pathRef("JAVA_HOME", "missing")] },
       "native",
       home,
       segment,
@@ -475,36 +488,38 @@ describe("PATH composition helpers", () => {
     expect(missingSecondary.warnings.join(" ")).toContain("目录不存在");
 
     const existingSecondary = await api.pathSegmentsFor(
-      { ...spec, pathSegments: ["%JAVA_HOME%\\bin", "%JAVA_HOME%\\Scripts"] },
+      { ...spec, pathSegments: [javaBin, scripts] },
       "native",
       home,
       segment,
       env,
     );
-    expect(existingSecondary.segments).toEqual(["%JAVA_HOME%\\bin", "%JAVA_HOME%\\Scripts"]);
+    expect(existingSecondary.segments).toEqual([javaBin, scripts]);
   });
 
-  it("dedupes composed PATH and removes managed entries", () => {
-    const dir = join("C:\\", "dsh-env-compose");
+  it("dedupes composed PATH and removes managed entries", async () => {
+    const dir = await dataDir("dsh-env-compose-");
     const home = join(dir, "home");
     const { service } = setup(dir, [
       runtime({ id: "java", envKey: "JAVA_HOME", root: home, binSubdir: "bin" }),
     ]);
     const api = internals(service);
     const env = { JAVA_HOME: home };
-    const current = `"${home}\\bin";${home}\\bin;C:\\keep;C:\\keep;`;
-    const next = [`${home}\\bin`, `${home}\\bin`, "", join(dir, "new")];
-    const output = api.composePath(current, next, [`${home}\\bin`], env);
-    const parts = output.split(";");
-    expect(parts[0]).toBe(`${home}\\bin`);
+    const managed = join(home, "bin");
+    const keep = join(dir, "keep");
+    const current = [managed, managed, keep, keep, ""].join(SEP);
+    const next = [managed, managed, "", join(dir, "new")];
+    const output = api.composePath(current, next, [managed], env);
+    const parts = output.split(SEP);
+    expect(parts[0]).toBe(managed);
     expect(parts).toContain(join(dir, "new"));
-    expect(parts.filter((item) => item === "C:\\keep")).toHaveLength(1);
-    expect(parts.filter((item) => item === `${home}\\bin`)).toHaveLength(1);
+    expect(parts.filter((item) => item === keep)).toHaveLength(1);
+    expect(parts.filter((item) => item === managed)).toHaveLength(1);
     expect(api.composePath("", [join(dir, "only")], [], env)).toBe(join(dir, "only"));
   });
 
-  it("orders PATH by priority and keeps unmanaged entries", () => {
-    const dir = join("C:\\", "dsh-env-order");
+  it("orders PATH by priority and keeps unmanaged entries", async () => {
+    const dir = await dataDir("dsh-env-order-");
     const node = runtime({
       id: "node",
       envKey: "DSH_NODE_HOME",
@@ -526,22 +541,22 @@ describe("PATH composition helpers", () => {
     const env = { DSH_NODE_HOME: nodeHome, DSH_NPM_HOME: npmHome };
     const managed = { node: nodeHome, npm: npmHome };
 
-    const npmFirst = api.orderPath([npmHome, other, nodeHome].join(";"), npm, managed, env);
-    expect(npmFirst.split(";")[1]).toBe(npmHome);
+    const npmFirst = api.orderPath([npmHome, other, nodeHome].join(SEP), npm, managed, env);
+    expect(npmFirst.split(SEP)[1]).toBe(npmHome);
 
-    const nodeFirst = api.orderPath([nodeHome, other, npmHome].join(";"), node, managed, env);
-    expect(nodeFirst.split(";")[2]).toBe(nodeHome);
+    const nodeFirst = api.orderPath([nodeHome, other, npmHome].join(SEP), node, managed, env);
+    expect(nodeFirst.split(SEP)[2]).toBe(nodeHome);
 
-    const noLower = api.orderPath([npmHome, other].join(";"), npm, managed, env);
-    expect(noLower.split(";")[0]).toBe(npmHome);
+    const noLower = api.orderPath([npmHome, other].join(SEP), npm, managed, env);
+    expect(noLower.split(SEP)[0]).toBe(npmHome);
     expect(api.orderPath(nodeHome, npm, managed, env)).toBe(nodeHome);
-    expect(api.orderPath([other, nodeHome].join(";"), npm, { ghost: other }, env)).toBe(
-      [other, nodeHome].join(";"),
+    expect(api.orderPath([other, nodeHome].join(SEP), npm, { ghost: other }, env)).toBe(
+      [other, nodeHome].join(SEP),
     );
   });
 
-  it("renders managed and companion segments for known families", () => {
-    const dir = join("C:\\", "dsh-env-render");
+  it("renders managed and companion segments for known families", async () => {
+    const dir = await dataDir("dsh-env-render-");
     const home = join(dir, "home");
     const python = runtime({
       id: "python",
@@ -565,8 +580,8 @@ describe("PATH composition helpers", () => {
 
     const managed = api.managedSegments({ python: home, ghost: dir }, env);
     expect(managed).toContain(dir);
-    expect(managed).toContain("%DSH_PYTHON_HOME%");
-    expect(managed).toContain("%DSH_PYTHON_HOME%\\legacy");
+    expect(managed).toContain(ref("DSH_PYTHON_HOME"));
+    expect(managed).toContain(pathRef("DSH_PYTHON_HOME", "legacy"));
 
     expect(api.companionSegments({ python: home }, env)).toEqual({
       python: [join(home, "Scripts")],
@@ -784,8 +799,8 @@ describe("runtime helpers and detection", () => {
       JAVA_VERSION: "1.2.3",
     });
     expect(api.versionOfSegment("1.2.3")).toBe("1.2.3");
-    expect(api.versionOfSegment(`${join(dir, "1.2.3")}\\bin`)).toBe("1.2.3");
-    expect(api.versionOfSegment(`${join(dir, "custom")}\\bin`)).toBe("bin");
+    expect(api.versionOfSegment(`${join(dir, "1.2.3")}${WINDOWS ? "\\" : "/"}bin`)).toBe("1.2.3");
+    expect(api.versionOfSegment(`${join(dir, "custom")}${WINDOWS ? "\\" : "/"}bin`)).toBe("bin");
     expect(api.versionOfSegment("")).toBe("");
 
     const adapter = runtime({ id: "node", adapter: "fnm", root: join(dir, "node"), exe: "node" });
@@ -795,7 +810,7 @@ describe("runtime helpers and detection", () => {
       "versionPath",
     ).mockResolvedValue(join(dir, "fnm", "1.2.3"));
     expect(await adapterService.binaryPath(adapter, "1.2.3")).toBe(
-      join(dir, "fnm", "1.2.3", "node"),
+      join(dir, "fnm", "1.2.3", WINDOWS ? "" : "bin", "node"),
     );
     expect(
       await adapterService.adapter({ ...adapter, id: "deno", adapter: undefined } as RuntimeSpec),

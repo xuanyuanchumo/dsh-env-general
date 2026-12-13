@@ -92,9 +92,9 @@ describe("adapter parsers", () => {
     expect(typeof adapterEnvPatch("rustup", "stable").CARGO_HOME).toBe("string");
     expect(typeof adapterEnvPatch("sdkman", "21.0.5-tem").SDKMAN_CANDIDATES_DIR).toBe("string");
     expect(typeof adapterEnvPatch("gvm", "1.23.4").GVM_ROOT).toBe("string");
-    expect(adapterBinSubdir("nvm")).toBe("");
+    expect(adapterBinSubdir("nvm", "win32")).toBe("");
     expect(adapterBinSubdir("nvm", "linux")).toBe("bin");
-    expect(adapterBinSubdir("fnm")).toBe("");
+    expect(adapterBinSubdir("fnm", "win32")).toBe("");
     expect(adapterBinSubdir("fnm", "linux")).toBe("bin");
     expect(adapterBinSubdir("volta", "linux")).toBe("bin");
     expect(adapterBinSubdir("pyenv-win")).toBe("");
