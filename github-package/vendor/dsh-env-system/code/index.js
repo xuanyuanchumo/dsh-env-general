@@ -591,6 +591,8 @@ function mergeDomains(domains) {
 * masked rows.
 */
 const DEFAULT_CACHE_MS = 3e4;
+/** A failed scan is not repeated on every status poll; the panel retries later. */
+const DEFAULT_RETRY_MS = 3e3;
 function messageOf$2(error) {
 	return error instanceof Error ? error.message : String(error);
 }
@@ -641,11 +643,13 @@ var OsInventoryCache = class {
 	failures = /* @__PURE__ */ new Map();
 	deps;
 	cacheMs;
+	retryMs;
 	revision = 0;
 	disposed = false;
 	constructor(deps) {
 		this.deps = deps;
 		this.cacheMs = typeof deps.cacheMs === "number" && Number.isFinite(deps.cacheMs) ? Math.max(0, Math.trunc(deps.cacheMs)) : DEFAULT_CACHE_MS;
+		this.retryMs = typeof deps.retryMs === "number" && Number.isFinite(deps.retryMs) ? Math.max(0, Math.trunc(deps.retryMs)) : DEFAULT_RETRY_MS;
 	}
 	/** Last known status without starting a read. */
 	status(ids) {
@@ -664,6 +668,7 @@ var OsInventoryCache = class {
 			scan.finishedAt = iso(failure.capturedAt);
 			scan.durationMs = failure.durationMs;
 			scan.error = failure.error;
+			scan.stale = this.failureReady(key);
 			return scan;
 		}
 		const startedAt = this.starts.get(key);
@@ -711,6 +716,12 @@ var OsInventoryCache = class {
 		this.inflight.clear();
 		this.starts.clear();
 		this.failures.clear();
+	}
+	/** Whether a failed scan may be retried now (outside the backoff window). */
+	failureReady(key) {
+		const failure = this.failures.get(key);
+		if (!failure) return false;
+		return this.now() - failure.capturedAt >= this.retryMs;
 	}
 	now() {
 		return this.deps.now?.() ?? Date.now();

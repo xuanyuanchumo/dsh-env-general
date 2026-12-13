@@ -552,6 +552,55 @@ describe("panel HTTP routes", () => {
     expect(res.headers["referrer-policy"]).toBe("no-referrer");
   });
 
+  it("attaches the host contract to health when a core is mounted", async () => {
+    const report = {
+      version: "0.4.1",
+      tier: "unverified",
+      capabilities: [{ id: "cordis", required: true, ok: true, detail: "ctx.get" }],
+      missing: [],
+      degraded: [],
+      notes: ["宿主 0.4.1 不在实测矩阵内"],
+      checkedAt: "2026-12-13T00:00:00.000Z",
+    };
+    const withCore = createRoutes(
+      {
+        tools,
+        get: (name: string, required: boolean) =>
+          required ? undefined : name === "envCore" ? { hostContract: () => report } : undefined,
+      } as unknown as Context,
+      config,
+    );
+    const route = withCore.find((item) => item.path === "/api/dsh-env/health")!;
+    const res = await call(route, request({ method: "GET", url: "/api/dsh-env/health" }));
+    expect(res.statusCode).toBe(200);
+    const body = jsonBody(res) as { ok: boolean; data: { host?: unknown } };
+    expect(body.data.host).toMatchObject({ version: "0.4.1", tier: "unverified" });
+  });
+
+  it("keeps health green when the host probe throws", async () => {
+    const withCore = createRoutes(
+      {
+        tools,
+        get: (name: string, required: boolean) =>
+          required
+            ? undefined
+            : name === "envCore"
+              ? {
+                  hostContract: () => {
+                    throw new Error("probe failed");
+                  },
+                }
+              : undefined,
+      } as unknown as Context,
+      config,
+    );
+    const route = withCore.find((item) => item.path === "/api/dsh-env/health")!;
+    const res = await call(route, request({ method: "GET", url: "/api/dsh-env/health" }));
+    expect(res.statusCode).toBe(200);
+    expect(res.body).not.toContain("probe failed");
+    expect((jsonBody(res) as { data: { host?: unknown } }).data.host).toBeUndefined();
+  });
+
   it("accepts the DSH desktop dsh-app://app origin on loopback", async () => {
     const healthResponse = await call(
       health,

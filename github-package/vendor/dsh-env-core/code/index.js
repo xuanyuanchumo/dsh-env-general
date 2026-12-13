@@ -1,11 +1,12 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createHash, randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
 import { existsSync, readFileSync, rmSync, statSync, watch } from "node:fs";
+import { HarnessError } from "@deepseek-ai/dsh-llm";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute as isAbsolute$1, join, relative, resolve, sep } from "node:path";
 import { Service } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
-import { HarnessError } from "@deepseek-ai/dsh-llm";
 import { homedir } from "node:os";
 // src/session.ts
 /**
@@ -101,6 +102,7 @@ const ErrorCode = {
 	stateInconsistent: "E_STATE_INCONSISTENT",
 	stateLocked: "E_STATE_LOCKED",
 	snapshotMissing: "E_SNAPSHOT_MISSING",
+	hostIncompatible: "E_HOST_INCOMPATIBLE",
 	aborted: "E_ABORTED"
 };
 /** Error type shared by every dsh-env-general package. */
@@ -116,6 +118,187 @@ var EnvError = class extends HarnessError {
 /** True when the value is an EnvError carrying a stable code. */
 function isEnvError(value) {
 	return value instanceof EnvError;
+}
+// src/host-contract.ts
+/**
+* Host capability contract.
+*
+* A plugin can only rely on the host surface it can observe. Version ranges are
+* a proxy for that surface: they are useful for install-time refusal below a
+* tested floor, but an upper bound would make every future host release a
+* deliberate re-release of this plugin even when nothing it uses changed.
+*
+* This module therefore describes *capabilities*, not versions. The declared
+* `engines.dsh` range keeps the floor and leaves the upper bound open; the
+* report below tells the user which host tier is running, which optional
+* services are absent, and what that costs. Behaviour never branches on the
+* version number — only on the probes — so an unlisted 0.4.x host keeps
+* working while the report says it is unverified.
+*
+* @module dsh-env-core/host-contract
+*/
+/** Hosts this release executed against in CI or on a real desktop. */
+const VERIFIED_HOSTS = ["0.2.3-alpha.4", "0.3.0-rc.1"];
+/** Host minor lines covered by the forward matrix without execution. */
+const FORWARD_HOST_LINES = [{
+	major: 0,
+	minor: 3
+}];
+/** Lowest host version the plugin declares support for. */
+const HOST_FLOOR = "0.2.3-alpha.2";
+/** Environment keys a host may use to publish its exact version. */
+const VERSION_ENV_KEYS = [
+	"DSH_VERSION",
+	"DSH_HOST_VERSION",
+	"DSH_CLI_VERSION"
+];
+/** Packages whose manifest version identifies the running host when resolvable. */
+const VERSION_PACKAGES = ["@deepseek-ai/dsh-app-boot/package.json", "@deepseek-ai/dsh/package.json"];
+function isRecord$1(value) {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+/**
+* Read the exact host version without importing host code.
+*
+* Order: explicit environment keys, then a resolvable host manifest. Desktop
+* builds bundle their packages, and CLI profiles may not carry them, so an
+* absent answer is normal and only makes the tier `unverified`.
+*/
+function readHostVersion(env = process.env, resolve = (name) => createRequire(import.meta.url).resolve(name)) {
+	for (const key of VERSION_ENV_KEYS) {
+		const value = env[key]?.trim();
+		if (value && isVersionLike(value)) return value;
+	}
+	for (const name of VERSION_PACKAGES) try {
+		const manifest = JSON.parse(readFileSync(resolve(name), "utf8"));
+		if (typeof manifest.version === "string" && isVersionLike(manifest.version)) return manifest.version;
+	} catch {}
+}
+/** Whether a string looks like a SemVer release or prerelease. */
+function isVersionLike(value) {
+	return /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/u.test(value);
+}
+/** Numeric major/minor of one version, or undefined when unparsable. */
+function lineOf(version) {
+	const match = /^(\d+)\.(\d+)\./u.exec(version);
+	if (!match) return void 0;
+	return {
+		major: Number(match[1]),
+		minor: Number(match[2])
+	};
+}
+/** Classify an exact host version into the compatibility tier. */
+function hostTierOf(version) {
+	if (!version) return "unverified";
+	if (VERIFIED_HOSTS.includes(version)) return "verified";
+	const line = lineOf(version);
+	if (line && FORWARD_HOST_LINES.some((item) => item.major === line.major && item.minor === line.minor)) return "forward";
+	return "unverified";
+}
+/** Read one optional service without letting a throwing getter escape. */
+function serviceOf(host, name) {
+	try {
+		return host.get?.(name, false);
+	} catch {
+		return;
+	}
+}
+/**
+* Probe the host surface.
+*
+* @param ctx Cordis context of the mounting plugin.
+* @param options Required capability ids beyond the always-required Cordis
+*   primitives, plus an injectable version reader for tests.
+* @returns The report; never throws, so a probe can run on every call.
+*/
+function probeHostContract(ctx, options = {}) {
+	const host = isRecord$1(ctx) ? ctx : {};
+	const required = /* @__PURE__ */ new Set(["cordis", ...options.required ?? []]);
+	const version = readHostVersion(options.env, options.resolve);
+	const storage = serviceOf(host, "storage");
+	const settings = serviceOf(host, "settings");
+	const credentials = serviceOf(host, "credentials");
+	const approval = serviceOf(host, "approval");
+	const directory = serviceOf(host, "workingDirectory");
+	const tools = serviceOf(host, "tools");
+	const capabilities = [
+		{
+			id: "cordis",
+			required: required.has("cordis"),
+			ok: typeof host.get === "function" && typeof host.effect === "function" && typeof host.on === "function",
+			detail: "ctx.get / ctx.effect / ctx.on"
+		},
+		{
+			id: "storage",
+			required: required.has("storage"),
+			ok: typeof storage?.backend?.get === "function",
+			detail: "ctx.storage.backend.get(name)"
+		},
+		{
+			id: "settings",
+			required: required.has("settings"),
+			ok: typeof settings?.configure === "function",
+			detail: "ctx.settings.configure({ auto: true })"
+		},
+		{
+			id: "credentials",
+			required: required.has("credentials"),
+			ok: typeof credentials?.resolve === "function" && typeof credentials.set === "function" && typeof credentials.unset === "function",
+			detail: "ctx.credentials resolve/set/unset"
+		},
+		{
+			id: "approval",
+			required: required.has("approval"),
+			ok: typeof approval?.request === "function",
+			detail: "ctx.approval.request({ agent, toolName, reason })"
+		},
+		{
+			id: "workingDirectory",
+			required: required.has("workingDirectory"),
+			ok: typeof directory?.get === "function",
+			detail: "ctx.workingDirectory.get(session)"
+		},
+		{
+			id: "tools",
+			required: required.has("tools"),
+			ok: typeof tools?.register === "function",
+			detail: "ctx.tools.register(definition)"
+		}
+	];
+	const missing = capabilities.filter((row) => row.required && !row.ok).map((row) => row.id);
+	const degraded = capabilities.filter((row) => !row.required && !row.ok).map((row) => row.id);
+	const tier = hostTierOf(version);
+	const notes = [];
+	if (!version) notes.push("宿主版本不可见；按能力探测运行，未声明具体版本。");
+	else if (tier === "unverified") notes.push(`宿主 ${version} 不在实测矩阵内；按能力探测继续运行，缺失能力会列在 degraded。`);
+	if (degraded.length > 0) notes.push(`可选能力缺失：${degraded.join(", ")}；相关功能会以明确错误降级。`);
+	return {
+		...version === void 0 ? {} : { version },
+		tier,
+		capabilities,
+		missing,
+		degraded,
+		notes,
+		checkedAt: (options.now ?? (() => /* @__PURE__ */ new Date()))().toISOString()
+	};
+}
+/** One-line summary for logs and health payloads. */
+function hostContractSummary(report) {
+	const version = report.version ?? "unknown";
+	const degraded = report.degraded.length === 0 ? "" : `; degraded ${report.degraded.join(",")}`;
+	return `host ${version} (${report.tier})${degraded}`;
+}
+/**
+* Stop mounting when a required capability is missing.
+*
+* Only required rows throw: an absent optional service must degrade instead.
+* The message names the probe and the remedy so a future host rename is
+* diagnosed in one line instead of an obscure constructor failure.
+*/
+function assertHostContract(report) {
+	if (report.missing.length === 0) return;
+	const detail = report.capabilities.filter((row) => row.required && !row.ok).map((row) => `${row.id} (${row.detail})`).join("; ");
+	throw new EnvError(ErrorCode.hostIncompatible, `dsh-env requires host capabilities that are missing: ${detail}. The running host may be newer than this plugin; update dsh-env-general or report the host version.`, { details: report });
 }
 // src/path.ts
 /** PATH helpers shared by the engine and the system writers. */
@@ -3420,6 +3603,17 @@ var EnvService = class extends Service {
 		if (scope) return diagnoseScope(this.state, this.scopeId(scope), this.activeScopes(), windows);
 		return diagnoseAll(this.state, this.activeScopes(), windows);
 	}
+	/**
+	* Describe the host surface this instance is running on.
+	*
+	* Recomputed per call instead of captured at mount: services composed after
+	* core (tools, credentials, settings) only appear once their own mount ran,
+	* and a panel that opens later must see the steady state rather than the
+	* ordering artefact of the first millisecond.
+	*/
+	hostContract() {
+		return probeHostContract(this.ctx);
+	}
 	/** Remove duplicate PATH segments in one scope. */
 	async fixPath(scope) {
 		await this.ready();
@@ -3773,6 +3967,7 @@ function mountProjectDisposal(ctx, service, options = {}) {
 /** Mount the engine service. */
 function apply(ctx, config) {
 	configureSettings(ctx, "dsh-env-core: settings page");
+	assertHostContract(probeHostContract(ctx));
 	const service = new EnvService(ctx, config);
 	mountProjectAutoActivation(ctx, service, { enabled: config.autoProjectActivation !== false });
 	mountProjectDisposal(ctx, service);
@@ -3781,4 +3976,4 @@ function apply(ctx, config) {
 	});
 	return service.ready();
 }
-export { CHANGE_MARKER, Config, DIAGNOSTIC_CODES, ENV_KINDS, EnvError, EnvService, ErrorCode, FileBlobStore, FileStateStore, KvStateStore, MemoryBlobStore, MemoryStateStore, SCOPE_ORDER, STRATEGIES, apply, applyOps, comparableValue, configureSettings, createEntry, createPlan, createState, currentSession, defaultDataDir, diagnoseAll, diagnoseScope, diffScopeWithOs, diffValues, discoverProjectFile, ensureScope, formatEnvExport, globToRegExp, interpolateValues, isEnvError, isEnvKind, isPathKey, isStrategy, isValidKey, isValidValue, isWindowsPlatform, joinPath, keyId, liveConfig, matchProjectScope, mergeLayers, mountProjectAutoActivation, mountProjectDisposal, name, normalizeScopeId, normalizeSegment, normalizeState, openKvStore, parseEnvFile, parseProjectFile, parseScopeId, previewPath, projectMatches, reconcilePath, resolveLayers, resolveScopeId, runWithSession, scopeChain, scopeRank, splitPath, toDotenv, toYaml, validateKey, validateValue, watchProjectDirs };
+export { CHANGE_MARKER, Config, DIAGNOSTIC_CODES, ENV_KINDS, EnvError, EnvService, ErrorCode, FORWARD_HOST_LINES, FileBlobStore, FileStateStore, HOST_FLOOR, KvStateStore, MemoryBlobStore, MemoryStateStore, SCOPE_ORDER, STRATEGIES, VERIFIED_HOSTS, apply, applyOps, assertHostContract, comparableValue, configureSettings, createEntry, createPlan, createState, currentSession, defaultDataDir, diagnoseAll, diagnoseScope, diffScopeWithOs, diffValues, discoverProjectFile, ensureScope, formatEnvExport, globToRegExp, hostContractSummary, hostTierOf, interpolateValues, isEnvError, isEnvKind, isPathKey, isStrategy, isValidKey, isValidValue, isWindowsPlatform, joinPath, keyId, liveConfig, matchProjectScope, mergeLayers, mountProjectAutoActivation, mountProjectDisposal, name, normalizeScopeId, normalizeSegment, normalizeState, openKvStore, parseEnvFile, parseProjectFile, parseScopeId, previewPath, probeHostContract, projectMatches, readHostVersion, reconcilePath, resolveLayers, resolveScopeId, runWithSession, scopeChain, scopeRank, splitPath, toDotenv, toYaml, validateKey, validateValue, watchProjectDirs };

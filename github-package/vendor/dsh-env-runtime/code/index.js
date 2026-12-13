@@ -581,8 +581,67 @@ async function sweepPartials(dir, options = {}) {
 	}));
 	return removed;
 }
-/** Download a URL to a file and return its size. Supports HTTP Range resume. */
+/** Thrown when a response body exceeds the caller's byte cap. */
+var DownloadTooLarge = class extends Error {
+	cap;
+	constructor(cap) {
+		super(`download exceeded ${cap} bytes`);
+		this.cap = cap;
+		this.name = "DownloadTooLarge";
+	}
+};
+/** Retryable network failures; a checksum or size failure is decided, not flaky. */
+function retryable(error) {
+	if (!(error instanceof EnvError)) return false;
+	if (error.code === ErrorCode.aborted) return false;
+	if (error.code !== ErrorCode.network) return false;
+	const status = error.details?.status;
+	if (typeof status === "number" && status !== 429 && status < 500) return false;
+	return true;
+}
+/** Wait between attempts without ignoring a cancelled caller. */
+function pause(ms, signal) {
+	return new Promise((resolve, reject) => {
+		if (signal?.aborted) {
+			reject(new EnvError(ErrorCode.aborted, "download aborted"));
+			return;
+		}
+		const timer = setTimeout(() => {
+			signal?.removeEventListener("abort", onAbort);
+			resolve();
+		}, ms);
+		const onAbort = () => {
+			clearTimeout(timer);
+			reject(new EnvError(ErrorCode.aborted, "download aborted"));
+		};
+		signal?.addEventListener("abort", onAbort, { once: true });
+	});
+}
+/**
+* Download a URL to a file and return its size. Supports HTTP Range resume,
+* bounded retries with resume, and a streaming byte cap.
+*
+* A retry reuses the `.part` file when a checksum is known, so a dropped
+* connection costs one round trip instead of the whole archive. `maxBytes`
+* protects the disk from a server that keeps streaming: the cap is enforced
+* per chunk, not after the file grew to its final size.
+*/
 async function download(url, target, options) {
+	const attempts = 1 + Math.max(0, Math.floor(options.retries ?? 0));
+	const retryDelayMs = options.retryDelayMs ?? 300;
+	let lastError;
+	for (let attempt = 0; attempt < attempts; attempt += 1) try {
+		return await downloadOnce(url, target, options);
+	} catch (error) {
+		lastError = error;
+		if (!retryable(error) || attempt + 1 >= attempts) throw error;
+		options.onProgress?.(0, void 0);
+		await pause(retryDelayMs * (attempt + 1), options.signal);
+	}
+	throw lastError;
+}
+/** One attempt; the caller owns retry policy. */
+async function downloadOnce(url, target, options) {
 	const timeout = AbortSignal.timeout(options.timeoutMs);
 	const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
 	const resume = options.resume !== false;
@@ -617,7 +676,7 @@ async function download(url, target, options) {
 	};
 	let response = await request(start);
 	if (response.status === 416 && start > 0) response = await restart(response);
-	if (!response.ok || !response.body) throw new EnvError(ErrorCode.network, `download failed: HTTP ${response.status}`);
+	if (!response.ok || !response.body) throw new EnvError(ErrorCode.network, `download failed: HTTP ${response.status}`, { details: { status: response.status } });
 	if (response.status === 206 && start > 0) {
 		const match = /^bytes (\d+)-(\d+)\/(\d+|\*)$/u.exec(response.headers.get("content-range") ?? "");
 		if (!match || Number(match[1]) !== start) response = await restart(response);
@@ -625,19 +684,31 @@ async function download(url, target, options) {
 	const body = Readable.fromWeb(response.body);
 	const length = Number(response.headers.get("content-length") ?? "0") || void 0;
 	const total = length === void 0 ? void 0 : start + length;
+	const cap = options.maxBytes !== void 0 && options.maxBytes > 0 ? options.maxBytes : void 0;
 	let received = start;
 	let lastReport = 0;
-	const report = options.onProgress ? new Transform({ transform(chunk, _encoding, callback) {
+	const transform = new Transform({ transform(chunk, _encoding, callback) {
 		received += chunk.length;
+		if (cap !== void 0 && received > cap) {
+			callback(new DownloadTooLarge(cap));
+			return;
+		}
 		const now = Date.now();
-		if (now - lastReport >= 500) {
+		if (options.onProgress && now - lastReport >= 500) {
 			lastReport = now;
-			options.onProgress?.(received, total);
+			options.onProgress(received, total);
 		}
 		callback(null, chunk);
-	} }) : void 0;
-	if (report) await pipeline(body, report, createWriteStream(part, { flags: start > 0 ? "a" : "w" }));
-	else await pipeline(body, createWriteStream(part, { flags: start > 0 ? "a" : "w" }));
+	} });
+	try {
+		await pipeline(body, transform, createWriteStream(part, { flags: start > 0 ? "a" : "w" }));
+	} catch (error) {
+		if (error instanceof DownloadTooLarge) {
+			await rm(part, { force: true });
+			throw new EnvError(ErrorCode.valueInvalid, `download exceeded ${error.cap} bytes for ${basename(url)}; raise downloadMaxBytes or fix the source`);
+		}
+		throw error;
+	}
 	options.onProgress?.(received, total);
 	const info = await stat(part);
 	if (options.expectedSha256) {
@@ -669,6 +740,74 @@ async function download(url, target, options) {
 	}
 	return info.size;
 }
+/**
+* Sweep a runtime download cache.
+*
+* Two leaks are possible and both are bounded here: stale `.part` files from
+* interrupted downloads, and complete archives left behind when a process died
+* between download and extraction. `maxTotalBytes` evicts oldest-first but
+* never touches a file younger than `minAgeMs`, so two concurrent installs of
+* different versions cannot delete each other's fresh archive.
+*/
+async function sweepCache(dir, options = {}) {
+	let names;
+	try {
+		names = await readdir(dir);
+	} catch {
+		return {
+			removed: 0,
+			bytes: 0
+		};
+	}
+	const survivors = [];
+	let removed = 0;
+	let bytes = 0;
+	await Promise.all(names.map(async (name) => {
+		const file = join(dir, name);
+		try {
+			const info = await lstat(file);
+			if (!info.isFile()) return;
+			const age = Date.now() - info.mtimeMs;
+			const tooOld = options.maxAgeMs !== 0 && age > (options.maxAgeMs ?? 864e5);
+			const tooLarge = options.maxBytes !== 0 && info.size > (options.maxBytes ?? 0x40000000);
+			if (tooOld || tooLarge) {
+				await rm(file, { force: true });
+				removed += 1;
+				bytes += info.size;
+				return;
+			}
+			survivors.push({
+				file,
+				size: info.size,
+				mtimeMs: info.mtimeMs
+			});
+		} catch {}
+	}));
+	const cap = options.maxTotalBytes ?? 0;
+	if (cap <= 0) return {
+		removed,
+		bytes
+	};
+	const minAge = options.minAgeMs ?? 6e5;
+	const total = survivors.reduce((sum, item) => sum + item.size, 0);
+	if (total <= cap) return {
+		removed,
+		bytes
+	};
+	let excess = total - cap;
+	for (const item of survivors.sort((left, right) => left.mtimeMs - right.mtimeMs)) {
+		if (excess <= 0) break;
+		if (Date.now() - item.mtimeMs < minAge) continue;
+		await rm(item.file, { force: true }).catch(() => void 0);
+		removed += 1;
+		bytes += item.size;
+		excess -= item.size;
+	}
+	return {
+		removed,
+		bytes
+	};
+}
 /** Reject archive member names that could escape the staging directory. */
 function assertSafeEntryName(name) {
 	const normalized = name.replace(/\\/g, "/");
@@ -676,10 +815,10 @@ function assertSafeEntryName(name) {
 	if (normalized.startsWith("/") || /^[A-Za-z]:/.test(normalized)) throw new EnvError(ErrorCode.archiveUnsafe, `absolute archive entry: ${name}`);
 	if (normalized.split("/").some((part) => part === "..")) throw new EnvError(ErrorCode.archiveUnsafe, `parent-directory entry: ${name}`);
 }
-async function listArchiveEntries(archive) {
+async function listArchiveEntries(archive, run = execFileAsync$2) {
 	const args = archive.endsWith(".zip") ? ["-tf", archive] : ["-tzf", archive];
 	try {
-		const { stdout } = await execFileAsync$2("tar", args, {
+		const { stdout } = await run("tar", args, {
 			windowsHide: true,
 			timeout: 3e5,
 			maxBuffer: 16777216,
@@ -690,8 +829,15 @@ async function listArchiveEntries(archive) {
 		throw new EnvError(ErrorCode.archiveUnsafe, `cannot list archive ${basename(archive)}: ${error.message}`);
 	}
 }
-async function assertSafeArchive(archive) {
-	for (const name of await listArchiveEntries(archive)) assertSafeEntryName(name);
+async function assertSafeArchive(archive, run = execFileAsync$2) {
+	for (const name of await listArchiveEntries(archive, run)) assertSafeEntryName(name);
+}
+/** Whether a link at `linkPath` whose raw target is `link` leaves `root`. */
+function symlinkEscapes(root, linkPath, link) {
+	if (isAbsolute(link)) return true;
+	const base = resolve(root);
+	const target = resolve(dirname(linkPath), link);
+	return target === base || !target.startsWith(`${base}${sep}`);
 }
 /** Reject symlinks whose resolved target lies outside the staging directory. */
 async function assertContainedSymlinks(root) {
@@ -702,8 +848,7 @@ async function assertContainedSymlinks(root) {
 			const info = await lstat(full);
 			if (info.isSymbolicLink()) {
 				const link = await readlink(full);
-				const target = resolve(dirname(full), link);
-				if (isAbsolute(link) || target === base || !target.startsWith(`${base}${sep}`)) throw new EnvError(ErrorCode.archiveUnsafe, `symlink escapes staging directory: ${name} -> ${link}`);
+				if (symlinkEscapes(base, full, link)) throw new EnvError(ErrorCode.archiveUnsafe, `symlink escapes staging directory: ${name} -> ${link}`);
 				continue;
 			}
 			if (info.isDirectory()) await walk(full);
@@ -712,12 +857,13 @@ async function assertContainedSymlinks(root) {
 	await walk(base);
 }
 /** Extract an archive into `target` and strip a single top-level directory. */
-async function extractArchive(archive, target) {
+async function extractArchive(archive, target, options = {}) {
+	const run = options.run ?? execFileAsync$2;
 	const staging = `${target}.staging-${process.pid}-${Date.now()}`;
-	await assertSafeArchive(archive);
+	await assertSafeArchive(archive, run);
 	await mkdir(staging, { recursive: true });
 	try {
-		const args = archive.endsWith(".zip") ? [
+		await run("tar", archive.endsWith(".zip") ? [
 			"-xf",
 			archive,
 			"-C",
@@ -727,8 +873,7 @@ async function extractArchive(archive, target) {
 			archive,
 			"-C",
 			staging
-		];
-		await execFileAsync$2("tar", args, {
+		], {
 			windowsHide: true,
 			timeout: 3e5,
 			env: sanitizeEnv(process.env)
@@ -3554,6 +3699,9 @@ const Config = Schema.object({
 	downloadTimeoutMs: Schema.natural().default(18e4).volatile().description("Archive download timeout in milliseconds"),
 	partialMaxAgeMs: Schema.natural().default(864e5).volatile().description("Discard a .part file older than this (0 disables)"),
 	partialMaxBytes: Schema.natural().default(0x40000000).volatile().description("Discard a .part file larger than this (0 disables)"),
+	downloadMaxBytes: Schema.natural().default(0x80000000).volatile().description("Hard cap on one archive download in bytes (0 disables)"),
+	downloadRetries: Schema.natural().default(1).volatile().description("Extra attempts after a retryable download failure"),
+	cacheMaxBytes: Schema.natural().default(0x80000000).volatile().description("Download-cache budget per runtime; oldest archives evicted first (0 disables)"),
 	indexTimeoutMs: Schema.natural().default(3e4).volatile().description("Version index request timeout in milliseconds"),
 	probeTimeoutMs: Schema.natural().default(1e4).volatile().description("One version probe timeout in milliseconds"),
 	probeBudgetMs: Schema.natural().default(15e3).volatile().description("Wall-clock budget of one PATH probe in milliseconds"),
@@ -4965,9 +5113,10 @@ var EnvRuntimeService = class extends Service {
 				};
 			}
 			const sources = this.sourcesFor(spec);
-			await sweepPartials(join(spec.root, ".cache"), {
+			await sweepCache(join(spec.root, ".cache"), {
 				maxAgeMs: this.config.partialMaxAgeMs,
-				maxBytes: this.config.partialMaxBytes
+				maxBytes: this.config.partialMaxBytes,
+				maxTotalBytes: this.config.cacheMaxBytes
 			});
 			const candidates = (wantedSource ? sources.filter((item) => item.id === wantedSource) : sources).slice().sort((a, b) => this.sourceScore(b, this.sourceHealth.get(this.sourceKey(id, b))) - this.sourceScore(a, this.sourceHealth.get(this.sourceKey(id, a))));
 			if (candidates.length === 0) throw new EnvError(ErrorCode.versionNotFound, `no source configured for ${id}`);
@@ -5025,6 +5174,8 @@ var EnvRuntimeService = class extends Service {
 						...source.signature ? { signature: source.signature } : {},
 						partialMaxAgeMs: this.config.partialMaxAgeMs,
 						partialMaxBytes: this.config.partialMaxBytes,
+						maxBytes: this.config.downloadMaxBytes,
+						retries: this.config.downloadRetries,
 						onProgress: (received, total) => {
 							const percent = total ? ` ${Math.round(received / total * 100)}%` : "";
 							onProgress?.(`下载 ${archiveName}: ${(received / 1048576).toFixed(1)} MiB${percent}`);
@@ -6571,4 +6722,4 @@ function apply(ctx, config) {
 	configureSettings(ctx, "dsh-env-runtime: settings page");
 	new EnvRuntimeService(ctx, config);
 }
-export { Config, EnvRuntimeService, INDEX_MANIFEST_SCHEMA, INDEX_MANIFEST_VERSION, MANIFEST_MAX_VALIDITY_MS, MAX_HTML_INDEX_ANCHORS, MAX_SIGNATURE_KEYS, MAX_SOURCE_INDEX_BYTES, MAX_SOURCE_INDEX_ROWS, MAX_SOURCE_SIGNATURE_BYTES, METRIC_NAMES, PATH_SCOPES, RUNTIME_LOCK_FILE, RUNTIME_LOCK_SCHEMA, RUNTIME_LOCK_VERSION, RuntimeJobs, SOURCE_FORMATS, SOURCE_SIGNATURE_ALGORITHMS, SOURCE_SIGNATURE_FORMATS, VERSION_FILE_FORMATS, VERSION_FILE_PREVIEW_BYTES, activeSignatureKeys, apply, assertSafeEntryName, cleanPathSegment, compareVersions, download, exeDirOf, exeNames, exeSubdirOf, expandPathValue, extractArchive, fetchIndex, folderVersion, indexManifestMessage, inject, isSourceFormat, matchExecutables, metricsAuditRows, metricsSnapshot, name, parseIndex, parseRuntimeLock, parseSignaturePublicKey, parseVersion, parseVersionFile, parseVersionName, partialPath, probeDirectory, probePath, recordMetric, renderPathSegment, resetMetrics, runVersionCommand, scanVersionFiles, selectVersion, serializeRuntimeLock, sha256File, signatureKeyList, signatureUrlFor, sortVersions, sweepPartials, verifySourceSignature, verifySourceSignatureBytes };
+export { Config, EnvRuntimeService, INDEX_MANIFEST_SCHEMA, INDEX_MANIFEST_VERSION, MANIFEST_MAX_VALIDITY_MS, MAX_HTML_INDEX_ANCHORS, MAX_SIGNATURE_KEYS, MAX_SOURCE_INDEX_BYTES, MAX_SOURCE_INDEX_ROWS, MAX_SOURCE_SIGNATURE_BYTES, METRIC_NAMES, PATH_SCOPES, RUNTIME_LOCK_FILE, RUNTIME_LOCK_SCHEMA, RUNTIME_LOCK_VERSION, RuntimeJobs, SOURCE_FORMATS, SOURCE_SIGNATURE_ALGORITHMS, SOURCE_SIGNATURE_FORMATS, VERSION_FILE_FORMATS, VERSION_FILE_PREVIEW_BYTES, activeSignatureKeys, apply, assertContainedSymlinks, assertSafeEntryName, cleanPathSegment, compareVersions, download, exeDirOf, exeNames, exeSubdirOf, expandPathValue, extractArchive, fetchIndex, folderVersion, indexManifestMessage, inject, isSourceFormat, matchExecutables, metricsAuditRows, metricsSnapshot, name, parseIndex, parseRuntimeLock, parseSignaturePublicKey, parseVersion, parseVersionFile, parseVersionName, partialPath, probeDirectory, probePath, recordMetric, renderPathSegment, resetMetrics, runVersionCommand, scanVersionFiles, selectVersion, serializeRuntimeLock, sha256File, signatureKeyList, signatureUrlFor, sortVersions, sweepCache, sweepPartials, symlinkEscapes, verifySourceSignature, verifySourceSignatureBytes };

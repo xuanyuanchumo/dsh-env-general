@@ -36,13 +36,17 @@ export {
   serializeRuntimeLock,
 } from "./lockfile.js";
 export {
+  assertContainedSymlinks,
   assertSafeEntryName,
   download,
   extractArchive,
   partialPath,
   sha256File,
+  sweepCache,
   sweepPartials,
+  symlinkEscapes,
 } from "./download.js";
+export type { CacheSweepResult } from "./download.js";
 export {
   INDEX_MANIFEST_SCHEMA,
   INDEX_MANIFEST_VERSION,

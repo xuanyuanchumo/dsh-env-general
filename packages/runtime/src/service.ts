@@ -24,7 +24,7 @@ import {
   type ScopeSyncResult,
   type SystemTarget,
 } from "dsh-env-system";
-import { archiveNameFor, download, extractArchive, sweepPartials } from "./download.js";
+import { archiveNameFor, download, extractArchive, sweepCache } from "./download.js";
 import {
   adapterAvailable,
   adapterBinSubdir,
@@ -144,6 +144,12 @@ export interface Config {
   partialMaxAgeMs: number;
   /** Delete a `.part` larger than this before resuming; 0 disables the size check. */
   partialMaxBytes: number;
+  /** Hard cap on one archive download; 0 disables. */
+  downloadMaxBytes: number;
+  /** Extra attempts after a retryable network failure. */
+  downloadRetries: number;
+  /** Total bytes kept in one runtime's download cache; 0 disables eviction. */
+  cacheMaxBytes: number;
   indexTimeoutMs: number;
   /** Timeout for one version probe, in milliseconds. */
   probeTimeoutMs: number;
@@ -449,6 +455,18 @@ export const Config: Schema<Config> = Schema.object({
     .default(1024 * 1024 * 1024)
     .volatile()
     .description("Discard a .part file larger than this (0 disables)"),
+  downloadMaxBytes: Schema.natural()
+    .default(2 * 1024 * 1024 * 1024)
+    .volatile()
+    .description("Hard cap on one archive download in bytes (0 disables)"),
+  downloadRetries: Schema.natural()
+    .default(1)
+    .volatile()
+    .description("Extra attempts after a retryable download failure"),
+  cacheMaxBytes: Schema.natural()
+    .default(2 * 1024 * 1024 * 1024)
+    .volatile()
+    .description("Download-cache budget per runtime; oldest archives evicted first (0 disables)"),
   indexTimeoutMs: Schema.natural()
     .default(30_000)
     .volatile()
@@ -2382,9 +2400,13 @@ export class EnvRuntimeService extends Service {
         };
       }
       const sources = this.sourcesFor(spec);
-      await sweepPartials(join(spec.root, ".cache"), {
+      // Sweep interrupted `.part` files and archives left by a process that
+      // died between download and extract. Both are cache-only, so the sweep
+      // never touches an installed version.
+      await sweepCache(join(spec.root, ".cache"), {
         maxAgeMs: this.config.partialMaxAgeMs,
         maxBytes: this.config.partialMaxBytes,
+        maxTotalBytes: this.config.cacheMaxBytes,
       });
       const candidates = (
         wantedSource ? sources.filter((item) => item.id === wantedSource) : sources
@@ -2473,6 +2495,8 @@ export class EnvRuntimeService extends Service {
             ...(source.signature ? { signature: source.signature } : {}),
             partialMaxAgeMs: this.config.partialMaxAgeMs,
             partialMaxBytes: this.config.partialMaxBytes,
+            maxBytes: this.config.downloadMaxBytes,
+            retries: this.config.downloadRetries,
             onProgress: (received, total) => {
               const percent = total ? ` ${Math.round((received / total) * 100)}%` : "";
               onProgress?.(

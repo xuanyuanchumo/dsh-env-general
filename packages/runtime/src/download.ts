@@ -84,7 +84,52 @@ export async function sweepPartials(
   return removed;
 }
 
-/** Download a URL to a file and return its size. Supports HTTP Range resume. */
+/** Thrown when a response body exceeds the caller's byte cap. */
+class DownloadTooLarge extends Error {
+  constructor(readonly cap: number) {
+    super(`download exceeded ${cap} bytes`);
+    this.name = "DownloadTooLarge";
+  }
+}
+
+/** Retryable network failures; a checksum or size failure is decided, not flaky. */
+function retryable(error: unknown): boolean {
+  if (!(error instanceof EnvError)) return false;
+  if (error.code === ErrorCode.aborted) return false;
+  if (error.code !== ErrorCode.network) return false;
+  const status = (error.details as { status?: unknown } | undefined)?.status;
+  if (typeof status === "number" && status !== 429 && status < 500) return false;
+  return true;
+}
+
+/** Wait between attempts without ignoring a cancelled caller. */
+function pause(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new EnvError(ErrorCode.aborted, "download aborted"));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(new EnvError(ErrorCode.aborted, "download aborted"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * Download a URL to a file and return its size. Supports HTTP Range resume,
+ * bounded retries with resume, and a streaming byte cap.
+ *
+ * A retry reuses the `.part` file when a checksum is known, so a dropped
+ * connection costs one round trip instead of the whole archive. `maxBytes`
+ * protects the disk from a server that keeps streaming: the cap is enforced
+ * per chunk, not after the file grew to its final size.
+ */
 export async function download(
   url: string,
   target: string,
@@ -100,6 +145,45 @@ export async function download(
     partialMaxAgeMs?: number;
     /** Delete a `.part` larger than this before resuming; 0 disables the size check. */
     partialMaxBytes?: number;
+    /** Hard cap on the downloaded size; 0 disables. */
+    maxBytes?: number;
+    /** Extra attempts after a retryable network failure. */
+    retries?: number;
+    /** Backoff between attempts; tests shorten it. */
+    retryDelayMs?: number;
+    onProgress?: (received: number, total?: number) => void;
+  },
+): Promise<number> {
+  const attempts = 1 + Math.max(0, Math.floor(options.retries ?? 0));
+  const retryDelayMs = options.retryDelayMs ?? 300;
+  let lastError: unknown;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      return await downloadOnce(url, target, options);
+    } catch (error) {
+      lastError = error;
+      if (!retryable(error) || attempt + 1 >= attempts) throw error;
+      options.onProgress?.(0, undefined);
+      await pause(retryDelayMs * (attempt + 1), options.signal);
+    }
+  }
+  throw lastError;
+}
+
+/** One attempt; the caller owns retry policy. */
+async function downloadOnce(
+  url: string,
+  target: string,
+  options: {
+    timeoutMs: number;
+    signal?: AbortSignal;
+    expectedSha256?: string;
+    expectedSha512?: string;
+    signature?: SourceSignatureSpec;
+    resume?: boolean;
+    partialMaxAgeMs?: number;
+    partialMaxBytes?: number;
+    maxBytes?: number;
     onProgress?: (received: number, total?: number) => void;
   },
 ): Promise<number> {
@@ -155,7 +239,9 @@ export async function download(
   let response = await request(start);
   if (response.status === 416 && start > 0) response = await restart(response);
   if (!response.ok || !response.body) {
-    throw new EnvError(ErrorCode.network, `download failed: HTTP ${response.status}`);
+    throw new EnvError(ErrorCode.network, `download failed: HTTP ${response.status}`, {
+      details: { status: response.status },
+    });
   }
   if (response.status === 206 && start > 0) {
     const match = /^bytes (\d+)-(\d+)\/(\d+|\*)$/u.exec(
@@ -169,25 +255,35 @@ export async function download(
   const body = Readable.fromWeb(response.body as Parameters<typeof Readable.fromWeb>[0]);
   const length = Number(response.headers.get("content-length") ?? "0") || undefined;
   const total = length === undefined ? undefined : start + length;
+  const cap = options.maxBytes !== undefined && options.maxBytes > 0 ? options.maxBytes : undefined;
   let received = start;
   let lastReport = 0;
-  const report = options.onProgress
-    ? new Transform({
-        transform(chunk: Buffer, _encoding, callback) {
-          received += chunk.length;
-          const now = Date.now();
-          if (now - lastReport >= 500) {
-            lastReport = now;
-            options.onProgress?.(received, total);
-          }
-          callback(null, chunk);
-        },
-      })
-    : undefined;
-  if (report) {
-    await pipeline(body, report, createWriteStream(part, { flags: start > 0 ? "a" : "w" }));
-  } else {
-    await pipeline(body, createWriteStream(part, { flags: start > 0 ? "a" : "w" }));
+  const transform = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      received += chunk.length;
+      if (cap !== undefined && received > cap) {
+        callback(new DownloadTooLarge(cap));
+        return;
+      }
+      const now = Date.now();
+      if (options.onProgress && now - lastReport >= 500) {
+        lastReport = now;
+        options.onProgress(received, total);
+      }
+      callback(null, chunk);
+    },
+  });
+  try {
+    await pipeline(body, transform, createWriteStream(part, { flags: start > 0 ? "a" : "w" }));
+  } catch (error) {
+    if (error instanceof DownloadTooLarge) {
+      await rm(part, { force: true });
+      throw new EnvError(
+        ErrorCode.valueInvalid,
+        `download exceeded ${error.cap} bytes for ${basename(url)}; raise downloadMaxBytes or fix the source`,
+      );
+    }
+    throw error;
   }
   options.onProgress?.(received, total);
   const info = await stat(part);
@@ -229,6 +325,80 @@ export async function download(
   return info.size;
 }
 
+/** Cache sweep counters. */
+export interface CacheSweepResult {
+  /** Files deleted in this sweep. */
+  removed: number;
+  /** Bytes reclaimed by this sweep. */
+  bytes: number;
+}
+
+/**
+ * Sweep a runtime download cache.
+ *
+ * Two leaks are possible and both are bounded here: stale `.part` files from
+ * interrupted downloads, and complete archives left behind when a process died
+ * between download and extraction. `maxTotalBytes` evicts oldest-first but
+ * never touches a file younger than `minAgeMs`, so two concurrent installs of
+ * different versions cannot delete each other's fresh archive.
+ */
+export async function sweepCache(
+  dir: string,
+  options: {
+    maxAgeMs?: number;
+    maxBytes?: number;
+    maxTotalBytes?: number;
+    minAgeMs?: number;
+  } = {},
+): Promise<CacheSweepResult> {
+  let names: string[];
+  try {
+    names = await readdir(dir);
+  } catch {
+    return { removed: 0, bytes: 0 };
+  }
+  const survivors: Array<{ file: string; size: number; mtimeMs: number }> = [];
+  let removed = 0;
+  let bytes = 0;
+  await Promise.all(
+    names.map(async (name) => {
+      const file = join(dir, name);
+      try {
+        const info = await lstat(file);
+        if (!info.isFile()) return;
+        const age = Date.now() - info.mtimeMs;
+        const tooOld = options.maxAgeMs !== 0 && age > (options.maxAgeMs ?? 24 * 60 * 60 * 1000);
+        const tooLarge =
+          options.maxBytes !== 0 && info.size > (options.maxBytes ?? 1024 * 1024 * 1024);
+        if (tooOld || tooLarge) {
+          await rm(file, { force: true });
+          removed += 1;
+          bytes += info.size;
+          return;
+        }
+        survivors.push({ file, size: info.size, mtimeMs: info.mtimeMs });
+      } catch {
+        // an entry that disappears mid-scan needs no decision
+      }
+    }),
+  );
+  const cap = options.maxTotalBytes ?? 0;
+  if (cap <= 0) return { removed, bytes };
+  const minAge = options.minAgeMs ?? 10 * 60 * 1000;
+  const total = survivors.reduce((sum, item) => sum + item.size, 0);
+  if (total <= cap) return { removed, bytes };
+  let excess = total - cap;
+  for (const item of survivors.sort((left, right) => left.mtimeMs - right.mtimeMs)) {
+    if (excess <= 0) break;
+    if (Date.now() - item.mtimeMs < minAge) continue;
+    await rm(item.file, { force: true }).catch(() => undefined);
+    removed += 1;
+    bytes += item.size;
+    excess -= item.size;
+  }
+  return { removed, bytes };
+}
+
 /** Reject archive member names that could escape the staging directory. */
 export function assertSafeEntryName(name: string): void {
   const normalized = name.replace(/\\/g, "/");
@@ -243,10 +413,13 @@ export function assertSafeEntryName(name: string): void {
   }
 }
 
-async function listArchiveEntries(archive: string): Promise<string[]> {
+async function listArchiveEntries(
+  archive: string,
+  run: typeof execFileAsync = execFileAsync,
+): Promise<string[]> {
   const args = archive.endsWith(".zip") ? ["-tf", archive] : ["-tzf", archive];
   try {
-    const { stdout } = await execFileAsync("tar", args, {
+    const { stdout } = await run("tar", args, {
       windowsHide: true,
       timeout: 300_000,
       maxBuffer: 16 * 1024 * 1024,
@@ -264,12 +437,23 @@ async function listArchiveEntries(archive: string): Promise<string[]> {
   }
 }
 
-async function assertSafeArchive(archive: string): Promise<void> {
-  for (const name of await listArchiveEntries(archive)) assertSafeEntryName(name);
+async function assertSafeArchive(
+  archive: string,
+  run: typeof execFileAsync = execFileAsync,
+): Promise<void> {
+  for (const name of await listArchiveEntries(archive, run)) assertSafeEntryName(name);
+}
+
+/** Whether a link at `linkPath` whose raw target is `link` leaves `root`. */
+export function symlinkEscapes(root: string, linkPath: string, link: string): boolean {
+  if (isAbsolute(link)) return true;
+  const base = resolve(root);
+  const target = resolve(dirname(linkPath), link);
+  return target === base || !target.startsWith(`${base}${sep}`);
 }
 
 /** Reject symlinks whose resolved target lies outside the staging directory. */
-async function assertContainedSymlinks(root: string): Promise<void> {
+export async function assertContainedSymlinks(root: string): Promise<void> {
   const base = resolve(root);
   const walk = async (dir: string): Promise<void> => {
     for (const name of await readdir(dir)) {
@@ -277,8 +461,7 @@ async function assertContainedSymlinks(root: string): Promise<void> {
       const info = await lstat(full);
       if (info.isSymbolicLink()) {
         const link = await readlink(full);
-        const target = resolve(dirname(full), link);
-        if (isAbsolute(link) || target === base || !target.startsWith(`${base}${sep}`)) {
+        if (symlinkEscapes(base, full, link)) {
           throw new EnvError(
             ErrorCode.archiveUnsafe,
             `symlink escapes staging directory: ${name} -> ${link}`,
@@ -293,15 +476,20 @@ async function assertContainedSymlinks(root: string): Promise<void> {
 }
 
 /** Extract an archive into `target` and strip a single top-level directory. */
-export async function extractArchive(archive: string, target: string): Promise<void> {
+export async function extractArchive(
+  archive: string,
+  target: string,
+  options: { run?: typeof execFileAsync } = {},
+): Promise<void> {
+  const run = options.run ?? execFileAsync;
   const staging = `${target}.staging-${process.pid}-${Date.now()}`;
-  await assertSafeArchive(archive);
+  await assertSafeArchive(archive, run);
   await mkdir(staging, { recursive: true });
   try {
     const args = archive.endsWith(".zip")
       ? ["-xf", archive, "-C", staging]
       : ["-xzf", archive, "-C", staging];
-    await execFileAsync("tar", args, {
+    await run("tar", args, {
       windowsHide: true,
       timeout: 300_000,
       env: sanitizeEnv(process.env),

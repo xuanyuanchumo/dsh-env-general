@@ -1004,9 +1004,16 @@ function envTools(ctx, options) {
 					}
 				}
 				const repair = args.fix && args.scope ? await core.fixIssues(args.scope) : void 0;
+				let host;
+				try {
+					host = typeof core.hostContract === "function" ? core.hostContract() : void 0;
+				} catch {
+					host = void 0;
+				}
 				return asJson({
 					diagnostics,
 					runtime: runtimeView,
+					host,
 					plan: repair?.plan ? {
 						planId: repair.plan.id,
 						diff: repair.plan.diff,

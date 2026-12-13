@@ -1,6 +1,7 @@
 import { Service, type Context } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
 import { type ProjectFileInfo } from "./project-file.js";
+import { type HostContractReport } from "./host-contract.js";
 import { type StateStore } from "./store.js";
 import type { ApplyResult, ChangePlan, Diagnostic, DiffItem, EntryView, EntryDetail, EnvEntry, EnvKind, EnvOp, JournalRecord, PathLedger, ProjectActivation, ProjectActivationPreview, ScopeId, ScopeNode, SetOptions, Snapshot } from "./types.js";
 /** Plugin configuration for the engine. */
@@ -415,6 +416,15 @@ export declare class EnvService extends Service {
     private commitRollback;
     /** Run diagnostics for one scope or every scope. */
     diagnose(scope?: string): Promise<Diagnostic[]>;
+    /**
+     * Describe the host surface this instance is running on.
+     *
+     * Recomputed per call instead of captured at mount: services composed after
+     * core (tools, credentials, settings) only appear once their own mount ran,
+     * and a panel that opens later must see the steady state rather than the
+     * ordering artefact of the first millisecond.
+     */
+    hostContract(): HostContractReport;
     /** Remove duplicate PATH segments in one scope. */
     fixPath(scope: string): Promise<ChangePlan | undefined>;
     /** Export visible values, redacted by default. */

@@ -66,6 +66,8 @@ export interface OsInventoryDeps {
     defaultDomains: () => readonly OsDomain[];
     cacheMs?: number;
     now?: () => number;
+    /** Minimum gap between two failed scans of the same domain set. */
+    retryMs?: number;
 }
 /**
  * Single-flight, stale-while-revalidate cache for OS domain reads.
@@ -80,6 +82,7 @@ export declare class OsInventoryCache {
     private readonly failures;
     private readonly deps;
     private readonly cacheMs;
+    private readonly retryMs;
     private revision;
     private disposed;
     constructor(deps: OsInventoryDeps);
@@ -96,6 +99,8 @@ export declare class OsInventoryCache {
     invalidate(): void;
     /** Stop publishing results from scans still running at plugin teardown. */
     dispose(): void;
+    /** Whether a failed scan may be retried now (outside the backoff window). */
+    private failureReady;
     private now;
     private resolve;
     private background;

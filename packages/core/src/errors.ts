@@ -25,6 +25,7 @@ export const ErrorCode = {
   stateInconsistent: "E_STATE_INCONSISTENT",
   stateLocked: "E_STATE_LOCKED",
   snapshotMissing: "E_SNAPSHOT_MISSING",
+  hostIncompatible: "E_HOST_INCOMPATIBLE",
   aborted: "E_ABORTED",
 } as const;
 

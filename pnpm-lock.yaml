@@ -57,10 +57,10 @@ importers:
         specifier: ^4.0.0
         version: 4.1.0
       '@deepseek-ai/dsh-llm':
-        specifier: ^0.2.3-alpha.2 || >=0.3.0-rc.1 <0.4.0
+        specifier: '>=0.2.3-alpha.2'
         version: 0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0))
       '@deepseek-ai/dsh-tools':
-        specifier: ^0.2.3-alpha.2 || >=0.3.0-rc.1 <0.4.0
+        specifier: '>=0.2.3-alpha.2'
         version: 0.2.3-alpha.4(41d310aee6dc519dee76fd65f22d5825)
       '@deepseek-ai/schemastery':
         specifier: ^3.18.5
@@ -106,10 +106,10 @@ importers:
         specifier: ^4.0.0
         version: 4.1.0
       '@deepseek-ai/dsh-llm':
-        specifier: ^0.2.3-alpha.2 || >=0.3.0-rc.1 <0.4.0
+        specifier: '>=0.2.3-alpha.2'
         version: 0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0))
       '@deepseek-ai/dsh-storage':
-        specifier: ^0.2.3-alpha.2 || >=0.3.0-rc.1 <0.4.0
+        specifier: '>=0.2.3-alpha.2'
         version: 0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)
       '@deepseek-ai/schemastery':
         specifier: ^3.18.5
@@ -148,10 +148,10 @@ importers:
         specifier: ^4.0.0
         version: 4.1.0
       '@deepseek-ai/dsh-llm':
-        specifier: ^0.2.3-alpha.2 || >=0.3.0-rc.1 <0.4.0
+        specifier: '>=0.2.3-alpha.2'
         version: 0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0))
       '@deepseek-ai/dsh-tools':
-        specifier: ^0.2.3-alpha.2 || >=0.3.0-rc.1 <0.4.0
+        specifier: '>=0.2.3-alpha.2'
         version: 0.2.3-alpha.4(41d310aee6dc519dee76fd65f22d5825)
       '@deepseek-ai/schemastery':
         specifier: ^3.18.5

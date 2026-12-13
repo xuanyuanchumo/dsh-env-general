@@ -117,6 +117,21 @@ describe("OsInventoryCache", () => {
     expect(cache.status().state).toBe("ready");
   });
 
+  it("backs off failing status polls until the retry window elapses", async () => {
+    const read = vi.fn().mockRejectedValue(new Error("access denied"));
+    const { cache, advance } = cacheWith(read);
+    const failed = await cache.get();
+    expect(failed.scan.state).toBe("error");
+    expect(cache.status()).toMatchObject({ state: "error", stale: false });
+    advance(2_999);
+    expect(cache.status().stale).toBe(false);
+    advance(1);
+    expect(cache.status().stale).toBe(true);
+    // Only the status projection is gated; an explicit read still retries.
+    await cache.get();
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
   it("drops cached values after invalidate so the next read is fresh", async () => {
     const read = vi
       .fn()

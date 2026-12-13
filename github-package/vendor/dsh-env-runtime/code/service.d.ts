@@ -17,6 +17,12 @@ export interface Config {
     partialMaxAgeMs: number;
     /** Delete a `.part` larger than this before resuming; 0 disables the size check. */
     partialMaxBytes: number;
+    /** Hard cap on one archive download; 0 disables. */
+    downloadMaxBytes: number;
+    /** Extra attempts after a retryable network failure. */
+    downloadRetries: number;
+    /** Total bytes kept in one runtime's download cache; 0 disables eviction. */
+    cacheMaxBytes: number;
     indexTimeoutMs: number;
     /** Timeout for one version probe, in milliseconds. */
     probeTimeoutMs: number;

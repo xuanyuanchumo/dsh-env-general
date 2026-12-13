@@ -1,4 +1,6 @@
+import { execFile } from "node:child_process";
 import type { SourceSignatureSpec } from "./types.js";
+declare const execFileAsync: typeof execFile.__promisify__;
 /** Hash one file with SHA-256. */
 export declare function sha256File(file: string): Promise<string>;
 /** Hash one file with SHA-512, used by npm registry integrity metadata. */
@@ -12,7 +14,15 @@ export declare function sweepPartials(dir: string, options?: {
     maxAgeMs?: number;
     maxBytes?: number;
 }): Promise<number>;
-/** Download a URL to a file and return its size. Supports HTTP Range resume. */
+/**
+ * Download a URL to a file and return its size. Supports HTTP Range resume,
+ * bounded retries with resume, and a streaming byte cap.
+ *
+ * A retry reuses the `.part` file when a checksum is known, so a dropped
+ * connection costs one round trip instead of the whole archive. `maxBytes`
+ * protects the disk from a server that keeps streaming: the cap is enforced
+ * per chunk, not after the file grew to its final size.
+ */
 export declare function download(url: string, target: string, options: {
     timeoutMs: number;
     signal?: AbortSignal;
@@ -25,9 +35,44 @@ export declare function download(url: string, target: string, options: {
     partialMaxAgeMs?: number;
     /** Delete a `.part` larger than this before resuming; 0 disables the size check. */
     partialMaxBytes?: number;
+    /** Hard cap on the downloaded size; 0 disables. */
+    maxBytes?: number;
+    /** Extra attempts after a retryable network failure. */
+    retries?: number;
+    /** Backoff between attempts; tests shorten it. */
+    retryDelayMs?: number;
     onProgress?: (received: number, total?: number) => void;
 }): Promise<number>;
+/** Cache sweep counters. */
+export interface CacheSweepResult {
+    /** Files deleted in this sweep. */
+    removed: number;
+    /** Bytes reclaimed by this sweep. */
+    bytes: number;
+}
+/**
+ * Sweep a runtime download cache.
+ *
+ * Two leaks are possible and both are bounded here: stale `.part` files from
+ * interrupted downloads, and complete archives left behind when a process died
+ * between download and extraction. `maxTotalBytes` evicts oldest-first but
+ * never touches a file younger than `minAgeMs`, so two concurrent installs of
+ * different versions cannot delete each other's fresh archive.
+ */
+export declare function sweepCache(dir: string, options?: {
+    maxAgeMs?: number;
+    maxBytes?: number;
+    maxTotalBytes?: number;
+    minAgeMs?: number;
+}): Promise<CacheSweepResult>;
 /** Reject archive member names that could escape the staging directory. */
 export declare function assertSafeEntryName(name: string): void;
+/** Whether a link at `linkPath` whose raw target is `link` leaves `root`. */
+export declare function symlinkEscapes(root: string, linkPath: string, link: string): boolean;
+/** Reject symlinks whose resolved target lies outside the staging directory. */
+export declare function assertContainedSymlinks(root: string): Promise<void>;
 /** Extract an archive into `target` and strip a single top-level directory. */
-export declare function extractArchive(archive: string, target: string): Promise<void>;
+export declare function extractArchive(archive: string, target: string, options?: {
+    run?: typeof execFileAsync;
+}): Promise<void>;
+export {};

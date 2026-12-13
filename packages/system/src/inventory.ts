@@ -74,6 +74,8 @@ export interface OsInventoryDeps {
   defaultDomains: () => readonly OsDomain[];
   cacheMs?: number;
   now?: () => number;
+  /** Minimum gap between two failed scans of the same domain set. */
+  retryMs?: number;
 }
 
 interface CacheEntry {
@@ -95,6 +97,8 @@ interface ScanFailure {
 }
 
 const DEFAULT_CACHE_MS = 30_000;
+/** A failed scan is not repeated on every status poll; the panel retries later. */
+const DEFAULT_RETRY_MS = 3_000;
 
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -157,6 +161,7 @@ export class OsInventoryCache {
   private readonly failures = new Map<string, ScanFailure>();
   private readonly deps: OsInventoryDeps;
   private readonly cacheMs: number;
+  private readonly retryMs: number;
   private revision = 0;
   private disposed = false;
 
@@ -166,6 +171,10 @@ export class OsInventoryCache {
       typeof deps.cacheMs === "number" && Number.isFinite(deps.cacheMs)
         ? Math.max(0, Math.trunc(deps.cacheMs))
         : DEFAULT_CACHE_MS;
+    this.retryMs =
+      typeof deps.retryMs === "number" && Number.isFinite(deps.retryMs)
+        ? Math.max(0, Math.trunc(deps.retryMs))
+        : DEFAULT_RETRY_MS;
   }
 
   /** Last known status without starting a read. */
@@ -187,6 +196,10 @@ export class OsInventoryCache {
       scan.finishedAt = iso(failure.capturedAt);
       scan.durationMs = failure.durationMs;
       scan.error = failure.error;
+      // Inside the retry window the status is a settled error, not a stale
+      // snapshot: `scanStatus` only starts a retry when `stale` is true, so a
+      // failing registry is not re-read on every 1.2 s poll.
+      scan.stale = this.failureReady(key);
       return scan;
     }
     const startedAt = this.starts.get(key);
@@ -246,6 +259,13 @@ export class OsInventoryCache {
     this.inflight.clear();
     this.starts.clear();
     this.failures.clear();
+  }
+
+  /** Whether a failed scan may be retried now (outside the backoff window). */
+  private failureReady(key: string): boolean {
+    const failure = this.failures.get(key);
+    if (!failure) return false;
+    return this.now() - failure.capturedAt >= this.retryMs;
   }
 
   private now(): number {

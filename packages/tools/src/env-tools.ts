@@ -1021,9 +1021,21 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
           }
         }
         const repair = args.fix && args.scope ? await core.fixIssues(args.scope) : undefined;
+        // Older cores (or a caller-supplied double) may not expose the probe;
+        // the diagnose payload must still answer without it.
+        let host: unknown;
+        try {
+          host =
+            typeof (core as { hostContract?: unknown }).hostContract === "function"
+              ? (core as { hostContract: () => unknown }).hostContract()
+              : undefined;
+        } catch {
+          host = undefined;
+        }
         return asJson({
           diagnostics,
           runtime: runtimeView,
+          host,
           plan: repair?.plan
             ? { planId: repair.plan.id, diff: repair.plan.diff, actions: repair.actions }
             : repair

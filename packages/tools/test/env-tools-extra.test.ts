@@ -616,6 +616,28 @@ describe("env tool export and audit branches", () => {
     expect((fixed.plan as { actions: string[] }).actions.length).toBeGreaterThan(0);
   });
 
+  it("reports the host capability contract next to diagnostics", async () => {
+    const { run } = await setup();
+    const result = await run("env_diagnose", { scope: "user", runtime: false });
+    const host = result.host as {
+      tier: string;
+      capabilities: Array<{ id: string; ok: boolean; required: boolean }>;
+      missing: string[];
+      degraded: string[];
+      notes: string[];
+    };
+    expect(host.tier).toBe("unverified");
+    expect(host.capabilities.find((row) => row.id === "cordis")?.ok).toBe(true);
+    expect(host.capabilities.find((row) => row.id === "cordis")?.required).toBe(true);
+    // A bare Cordis context has no storage/settings provider, so the probe
+    // must list them as degraded rather than fail the tool call.
+    expect(host.degraded).toEqual(expect.arrayContaining(["storage", "settings"]));
+    expect(host.missing).toEqual([]);
+    expect(host.notes.length).toBeGreaterThan(0);
+    // The payload must stay lossless-JSON safe: every own value is defined.
+    expect(Object.values(result).some((value) => value === undefined)).toBe(false);
+  });
+
   it("adds runtime PATH conflicts to diagnostics and respects runtime=false", async () => {
     const { ctx, run } = await setup();
     ctx.provide("envRuntime", {

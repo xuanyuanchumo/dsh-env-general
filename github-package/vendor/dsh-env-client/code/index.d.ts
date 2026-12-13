@@ -71,6 +71,11 @@ export interface CoreFace {
      * `X-DSH-Env-Session`. Older cores omit it and keep the global behavior.
      */
     runInSession?: <T>(id: string | undefined, run: () => T | Promise<T>) => Promise<T>;
+    /**
+     * Host capability report. Optional so the panel keeps serving a host whose
+     * core predates the probe; health omits the field instead of failing.
+     */
+    hostContract?: () => unknown;
 }
 /** Optional face of the system provider used for capability checks. */
 export interface SystemFace {

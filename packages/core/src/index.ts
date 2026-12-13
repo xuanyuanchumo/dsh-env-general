@@ -1,6 +1,7 @@
 import type { Context } from "@deepseek-ai/cordis";
 import { runWithSession } from "./session.js";
 import { configureSettings } from "./live-config.js";
+import { assertHostContract, probeHostContract } from "./host-contract.js";
 import { Config, EnvService } from "./service.js";
 
 declare module "@deepseek-ai/cordis" {
@@ -12,6 +13,17 @@ declare module "@deepseek-ai/cordis" {
 export { Config, EnvService, CHANGE_MARKER } from "./service.js";
 export { configureSettings, liveConfig } from "./live-config.js";
 export type { SettingsFace, VolatileValue } from "./live-config.js";
+export {
+  assertHostContract,
+  FORWARD_HOST_LINES,
+  HOST_FLOOR,
+  hostContractSummary,
+  hostTierOf,
+  probeHostContract,
+  readHostVersion,
+  VERIFIED_HOSTS,
+} from "./host-contract.js";
+export type { HostCapability, HostContractReport, HostTier } from "./host-contract.js";
 export { currentSession, runWithSession } from "./session.js";
 export type {
   Config as EnvConfig,
@@ -214,6 +226,10 @@ export function mountProjectDisposal(
 /** Mount the engine service. */
 export function apply(ctx: Context, config: Config): Promise<void> {
   configureSettings(ctx, "dsh-env-core: settings page");
+  // Fail fast only when a primitive every package depends on is gone. Optional
+  // services are reported, never asserted: their absence must degrade features
+  // instead of blocking the mount.
+  assertHostContract(probeHostContract(ctx));
   const service = new EnvService(ctx, config);
   mountProjectAutoActivation(ctx, service, { enabled: config.autoProjectActivation !== false });
   mountProjectDisposal(ctx, service);

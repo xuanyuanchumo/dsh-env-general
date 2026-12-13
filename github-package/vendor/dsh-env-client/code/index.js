@@ -1096,12 +1096,19 @@ function createRoutes(ctx, config, lifecycle) {
 			auth: "anonymous",
 			handler: (req, res) => {
 				if (!guard(req, res, "GET", config)) return;
+				let host;
+				try {
+					host = liveCore()?.hostContract?.();
+				} catch {
+					host = void 0;
+				}
 				json(res, 200, {
 					ok: true,
 					data: {
 						name,
 						version: VERSION,
-						platform: process.platform
+						platform: process.platform,
+						host
 					}
 				});
 			}

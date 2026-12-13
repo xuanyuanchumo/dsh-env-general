@@ -18,6 +18,7 @@ import { SerialQueue } from "./serial.js";
 import { acquireDataDirOwner, type OwnerLease } from "./owner.js";
 import { currentSession, runWithSession } from "./session.js";
 import { liveConfig } from "./live-config.js";
+import { probeHostContract, type HostContractReport } from "./host-contract.js";
 import {
   FileStateStore,
   defaultDataDir,
@@ -2291,6 +2292,18 @@ export class EnvService extends Service {
     const windows = isWindowsPlatform();
     if (scope) return diagnoseScope(this.state, this.scopeId(scope), this.activeScopes(), windows);
     return diagnoseAll(this.state, this.activeScopes(), windows);
+  }
+
+  /**
+   * Describe the host surface this instance is running on.
+   *
+   * Recomputed per call instead of captured at mount: services composed after
+   * core (tools, credentials, settings) only appear once their own mount ran,
+   * and a panel that opens later must see the steady state rather than the
+   * ordering artefact of the first millisecond.
+   */
+  hostContract(): HostContractReport {
+    return probeHostContract(this.ctx);
   }
 
   /** Remove duplicate PATH segments in one scope. */
