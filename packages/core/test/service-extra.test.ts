@@ -33,6 +33,18 @@ function service(): EnvService {
 }
 
 describe("service accessors", () => {
+  it("exposes a fresh host capability report without caching a stale probe", () => {
+    const core = service();
+    const first = core.hostContract();
+    expect(first.capabilities.map((row) => row.id)).toContain("cordis");
+    expect(first.missing).toEqual([]);
+    expect(first.checkedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/u);
+    // The method re-probes: a host that gains a service after mount is visible.
+    (core as unknown as { ctx: { get: (name: string) => unknown } }).ctx.get = (name: string) =>
+      name === "settings" ? { configure: () => {} } : undefined;
+    expect(core.hostContract().degraded).not.toContain("settings");
+  });
+
   it("filters by prefix, caps the limit and marks truncation", async () => {
     const core = service();
     for (const key of ["APP_A", "APP_B", "APP_C", "DB_URL"]) {

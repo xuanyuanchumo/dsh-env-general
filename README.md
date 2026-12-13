@@ -6,7 +6,7 @@
 
 DeepSeek Harness（DSH）的统一环境与运行时管理器。用一个插件管理六层作用域的环境变量，以及 Node、npm、pnpm、Python、Java、Maven、Go、Rust 等运行时的版本安装与切换。
 
-> 当前状态：**v0.9.53 宿主兼容改为“下限 + 能力契约”**。六个包的 `engines.dsh` 只声明下限 `>=0.2.3-alpha.2`，不再限制宿主上界；插件挂载时对 `cordis`、`storage`、`settings`、`credentials`、`approval`、`workingDirectory`、`tools` 七项结构做探测，缺少必需能力才抛 `E_HOST_INCOMPATIBLE`，`tier` 仅用于展示、不参与任何分支，因此宿主小版本更新无需重发插件。同时加固下载链路：有界重试（仅 5xx/429/连接失败）、流式字节上限、缓存按老化与总量淘汰（跳过 10 分钟内新文件）。本地 946 个测试 / 73 文件通过，沙箱 52/52、Web 卡片 17/17、真机只读 17/17、双宿主打包装配各 4/4、npm 单包 4/4。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §109](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
+> 当前状态：**v0.9.54 宿主兼容改为“下限 + 能力契约”**。六个包的 `engines.dsh` 只声明下限 `>=0.2.3-alpha.2`，不再限制宿主上界；插件挂载时对 `cordis`、`storage`、`settings`、`credentials`、`approval`、`workingDirectory`、`tools` 七项结构做探测，缺少必需能力才抛 `E_HOST_INCOMPATIBLE`，`tier` 仅用于展示、不参与任何分支，因此宿主小版本更新无需重发插件。同时加固下载链路：有界重试（仅 5xx/429/连接失败）、流式字节上限、缓存按老化与总量淘汰（跳过 10 分钟内新文件）。本地 947 个测试 / 73 文件通过，沙箱 52/52、Web 卡片 17/17、真机只读 17/17、双宿主打包装配各 4/4、npm 单包 4/4。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §109](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
 
 ## 解决什么问题
 
@@ -77,8 +77,8 @@ packages/
 pnpm install
 pnpm engine:check     # Node >=24.11.0；gate 首步也会执行
 pnpm -r run check     # 每个包格式 + Lint + 类型
-pnpm -r run test      # 946 个测试
-pnpm test:coverage    # 946 个测试 + 分包含覆盖率阈值
+pnpm -r run test      # 947 个测试
+pnpm test:coverage    # 947 个测试 + 分包含覆盖率阈值
 pnpm eol:check        # 校验 LF；.bat/.cmd 允许 CRLF
 pnpm docs:check       # 对照覆盖率和测试数，校验文档硬数字
 pnpm -r run build     # vp pack + tsc 声明
