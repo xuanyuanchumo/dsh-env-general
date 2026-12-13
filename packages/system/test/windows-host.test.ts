@@ -5,11 +5,7 @@ const mocks = vi.hoisted(() => ({ execFile: vi.fn() }));
 vi.mock("node:child_process", () => ({ execFile: mocks.execFile }));
 
 import { EnvError, ErrorCode } from "dsh-env-core";
-import {
-  broadcastWindowsEnvironment,
-  isElevatedWindows,
-  readWindows,
-} from "../src/windows.js";
+import { broadcastWindowsEnvironment, isElevatedWindows, readWindows } from "../src/windows.js";
 
 const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
 
