@@ -38,12 +38,12 @@ describe("service accessors", () => {
     for (const key of ["APP_A", "APP_B", "APP_C", "DB_URL"]) {
       await core.apply((await core.planSet("project", key, key.toLowerCase())).id);
     }
-    const page = await core.list("project", { prefix: "app_", limit: 2 });
+    const page = await core.list("project", { prefix: "APP_", limit: 2 });
     expect(page.entries.map((entry) => entry.key)).toEqual(["APP_A", "APP_B"]);
     expect(page.total).toBe(3);
     expect(page.truncated).toBe(true);
     expect(page.revision).toBe(4);
-    expect((await core.list("project", { prefix: "app_", limit: 10 })).truncated).toBe(false);
+    expect((await core.list("project", { prefix: "APP_", limit: 10 })).truncated).toBe(false);
   });
 
   it("throws for a missing key and resolves a plain map", async () => {

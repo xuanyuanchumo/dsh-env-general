@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -649,7 +649,9 @@ describe("secret views and snapshot blobs", () => {
 describe("PATH repair and machine opt-in", () => {
   it("drops dangling ledger entries and PATH segments below a missing root", async () => {
     const missing = join(tmpdir(), `dsh-env-missing-${process.pid}-${Date.now()}`);
-    const value = joinPath([missing, `${missing}\\bin`, `${missing}/bin`, "C:\\keep"]);
+    const keep = await mkdtemp(join(tmpdir(), "dsh-env-keep-"));
+    temporary.push(keep);
+    const value = joinPath([missing, join(missing, "bin"), join(missing, "lib"), keep]);
     const core = new EnvService(new Context(), config, { store: new MemoryStateStore() });
     const seed = await core.planBatch(
       "user",
@@ -666,15 +668,21 @@ describe("PATH repair and machine opt-in", () => {
     );
     await core.apply(repair.plan!.id);
     expect((await core.ledger("user")).managed.ghost).toBeUndefined();
-    expect(splitPath((await core.get("PATH", "user")).value ?? "")).toEqual(["C:\\keep"]);
+    expect(splitPath((await core.get("PATH", "user")).value ?? "")).toEqual([keep]);
     await core.dispose();
   });
 
   it("keeps a clean PATH untouched and ignores repeated machine opt-ins", async () => {
+    const root = await mkdtemp(join(tmpdir(), "dsh-env-clean-path-"));
+    temporary.push(root);
+    const a = join(root, "a");
+    const b = join(root, "b");
+    await mkdir(a);
+    await mkdir(b);
     const core = new EnvService(new Context(), config, { store: new MemoryStateStore() });
     await core.apply(
       (
-        await core.planSet("user", "PATH", joinPath(["C:\\a", "C:\\b"]), {
+        await core.planSet("user", "PATH", joinPath([a, b]), {
           kind: "path",
         })
       ).id,
