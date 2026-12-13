@@ -8,10 +8,15 @@ name: publish
 #   Repository: dsh-env-general
 #   Workflow filename: publish.yml
 #   Environment: 留空
+#   Allowed action: npm publish
+#
+# 六个包都必须已存在（首次发布需人工 2FA + token 完成），当前 0.9.4 已存在。
+# 配置完成后，在仓库 Actions variables 中设置 NPM_PUBLISH_ENABLED=true，
+# 标签推送才会进入发布；未设置时 job 跳过，避免未配置的标签产生红色构建。
 #
 # 触发方式：
-#   1. 推送 v* 标签
-#   2. Actions 页面手动 Run workflow，填入标签名（如 v0.9.16）
+#   1. 推送 v* 标签（NPM_PUBLISH_ENABLED=true 时）
+#   2. Actions 页面手动 Run workflow，填入标签名（如 v0.9.16）；dry_run 可只打包
 #
 # 注意：发布步骤不得注入 NODE_AUTH_TOKEN / NPM_TOKEN，否则 npm 会优先使用令牌而放弃 OIDC。
 
@@ -47,7 +52,9 @@ env:
 
 jobs:
   publish:
+    if: ${{ github.event_name == 'workflow_dispatch' || vars.NPM_PUBLISH_ENABLED == 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       # 构建使用触发本次运行的提交（dispatch 时默认分支的最新提交），
       # 由下一步的版本断言保证它与标签版本严格一致。
@@ -87,8 +94,8 @@ jobs:
           echo "PACKAGE_VERSION=$version" >> "$GITHUB_ENV"
           echo "building version $version from commit $(git rev-parse HEAD)"
 
-      - name: Build
-        run: pnpm -r build
+      - name: Gate
+        run: pnpm gate
 
       - name: Pack
         run: |
