@@ -1007,10 +1007,10 @@ describe("overview robustness", () => {
         }),
       },
       "project",
-      [{ id: "project", entries: [{ key: "Path" }] }],
+      [{ id: "project", entries: [{ key: "PATH" }] }],
       [],
     );
-    expect(rows[0]).toMatchObject({ key: "Path", value: "/usr/bin", owned: true });
+    expect(rows[0]).toMatchObject({ key: "PATH", value: "/usr/bin", owned: true });
     expect(rows[1]).toMatchObject({ key: "SECRET", value: "****", masked: true });
   });
 
