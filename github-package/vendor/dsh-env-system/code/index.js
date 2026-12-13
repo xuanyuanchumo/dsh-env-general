@@ -3,11 +3,11 @@ import { Service } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
 import { access, chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, posix, win32 } from "node:path";
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { constants } from "node:fs";
+import { constants, existsSync } from "node:fs";
 // src/posix.ts
 const BEGIN = "# >>> dsh-env-general >>>";
 const END = "# <<< dsh-env-general <<<";
@@ -1004,6 +1004,91 @@ async function sampleShellEnvironment(options = {}) {
 		...parseShellSample(stdout, options.maxEntries)
 	};
 }
+// src/elevation.ts
+/**
+* Executable names that belong to generic runtimes rather than a stable
+* desktop application. Waiting for every `electron.exe` or `node.exe` to exit
+* would be ambiguous, so those hosts keep the manual path.
+*/
+const GENERIC_PROCESS_NAMES = /* @__PURE__ */ new Set([
+	"electron",
+	"node",
+	"node64",
+	"powershell",
+	"pwsh",
+	"cmd",
+	"bash",
+	"sh",
+	"java",
+	"python",
+	"python3"
+]);
+function fileExists(path, exists) {
+	try {
+		return exists(path);
+	} catch {
+		return false;
+	}
+}
+function pathFlavor(platform) {
+	return platform === "win32" ? win32 : posix;
+}
+function processNameOf(appPath, platform) {
+	const name = pathFlavor(platform).basename(appPath);
+	return name.toLowerCase().endsWith(".exe") ? name.slice(0, -4) : name;
+}
+function absoluteFor(value, platform) {
+	return pathFlavor(platform).isAbsolute(value);
+}
+/**
+* The desktop boot passes `DSH_DESKTOP_NODE_EXECUTABLE` to its Node-mode
+* child when a shell launcher is configured; the primary DSH child is spawned
+* without it, but it is attached to the main process over an IPC channel and
+* exposes `process.send`. A plain `dsh.cmd` launch reuses the same Electron
+* executable **without** IPC, so `ipc` is what separates a desktop host from
+* a CLI session running through the desktop's Node runtime.
+*/
+function desktopExecutable(input) {
+	if (input.platform !== "win32") return void 0;
+	const marker = input.env?.DSH_DESKTOP_NODE_EXECUTABLE?.trim();
+	if (marker && absoluteFor(marker, input.platform)) return marker;
+	if (input.versions?.electron && input.execPath && absoluteFor(input.execPath, input.platform) && input.ipc === true) return input.execPath;
+}
+function psQuote(value) {
+	return `'${value.replace(/'/g, "''")}'`;
+}
+/** Describe the host without side effects. */
+function describeElevation(input) {
+	const exists = input.exists ?? existsSync;
+	const appPath = desktopExecutable(input);
+	const base = {
+		platform: input.platform,
+		mode: appPath ? "desktop" : input.platform === "win32" ? "cli" : "unsupported",
+		elevated: input.elevated,
+		canRelaunch: false
+	};
+	if (!appPath) {
+		base.reason = input.platform === "win32" ? "not-desktop" : "not-windows";
+		return base;
+	}
+	base.appPath = appPath;
+	base.processName = processNameOf(appPath, input.platform);
+	if (input.elevated) {
+		base.reason = "already-elevated";
+		return base;
+	}
+	if (!fileExists(appPath, exists)) {
+		base.reason = "missing-executable";
+		return base;
+	}
+	if (GENERIC_PROCESS_NAMES.has(base.processName?.toLowerCase() ?? "")) {
+		base.reason = "generic-process";
+		return base;
+	}
+	base.canRelaunch = true;
+	base.command = `Start-Process -FilePath ${psQuote(appPath)} -Verb RunAs`;
+	return base;
+}
 // src/service.ts
 /** Schemastery schema of {@link Config}. */
 const Config = Schema.object({
@@ -1062,8 +1147,9 @@ function assertSafeWrite(changes) {
 var EnvSystemService = class extends Service {
 	config;
 	deps;
+	elevationDeps;
 	inventoryCache;
-	constructor(ctx, config, deps = {}) {
+	constructor(ctx, config, deps = {}, elevationDeps = {}) {
 		super(ctx, "envSystem");
 		this.config = liveConfig(config);
 		this.deps = {
@@ -1073,6 +1159,13 @@ var EnvSystemService = class extends Service {
 			readPosix: deps.readPosix ?? readPosix,
 			writePosix: deps.writePosix ?? writePosix,
 			isElevated: deps.isElevated ?? isElevatedWindows
+		};
+		this.elevationDeps = {
+			env: elevationDeps.env ?? process.env,
+			execPath: elevationDeps.execPath ?? process.execPath,
+			versions: elevationDeps.versions ?? process.versions,
+			ipc: elevationDeps.ipc ?? typeof process.send === "function",
+			exists: elevationDeps.exists
 		};
 		this.inventoryCache = new OsInventoryCache({
 			read: (ids) => this.readDomains(ids),
@@ -1087,7 +1180,10 @@ var EnvSystemService = class extends Service {
 	* process open during shutdown.
 	*/
 	start() {
-		if (this.config.inventoryWarmup === false) return () => void 0;
+		const cleanup = () => {
+			this.inventoryCache.dispose();
+		};
+		if (this.config.inventoryWarmup === false) return cleanup;
 		let disposed = false;
 		const timer = setTimeout(() => {
 			if (disposed) return;
@@ -1097,8 +1193,25 @@ var EnvSystemService = class extends Service {
 		return () => {
 			disposed = true;
 			clearTimeout(timer);
-			this.inventoryCache.dispose();
+			cleanup();
 		};
+	}
+	/**
+	* Values-free description of the host's elevation state. Desktop hosts get
+	* an exact executable path and a manual PowerShell relaunch command; CLI
+	* and non-Windows hosts keep the generic manual guidance.
+	*/
+	async elevation() {
+		const elevated = await this.isElevated();
+		return describeElevation({
+			platform: this.deps.platform,
+			elevated,
+			env: this.elevationDeps.env,
+			execPath: this.elevationDeps.execPath,
+			versions: this.elevationDeps.versions,
+			ipc: this.elevationDeps.ipc,
+			exists: this.elevationDeps.exists
+		});
 	}
 	/**
 	* The registry is writable only when a human enabled the session-only panel
@@ -1296,4 +1409,4 @@ function apply(ctx, config) {
 	const service = new EnvSystemService(ctx, config, { writeWindows: writeWindowsWithBroadcast });
 	ctx.effect(() => service.start(), "dsh-env-system: inventory warmup");
 }
-export { Config, ENVIRONMENT_BROADCAST_CHANNEL, EnvSystemService, OS_DOMAINS, OS_MERGE_ORDER, OsInventoryCache, REGISTRY_PATHS, SHELL_SAMPLE_CANDIDATES, SHELL_SAMPLE_COMMAND, SHELL_SAMPLE_DEFAULTS, apply, broadcastWindowsEnvironment, classifyRegistryError, isElevatedWindows, isSecretName, mergeDomains, name, parseRegQuery, parseShellProfile, parseShellSample, posixProfilePath, readOsDomains, readPosix, readShellProfiles, readWindows, registryValueType, runShellCommand, sampleShellEnvironment, sanitizeEnv, shellProfileFiles, shellSampleArgs, syncSystemScope, syncUserScope, writePosix, writeWindows, writeWindowsWithBroadcast };
+export { Config, ENVIRONMENT_BROADCAST_CHANNEL, EnvSystemService, OS_DOMAINS, OS_MERGE_ORDER, OsInventoryCache, REGISTRY_PATHS, SHELL_SAMPLE_CANDIDATES, SHELL_SAMPLE_COMMAND, SHELL_SAMPLE_DEFAULTS, apply, broadcastWindowsEnvironment, classifyRegistryError, describeElevation, isElevatedWindows, isSecretName, mergeDomains, name, parseRegQuery, parseShellProfile, parseShellSample, posixProfilePath, readOsDomains, readPosix, readShellProfiles, readWindows, registryValueType, runShellCommand, sampleShellEnvironment, sanitizeEnv, shellProfileFiles, shellSampleArgs, syncSystemScope, syncUserScope, writePosix, writeWindows, writeWindowsWithBroadcast };

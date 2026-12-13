@@ -242,6 +242,20 @@ async function main() {
   });
   check("health endpoint", health.status === 200 && health.body.ok === true);
 
+  const machine = await page.evaluate(async () => {
+    const response = await fetch("/api/dsh-env/machine", { credentials: "include" });
+    return { status: response.status, body: await response.json() };
+  });
+  check(
+    "machine elevation guidance",
+    machine.status === 200 &&
+      machine.body.ok === true &&
+      machine.body.data.mode === "cli" &&
+      machine.body.data.canRelaunch === false &&
+      !machine.body.data.command,
+    `${machine.body.data?.mode} canRelaunch=${machine.body.data?.canRelaunch}`,
+  );
+
   const events = await page.evaluate(async () => {
     const controller = new AbortController();
     const response = await fetch("/api/dsh-env/events", {

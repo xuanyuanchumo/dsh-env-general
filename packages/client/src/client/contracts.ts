@@ -45,6 +45,12 @@ export interface MachineStatusView {
   elevated: boolean;
   platform: string;
   supported: boolean;
+  mode?: "desktop" | "cli" | "unsupported";
+  appPath?: string;
+  processName?: string;
+  canRelaunch?: boolean;
+  command?: string;
+  reason?: string;
 }
 
 export type OsScanState = "idle" | "scanning" | "ready" | "degraded" | "error";

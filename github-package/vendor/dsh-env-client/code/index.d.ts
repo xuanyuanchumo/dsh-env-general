@@ -84,10 +84,23 @@ export interface SystemFace {
         platform?: string;
         writes?: string[];
     };
+    /** Values-free elevation report; optional for older providers. */
+    elevation?: () => Promise<ElevationView>;
     /** Values-free scan status; optional for older providers. */
     scanStatus?: (ids?: readonly string[]) => Promise<unknown>;
     /** Drop cached OS reads after a write or a sibling change. */
     invalidate?: () => void;
+}
+/** Structural copy of the system provider's elevation report. */
+export interface ElevationView {
+    platform?: string;
+    mode?: "desktop" | "cli" | "unsupported";
+    elevated?: boolean;
+    appPath?: string;
+    processName?: string;
+    canRelaunch?: boolean;
+    command?: string;
+    reason?: string;
 }
 /** One exact HTTP route accepted by the host web server. */
 interface Route {

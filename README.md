@@ -6,7 +6,7 @@
 
 DeepSeek Harness（DSH）的统一环境与运行时管理器。用一个插件管理六层作用域的环境变量，以及 Node、npm、pnpm、Python、Java、Maven、Go、Rust 等运行时的版本安装与切换。
 
-> 当前状态：**v0.9.54 宿主兼容改为“下限 + 能力契约”**。六个包的 `engines.dsh` 只声明下限 `>=0.2.3-alpha.2`，不再限制宿主上界；插件挂载时对 `cordis`、`storage`、`settings`、`credentials`、`approval`、`workingDirectory`、`tools` 七项结构做探测，缺少必需能力才抛 `E_HOST_INCOMPATIBLE`，`tier` 仅用于展示、不参与任何分支，因此宿主小版本更新无需重发插件。同时加固下载链路：有界重试（仅 5xx/429/连接失败）、流式字节上限、缓存按老化与总量淘汰（跳过 10 分钟内新文件）。本地 947 个测试 / 73 文件通过，沙箱 52/52、Web 卡片 17/17、真机只读 17/17、双宿主打包装配各 4/4、npm 单包 4/4。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §109](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
+> 当前状态：**v0.9.55 桌面管理员切换改为“精确引导，不自动提权”**。宿主桌面单实例锁 + Windows 令牌模型 + Electron job object 决定了插件不能原地把 DSH 切成管理员；面板现在区分 desktop/CLI，桌面端给出 exe 路径与可复制的 `Start-Process -FilePath '<exe>' -Verb RunAs`，用户退出 DSH 后自行重启，`/machine` 的“已提权才能开启”门禁不变。六个包的 `engines.dsh` 仍只声明下限 `>=0.2.3-alpha.2`，挂载时探测七项结构能力，宿主小版本更新无需重发插件。本地 957 个测试 / 74 文件通过，沙箱 53/53、Web 卡片 17/17、真机只读 19/19、双宿主打包装配各 4/4、npm 单包 4/4。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §110](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
 
 ## 解决什么问题
 
@@ -26,7 +26,7 @@ DSH 的 profile、项目与会话各自有环境需求，但环境变量和运�
 | 作用域   | 六层：`sys` → `user` → `dshGlobal` → `profile` → `session` → `project`                                                                                                                      |
 | 写入模型 | 工具只产出 plan 与 diff，确认后才由 Provider 落盘                                                                                                                                           |
 | 存储     | `ctx.storage` KV + 原子写文档层，默认 JSON，无原生依赖                                                                                                                                      |
-| 系统写入 | Windows 注册表 / POSIX shell rc，带 PATH 账本与快照回滚；机器级写入默认关闭，仅面板在管理员进程中显式开启 |
+| 系统写入 | Windows 注册表 / POSIX shell rc，带 PATH 账本与快照回滚；机器级写入默认关闭，仅面板在管理员进程中显式开启；桌面端未提权时给出精确的管理员重启命令，不自动 UAC |
 | 运行时   | 适配器模式：native / nvm / sdkman / pyenv / gvm / rustup，统一 `list / install / remove / use / detect`；一个主安装根加多个只读附加根、每版本安装路径可见，切换写 home + 辅助变量 + PATH，PATH 分段探测、版本识别与冲突标记、读回校验与自动回滚 |
 | 密钥     | `ref` 值只存 vault refId，明文由 `ctx.credentials` 在写入/导出/显示时短暂解析                                                                                                               |
 | 前端     | 左侧边栏「环境与运行时」入口；同源回环 API，只转发已注册工具；PATH 页签可勾选探测来源                                                                                                               |
@@ -77,8 +77,8 @@ packages/
 pnpm install
 pnpm engine:check     # Node >=24.11.0；gate 首步也会执行
 pnpm -r run check     # 每个包格式 + Lint + 类型
-pnpm -r run test      # 947 个测试
-pnpm test:coverage    # 947 个测试 + 分包含覆盖率阈值
+pnpm -r run test      # 957 个测试
+pnpm test:coverage    # 957 个测试 + 分包含覆盖率阈值
 pnpm eol:check        # 校验 LF；.bat/.cmd 允许 CRLF
 pnpm docs:check       # 对照覆盖率和测试数，校验文档硬数字
 pnpm -r run build     # vp pack + tsc 声明

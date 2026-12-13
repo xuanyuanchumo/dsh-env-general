@@ -1,10 +1,12 @@
 import { mkdtemp, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Context } from "@deepseek-ai/cordis";
 import { EnvService, MemoryStateStore } from "../packages/core/lib/index.js";
 import { EnvRuntimeService, Config as RuntimeConfig } from "../packages/runtime/lib/index.js";
 import {
+  EnvSystemService,
   readPosix,
   readWindows,
   readOsDomains,
@@ -117,6 +119,54 @@ try {
     { store: new MemoryStateStore() },
   );
   const runtime = new EnvRuntimeService(ctx, RuntimeConfig({ dataDir, offline: true }));
+  const systemConfig = {
+    allowSystemWrite: false,
+    pathLedger: true,
+    sanitizeEnv: true,
+    sampleShell: false,
+    shellSampleMode: "clean",
+    inventoryWarmup: false,
+    inventoryCacheMs: 0,
+  };
+  const systemDeps = {
+    platform,
+    isElevated: async () => false,
+    readWindows,
+    writeWindows: async () => undefined,
+    readPosix,
+    writePosix: async () => undefined,
+  };
+  const elevationHost = new EnvSystemService(ctx, systemConfig, systemDeps, {
+    env: {},
+    execPath: process.execPath,
+    versions: process.versions,
+  });
+  const hostElevation = await elevationHost.elevation();
+  check(
+    "real host elevation mode",
+    platform === "win32" ? hostElevation.mode === "cli" : hostElevation.mode === "unsupported",
+    `${hostElevation.mode} elevated=${hostElevation.elevated}`,
+  );
+
+  const desktopPath = "D:\\DSH\\DeepSeek Harness\\DeepSeek Harness.exe";
+  if (platform === "win32" && existsSync(desktopPath)) {
+    const desktopHost = new EnvSystemService(new Context(), systemConfig, systemDeps, {
+      env: {},
+      execPath: desktopPath,
+      versions: { electron: "real-host" },
+      ipc: true,
+      exists: () => true,
+    });
+    const desktopElevation = await desktopHost.elevation();
+    check(
+      "desktop elevation command is exact",
+      desktopElevation.mode === "desktop" &&
+        desktopElevation.canRelaunch === true &&
+        desktopElevation.command?.includes("DeepSeek Harness.exe") === true,
+      `${desktopElevation.mode} ${desktopElevation.processName}`,
+    );
+  }
+
   const rows = await runtime.list();
   check("runtime list on real host", rows.length >= 3, `${rows.length} families`);
   check(

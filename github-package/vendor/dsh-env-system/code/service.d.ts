@@ -3,6 +3,7 @@ import Schema from "@deepseek-ai/schemastery";
 import { type WindowsScope, type WindowsWriteScope } from "./windows.js";
 import { type OsDomain, type OsDomainRead } from "./domains.js";
 import { type OsInventory, type OsInventoryOptions, type OsScanView } from "./inventory.js";
+import { type ElevationStatus } from "./elevation.js";
 /** Plugin configuration for system providers. */
 export interface Config {
     /**
@@ -45,12 +46,22 @@ export interface EnvSystemDeps {
     writePosix?: (changes: SystemWrite) => Promise<void>;
     isElevated?: () => Promise<boolean>;
 }
+/** Injectable elevation inputs; never used by a normal read/write. */
+export interface ElevationDeps {
+    env?: NodeJS.ProcessEnv;
+    execPath?: string;
+    versions?: NodeJS.ProcessVersions;
+    /** Defaults to whether this process is attached to a desktop IPC channel. */
+    ipc?: boolean;
+    exists?: (path: string) => boolean;
+}
 /** System provider API exposed as `ctx.envSystem`. */
 export declare class EnvSystemService extends Service {
     readonly config: Config;
     private readonly deps;
+    private readonly elevationDeps;
     private readonly inventoryCache;
-    constructor(ctx: Context, config: Config, deps?: EnvSystemDeps);
+    constructor(ctx: Context, config: Config, deps?: EnvSystemDeps, elevationDeps?: ElevationDeps);
     /**
      * Kick the deferred startup scan and return a disposer. The timer is
      * intentionally short but asynchronous: service registration must finish
@@ -58,6 +69,12 @@ export declare class EnvSystemService extends Service {
      * process open during shutdown.
      */
     start(): () => void;
+    /**
+     * Values-free description of the host's elevation state. Desktop hosts get
+     * an exact executable path and a manual PowerShell relaunch command; CLI
+     * and non-Windows hosts keep the generic manual guidance.
+     */
+    elevation(): Promise<ElevationStatus>;
     /**
      * The registry is writable only when a human enabled the session-only panel
      * opt-in on the core service. The provider never turns this on by itself;

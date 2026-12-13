@@ -989,8 +989,14 @@ async function buildMachineStatus(ctx) {
 	const core = coreOf(ctx);
 	const system = systemOf(ctx);
 	const panel = core?.machineWriteEnabled?.() === true;
-	let elevated = false;
+	let elevation;
 	try {
+		elevation = await system?.elevation?.();
+	} catch {
+		elevation = void 0;
+	}
+	let elevated = elevation?.elevated === true;
+	if (elevation?.elevated === void 0) try {
 		elevated = await system?.isElevated?.() === true;
 	} catch {
 		elevated = false;
@@ -1002,7 +1008,15 @@ async function buildMachineStatus(ctx) {
 		panel,
 		elevated,
 		platform,
-		supported
+		supported,
+		...elevation ? {
+			mode: elevation.mode,
+			appPath: elevation.appPath,
+			processName: elevation.processName,
+			canRelaunch: elevation.canRelaunch === true,
+			command: elevation.command,
+			reason: elevation.reason
+		} : {}
 	};
 }
 /** Create the exact routes this panel owns. Exported for contract tests. */

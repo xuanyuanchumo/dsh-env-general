@@ -1,7 +1,9 @@
 import type { Context } from "@deepseek-ai/cordis";
 import { Config } from "./service.js";
 export { Config, EnvSystemService } from "./service.js";
-export type { EnvSystemDeps, SystemWrite } from "./service.js";
+export type { ElevationDeps, EnvSystemDeps, SystemWrite } from "./service.js";
+export { describeElevation } from "./elevation.js";
+export type { ElevationInput, ElevationMode, ElevationStatus, RelaunchBlock } from "./elevation.js";
 export { posixProfilePath, readPosix, writePosix } from "./posix.js";
 export { SHELL_SAMPLE_CANDIDATES, SHELL_SAMPLE_COMMAND, SHELL_SAMPLE_DEFAULTS, parseShellSample, runShellCommand, sampleShellEnvironment, shellSampleArgs, } from "./shell-sample.js";
 export type { ShellSample, ShellSampleMode, ShellSampleOptions } from "./shell-sample.js";

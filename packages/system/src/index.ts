@@ -4,7 +4,9 @@ import { Config, EnvSystemService } from "./service.js";
 import { broadcastWindowsEnvironment, writeWindows } from "./windows.js";
 
 export { Config, EnvSystemService } from "./service.js";
-export type { EnvSystemDeps, SystemWrite } from "./service.js";
+export type { ElevationDeps, EnvSystemDeps, SystemWrite } from "./service.js";
+export { describeElevation } from "./elevation.js";
+export type { ElevationInput, ElevationMode, ElevationStatus, RelaunchBlock } from "./elevation.js";
 export { posixProfilePath, readPosix, writePosix } from "./posix.js";
 export {
   SHELL_SAMPLE_CANDIDATES,

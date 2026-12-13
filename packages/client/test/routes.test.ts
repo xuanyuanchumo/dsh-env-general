@@ -472,6 +472,41 @@ describe("panel HTTP routes", () => {
     });
   });
 
+  it("adds values-free desktop elevation guidance to machine status", async () => {
+    const context = new Context();
+    context.provide("envCore", {
+      machineWriteEnabled: () => false,
+      machineWriteAllowed: () => false,
+      setMachineWriteEnabled: async (next: boolean) => ({ enabled: next }),
+    });
+    context.provide("envSystem", {
+      isElevated: async () => false,
+      capabilities: () => ({ platform: "win32" }),
+      elevation: async () => ({
+        platform: "win32",
+        mode: "desktop",
+        elevated: false,
+        appPath: "C:\\DSH\\DeepSeek Harness.exe",
+        processName: "DeepSeek Harness",
+        canRelaunch: true,
+        command: "Start-Process -FilePath 'C:\\DSH\\DeepSeek Harness.exe' -Verb RunAs",
+      }),
+    });
+    const machine = createRoutes(context as unknown as Context, config).find(
+      (route) => route.path === "/api/dsh-env/machine",
+    )!;
+    const status = await call(machine, request({ method: "GET", url: "/api/dsh-env/machine" }));
+    expect(jsonBody(status)).toMatchObject({
+      ok: true,
+      data: {
+        mode: "desktop",
+        canRelaunch: true,
+        appPath: "C:\\DSH\\DeepSeek Harness.exe",
+        command: "Start-Process -FilePath 'C:\\DSH\\DeepSeek Harness.exe' -Verb RunAs",
+      },
+    });
+  });
+
   it("reports unsupported machine mode on non-Windows hosts", async () => {
     const context = new Context();
     context.provide("envCore", {

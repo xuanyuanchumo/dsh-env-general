@@ -167,10 +167,24 @@ export interface CoreFace {
 export interface SystemFace {
   isElevated?: () => Promise<boolean>;
   capabilities?: () => { platform?: string; writes?: string[] };
+  /** Values-free elevation report; optional for older providers. */
+  elevation?: () => Promise<ElevationView>;
   /** Values-free scan status; optional for older providers. */
   scanStatus?: (ids?: readonly string[]) => Promise<unknown>;
   /** Drop cached OS reads after a write or a sibling change. */
   invalidate?: () => void;
+}
+
+/** Structural copy of the system provider's elevation report. */
+export interface ElevationView {
+  platform?: string;
+  mode?: "desktop" | "cli" | "unsupported";
+  elevated?: boolean;
+  appPath?: string;
+  processName?: string;
+  canRelaunch?: boolean;
+  command?: string;
+  reason?: string;
 }
 
 /** Optional runtime control face used by the conflict resolver. */
@@ -893,11 +907,19 @@ async function buildMachineStatus(ctx: Context): Promise<Record<string, unknown>
   const core = coreOf(ctx);
   const system = systemOf(ctx);
   const panel = core?.machineWriteEnabled?.() === true;
-  let elevated = false;
+  let elevation: ElevationView | undefined;
   try {
-    elevated = (await system?.isElevated?.()) === true;
+    elevation = await system?.elevation?.();
   } catch {
-    elevated = false;
+    elevation = undefined;
+  }
+  let elevated = elevation?.elevated === true;
+  if (elevation?.elevated === undefined) {
+    try {
+      elevated = (await system?.isElevated?.()) === true;
+    } catch {
+      elevated = false;
+    }
   }
   const platform = system?.capabilities?.()?.platform ?? process.platform;
   const supported =
@@ -910,6 +932,16 @@ async function buildMachineStatus(ctx: Context): Promise<Record<string, unknown>
     elevated,
     platform,
     supported,
+    ...(elevation
+      ? {
+          mode: elevation.mode,
+          appPath: elevation.appPath,
+          processName: elevation.processName,
+          canRelaunch: elevation.canRelaunch === true,
+          command: elevation.command,
+          reason: elevation.reason,
+        }
+      : {}),
   };
 }
 

@@ -18,6 +18,7 @@ import {
   type OsScanView,
 } from "./inventory.js";
 import { sampleShellEnvironment } from "./shell-sample.js";
+import { describeElevation, type ElevationStatus } from "./elevation.js";
 
 /** Plugin configuration for system providers. */
 export interface Config {
@@ -134,13 +135,35 @@ export interface EnvSystemDeps {
   isElevated?: () => Promise<boolean>;
 }
 
+/** Injectable elevation inputs; never used by a normal read/write. */
+export interface ElevationDeps {
+  env?: NodeJS.ProcessEnv;
+  execPath?: string;
+  versions?: NodeJS.ProcessVersions;
+  /** Defaults to whether this process is attached to a desktop IPC channel. */
+  ipc?: boolean;
+  exists?: (path: string) => boolean;
+}
+
 /** System provider API exposed as `ctx.envSystem`. */
 export class EnvSystemService extends Service {
   readonly config: Config;
   private readonly deps: Required<EnvSystemDeps>;
+  private readonly elevationDeps: {
+    env: NodeJS.ProcessEnv;
+    execPath: string;
+    versions: NodeJS.ProcessVersions;
+    ipc: boolean;
+    exists?: (path: string) => boolean;
+  };
   private readonly inventoryCache: OsInventoryCache;
 
-  constructor(ctx: Context, config: Config, deps: EnvSystemDeps = {}) {
+  constructor(
+    ctx: Context,
+    config: Config,
+    deps: EnvSystemDeps = {},
+    elevationDeps: ElevationDeps = {},
+  ) {
     super(ctx, "envSystem");
     this.config = liveConfig(config);
     this.deps = {
@@ -150,6 +173,13 @@ export class EnvSystemService extends Service {
       readPosix: deps.readPosix ?? readPosix,
       writePosix: deps.writePosix ?? writePosix,
       isElevated: deps.isElevated ?? isElevatedWindows,
+    };
+    this.elevationDeps = {
+      env: elevationDeps.env ?? process.env,
+      execPath: elevationDeps.execPath ?? process.execPath,
+      versions: elevationDeps.versions ?? process.versions,
+      ipc: elevationDeps.ipc ?? typeof process.send === "function",
+      exists: elevationDeps.exists,
     };
     this.inventoryCache = new OsInventoryCache({
       read: (ids) => this.readDomains(ids),
@@ -167,7 +197,10 @@ export class EnvSystemService extends Service {
   start(): () => void {
     // Schema default is true; treating an explicit `false` as the only opt-out
     // also keeps embedders that construct the service directly consistent.
-    if (this.config.inventoryWarmup === false) return () => undefined;
+    const cleanup = () => {
+      this.inventoryCache.dispose();
+    };
+    if (this.config.inventoryWarmup === false) return cleanup;
     let disposed = false;
     const timer = setTimeout(() => {
       if (disposed) return;
@@ -177,8 +210,26 @@ export class EnvSystemService extends Service {
     return () => {
       disposed = true;
       clearTimeout(timer);
-      this.inventoryCache.dispose();
+      cleanup();
     };
+  }
+
+  /**
+   * Values-free description of the host's elevation state. Desktop hosts get
+   * an exact executable path and a manual PowerShell relaunch command; CLI
+   * and non-Windows hosts keep the generic manual guidance.
+   */
+  async elevation(): Promise<ElevationStatus> {
+    const elevated = await this.isElevated();
+    return describeElevation({
+      platform: this.deps.platform,
+      elevated,
+      env: this.elevationDeps.env,
+      execPath: this.elevationDeps.execPath,
+      versions: this.elevationDeps.versions,
+      ipc: this.elevationDeps.ipc,
+      exists: this.elevationDeps.exists,
+    });
   }
 
   /**

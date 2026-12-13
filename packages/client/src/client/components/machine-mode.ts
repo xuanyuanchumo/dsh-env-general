@@ -48,6 +48,17 @@ export function createMachineModeBar(ui: Ui) {
       setNotice(status?.elevated ? "enable" : "elevation");
     };
 
+    const copy = async (text: string | undefined) => {
+      if (!text) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        notify("已复制到剪贴板");
+        setError("");
+      } catch {
+        setError("复制失败，请手动选择命令");
+      }
+    };
+
     const stateLabel = status?.enabled ? "已开启（本次会话）" : "默认关闭";
     const stateClass = status?.enabled ? "success" : "warn";
     return h(
@@ -77,7 +88,9 @@ export function createMachineModeBar(ui: Ui) {
             { className: "dsh-env-machine-note" },
             status?.enabled
               ? "开启后 sys 作用域可写；重启 DSH 自动恢复关闭。仅面板可开启，Agent 工具无此入口。"
-              : "默认关闭，仅由人手动开启；需要管理员权限（不会自动弹 UAC）。",
+              : status?.canRelaunch
+                ? "默认关闭，仅由人手动开启；当前未提权，可在提示中复制管理员重启命令。"
+                : "默认关闭，仅由人手动开启；需要管理员权限，请手动以管理员身份重启 DSH。",
           ),
           error ? h("div", { className: "dsh-env-machine-error" }, error) : null,
         ),
@@ -133,6 +146,16 @@ export function createMachineModeBar(ui: Ui) {
                 React.Fragment,
                 null,
                 h("button", { className: "dsh-env-btn", onClick: () => setNotice(null) }, "取消"),
+                status?.canRelaunch
+                  ? h(
+                      "button",
+                      {
+                        className: "dsh-env-btn",
+                        onClick: () => copy(status.command),
+                      },
+                      "复制命令",
+                    )
+                  : null,
                 h(
                   "button",
                   {
@@ -149,8 +172,56 @@ export function createMachineModeBar(ui: Ui) {
             h(
               "div",
               { style: { lineHeight: 1.7 } },
-              "当前 DSH 不是管理员权限，不能开启机器级写入。请关闭 DSH，右键选择“以管理员身份运行”后重新打开本面板，再点击“手动开启”。本插件不会自动弹 UAC，也不会自行提权。",
+              status?.mode === "desktop"
+                ? status?.canRelaunch
+                  ? "当前 DSH 桌面不是管理员权限。Windows 不能原地提升进程令牌，DSH 的单实例锁也会让第二个实例直接退出。请先完全退出 DSH，然后在 PowerShell 中运行下面复制的命令（会弹出标准 UAC），或右键 DSH 程序选择“以管理员身份运行”。重新打开后再回到本面板点击“手动开启”。"
+                  : "当前 DSH 桌面不是管理员权限，且无法生成精确的重启命令（" +
+                    (status?.reason === "missing-executable"
+                      ? "找不到桌面程序路径"
+                      : status?.reason === "generic-process"
+                        ? "宿主使用通用运行时进程"
+                        : "当前环境不支持") +
+                    "）。请关闭 DSH，右键 DSH 程序选择“以管理员身份运行”。"
+                : status?.mode === "cli"
+                  ? "当前 DSH 以命令行方式运行。请关闭 DSH，在“以管理员身份运行”的终端中重新执行 dsh，再回到本面板点击“手动开启”。"
+                  : "当前宿主不是 Windows 桌面端，无法切换管理员权限。机器级写入仅在 Windows 上可用。",
             ),
+            status?.appPath
+              ? h(
+                  "div",
+                  {
+                    className: "dsh-env-machine-path",
+                    style: {
+                      marginTop: "10px",
+                      padding: "8px 10px",
+                      border: "1px solid var(--dsh-env-border, #d0d5dd)",
+                      borderRadius: "6px",
+                      wordBreak: "break-all",
+                      userSelect: "all",
+                      fontSize: "12px",
+                    },
+                  },
+                  status.appPath,
+                )
+              : null,
+            status?.command
+              ? h(
+                  "div",
+                  {
+                    style: {
+                      marginTop: "8px",
+                      padding: "8px 10px",
+                      border: "1px solid var(--dsh-env-border, #d0d5dd)",
+                      borderRadius: "6px",
+                      wordBreak: "break-all",
+                      userSelect: "all",
+                      fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                      fontSize: "12px",
+                    },
+                  },
+                  status.command,
+                )
+              : null,
             error
               ? h("div", { className: "dsh-env-banner", style: { marginTop: "10px" } }, error)
               : null,
