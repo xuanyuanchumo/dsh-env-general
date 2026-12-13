@@ -83,7 +83,7 @@ describe("vault helpers", () => {
         keys: ["TOKEN"],
       },
     ];
-    expect(vaultRotation(records, "token", 30, now)).toEqual({
+    expect(vaultRotation(records, "TOKEN", 30, now)).toEqual({
       rotatedAt: "2026-05-30T00:00:00.000Z",
       ageDays: 2,
       rotationDue: false,

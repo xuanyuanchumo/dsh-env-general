@@ -118,7 +118,7 @@ describe("env_os read", () => {
   it("compares OS domains with a scope and marks drift", async () => {
     const { core, run } = await harness();
     const result = await run({ scope: "user", domains: ["user", "sys", "volatile"] });
-    expect(result.platform).toBe("win32");
+    expect(result.platform).toBe(process.platform);
     expect(result.scan).toMatchObject({ state: "ready", revision: 1, available: 3 });
     expect(result.domains.map((row: { id: string }) => row.id)).toEqual([
       "user",
@@ -246,7 +246,7 @@ describe("env_os read", () => {
       ],
     });
     const result = await run({ domains: ["user"] });
-    expect(result.osDuplicates).toEqual(["Path"]);
+    expect(result.osDuplicates).toEqual(process.platform === "win32" ? ["Path"] : []);
     await core.dispose();
   });
 });
@@ -352,8 +352,14 @@ describe("env_os import", () => {
       ],
     });
     const staged = await run({ action: "import", scope: "user", keys: ["PATH", "Path"] });
-    expect(staged.keys).toEqual(["PATH"]);
-    expect(staged.skipped[0]).toContain("Path");
+    if (process.platform === "win32") {
+      expect(staged.keys).toEqual(["PATH"]);
+      expect(staged.skipped[0]).toContain("Path");
+    } else {
+      expect(staged.keys).toEqual(expect.arrayContaining(["PATH", "Path"]));
+      expect(staged.keys).toHaveLength(2);
+      expect(staged.skipped).toEqual([]);
+    }
     await core.dispose();
   });
 
@@ -371,8 +377,15 @@ describe("env_os import", () => {
     });
     await core.apply((await core.planSet("user", "Path", "local")).id, "test");
     const staged = await run({ action: "import", scope: "user", keys: ["PATH", "OK"] });
-    expect(staged.keys).toEqual(["OK"]);
-    expect(staged.skipped[0]).toContain("Path");
+    if (process.platform === "win32") {
+      expect(staged.keys).toEqual(["OK"]);
+      expect(staged.skipped[0]).toContain("Path");
+    } else {
+      // POSIX keys are case-sensitive: `Path` and `PATH` are distinct.
+      expect(staged.keys).toEqual(expect.arrayContaining(["PATH", "OK"]));
+      expect(staged.keys).toHaveLength(2);
+      expect(staged.skipped).toEqual([]);
+    }
     await core.dispose();
   });
 
