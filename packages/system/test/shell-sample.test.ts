@@ -81,8 +81,8 @@ describe("shell sampling", () => {
       return;
     }
     const sampled = await sampleShellEnvironment({ platform: "linux" });
-    expect(typeof sampled.PATH).toBe("string");
-    expect(sampled.PATH).toBeTruthy();
+    expect(typeof sampled.values.PATH).toBe("string");
+    expect(sampled.values.PATH).toBeTruthy();
   });
 
   it("runs one real bounded child process", async () => {
