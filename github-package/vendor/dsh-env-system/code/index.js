@@ -642,14 +642,19 @@ var OsInventoryCache = class {
 	starts = /* @__PURE__ */ new Map();
 	failures = /* @__PURE__ */ new Map();
 	deps;
-	cacheMs;
+	cacheMsSource;
 	retryMs;
 	revision = 0;
 	disposed = false;
 	constructor(deps) {
 		this.deps = deps;
-		this.cacheMs = typeof deps.cacheMs === "number" && Number.isFinite(deps.cacheMs) ? Math.max(0, Math.trunc(deps.cacheMs)) : DEFAULT_CACHE_MS;
+		this.cacheMsSource = deps.cacheMs;
 		this.retryMs = typeof deps.retryMs === "number" && Number.isFinite(deps.retryMs) ? Math.max(0, Math.trunc(deps.retryMs)) : DEFAULT_RETRY_MS;
+	}
+	/** Current cache lifetime, resolved on every read for volatile config. */
+	cacheMs() {
+		const value = typeof this.cacheMsSource === "function" ? this.cacheMsSource() : this.cacheMsSource;
+		return typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : DEFAULT_CACHE_MS;
 	}
 	/** Last known status without starting a read. */
 	status(ids) {
@@ -658,7 +663,8 @@ var OsInventoryCache = class {
 		const entry = this.entries.get(key);
 		if (entry) {
 			const ageMs = Math.max(0, this.now() - entry.capturedAt);
-			const stale = entry.invalidated || this.cacheMs === 0 || ageMs > this.cacheMs;
+			const cacheMs = this.cacheMs();
+			const stale = entry.invalidated || cacheMs === 0 || ageMs > cacheMs;
 			return this.project(entry, stale, this.inflight.has(key));
 		}
 		const failure = this.failures.get(key);
@@ -679,12 +685,13 @@ var OsInventoryCache = class {
 		const list = this.resolve(ids);
 		const key = cacheKey(list);
 		const entry = this.entries.get(key);
-		const fresh = entry !== void 0 && !entry.invalidated && this.cacheMs > 0 && this.now() - entry.capturedAt <= this.cacheMs;
+		const cacheMs = this.cacheMs();
+		const fresh = entry !== void 0 && !entry.invalidated && cacheMs > 0 && this.now() - entry.capturedAt <= cacheMs;
 		if (entry && fresh && options.force !== true) return {
 			domains: entry.domains,
 			scan: this.project(entry, false, false)
 		};
-		if (entry && !entry.invalidated && this.cacheMs > 0 && options.force !== true) {
+		if (entry && !entry.invalidated && cacheMs > 0 && options.force !== true) {
 			this.background(list, key, options.trigger ?? "request");
 			return {
 				domains: entry.domains,
@@ -822,7 +829,7 @@ var OsInventoryCache = class {
 			stale,
 			refreshing,
 			revision: entry.revision,
-			cacheMs: this.cacheMs,
+			cacheMs: this.cacheMs(),
 			domains,
 			available,
 			unavailable: domains.length - available,
@@ -838,7 +845,7 @@ var OsInventoryCache = class {
 			stale: true,
 			refreshing,
 			revision: this.revision,
-			cacheMs: this.cacheMs,
+			cacheMs: this.cacheMs(),
 			domains: list.map((id) => ({
 				id,
 				available: false,
@@ -1170,7 +1177,7 @@ var EnvSystemService = class extends Service {
 		this.inventoryCache = new OsInventoryCache({
 			read: (ids) => this.readDomains(ids),
 			defaultDomains: () => this.capabilities().reads,
-			cacheMs: config.inventoryCacheMs
+			cacheMs: () => this.config.inventoryCacheMs
 		});
 	}
 	/**

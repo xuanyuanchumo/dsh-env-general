@@ -25,6 +25,10 @@ export interface Config {
 }
 /** Schemastery schema of {@link Config}. */
 export declare const Config: Schema<Config>;
+/** Effective JSON body limit for the panel bridge. */
+export declare function panelBodyLimit(value: number | undefined): number;
+/** Effective per-request abort timeout for the panel bridge. */
+export declare function panelTimeoutMs(value: number | undefined): number;
 /** Minimal structural face of one registered tool. */
 export interface ToolFace {
     execute?: (args: unknown, exec: unknown) => Promise<unknown>;

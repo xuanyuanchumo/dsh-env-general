@@ -411,6 +411,42 @@ const VERSION = (() => {
 		return "0.0.0";
 	}
 })();
+const DEFAULT_MAX_BODY_BYTES = 262144;
+const MIN_MAX_BODY_BYTES = 64;
+const MAX_MAX_BODY_BYTES = 8388608;
+const DEFAULT_TIMEOUT_MS = 6e4;
+const MIN_TIMEOUT_MS = 1e3;
+const MAX_TIMEOUT_MS = 6e5;
+/**
+* Resolve one integer setting to a bounded range.
+*
+* Settings are writable from the DSH settings page, so a stale or hand-edited
+* value must not disable the bridge: a negative body limit would reject every
+* request, and a negative timeout would make `AbortSignal.timeout()` throw
+* before the handler's try/catch. Invalid or missing values keep the documented
+* default, while valid values are clamped rather than rejected so the panel
+* stays usable.
+*/
+function boundedInteger(value, fallback, min, max) {
+	if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+	return Math.min(Math.max(Math.trunc(value), min), max);
+}
+/** Effective JSON body limit for the panel bridge. */
+function panelBodyLimit(value) {
+	return boundedInteger(value, DEFAULT_MAX_BODY_BYTES, MIN_MAX_BODY_BYTES, MAX_MAX_BODY_BYTES);
+}
+/** Effective per-request abort timeout for the panel bridge. */
+function panelTimeoutMs(value) {
+	return boundedInteger(value, DEFAULT_TIMEOUT_MS, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS);
+}
+/** Body limit exceeded while streaming, independent of Content-Length. */
+var BodyTooLargeError = class extends Error {
+	code = "E_TOO_LARGE";
+};
+/** HTTP status for a request-body failure; validation errors stay 400. */
+function requestErrorStatus(error) {
+	return error?.code === "E_TOO_LARGE" ? 413 : 400;
+}
 const SCOPE_DEFS = [
 	{
 		id: "sys",
@@ -562,7 +598,7 @@ function requestAbortSignal(req, res, timeoutMs) {
 	res.once("close", onAbort);
 	if (req.aborted === true || res.destroyed === true) controller.abort();
 	return {
-		signal: AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)]),
+		signal: AbortSignal.any([controller.signal, AbortSignal.timeout(panelTimeoutMs(timeoutMs))]),
 		dispose() {
 			req.off("aborted", onAbort);
 			res.off("close", onAbort);
@@ -634,7 +670,7 @@ function guard(req, res, method, config) {
 			return false;
 		}
 		const length = Number(req.headers["content-length"] ?? "0");
-		if (Number.isFinite(length) && length > config.maxBodyBytes) {
+		if (Number.isFinite(length) && length > panelBodyLimit(config.maxBodyBytes)) {
 			json(res, 413, {
 				ok: false,
 				error: {
@@ -653,7 +689,7 @@ async function readBody(req, max) {
 	for await (const chunk of req) {
 		const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
 		size += buffer.length;
-		if (size > max) throw new Error("body too large");
+		if (size > max) throw new BodyTooLargeError("body too large");
 		chunks.push(buffer);
 	}
 	return Buffer.concat(chunks).toString("utf8");
@@ -867,7 +903,7 @@ async function buildOverview(tools, requestedScope, core, options = {}) {
 		journalTotal,
 		warnings
 	};
-	if (options.cache) {
+	if (options.cache && warnings.length === 0) {
 		if (options.cache.size >= 12) {
 			const oldest = options.cache.keys().next().value;
 			if (oldest !== void 0 && oldest !== cacheKey) options.cache.delete(oldest);
@@ -1149,7 +1185,7 @@ function createRoutes(ctx, config, lifecycle) {
 				}
 				if (!guard(req, res, "POST", config)) return;
 				try {
-					const body = JSON.parse(await readBody(req, config.maxBodyBytes));
+					const body = JSON.parse(await readBody(req, panelBodyLimit(config.maxBodyBytes)));
 					if (typeof body.enabled !== "boolean") throw new Error("enabled must be a boolean");
 					const core = coreOf(ctx);
 					const system = systemOf(ctx);
@@ -1202,7 +1238,7 @@ function createRoutes(ctx, config, lifecycle) {
 						data: await buildMachineStatus(ctx)
 					});
 				} catch (error) {
-					json(res, 400, {
+					json(res, requestErrorStatus(error), {
 						ok: false,
 						error: errorBody(error)
 					});
@@ -1300,9 +1336,9 @@ function createRoutes(ctx, config, lifecycle) {
 			auth: "anonymous",
 			handler: async (req, res) => {
 				if (!guard(req, res, "POST", config)) return;
-				const abort = requestAbortSignal(req, res, config.timeoutMs);
+				const abort = requestAbortSignal(req, res, panelTimeoutMs(config.timeoutMs));
 				try {
-					const body = JSON.parse(await readBody(req, config.maxBodyBytes));
+					const body = JSON.parse(await readBody(req, panelBodyLimit(config.maxBodyBytes)));
 					if (typeof body.name !== "string") throw new Error("name is required");
 					const args = body.args === void 0 ? {} : body.args;
 					if (args === null || typeof args !== "object" || Array.isArray(args)) throw new Error("args must be an object");
@@ -1313,7 +1349,7 @@ function createRoutes(ctx, config, lifecycle) {
 						data
 					});
 				} catch (error) {
-					if (!res.destroyed) json(res, 400, {
+					if (!res.destroyed) json(res, requestErrorStatus(error), {
 						ok: false,
 						error: errorBody(error)
 					});
@@ -1387,9 +1423,9 @@ function createRoutes(ctx, config, lifecycle) {
 			auth: "anonymous",
 			handler: async (req, res) => {
 				if (!guard(req, res, "POST", config)) return;
-				const abort = requestAbortSignal(req, res, config.timeoutMs);
+				const abort = requestAbortSignal(req, res, panelTimeoutMs(config.timeoutMs));
 				try {
-					const body = JSON.parse(await readBody(req, config.maxBodyBytes));
+					const body = JSON.parse(await readBody(req, panelBodyLimit(config.maxBodyBytes)));
 					const rt = liveRuntime();
 					if (!rt?.resolveConfigConflict || !rt.discardConfigChanges) {
 						json(res, 501, {
@@ -1420,7 +1456,7 @@ function createRoutes(ctx, config, lifecycle) {
 						data
 					});
 				} catch (error) {
-					if (!res.destroyed) json(res, 400, {
+					if (!res.destroyed) json(res, requestErrorStatus(error), {
 						ok: false,
 						error: errorBody(error)
 					});
@@ -1447,4 +1483,4 @@ function apply(ctx, config) {
 		};
 	}, "dsh-env-client: routes");
 }
-export { Config, apply, buildEffectiveEntries, buildOsView, buildOverview, buildPaths, createRoutes, inject, invokeTool, name, requestAbortSignal };
+export { Config, apply, buildEffectiveEntries, buildOsView, buildOverview, buildPaths, createRoutes, inject, invokeTool, name, panelBodyLimit, panelTimeoutMs, requestAbortSignal };

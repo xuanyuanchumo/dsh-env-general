@@ -1,6 +1,6 @@
 # DSH 宿主与社区插件实践
 
-> 状态：v0.9.36 调研稿。宿主基线 `@deepseek-ai/dsh-* 0.2.3-alpha.4`、`@deepseek-ai/cordis 4.1.0`；本项目为 pnpm workspace 六包插件。本文只记录可核对的宿主契约、本项目现状和可落地差距，不把宿主内部实现当作稳定 API。
+> 状态：v0.9.57 调研稿。宿主基线 `@deepseek-ai/dsh-* 0.2.3-alpha.4`、`@deepseek-ai/cordis 4.1.0`，并实测 `0.3.0-rc.1`；本项目为 pnpm workspace 六包插件。本文只记录可核对的宿主契约、本项目现状和可落地差距，不把宿主内部实现当作稳定 API。
 
 ## 1. 宿主能力基线
 
@@ -101,7 +101,7 @@ bundle (宿主装配/配置 schema)
 - 事件命名用 `域/动作`（`env/changed`、`runtime/source-added`），payload 只带 id 与摘要，不带明文。
 - 测试按“纯函数单测 → 服务集成 → 工具契约 → 面板组件 → 沙箱 e2e → 真机 verify”分层；覆盖率阈值按包设置，core 最高。
 
-## 5. 已落地的改进（截至 v0.9.29）
+## 5. 已落地的改进（截至 v0.9.57）
 
 1. 插值遇未知引用不再中断后续已知引用，且保留环检测与 `$$` 转义。
 2. 命名 `profile:<name>`/`session:<name>` 不再叠加同级 active 选择，消除跨 profile/session 串值。
@@ -172,3 +172,7 @@ v0.9.53 修正了一个更根本的假设：插件不该替宿主划版本上界
 因此本项目改为“下限 + 运行期能力契约”：`engines.dsh` 只留 `>=0.2.3-alpha.2`；`probeHostContract` 在挂载时探测 `cordis`/`storage`/`settings`/`credentials`/`approval`/`workingDirectory`/`tools` 的结构，只有 `cordis` 缺失才抛 `E_HOST_INCOMPATIBLE`，其余降级并在诊断/health 中可见。`tier`（verified/forward/unverified）只用于展示，不参与任何分支——这样宿主升级后只要结构契约不变，插件无需重发；结构真的变了，也会给出明确的能力 id，而不是模糊的“版本不兼容”。版本发现本身是尽力而为：asar 内 resolve 不到宿主清单就记 unverified，不影响加载。
 
 v0.9.55 把同一原则用到“管理员权限切换”。宿主桌面主进程用 `requestSingleInstanceLock()` 保证单实例，锁被占用时新实例直接退出；Windows 没有原地提升令牌的 API；而 Electron 的 job object 会在桌面退出时清理 `detached` 子进程（真实实验为 KILLED）。三条约束合起来否定了“运行中自动切管理员”和“后台等待退出再 UAC”两种方案。插件改为只读识别 `desktop`/`cli`/`unsupported`：桌面主 CLI 子进程虽不设置 `DSH_DESKTOP_NODE_EXECUTABLE`，但由主进程以 `stdio[3]="ipc"` 启动，`ELECTRON_RUN_AS_NODE=1` 下 `process.versions.electron`、`process.send` 与 `process.execPath` 同时成立；`dsh.cmd` 复用同一 Electron 运行时但没有 IPC，仍归 CLI。面板给出精确的 `Start-Process -FilePath '<exe>' -Verb RunAs` 供用户退出后执行，CLI 提示管理员终端重跑 `dsh`。`/machine` 的提权门禁与 `sys` 可写判定不变，自动 UAC 仍然不做。结论是：**能引导用户切换，不能替用户切换**；这比依赖宿主私有 `elevate.exe` 或留下后台提权助手更符合最小权限与未来宿主兼容。
+
+v0.9.56 修的是门禁自身的跨平台误报：文档从两指标改成“语句/分支/函数/行”后，`hasCoverage` 仍把第二项当行覆盖；Windows 恰好命中历史两指标行，Linux 才暴露。修复为“首项=语句、末项=行”，保留 0.75 容差，不降低包内阈值。对插件的启示是：文档数字校验也属于 CI 逻辑，必须用多平台实际值做负向/正向断言，不能只在开发机碰巧通过。
+
+v0.9.57 把 v0.9.52 的“volatile 字段必须实时读取”推进到缓存内部：`inventoryCacheMs` 此前在 `OsInventoryCache` 构造时被固化成数字，设置页改动要等宿主重启；现在依赖注入接受 getter，服务每次 `get/status/project` 重新解析。面板桥接同时补了输入边界：`maxBodyBytes`/`timeoutMs` 归一到 64 B–8 MiB / 1–600 s，无 `Content-Length` 的分块体超限也返回 413，带 `warnings` 的概览不再写入缓存。这里没有新增宿主 API，也没有把告警当成可缓存的成功结果；对宿主升级的兼容策略仍是“能力探测 + 默认降级”，不依赖设置页的具体表单实现。

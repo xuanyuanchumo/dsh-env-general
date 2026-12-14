@@ -12,6 +12,8 @@ import {
   buildPaths,
   createRoutes,
   invokeTool,
+  panelBodyLimit,
+  panelTimeoutMs,
   requestAbortSignal,
   type ToolRegistry,
 } from "../src/index.js";
@@ -773,6 +775,38 @@ describe("panel HTTP routes", () => {
     expect(jsonBody(res).error).toMatchObject({ code: "E_TOO_LARGE" });
   });
 
+  it("rejects an oversized streamed body even without Content-Length", async () => {
+    const body = JSON.stringify({
+      name: "env_list",
+      args: { scope: "user", padding: "x".repeat(config.maxBodyBytes) },
+    });
+    const res = await call(
+      tool,
+      request({
+        method: "POST",
+        body,
+        headers: { "content-type": "application/json", host: "127.0.0.1" },
+      }),
+    );
+    expect(res.statusCode).toBe(413);
+    expect(jsonBody(res).error).toMatchObject({ code: "E_TOO_LARGE" });
+  });
+
+  it("bounds body and timeout settings and tolerates invalid values", () => {
+    expect(panelBodyLimit(undefined)).toBe(262_144);
+    expect(panelBodyLimit(Number.NaN)).toBe(262_144);
+    expect(panelBodyLimit(-1)).toBe(64);
+    expect(panelBodyLimit(0)).toBe(64);
+    expect(panelBodyLimit(1e12)).toBe(8 * 1024 * 1024);
+    expect(panelTimeoutMs(undefined)).toBe(60_000);
+    expect(panelTimeoutMs(Number.POSITIVE_INFINITY)).toBe(60_000);
+    expect(panelTimeoutMs(0)).toBe(1_000);
+    expect(panelTimeoutMs(1e12)).toBe(600_000);
+    const abort = requestAbortSignal(request({}), response(), -1);
+    expect(abort.signal.aborted).toBe(false);
+    abort.dispose();
+  });
+
   it("rejects malformed JSON, missing names and non-object args", async () => {
     const badJson = await call(
       tool,
@@ -1158,6 +1192,29 @@ describe("overview robustness", () => {
     expect(resolves).toBe(1);
   });
 
+  it("does not cache an overview assembled with warnings", async () => {
+    let failing = true;
+    let countCalls = 0;
+    const core = {
+      count: async (scope: string) => {
+        countCalls += 1;
+        if (failing) throw new Error("inventory not ready");
+        return { scope, revision: 3, total: 0 };
+      },
+    };
+    const cache = new Map<string, { signature: string; data: Record<string, unknown> }>();
+    const first = await buildOverview(tools, "user", core, { mode: "summary", cache });
+    expect((first.warnings as string[]).length).toBeGreaterThan(0);
+    expect(cache.size).toBe(0);
+
+    failing = false;
+    const second = await buildOverview(tools, "user", core, { mode: "summary", cache });
+    expect(second).not.toBe(first);
+    expect(second.warnings).toEqual([]);
+    expect(cache.size).toBe(1);
+    expect(countCalls).toBeGreaterThan(6);
+  });
+
   it("does not share one cached overview between panel sessions", async () => {
     let resolves = 0;
     const core = {
@@ -1239,7 +1296,8 @@ describe("overview robustness", () => {
         headers: { "content-type": "application/json" },
       }),
     );
-    expect(oversize.statusCode).toBe(400);
+    expect(oversize.statusCode).toBe(413);
+    expect(jsonBody(oversize).error).toMatchObject({ code: "E_TOO_LARGE" });
   });
 });
 

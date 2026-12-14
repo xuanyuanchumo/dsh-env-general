@@ -20,6 +20,7 @@ const profileDir = join(sandbox, "home", "profiles", profile);
 const projectDir = join(sandbox, "demo-project");
 const checks = [];
 const errors = [];
+let expected413Errors = 0;
 let server;
 let browser;
 
@@ -200,7 +201,16 @@ async function main() {
   });
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   page.on("console", (message) => {
-    if (message.type() === "error") errors.push(`console: ${message.text()}`);
+    if (message.type() !== "error") return;
+    const text = `console: ${message.text()}`;
+    // The intentional 413 probe below is a successful assertion, but Chrome
+    // still logs the failed network request. Consume that one expected error
+    // without weakening the final "no browser errors" check for real failures.
+    if (expected413Errors > 0 && message.text().includes("413 (Payload Too Large)")) {
+      expected413Errors -= 1;
+      return;
+    }
+    errors.push(text);
   });
   page.on("pageerror", (error) => errors.push(`pageerror: ${error.message}`));
   await page.goto(url, { waitUntil: "networkidle", timeout: 90_000 });
@@ -241,6 +251,28 @@ async function main() {
     return { status: response.status, body: await response.json() };
   });
   check("health endpoint", health.status === 200 && health.body.ok === true);
+
+  expected413Errors = 1;
+  const oversize = await page.evaluate(async () => {
+    const response = await fetch("/api/dsh-env/tool", {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        name: "env_list",
+        args: { scope: "user", padding: "x".repeat(300000) },
+      }),
+    });
+    return {
+      status: response.status,
+      body: await response.json(),
+    };
+  });
+  await page.waitForTimeout(100);
+  check(
+    "oversized panel body returns 413",
+    oversize.status === 413 && oversize.body?.error?.code === "E_TOO_LARGE",
+  );
 
   const machine = await page.evaluate(async () => {
     const response = await fetch("/api/dsh-env/machine", { credentials: "include" });

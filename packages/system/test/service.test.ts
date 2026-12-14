@@ -52,6 +52,17 @@ describe("EnvSystemService", () => {
     expect(inventory).toHaveBeenCalledTimes(1);
   });
 
+  it("applies a live inventory cache setting without restarting the service", async () => {
+    const live = { ...config, inventoryCacheMs: 100 };
+    const service = new EnvSystemService(new Context(), live, fakeDeps("win32"));
+    const first = await service.inventory(["user"]);
+    expect(first.scan.cacheMs).toBe(100);
+    live.inventoryCacheMs = 0;
+    const second = await service.inventory(["user"]);
+    expect(second.scan.cacheMs).toBe(0);
+    expect(second.scan.revision).toBe(2);
+  });
+
   it("invalidates on demand and swallows a failed background status scan", async () => {
     const service = new EnvSystemService(new Context(), config, fakeDeps("win32"));
     service.invalidate();

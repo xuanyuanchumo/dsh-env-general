@@ -184,7 +184,8 @@ export class EnvSystemService extends Service {
     this.inventoryCache = new OsInventoryCache({
       read: (ids) => this.readDomains(ids),
       defaultDomains: () => this.capabilities().reads as OsDomain[],
-      cacheMs: config.inventoryCacheMs,
+      // Resolve on every read: `inventoryCacheMs` is a volatile settings field.
+      cacheMs: () => this.config.inventoryCacheMs,
     });
   }
 

@@ -66,6 +66,53 @@ const VERSION = (() => {
   }
 })();
 
+const DEFAULT_MAX_BODY_BYTES = 262_144;
+const MIN_MAX_BODY_BYTES = 64;
+const MAX_MAX_BODY_BYTES = 8 * 1024 * 1024;
+const DEFAULT_TIMEOUT_MS = 60_000;
+const MIN_TIMEOUT_MS = 1_000;
+const MAX_TIMEOUT_MS = 600_000;
+
+/**
+ * Resolve one integer setting to a bounded range.
+ *
+ * Settings are writable from the DSH settings page, so a stale or hand-edited
+ * value must not disable the bridge: a negative body limit would reject every
+ * request, and a negative timeout would make `AbortSignal.timeout()` throw
+ * before the handler's try/catch. Invalid or missing values keep the documented
+ * default, while valid values are clamped rather than rejected so the panel
+ * stays usable.
+ */
+function boundedInteger(
+  value: number | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.min(Math.max(Math.trunc(value), min), max);
+}
+
+/** Effective JSON body limit for the panel bridge. */
+export function panelBodyLimit(value: number | undefined): number {
+  return boundedInteger(value, DEFAULT_MAX_BODY_BYTES, MIN_MAX_BODY_BYTES, MAX_MAX_BODY_BYTES);
+}
+
+/** Effective per-request abort timeout for the panel bridge. */
+export function panelTimeoutMs(value: number | undefined): number {
+  return boundedInteger(value, DEFAULT_TIMEOUT_MS, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS);
+}
+
+/** Body limit exceeded while streaming, independent of Content-Length. */
+class BodyTooLargeError extends Error {
+  readonly code = "E_TOO_LARGE";
+}
+
+/** HTTP status for a request-body failure; validation errors stay 400. */
+function requestErrorStatus(error: unknown): number {
+  return (error as { code?: unknown } | undefined)?.code === "E_TOO_LARGE" ? 413 : 400;
+}
+
 const SCOPE_DEFS = [
   { id: "sys", label: "系统", readOnly: true },
   { id: "user", label: "当前用户", readOnly: false },
@@ -317,7 +364,10 @@ export function requestAbortSignal(
   ) {
     controller.abort();
   }
-  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)]);
+  const signal = AbortSignal.any([
+    controller.signal,
+    AbortSignal.timeout(panelTimeoutMs(timeoutMs)),
+  ]);
   return {
     signal,
     dispose() {
@@ -403,7 +453,7 @@ function guard(
       return false;
     }
     const length = Number(req.headers["content-length"] ?? "0");
-    if (Number.isFinite(length) && length > config.maxBodyBytes) {
+    if (Number.isFinite(length) && length > panelBodyLimit(config.maxBodyBytes)) {
       json(res, 413, { ok: false, error: { code: "E_TOO_LARGE", message: "body too large" } });
       return false;
     }
@@ -417,7 +467,7 @@ async function readBody(req: IncomingMessage, max: number): Promise<string> {
   for await (const chunk of req) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     size += buffer.length;
-    if (size > max) throw new Error("body too large");
+    if (size > max) throw new BodyTooLargeError("body too large");
     chunks.push(buffer);
   }
   return Buffer.concat(chunks).toString("utf8");
@@ -762,7 +812,10 @@ export async function buildOverview(
     journalTotal,
     warnings,
   };
-  if (options.cache) {
+  // A payload built with warnings is not a complete snapshot: caching it would
+  // pin a transient service/tool failure until the next write invalidated the
+  // entry. Retry instead, so recovery is visible on the next panel refresh.
+  if (options.cache && warnings.length === 0) {
     if (options.cache.size >= 12) {
       const oldest = options.cache.keys().next().value;
       if (oldest !== undefined && oldest !== cacheKey) options.cache.delete(oldest);
@@ -1071,7 +1124,7 @@ export function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSign
         }
         if (!guard(req, res, "POST", config)) return;
         try {
-          const body = JSON.parse(await readBody(req, config.maxBodyBytes)) as {
+          const body = JSON.parse(await readBody(req, panelBodyLimit(config.maxBodyBytes))) as {
             enabled?: unknown;
             confirm?: unknown;
           };
@@ -1128,7 +1181,7 @@ export function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSign
           overviewCache.clear();
           json(res, 200, { ok: true, data: await buildMachineStatus(ctx) });
         } catch (error) {
-          json(res, 400, { ok: false, error: errorBody(error) });
+          json(res, requestErrorStatus(error), { ok: false, error: errorBody(error) });
         }
       },
     },
@@ -1232,9 +1285,9 @@ export function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSign
       auth: "anonymous",
       handler: async (req, res) => {
         if (!guard(req, res, "POST", config)) return;
-        const abort = requestAbortSignal(req, res, config.timeoutMs);
+        const abort = requestAbortSignal(req, res, panelTimeoutMs(config.timeoutMs));
         try {
-          const body = JSON.parse(await readBody(req, config.maxBodyBytes)) as {
+          const body = JSON.parse(await readBody(req, panelBodyLimit(config.maxBodyBytes))) as {
             name?: unknown;
             args?: unknown;
           };
@@ -1251,7 +1304,9 @@ export function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSign
           overviewCache.clear();
           if (!res.destroyed) json(res, 200, { ok: true, data });
         } catch (error) {
-          if (!res.destroyed) json(res, 400, { ok: false, error: errorBody(error) });
+          if (!res.destroyed) {
+            json(res, requestErrorStatus(error), { ok: false, error: errorBody(error) });
+          }
         } finally {
           abort.dispose();
         }
@@ -1324,9 +1379,9 @@ export function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSign
       auth: "anonymous",
       handler: async (req, res) => {
         if (!guard(req, res, "POST", config)) return;
-        const abort = requestAbortSignal(req, res, config.timeoutMs);
+        const abort = requestAbortSignal(req, res, panelTimeoutMs(config.timeoutMs));
         try {
-          const body = JSON.parse(await readBody(req, config.maxBodyBytes)) as {
+          const body = JSON.parse(await readBody(req, panelBodyLimit(config.maxBodyBytes))) as {
             action?: unknown;
             choices?: unknown;
           };
@@ -1363,7 +1418,9 @@ export function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSign
           overviewCache.clear();
           if (!res.destroyed) json(res, 200, { ok: true, data });
         } catch (error) {
-          if (!res.destroyed) json(res, 400, { ok: false, error: errorBody(error) });
+          if (!res.destroyed) {
+            json(res, requestErrorStatus(error), { ok: false, error: errorBody(error) });
+          }
         } finally {
           abort.dispose();
         }

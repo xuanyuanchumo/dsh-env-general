@@ -44,6 +44,36 @@ describe("OsInventoryCache", () => {
     expect(read).toHaveBeenCalledTimes(2);
   });
 
+  it("re-resolves a dynamic cache lifetime without restarting the cache", async () => {
+    let now = 1_000;
+    let cacheMs = 100;
+    const read = vi.fn(async () => [row("user", { A: "1" })]);
+    const cache = new OsInventoryCache({
+      read,
+      defaultDomains: () => ["user"],
+      cacheMs: () => cacheMs,
+      now: () => now,
+    });
+    const first = await cache.get();
+    expect(first.scan.cacheMs).toBe(100);
+    // A settings-page edit to 0 means "always re-read"; the next get() must
+    // observe it immediately instead of keeping the constructor snapshot.
+    cacheMs = 0;
+    const second = await cache.get();
+    expect(second.scan.revision).toBe(2);
+    expect(second.scan.cacheMs).toBe(0);
+    expect(cache.status().stale).toBe(true);
+    expect(read).toHaveBeenCalledTimes(2);
+    // A later increase takes effect for the next read as well, and reuse
+    // resumes without another scan.
+    cacheMs = 500;
+    now += 100;
+    const third = await cache.get();
+    expect(third.scan.revision).toBe(2);
+    expect(third.scan.cacheMs).toBe(500);
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
   it("serves a stale snapshot once and refreshes in the background", async () => {
     const read = vi
       .fn()

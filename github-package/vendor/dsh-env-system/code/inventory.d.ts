@@ -64,7 +64,12 @@ export interface OsInventoryOptions {
 export interface OsInventoryDeps {
     read: (ids: readonly OsDomain[]) => Promise<OsDomainRead[]>;
     defaultDomains: () => readonly OsDomain[];
-    cacheMs?: number;
+    /**
+     * Cache lifetime in milliseconds. A function keeps host settings live:
+     * `Config.inventoryCacheMs` is volatile, so reading it once in the constructor
+     * would silently ignore a settings-page change until the next host restart.
+     */
+    cacheMs?: number | (() => number | undefined);
     now?: () => number;
     /** Minimum gap between two failed scans of the same domain set. */
     retryMs?: number;
@@ -81,11 +86,13 @@ export declare class OsInventoryCache {
     private readonly starts;
     private readonly failures;
     private readonly deps;
-    private readonly cacheMs;
+    private readonly cacheMsSource;
     private readonly retryMs;
     private revision;
     private disposed;
     constructor(deps: OsInventoryDeps);
+    /** Current cache lifetime, resolved on every read for volatile config. */
+    private cacheMs;
     /** Last known status without starting a read. */
     status(ids?: readonly OsDomain[]): OsScanView;
     /** Read a set, reusing a fresh snapshot when possible. */
