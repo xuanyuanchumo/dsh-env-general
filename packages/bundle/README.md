@@ -15,4 +15,4 @@ dsh plugin --profile <name> add dsh-env-general
 dsh --profile <name> --dump-config
 ```
 
-The capability packages do not declare `dsh.bundle`; only this package does.
+The capability packages do not declare `dsh.bundle`; only this package does. They are `private` workspace packages and are not published separately. This package is the only public npm entry point; the five layers ship inside its `bundledDependencies`.

@@ -1,0 +1,7 @@
+{
+  "dictionaryKeys": 605,
+  "staticMisses": 0,
+  "uniqueStaticMisses": 0,
+  "templateLiterals": 151,
+  "note": "静态字面量按 translateText 的真实查表口径（解码转义 + 去首尾空白）与词典比对；模板字面量只做保守计数，未判定 TEXT_MORE_PATTERNS，数字不得增长；下降后同步更新本文件。"
+}

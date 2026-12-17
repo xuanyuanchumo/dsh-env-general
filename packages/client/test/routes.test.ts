@@ -1366,7 +1366,7 @@ describe("panel mounting", () => {
     await new Promise((resolve) => setTimeout(resolve, 260));
     expect(res.body).toContain("event: changed");
     lifecycle.abort();
-    await rm(dataDir, { recursive: true, force: true });
+    await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   it("answers a long poll when a watched document moves", async () => {
@@ -1408,7 +1408,7 @@ describe("panel mounting", () => {
       body.data.watchNextRetryAt === null || typeof body.data.watchNextRetryAt === "number",
     ).toBe(true);
     lifecycle.abort();
-    await rm(dataDir, { recursive: true, force: true });
+    await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   it("wakes a long poll from the in-process env/changed bus", async () => {
@@ -1560,7 +1560,7 @@ describe("panel mounting", () => {
       await call(overview, request({ url: "/api/dsh-env/overview?scope=user" })),
     ) as { data: { runtimes: Array<{ id: string }> } };
     expect(second.data.runtimes[0]?.id).toBe("node-v2");
-    await rm(dataDir, { recursive: true, force: true });
+    await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   it("resolves field-level conflicts through the runtime controller", async () => {

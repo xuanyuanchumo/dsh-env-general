@@ -17,6 +17,14 @@ export interface BlobStore {
     put(name: string, data: string, options?: {
         durable?: boolean;
     }): Promise<void>;
+    /**
+     * Append one record without rewriting earlier bytes. Used by the independent
+     * audit archive, whose contract is append-only and survives journal pruning.
+     * Backends that cannot append may omit this method; callers degrade safely.
+     */
+    append?(name: string, data: string, options?: {
+        durable?: boolean;
+    }): Promise<void>;
     get(name: string): Promise<string | undefined>;
     delete(name: string): Promise<void>;
     /** One-level listing under a prefix such as `snapshots` or `journal`. */
@@ -26,6 +34,7 @@ export interface BlobStore {
 export declare class MemoryBlobStore implements BlobStore {
     private readonly entries;
     put(name: string, data: string): Promise<void>;
+    append(name: string, data: string): Promise<void>;
     get(name: string): Promise<string | undefined>;
     delete(name: string): Promise<void>;
     list(prefix: string): Promise<string[]>;
@@ -36,6 +45,9 @@ export declare class FileBlobStore implements BlobStore {
     constructor(root: string);
     private pathFor;
     put(name: string, data: string, options?: {
+        durable?: boolean;
+    }): Promise<void>;
+    append(name: string, data: string, options?: {
         durable?: boolean;
     }): Promise<void>;
     get(name: string): Promise<string | undefined>;

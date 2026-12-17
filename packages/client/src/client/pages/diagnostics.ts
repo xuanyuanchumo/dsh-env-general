@@ -39,7 +39,7 @@ export function createDiagnosticsPage(ui: Ui) {
                   { className: "dsh-env-diag-meta" },
                   `${row.scope} · ${row.code}` + (row.key ? ` · ${row.key}` : ""),
                 ),
-                row.fix ? h("div", { className: "dsh-env-diag-meta" }, "建议：" + row.fix) : null,
+                row.fix ? h("div", { className: "dsh-env-diag-meta" }, "建议：", row.fix) : null,
               ),
             ),
           )

@@ -1,7 +1,8 @@
 import { EnvError, ErrorCode } from "dsh-env-core";
+import { idleTimeout } from "./idle-timeout.js";
 import { verifySourceSignatureBytes, type SourceSignatureMetadata } from "./signature.js";
 import { SOURCE_FORMATS, type SourceFormat, type SourceSpec } from "./types.js";
-import { parseVersion } from "./versions.js";
+import { compareVersions, parseVersion } from "./versions.js";
 
 /** Hard cap for one index response body; protects memory from runaway indexes. */
 export const MAX_SOURCE_INDEX_BYTES = 16 * 1024 * 1024;
@@ -334,6 +335,75 @@ function adoptiumEntry(raw: Record<string, unknown>): IndexEntry | undefined {
   };
 }
 
+/** Derive the python-build-standalone target triple for this platform. */
+function pythonTarget(platform: NodeJS.Platform, arch: string): string | undefined {
+  const cpu = arch === "x64" ? "x86_64" : arch === "arm64" ? "aarch64" : undefined;
+  if (!cpu) return undefined;
+  if (platform === "win32") return `${cpu}-pc-windows-msvc`;
+  if (platform === "darwin") return `${cpu}-apple-darwin`;
+  if (platform === "linux") return `${cpu}-unknown-linux-gnu`;
+  return undefined;
+}
+
+/**
+ * python-build-standalone release payload. GitHub returns one release object
+ * (`/releases/latest`) or an array (`/releases?per_page=N`); both are accepted.
+ * Assets are named `cpython-<version>[<pre>]+<release>-<target>-install_only.tar.gz`.
+ */
+function pythonEntries(payload: string, platform: NodeJS.Platform, arch: string): IndexEntry[] {
+  const target = pythonTarget(platform, arch);
+  if (!target) return [];
+  let data: unknown;
+  try {
+    data = JSON.parse(payload);
+  } catch {
+    throw new EnvError(ErrorCode.providerFailed, "Python index is not valid JSON");
+  }
+  if (!data || typeof data !== "object") {
+    throw new EnvError(ErrorCode.providerFailed, "Python index must be an object or array");
+  }
+  const releases = Array.isArray(data) ? data : [data];
+  const rows: IndexEntry[] = [];
+  const seen = new Set<string>();
+  for (const item of releases) {
+    if (!item || typeof item !== "object") continue;
+    const release = item as { draft?: unknown; prerelease?: unknown; assets?: unknown };
+    if (release.draft === true || release.prerelease === true || !Array.isArray(release.assets)) {
+      continue;
+    }
+    for (const raw of release.assets) {
+      if (!raw || typeof raw !== "object") continue;
+      const asset = raw as {
+        name?: unknown;
+        browser_download_url?: unknown;
+        digest?: unknown;
+        size?: unknown;
+      };
+      if (typeof asset.name !== "string" || typeof asset.browser_download_url !== "string")
+        continue;
+      const match =
+        /^cpython-(\d+\.\d+\.\d+)((?:a|b|rc)\d+)?\+([^-]+)-(.+)-install_only\.tar\.gz$/u.exec(
+          asset.name,
+        );
+      if (!match || match[4] !== target) continue;
+      const core = match[1]!;
+      const pre = match[2];
+      const version = pre ? `${core}-${pre}` : core;
+      if (seen.has(version)) continue;
+      seen.add(version);
+      const digest =
+        typeof asset.digest === "string" ? asset.digest.replace(/^sha256:/iu, "") : undefined;
+      pushRow(rows, {
+        version,
+        url: asset.browser_download_url,
+        sha256: digest && /^[0-9a-f]{64}$/iu.test(digest) ? digest.toLowerCase() : undefined,
+        size: typeof asset.size === "number" ? asset.size : undefined,
+      });
+    }
+  }
+  return rows.sort((left, right) => compareVersions(right.version, left.version));
+}
+
 /** Derive the repository base from a Maven metadata URL so mirrors stay mirrors. */
 function mavenBase(sourceUrl?: string): string {
   const official = "https://repo.maven.apache.org/maven2";
@@ -520,6 +590,7 @@ export function parseIndex(
   if (format === "maven") return mavenEntries(payload, sourceUrl);
   if (format === "npm") return npmEntries(payload);
   if (format === "gradle") return gradleEntries(payload);
+  if (format === "python") return pythonEntries(payload, platform, arch);
   if (format === "github") return githubEntries(payload, platform, arch);
   if (format === "html") return htmlEntries(payload, sourceUrl);
 
@@ -559,7 +630,11 @@ export interface IndexFetch {
 }
 
 /** Read an index body with a hard cap, cancelling the stream once it is exceeded. */
-async function readIndexBody(response: Response, url: string): Promise<Buffer> {
+async function readIndexBody(
+  response: Response,
+  url: string,
+  onActivity?: () => void,
+): Promise<Buffer> {
   const length = Number(response.headers.get("content-length") ?? "0") || undefined;
   if (length !== undefined && length > MAX_SOURCE_INDEX_BYTES) {
     throw new EnvError(
@@ -577,6 +652,7 @@ async function readIndexBody(response: Response, url: string): Promise<Buffer> {
       const { done, value } = await reader.read();
       if (done) break;
       if (!value) continue;
+      onActivity?.();
       total += value.byteLength;
       if (total > MAX_SOURCE_INDEX_BYTES) {
         await reader.cancel().catch(() => undefined);
@@ -603,51 +679,71 @@ export async function fetchIndexMeta(
   signal?: AbortSignal,
   etag?: string,
 ): Promise<IndexFetch> {
-  const timeout = AbortSignal.timeout(timeoutMs);
-  const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
-  let response: Response;
+  const watchdog = idleTimeout(timeoutMs, signal);
+  const window = timeoutMs >= 1_000 ? `${Math.round(timeoutMs / 1_000)}s` : `${timeoutMs}ms`;
+  const stalled = (): EnvError =>
+    new EnvError(ErrorCode.network, `index stalled: no data from ${source.url} for ${window}`);
   try {
-    response = await fetch(source.url, {
-      signal: combined,
-      redirect: "follow",
-      headers: etag ? { "if-none-match": etag } : undefined,
-    });
-  } catch (error) {
-    throw new EnvError(
-      ErrorCode.network,
-      `cannot fetch ${source.url}: ${(error as Error).message}`,
-    );
-  }
-  if (response.status === 304 && etag) {
+    let response: Response;
+    try {
+      response = await fetch(source.url, {
+        signal: watchdog.signal,
+        redirect: "follow",
+        headers: {
+          "user-agent": "dsh-env-general",
+          ...(etag ? { "if-none-match": etag } : {}),
+        },
+      });
+      watchdog.reset();
+    } catch (error) {
+      if (watchdog.timedOut()) throw stalled();
+      throw new EnvError(
+        ErrorCode.network,
+        `cannot fetch ${source.url}: ${(error as Error).message}`,
+      );
+    }
+    if (response.status === 304 && etag) {
+      return {
+        rows: [],
+        etag: response.headers.get("etag") ?? etag,
+        notModified: true,
+      };
+    }
+    if (!response.ok) {
+      throw new EnvError(ErrorCode.network, `${source.url} returned HTTP ${response.status}`);
+    }
+    let content: Buffer;
+    try {
+      content = await readIndexBody(response, source.url, () => watchdog.reset());
+    } catch (error) {
+      if (watchdog.timedOut()) throw stalled();
+      throw error;
+    }
+    // The body is complete: stop charging the idle window while parsing JSON
+    // or verifying the detached signature (which has its own timeout).
+    watchdog.dispose();
+    let signature: SourceSignatureMetadata | undefined;
+    if (source.indexSignature) {
+      signature = await verifySourceSignatureBytes(content, source.indexSignature, source.url, {
+        timeoutMs,
+        signal,
+      });
+    }
     return {
-      rows: [],
-      etag: response.headers.get("etag") ?? etag,
-      notModified: true,
+      rows: parseIndex(
+        source.format,
+        content.toString("utf8"),
+        process.platform,
+        process.arch,
+        source.url,
+      ),
+      etag: response.headers.get("etag") ?? undefined,
+      notModified: false,
+      ...(signature ? { signature } : {}),
     };
+  } finally {
+    watchdog.dispose();
   }
-  if (!response.ok) {
-    throw new EnvError(ErrorCode.network, `${source.url} returned HTTP ${response.status}`);
-  }
-  const content = await readIndexBody(response, source.url);
-  let signature: SourceSignatureMetadata | undefined;
-  if (source.indexSignature) {
-    signature = await verifySourceSignatureBytes(content, source.indexSignature, source.url, {
-      timeoutMs,
-      signal,
-    });
-  }
-  return {
-    rows: parseIndex(
-      source.format,
-      content.toString("utf8"),
-      process.platform,
-      process.arch,
-      source.url,
-    ),
-    etag: response.headers.get("etag") ?? undefined,
-    notModified: false,
-    ...(signature ? { signature } : {}),
-  };
 }
 
 /** Fetch and parse one source index. */

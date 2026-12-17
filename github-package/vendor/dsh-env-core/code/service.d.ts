@@ -25,6 +25,14 @@ export interface Config {
     /** Flush journal files and the state pointer to disk before resolving. */
     journalFsync?: boolean;
     /**
+     * Mirror every journal record into a month-partitioned, append-only
+     * `audit/YYYY-MM.ndjson` file. The archive is independent of
+     * `journalLimit`/`journalRetentionDays`, so compliance evidence survives
+     * live-window pruning. Defaults to on; failures are advisory and never block
+     * the state commit.
+     */
+    auditArchive?: boolean;
+    /**
      * Deprecated compatibility key. Machine writes are now enabled only from
      * the panel for the current session; this value is accepted but ignored.
      */
@@ -53,6 +61,8 @@ export declare const Config: Schema<Config>;
 export interface EnvServiceDeps {
     store?: StateStore;
     now?: () => Date;
+    /** Base delay before retrying a failed audit archive append (default 5000 ms). */
+    auditRetryMs?: number;
 }
 /** Resolved view of one scope. */
 export interface ResolveView {
@@ -108,6 +118,20 @@ export declare class EnvService extends Service {
     private activeProjectOwner;
     private journalChecked;
     private readonly journalDeletes;
+    /** Serialized append-only audit writes; serialization prevents interleaving. */
+    private auditWrites;
+    /** Highest journal sequence confirmed present in the audit archive. */
+    private auditArchivedSeq;
+    /** Records not yet confirmed archived; kept in seq order for prefix retries. */
+    private auditPending;
+    /** True once the startup watermark scan completed (or append is unavailable). */
+    private auditRestored;
+    private auditRetryTimer;
+    private auditRetryAttempt;
+    private auditDisposed;
+    private readonly auditRetryMs;
+    /** Recent archive failures; advisory and bounded to avoid unbounded memory. */
+    private readonly auditErrors;
     /** Session-only human opt-in for machine-wide writes; never persisted. */
     private machineWrite;
     /** Commits that mutate the state document run one at a time. */
@@ -374,25 +398,98 @@ export declare class EnvService extends Service {
     private validateJournal;
     /** Append one record and move the oldest window into an immutable segment. */
     private appendJournal;
+    /**
+     * Append newly committed records to the independent monthly audit archive.
+     *
+     * Called only after `store.save` resolves, so a failed or rolled-back commit
+     * never leaves a false "ok" line in the compliance archive. `auditArchivedSeq`
+     * advances only for records handed to the append chain; `restoreAuditArchive`
+     * seeds the watermark from the archive and backfills only the missing tail.
+     */
+    private queueAuditArchive;
+    /** Add every unarchived state record to the pending queue (idempotent). */
+    private collectAuditPending;
+    /** Drop pending records without writing (backend has no append capability). */
+    private acknowledgeAuditPending;
+    /**
+     * Append pending records month by month.
+     *
+     * Sequence order is preserved and the loop stops at the first failed month:
+     * a later record must never overtake an earlier unarchived one, otherwise a
+     * restart reading only the newest file would treat the gap as archived. On
+     * failure the unarchived tail stays queued and a bounded backoff retry runs;
+     * an append that already reached the file before failing can therefore be
+     * retried (at-least-once), which is safer than silently dropping records.
+     */
+    private flushAuditArchive;
+    private recordAuditError;
+    private clearAuditRetry;
+    /** Retry a failed restore/flush with exponential backoff, capped at 60s. */
+    private scheduleAuditRetry;
+    /**
+     * Find the newest archived sequence and append any state records the
+     * archive missed. Monthly files sort chronologically; only the newest file
+     * can contain the largest sequence, so startup reads one small tail file
+     * rather than the whole archive history. A failed scan leaves the cursor
+     * unverified and retries before any append may run.
+     */
+    private restoreAuditArchive;
+    /** Recent append-only audit failures, newest last (bounded to 20). */
+    auditArchiveErrors(): readonly string[];
     private segmentJournal;
     /** Drop archived segments beyond the count/age window; queue their files. */
     private pruneJournalSegments;
     /** Mirror archived segments to `<data>/journal/<id>.ndjson`; failures only warn. */
     private flushJournal;
     private deleteJournalFiles;
-    /** Recent audit records, newest first. Archived segments remain visible. */
+    /**
+     * Recent audit records, newest first.
+     *
+     * `offset` skips that many newest records so a caller can page through the
+     * archived trail without loading everything at once. `all` returns the whole
+     * filtered trail in one call; it is intended for file export, not for the
+     * interactive panel.
+     */
     journal(options?: {
         scope?: string;
         op?: string;
         limit?: number;
+        offset?: number;
+        all?: boolean;
     }): Promise<{
         records: JournalRecord[];
         total: number;
+        offset: number;
+        limit: number;
         summary: {
             byOp: Record<string, number>;
             byScope: Record<string, number>;
             lastAt?: string;
         };
+        archive: {
+            enabled: boolean;
+            errors: string[];
+        };
+    }>;
+    /**
+     * Record that clear-text secret values left the plugin.
+     *
+     * Reveals are reads, so this never advances a scope revision; it only appends
+     * an audit row carrying the scope, actor and key names. Values are never
+     * stored. Session scopes stay in memory by design, matching apply/rollback,
+     * which skip session audits for the same reason.
+     *
+     * @param scope scope whose resolved view was revealed
+     * @param keys keys whose clear-text value was disclosed
+     * @param actor stable caller id such as `tool:env_get`
+     * @returns whether the row was persisted, the normalized keys and, when it
+     *   was not, a machine-readable reason
+     */
+    recordReveal(scope: string, keys: readonly string[], actor?: string): Promise<{
+        recorded: boolean;
+        keys: string[];
+        seq?: number;
+        reason?: string;
     }>;
     /** Stage a PATH rewrite that replaces managed segments. */
     planPath(scope: string, value: string, managed: Record<string, string>, order: readonly string[], actor?: string): Promise<ChangePlan>;
@@ -434,6 +531,8 @@ export declare class EnvService extends Service {
         values: Record<string, string>;
         refs: Record<string, string>;
         redacted: boolean;
+        /** Keys whose resolved value carries secret material, in any form. */
+        secretKeys: string[];
     }>;
     /** Raw entry map of one scope, used by providers before writing. */
     rawEntries(scope: string): Promise<Record<string, EnvEntry>>;

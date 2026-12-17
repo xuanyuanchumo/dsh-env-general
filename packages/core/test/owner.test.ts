@@ -17,7 +17,11 @@ import {
 const temporary: string[] = [];
 
 afterEach(async () => {
-  await Promise.all(temporary.splice(0).map((path) => rm(path, { recursive: true, force: true })));
+  await Promise.all(
+    temporary
+      .splice(0)
+      .map((path) => rm(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })),
+  );
 });
 
 async function tempDir(): Promise<string> {
@@ -236,7 +240,7 @@ describe("data-directory owner lease", () => {
     const secondDir = await tempDir();
     const first = await acquireDataDirOwner(firstDir);
     const second = await acquireDataDirOwner(secondDir);
-    await rm(secondDir, { recursive: true, force: true });
+    await rm(secondDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     releaseAllOwnersSync();
     expect(existsSync(join(firstDir, OWNER_LOCK_FILE))).toBe(false);
     await first.release();

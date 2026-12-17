@@ -249,6 +249,27 @@ function defaultOsDomains(ctx) {
 		"volatile"
 	] : ["user", "shell"];
 }
+/** Secret-classed keys whose clear text is visible in a revealed list row. */
+function revealedSecretKeys(entries) {
+	return entries.filter((entry) => entry.masked !== true && (entry.kind === "secret" || entry.kind === "ref")).map((entry) => entry.key);
+}
+/**
+* Append a reveal audit row without failing a read the user already approved.
+*
+* The values are the caller's business; this only records which keys left the
+* plugin. A session scope or a failed save is surfaced as a warning so the
+* caller can tell "revealed and audited" from "revealed, trail incomplete".
+*/
+async function auditReveal(core, scope, keys, actor) {
+	if (!keys || keys.length === 0) return [];
+	try {
+		const result = await core.recordReveal(scope, keys, actor);
+		if (result.recorded || result.reason === "session") return [];
+		return [`reveal audit not persisted (${result.reason ?? "unknown"})`];
+	} catch (error) {
+		return [`reveal audit failed: ${error.message}`];
+	}
+}
 /**
 * Windows variable names are case-insensitive: importing two spellings of the
 * same key, or a spelling that already exists in the scope, would overwrite
@@ -486,7 +507,7 @@ function envTools(ctx, options) {
 	return [
 		defineTool({
 			name: "env_list",
-			description: "List entries owned by one environment scope, with secrets masked by default.",
+			description: "List entries owned by one environment scope, with secrets masked by default. Revealed clear-text secrets are recorded in the audit journal by key name.",
 			parameters: {
 				scope: readScopeParam,
 				prefix: {
@@ -517,16 +538,22 @@ function envTools(ctx, options) {
 					revealRequiresApproval: options.revealRequiresApproval,
 					confirmReveal: args.confirmReveal
 				}, "env_list", `reveal secrets in ${scope}`);
-				return asJson(await core.list(scope, {
+				const revealed = args.reveal === true && approved;
+				const data = await core.list(scope, {
 					prefix: args.prefix,
 					limit: args.limit,
-					reveal: args.reveal === true && approved
-				}));
+					reveal: revealed
+				});
+				const warnings = revealed ? await auditReveal(core, scope, revealedSecretKeys(data.entries), "tool:env_list") : [];
+				return asJson(warnings.length > 0 ? {
+					...data,
+					warnings
+				} : data);
 			}
 		}),
 		defineTool({
 			name: "env_get",
-			description: "Read one resolved environment value with its provenance chain and one row per layer showing value, strategy, priority and whether it wins, is shadowed, composes PATH or is masked.",
+			description: "Read one resolved environment value with its provenance chain and one row per layer showing value, strategy, priority and whether it wins, is shadowed, composes PATH or is masked. A clear-text secret reveal is recorded in the audit journal by key name.",
 			parameters: {
 				key: {
 					type: "string",
@@ -560,6 +587,7 @@ function envTools(ctx, options) {
 					hint: "Secret reveal was not approved. Use the approval prompt or confirmReveal."
 				});
 				const value = await core.get(args.key, scope, { reveal: wantsReveal });
+				const revealed = wantsReveal && value.masked === false;
 				if (value.kind === "ref" && wantsReveal) {
 					const ref = value.value;
 					if (!ref) return asJson({
@@ -576,16 +604,22 @@ function envTools(ctx, options) {
 						ref,
 						warning: `vault reference ${ref} is not configured`
 					});
+					const warnings = await auditReveal(core, scope, [args.key], "tool:env_get");
 					return asJson({
 						...value,
 						value: resolved.value,
 						secret: true,
 						masked: false,
 						ref,
-						source: resolved.source
+						source: resolved.source,
+						...warnings.length > 0 ? { warnings } : {}
 					});
 				}
-				return asJson(value);
+				const warnings = revealed ? await auditReveal(core, scope, [args.key], "tool:env_get") : [];
+				return asJson(warnings.length > 0 ? {
+					...value,
+					warnings
+				} : value);
 			}
 		}),
 		defineTool({
@@ -723,6 +757,13 @@ function envTools(ctx, options) {
 						}
 					};
 				});
+				const auditKeys = [];
+				for (const row of rows) {
+					const secretPlugin = row.plugin !== void 0 && row.plugin.masked === false && (row.plugin.kind === "secret" || row.plugin.kind === "ref");
+					const secretOs = row.os !== void 0 && row.os.masked === false && isSecretName(row.key);
+					if (secretPlugin || secretOs) auditKeys.push(row.key);
+				}
+				const warnings = showValues ? await auditReveal(core, scope, auditKeys, "tool:env_os") : [];
 				return asJson({
 					platform: read.platform,
 					scope,
@@ -740,6 +781,7 @@ function envTools(ctx, options) {
 					osDuplicates: diff.osDuplicates,
 					reveal: showValues,
 					...read.scan ? { scan: read.scan } : {},
+					...warnings.length > 0 ? { warnings } : {},
 					hint: wantsReveal && !approved ? "Reveal was not approved; values stay masked." : "Import os-only keys with action=import, or pass keys explicitly."
 				});
 			}
@@ -1024,7 +1066,7 @@ function envTools(ctx, options) {
 		}),
 		defineTool({
 			name: "env_journal",
-			description: "List recent audit records with the keys and masked diff of each committed change.",
+			description: "List recent audit records with the keys and masked diff of each committed change. Use offset to page older records; export writes the complete filtered trail.",
 			parameters: {
 				scope: {
 					type: "string",
@@ -1032,11 +1074,15 @@ function envTools(ctx, options) {
 				},
 				op: {
 					type: "string",
-					description: "Filter by operation: apply, rollback."
+					description: "Filter by operation: apply, rollback, external, reveal."
 				},
 				limit: {
 					type: "integer",
-					description: "Maximum rows, default 50."
+					description: "Maximum rows per page, default 50, max 500."
+				},
+				offset: {
+					type: "integer",
+					description: "Skip this many newest matching records, default 0."
 				},
 				format: {
 					type: "string",
@@ -1044,7 +1090,7 @@ function envTools(ctx, options) {
 				},
 				export: {
 					type: "boolean",
-					description: "Write the filtered audit trail to a JSON or CSV file in the data directory."
+					description: "Write the complete filtered audit trail to a JSON or CSV file in the data directory; offset is ignored for exports."
 				}
 			},
 			output: {
@@ -1056,7 +1102,9 @@ function envTools(ctx, options) {
 				const journal = await core.journal({
 					scope: args.scope,
 					op: args.op,
-					limit: args.limit
+					limit: args.limit,
+					offset: args.offset,
+					all: args.export === true
 				});
 				const format = args.format === "csv" ? "csv" : "json";
 				if (args.export !== true) return asJson(format === "csv" ? {
@@ -1129,13 +1177,16 @@ function envTools(ctx, options) {
 				const data = await core.export(args.scope, includeSecrets);
 				const warnings = [];
 				if (wantsSecrets && !approved) warnings.push("secret export was not approved; values stay masked. Approve the prompt or pass confirmReveal.");
-				if (includeSecrets) for (const [key, ref] of Object.entries(data.refs)) {
-					const resolved = await resolveVaultRef(ctx, ref);
-					if (resolved) data.values[key] = resolved.value;
-					else {
-						data.values[key] = `@${ref}`;
-						warnings.push(`${key}: vault reference ${ref} is not configured`);
+				if (includeSecrets) {
+					for (const [key, ref] of Object.entries(data.refs)) {
+						const resolved = await resolveVaultRef(ctx, ref);
+						if (resolved) data.values[key] = resolved.value;
+						else {
+							data.values[key] = `@${ref}`;
+							warnings.push(`${key}: vault reference ${ref} is not configured`);
+						}
 					}
+					warnings.push(...await auditReveal(core, args.scope, data.secretKeys, "tool:env_export"));
 				}
 				const text = formatEnvExport(data.values, format);
 				const inline = args.inline === true;
@@ -2271,16 +2322,24 @@ function runtimeTools(ctx) {
 		}),
 		defineTool({
 			name: "runtime_set_root",
-			description: "Change the primary install root, or add/remove an additional read-only scan root, for a built-in native runtime family. Existing versions are not moved; switching roots never deletes files.",
+			description: "Configure a built-in runtime family: set the primary install root (native adapter), add or remove an additional read-only scan root (any adapter), change the home environment variable (for example DSH_NODE_HOME to NODE_HOME), or switch the adapter mode (auto / native / a manager). Existing versions are not moved and changing the home variable does not rewrite previously activated variables until the next runtime_use.",
 			parameters: {
 				runtimeId: runtimeIdParam,
 				action: {
 					type: "string",
-					description: "set (default), add a read-only scan root, or remove a user-added root."
+					description: "set (default) configures the family, add adds a read-only scan root, remove deletes a user-added scan root."
 				},
 				root: {
 					type: "string",
-					description: "Directory for set/add/remove; empty set restores the Config root. Additional roots are scanned but never receive installs or deletion."
+					description: "Directory for set/add/remove; empty set restores the default root. Additional roots are scanned but never receive installs or deletion."
+				},
+				envKey: {
+					type: "string",
+					description: "Home environment variable name for action=set; empty restores the built-in name. Must be a valid variable name and must not collide with another runtime."
+				},
+				adapter: {
+					type: "string",
+					description: "Adapter setting for action=set: auto, native, nvm, fnm, volta, sdkman, pyenv, pyenv-win, gvm or rustup; empty restores the built-in setting."
 				}
 			},
 			output: {
@@ -2298,6 +2357,18 @@ function runtimeTools(ctx) {
 				if (action === "remove") {
 					if (!root) throw new EnvError(ErrorCode.valueInvalid, "root is required for action=remove");
 					return asJson({ runtime: await runtime.removeInstallRoot(args.runtimeId, root) });
+				}
+				const hasEnvKey = args.envKey !== void 0;
+				const hasAdapter = args.adapter !== void 0;
+				if (hasEnvKey || hasAdapter) {
+					const patch = {};
+					if (args.root !== void 0) patch.root = root || null;
+					if (hasEnvKey) patch.envKey = args.envKey?.trim() || null;
+					if (hasAdapter) {
+						const adapter = args.adapter?.trim() || "";
+						patch.adapter = adapter ? adapter : null;
+					}
+					return asJson({ runtime: await runtime.configureRuntime(args.runtimeId, patch) });
 				}
 				return asJson({ runtime: await runtime.setInstallRoot(args.runtimeId, root || null) });
 			}
@@ -2351,7 +2422,7 @@ function runtimeTools(ctx) {
 				},
 				format: {
 					type: "string",
-					description: "Index format: node, go, maven, gradle, npm, adoptium, github, html, json or text.",
+					description: "Index format: node, go, maven, gradle, npm, adoptium, python, github, html, json or text.",
 					required: true
 				},
 				kind: {

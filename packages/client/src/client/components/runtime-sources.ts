@@ -9,6 +9,7 @@ const SOURCE_FORMATS = [
   "maven",
   "gradle",
   "adoptium",
+  "python",
   "text",
   "github",
   "html",
@@ -23,6 +24,7 @@ const SOURCE_FORMAT_LABELS: Record<string, string> = {
   maven: "maven · metadata",
   gradle: "gradle · services",
   adoptium: "adoptium · API",
+  python: "python · python-build-standalone",
   text: "text · 文本清单",
   github: "github · Releases",
   html: "html · 页面链接",
@@ -747,30 +749,49 @@ export function createRuntimeSources(ui: Ui) {
                   h(
                     "td",
                     null,
-                    probes[row.id]
-                      ? probes[row.id].ok
-                        ? `${probes[row.id].count} 条`
-                        : probes[row.id].error || "失败"
-                      : row.health
-                        ? h(
-                            "span",
-                            {
-                              className: `dsh-env-badge ${row.health.ok ? "path" : "warn"}`,
-                              title:
-                                row.health.error ||
-                                `最近探测 ${new Date(row.health.at).toLocaleString()}`,
-                            },
-                            row.health.ok ? "正常" : row.health.stale ? "缓存" : "失败",
-                          )
-                        : h(
-                            "button",
-                            {
-                              className: "dsh-env-link",
-                              onClick: () => test(row.id),
-                              disabled: busy,
-                            },
-                            "测试",
-                          ),
+                    h(
+                      "div",
+                      {
+                        style: {
+                          display: "flex",
+                          gap: "6px",
+                          alignItems: "center",
+                          flexWrap: "wrap",
+                        },
+                      },
+                      probes[row.id]
+                        ? probes[row.id].ok
+                          ? h("span", null, `${probes[row.id].count} 条`)
+                          : h(
+                              "span",
+                              {
+                                className: "dsh-env-badge warn",
+                                title: probes[row.id].error || "失败",
+                              },
+                              probes[row.id].error || "失败",
+                            )
+                        : row.health
+                          ? h(
+                              "span",
+                              {
+                                className: `dsh-env-badge ${row.health.ok ? "path" : "warn"}`,
+                                title:
+                                  row.health.error ||
+                                  `最近探测 ${new Date(row.health.at).toLocaleString()}`,
+                              },
+                              row.health.ok ? "正常" : row.health.stale ? "缓存" : "失败",
+                            )
+                          : null,
+                      h(
+                        "button",
+                        {
+                          className: "dsh-env-link",
+                          onClick: () => test(row.id),
+                          disabled: busy,
+                        },
+                        probes[row.id] || row.health ? "重测" : "测试",
+                      ),
+                    ),
                   ),
                   h(
                     "td",

@@ -66,7 +66,9 @@ try {
       byId.get("sys")?.available === true && typeof byId.get("sys")?.writable === "boolean",
       `writable=${byId.get("sys")?.writable}`,
     );
-    const merged = mergeDomains([byId.get("sys"), byId.get("user"), byId.get("volatile")].filter(Boolean));
+    const merged = mergeDomains(
+      [byId.get("sys"), byId.get("user"), byId.get("volatile")].filter(Boolean),
+    );
     const drift = diffScopeWithOs({}, merged, { windows: true });
     check(
       "drift view sees OS-only keys",

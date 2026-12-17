@@ -17,7 +17,11 @@ import type { EnvState } from "../src/types.js";
 const temporary: string[] = [];
 
 afterEach(async () => {
-  await Promise.all(temporary.splice(0).map((path) => rm(path, { recursive: true, force: true })));
+  await Promise.all(
+    temporary
+      .splice(0)
+      .map((path) => rm(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })),
+  );
 });
 
 describe("FileStateStore", () => {
@@ -62,7 +66,12 @@ describe("FileStateStore", () => {
     const state = createState();
     state.seq = 3;
     await expect(store.save(state)).rejects.toBeTruthy();
-    await rm(join(dir, "state.json"), { recursive: true, force: true });
+    await rm(join(dir, "state.json"), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 100,
+    });
     await store.save(state);
     expect((await store.load()).seq).toBe(3);
   });

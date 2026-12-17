@@ -81,6 +81,7 @@ export const CSS = `
 .dsh-env-badge.secret{background:rgba(211,58,58,.08);color:var(--dsh-env-danger-ink)}
 .dsh-env-badge.path{background:rgba(47,107,255,.08);color:var(--dsh-env-accent-ink)}
 .dsh-env-badge.success{background:rgba(24,160,88,.1);color:var(--dsh-env-success-ink)}
+.dsh-env-badge.info{background:rgba(47,107,255,.1);color:var(--dsh-env-accent-ink)}
 .dsh-env-badge.warn{background:rgba(214,158,46,.13);color:var(--dsh-env-warning-ink)}
 .dsh-env-badge.error{background:rgba(211,58,58,.1);color:var(--dsh-env-danger-ink)}
 .dsh-env-badge.mask{background:rgba(124,92,255,.12);color:#5b3fc4}
@@ -149,4 +150,31 @@ export const CSS = `
 @media (prefers-reduced-motion:reduce){.dsh-env-spin{animation:none}.dsh-env-btn{transition:none}}
 @media (max-width:900px){.dsh-env-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.dsh-env-runtime-grid{grid-template-columns:1fr}}
 @media (max-width:560px){.dsh-env-grid{grid-template-columns:1fr 1fr}.dsh-env-value{max-width:160px}.dsh-env-head{padding:14px 14px 10px}.dsh-env-scroll{padding:0 14px 20px}.dsh-env-tabs{padding-left:14px}.dsh-env-feedback-label,.dsh-env-github-label{display:none}}
+.dsh-env-toolbar-between{justify-content:space-between;align-items:flex-start}
+.dsh-env-runtime-toolbar{align-items:center;justify-content:flex-start}
+.dsh-env-customize{border:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line));border-radius:12px;padding:12px;margin:4px 0 12px;background:rgba(31,35,41,.018)}
+.dsh-env-customize-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px}
+.dsh-env-customize-group{margin-top:8px}
+.dsh-env-customize-label{font-size:11px;color:var(--dsw-alias-label-tertiary,var(--dsh-env-faint));margin-bottom:5px}
+.dsh-env-customize-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 7px;border-radius:8px;background:var(--dsw-alias-bg-base,#fff);border:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line));margin-bottom:4px}
+.dsh-env-customize-actions{display:inline-flex;align-items:center;gap:3px}
+.dsh-env-collapse-btn{border:0;background:transparent;color:var(--dsw-alias-label-tertiary,var(--dsh-env-faint));cursor:pointer;border-radius:6px;width:22px;height:22px;display:inline-flex;align-items:center;justify-content:center;font-size:11px;padding:0}
+.dsh-env-collapse-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(31,35,41,.06));color:var(--dsw-alias-label-primary,#1f2329)}
+.dsh-env-collapse-btn:focus-visible{outline:2px solid var(--dsh-env-accent);outline-offset:2px}
+.dsh-env-card-actions{display:inline-flex;align-items:center;gap:2px;flex-wrap:wrap;justify-content:flex-end}
+.dsh-env-runtime-root{font-family:var(--ds-font-family-code,"SFMono-Regular",Consolas,monospace);font-size:11px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dsh-env-more{position:relative;margin-left:auto}
+.dsh-env-more summary{list-style:none;cursor:pointer;font-size:11.5px;color:var(--dsw-alias-label-tertiary,var(--dsh-env-faint));padding:3px 7px;border-radius:6px;user-select:none}
+.dsh-env-more summary::-webkit-details-marker{display:none}
+.dsh-env-more summary:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(31,35,41,.06))}
+.dsh-env-more-actions{display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end;margin-top:4px}
+.dsh-env-runtime-list{display:flex;flex-direction:column;gap:8px}
+.dsh-env-runtime-list .dsh-env-runtime{padding:10px 12px}
+.dsh-env-compact .dsh-env-runtime{padding:9px 11px;gap:5px}
+.dsh-env-compact .dsh-env-card-actions{gap:0}
+.dsh-env-compact .dsh-env-chip{padding:0 4px}
+.dsh-env-select-list{max-height:280px;overflow:auto;margin-top:8px;border:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line));border-radius:10px;padding:4px}
+.dsh-env-select-row{margin-bottom:2px;padding:5px 7px;border-radius:7px;align-items:center;cursor:pointer}
+.dsh-env-select-row:hover{background:rgba(31,35,41,.035)}
+@media (max-width:560px){.dsh-env-customize-row{flex-wrap:wrap}.dsh-env-card-actions{justify-content:flex-start}}
 `;

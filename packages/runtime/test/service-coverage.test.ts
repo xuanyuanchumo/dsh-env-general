@@ -23,7 +23,7 @@ function pathRef(key: string, sub: string): string {
 async function removeTemporary(path: string): Promise<void> {
   for (let attempt = 0; ; attempt += 1) {
     try {
-      await rm(path, { recursive: true, force: true });
+      await rm(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
       return;
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code ?? "";

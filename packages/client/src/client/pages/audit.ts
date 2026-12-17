@@ -1,7 +1,42 @@
+import type { JournalView } from "../contracts.js";
 import type { AuditPageProps, Ui } from "../types.js";
 
+/**
+ * Operations the audit page can filter on.
+ *
+ * `reveal` joins the write operations because a clear-text disclosure is an
+ * auditable event even though it never advances a revision.
+ */
+export const AUDIT_OP_FILTERS = ["all", "apply", "rollback", "external", "reveal"] as const;
+
+export type AuditOpFilter = (typeof AUDIT_OP_FILTERS)[number];
+
+/** Message key for a filter; `all` covers records of every operation. */
+export const AUDIT_OP_KEYS: Record<AuditOpFilter, string> = {
+  all: "audit.op.all",
+  apply: "audit.op.apply",
+  rollback: "audit.op.rollback",
+  external: "audit.op.external",
+  reveal: "audit.op.reveal",
+};
+
+export const AUDIT_MAX_ROWS = 2000;
+
+/** Keep records matching the selected operation, preserving order. */
+export function filterAuditRecords(
+  records: readonly JournalView[],
+  op: AuditOpFilter,
+): JournalView[] {
+  return op === "all" ? [...records] : records.filter((row) => row.op === op);
+}
+
+/** Message key for one journal row's operation badge, if it has one. */
+export function auditOpKey(op: string): string | undefined {
+  return op === "reveal" ? "audit.op.reveal" : undefined;
+}
+
 export function createAuditPage(ui: Ui) {
-  const { React, h, icon, badge, formatTime } = ui;
+  const { React, h, icon, badge, formatTime, useState, t } = ui;
   return function AuditPage(props: AuditPageProps) {
     const {
       audit,
@@ -13,23 +48,29 @@ export function createAuditPage(ui: Ui) {
       downloadAudit,
       downloadAuditCsv,
     } = props;
-    const auditRecords = (audit?.records || data?.journal || []).filter(Boolean);
+    const [opFilter, setOpFilter] = useState<AuditOpFilter>("all");
+    const allRecords = (audit?.records || data?.journal || []).filter(Boolean) as JournalView[];
+    const auditRecords = filterAuditRecords(allRecords, opFilter);
+    const total = audit?.total ?? data?.journalTotal ?? allRecords.length;
+    const remaining = Math.max(0, total - allRecords.length);
+    const canLoadMore =
+      Boolean(audit?.records) && remaining > 0 && allRecords.length < AUDIT_MAX_ROWS;
+    const archiveErrors = Array.isArray(audit?.archive?.errors)
+      ? (audit.archive.errors as string[])
+      : [];
+    const countText =
+      opFilter === "all" ? `${total} 条` : `${auditRecords.length} / ${allRecords.length} 条`;
     return h(
       React.Fragment,
       null,
       h(
         "div",
         { className: "dsh-env-section" },
-        h(
-          "div",
-          { className: "dsh-env-section-title" },
-          "审计轨迹",
-          badge(`${audit?.total ?? data?.journalTotal ?? 0} 条`, ""),
-        ),
+        h("div", { className: "dsh-env-section-title" }, t("audit.title"), badge(countText, "")),
         h("span", { style: { flex: 1 } }),
         h(
           "div",
-          { className: "dsh-env-segment", role: "group", "aria-label": "审计范围" },
+          { className: "dsh-env-segment", role: "group", "aria-label": t("audit.scope") },
           h(
             "button",
             {
@@ -37,7 +78,7 @@ export function createAuditPage(ui: Ui) {
               className: auditScoped ? "" : "active",
               onClick: () => setAuditScoped(false),
             },
-            "全部作用域",
+            t("audit.scopeAll"),
           ),
           h(
             "button",
@@ -46,7 +87,7 @@ export function createAuditPage(ui: Ui) {
               className: auditScoped ? "active" : "",
               onClick: () => setAuditScoped(true),
             },
-            "当前作用域",
+            t("audit.scopeCurrent"),
           ),
         ),
         h(
@@ -64,7 +105,7 @@ export function createAuditPage(ui: Ui) {
           {
             className: "dsh-env-btn ghost",
             onClick: downloadAudit,
-            disabled: !auditRecords.length,
+            disabled: !allRecords.length,
           },
           icon("download", 12),
           "下载 JSON",
@@ -74,7 +115,7 @@ export function createAuditPage(ui: Ui) {
           {
             className: "dsh-env-btn ghost",
             onClick: downloadAuditCsv,
-            disabled: !auditRecords.length,
+            disabled: !allRecords.length,
           },
           icon("download", 12),
           "下载 CSV",
@@ -83,8 +124,69 @@ export function createAuditPage(ui: Ui) {
       h(
         "div",
         { className: "dsh-env-banner info", style: { marginBottom: "9px" } },
-        "每条记录包含作用域、revision、操作人、触碰的键与掩码 diff；密钥值不会写入审计文件。",
+        t("audit.banner"),
       ),
+      archiveErrors.length
+        ? h(
+            "div",
+            { className: "dsh-env-banner error", style: { marginBottom: "9px" } },
+            t("audit.archiveError", {
+              count: archiveErrors.length,
+              error: archiveErrors[0] ?? "",
+            }),
+          )
+        : null,
+      h(
+        "div",
+        { className: "dsh-env-segment", role: "group", "aria-label": t("audit.filterLabel") },
+        ...AUDIT_OP_FILTERS.map((op) =>
+          h(
+            "button",
+            {
+              key: op,
+              type: "button",
+              className: opFilter === op ? "active" : "",
+              "aria-pressed": opFilter === op,
+              onClick: () => setOpFilter(op),
+            },
+            t(AUDIT_OP_KEYS[op]),
+          ),
+        ),
+      ),
+      remaining > 0
+        ? h(
+            "div",
+            {
+              className: "dsh-env-muted",
+              style: {
+                display: "flex",
+                alignItems: "center",
+                gap: "8px",
+                marginBottom: "9px",
+              },
+            },
+            h(
+              "span",
+              null,
+              canLoadMore
+                ? t("audit.window", { shown: allRecords.length, total })
+                : t("audit.cap", { shown: allRecords.length, total }),
+            ),
+            canLoadMore
+              ? h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "dsh-env-btn ghost",
+                    onClick: () => loadAudit(auditScoped, allRecords.length),
+                    disabled: auditBusy,
+                  },
+                  auditBusy ? h("span", { className: "dsh-env-spin" }) : icon("refresh", 12),
+                  t("audit.loadMoreCount", { count: Math.min(500, remaining) }),
+                )
+              : null,
+          )
+        : null,
       auditRecords.length
         ? h(
             "table",
@@ -114,7 +216,14 @@ export function createAuditPage(ui: Ui) {
                   "tr",
                   { key: row.seq },
                   h("td", { className: "dsh-env-muted" }, formatTime(row.ts)),
-                  h("td", null, badge(row.op, row.op === "rollback" ? "warn" : "success")),
+                  h(
+                    "td",
+                    null,
+                    badge(
+                      auditOpKey(row.op) ? t(auditOpKey(row.op)!) : row.op,
+                      row.op === "rollback" ? "warn" : row.op === "reveal" ? "info" : "success",
+                    ),
+                  ),
                   h("td", { className: "dsh-env-code" }, row.scope),
                   h(
                     "td",
@@ -147,7 +256,11 @@ export function createAuditPage(ui: Ui) {
         : h(
             "div",
             { className: "dsh-env-empty" },
-            auditBusy ? "正在读取审计记录…" : "还没有审计记录。应用一次变更后会出现在这里。",
+            auditBusy
+              ? "正在读取审计记录…"
+              : opFilter === "all"
+                ? t("audit.empty")
+                : t("audit.emptyFiltered", { op: t(AUDIT_OP_KEYS[opFilter]) }),
           ),
     );
   };

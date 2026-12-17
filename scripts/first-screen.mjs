@@ -189,9 +189,17 @@ async function measure(page) {
           const parsed = JSON.parse(body);
           const data = parsed?.data && typeof parsed.data === "object" ? parsed.data : parsed;
           fields = Object.fromEntries(
-            ["entries", "effective", "scopes", "runtimes", "snapshots", "diagnostics", "journal", "projects", "warnings"].map(
-              (key) => [key, Buffer.byteLength(JSON.stringify(data?.[key] ?? null))],
-            ),
+            [
+              "entries",
+              "effective",
+              "scopes",
+              "runtimes",
+              "snapshots",
+              "diagnostics",
+              "journal",
+              "projects",
+              "warnings",
+            ].map((key) => [key, Buffer.byteLength(JSON.stringify(data?.[key] ?? null))]),
           );
         } catch {
           fields = null;
@@ -216,22 +224,35 @@ async function measure(page) {
     .locator("button:visible")
     .filter({ hasText: /^环境(与运行时)?$/u })
     .first();
-  const armed = await opener.evaluateAll((buttons) => {
-    const button = buttons[0];
-    window.__dshFirstScreen = { clickAt: 0 };
-    if (!button) return false;
-    button.addEventListener("click", () => {
-      window.__dshFirstScreen.clickAt = performance.now();
+  await opener.waitFor({ state: "visible", timeout: 20_000 });
+  const armed = await page.evaluate(() => {
+    // Record every click and the exact DOM moment the summary metrics appear.
+    // The host sidebar sometimes ignores the first click (a hidden copy of the
+    // row matches), so a single-click measurement is not reliable; using the
+    // last click plus a MutationObserver keeps retries out of the sample.
+    window.__dshFirstScreen = { clicks: [], visibleAt: 0 };
+    const state = window.__dshFirstScreen;
+    document.addEventListener(
+      "click",
+      () => {
+        state.clicks.push(performance.now());
+      },
+      { capture: true },
+    );
+    const observer = new MutationObserver(() => {
+      if (document.querySelectorAll(".dsh-env-metric-value").length >= 4) {
+        state.visibleAt = performance.now();
+        observer.disconnect();
+      }
     });
+    observer.observe(document.body, { childList: true, subtree: true });
     return true;
   });
-  const fallbackClickAt = await page.evaluate(() => performance.now());
   for (let attempt = 0; attempt < 10; attempt += 1) {
     await opener.click({ force: true });
-    await page.waitForTimeout(700);
-    if ((await page.locator(".dsh-env-metric-value").count()) >= 4) break;
+    await page.waitForTimeout(300);
+    if (await page.evaluate(() => Boolean(window.__dshFirstScreen?.visibleAt))) break;
   }
-
   try {
     await page.waitForFunction(
       () => document.querySelectorAll(".dsh-env-metric-value").length >= 4,
@@ -245,14 +266,15 @@ async function measure(page) {
   }
   const summary = await page.evaluate(async () => {
     await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
-    const clickAt = window.__dshFirstScreen?.clickAt || 0;
+    const state = window.__dshFirstScreen;
+    const clicks = state?.clicks ?? [];
     return {
-      clickAt,
-      visibleAt: performance.now(),
+      clickAt: clicks.length > 0 ? clicks[clicks.length - 1] : 0,
+      visibleAt: state?.visibleAt ?? performance.now(),
       hint: document.querySelectorAll(".dsh-env-metric-hint")[0]?.textContent?.trim() ?? "",
     };
   });
-  const clickAt = summary.clickAt || fallbackClickAt;
+  const clickAt = summary.clickAt;
   const summaryVisibleMs = summary.visibleAt - clickAt;
 
   await page.waitForFunction(
@@ -306,7 +328,8 @@ async function verifyPagination(page) {
       undefined,
       { timeout: 30_000 },
     );
-    afterMore = /已显示 (\d+) \/ (\d+) 条/u.exec(await page.locator("body").innerText())?.[0] ?? null;
+    afterMore =
+      /已显示 (\d+) \/ (\d+) 条/u.exec(await page.locator("body").innerText())?.[0] ?? null;
   }
   const effective = page
     .locator("button:visible")
@@ -450,7 +473,8 @@ async function main() {
       `effectiveLoaded=${pagination.effectiveLoaded}`,
   );
 
-  const sorted = (values) => values.filter((value) => typeof value === "number").sort((a, b) => a - b);
+  const sorted = (values) =>
+    values.filter((value) => typeof value === "number").sort((a, b) => a - b);
   const median = (values) => {
     const rows = sorted(values);
     if (!rows.length) return null;
@@ -478,7 +502,9 @@ async function main() {
     },
   };
   await writeFile(join(root, "dist", "first-screen.json"), `${JSON.stringify(result, null, 2)}\n`);
-  console.log(`median summary=${result.median.summaryVisibleMs?.toFixed(1)}ms full=${result.median.fullVisibleMs?.toFixed(1)}ms`);
+  console.log(
+    `median summary=${result.median.summaryVisibleMs?.toFixed(1)}ms full=${result.median.fullVisibleMs?.toFixed(1)}ms`,
+  );
   console.log(`errors=${errors.length}`);
 }
 

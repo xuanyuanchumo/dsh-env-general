@@ -27,11 +27,17 @@ function check(name, ok, detail = "") {
   console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? `: ${detail}` : ""}`);
 }
 
+const dshBin = process.env.DSH_BIN;
+const dshLabel = dshBin ? `${dshBin} (node ${process.version})` : "dsh (PATH)";
+
 async function dsh(args, timeout = 300_000) {
-  const result = await execFileAsync("dsh", args, {
+  const [file, argv, shell] = dshBin
+    ? [process.execPath, [dshBin, ...args], false]
+    : ["dsh", args, true];
+  const result = await execFileAsync(file, argv, {
     cwd: root,
     env,
-    shell: true,
+    shell,
     timeout,
     maxBuffer: 16 * 1024 * 1024,
   });
@@ -41,7 +47,10 @@ async function dsh(args, timeout = 300_000) {
 function waitForUrl(timeoutMs = 90_000) {
   return new Promise((resolveUrl, reject) => {
     let output = "";
-    const timer = setTimeout(() => reject(new Error(`server did not start:\n${output}`)), timeoutMs);
+    const timer = setTimeout(
+      () => reject(new Error(`server did not start:\n${output}`)),
+      timeoutMs,
+    );
     const onData = (chunk) => {
       output += String(chunk);
       const match = output.match(/dsh web: (http:\/\/127\.0\.0\.1:\d+\/\?token=[^\s]+)/u);
@@ -69,11 +78,8 @@ async function stopServer() {
 }
 
 try {
-  console.log(`profile=${profile}\nsandbox=${sandbox}`);
-  await dsh(
-    ["--profile", profile, "--from-default-profile", "web", "--dump-config"],
-    180_000,
-  );
+  console.log(`dsh=${dshLabel}\nprofile=${profile}\nsandbox=${sandbox}`);
+  await dsh(["--profile", profile, "--from-default-profile", "web", "--dump-config"], 180_000);
   await dsh(
     ["plugin", "--profile", profile, "add", `file:${packageDir.replaceAll("\\", "/")}`],
     300_000,

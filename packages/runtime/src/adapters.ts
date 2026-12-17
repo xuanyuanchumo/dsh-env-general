@@ -1,7 +1,8 @@
-import { readdir, rm, stat } from "node:fs/promises";
+import { readdir, stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { homedir } from "node:os";
 import type { AdapterId } from "./types.js";
+import { removeTree } from "./fsx.js";
 
 /** Command runner injected by the service so tests can substitute it. */
 export type RunCommand = (
@@ -464,7 +465,7 @@ export async function adapterRemove(
   } else if (kind === "fnm") {
     await run(commandFor("fnm"), ["uninstall", version], { timeoutMs });
   } else if (kind === "volta") {
-    await rm(await adapterVersionPath("volta", version, run), { recursive: true, force: true });
+    await removeTree(await adapterVersionPath("volta", version, run));
   } else if (kind === "pyenv") {
     await run(commandFor("pyenv"), ["uninstall", "-f", version], { timeoutMs });
   } else if (kind === "pyenv-win") {

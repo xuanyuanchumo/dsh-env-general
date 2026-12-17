@@ -33,4 +33,6 @@ if (problems.length) {
   process.exit(1);
 }
 
-console.log(`line endings are consistent (${output.trim().split(/\r?\n/u).filter(Boolean).length} tracked files)`);
+console.log(
+  `line endings are consistent (${output.trim().split(/\r?\n/u).filter(Boolean).length} tracked files)`,
+);

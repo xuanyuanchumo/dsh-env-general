@@ -1,5 +1,6 @@
 import type { Context } from "@deepseek-ai/cordis";
 import { type ToolDefinition } from "@deepseek-ai/dsh-tools";
+import { type EntryView, type EnvService } from "dsh-env-core";
 /** Behaviour switches shared by the env tools. */
 export interface EnvToolOptions {
     dryRunByDefault: boolean;
@@ -15,6 +16,16 @@ export interface EnvToolOptions {
     /** Rotation warning threshold in days; 0 disables the hint. */
     vaultMaxAgeDays?: number;
 }
+/** Secret-classed keys whose clear text is visible in a revealed list row. */
+export declare function revealedSecretKeys(entries: readonly EntryView[]): string[];
+/**
+ * Append a reveal audit row without failing a read the user already approved.
+ *
+ * The values are the caller's business; this only records which keys left the
+ * plugin. A session scope or a failed save is surfaced as a warning so the
+ * caller can tell "revealed and audited" from "revealed, trail incomplete".
+ */
+export declare function auditReveal(core: EnvService, scope: string, keys: readonly string[] | undefined, actor: string): Promise<string[]>;
 /**
  * Windows variable names are case-insensitive: importing two spellings of the
  * same key, or a spelling that already exists in the scope, would overwrite

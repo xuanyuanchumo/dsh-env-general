@@ -362,12 +362,25 @@ interface RuntimeVersion {
 }
 ```
 
+运行配置覆盖（v0.9.64）：内置运行时族在主配置 `RuntimeSpec` 之上可持久化三类用户覆盖与一类附加扫描根：
+
+```ts
+interface RuntimeOverrides {
+  rootOverrides?: Record<string, string>       // 仅 native 适配器生效的主安装根
+  envKeyOverrides?: Record<string, string>     // Home 环境变量名，如 node: "NODE_HOME"
+  adapterOverrides?: Record<string, AdapterKind> // auto | native | nvm | fnm | volta | sdkman | pyenv | pyenv-win | gvm | rustup
+  extraRoots?: Record<string, string[]>        // 只读附加扫描根，每族最多 8 个
+}
+```
+
+覆盖只作用于内置族（自定义族通过 `runtime_add` 编辑）；`RuntimeView` 同时返回生效值与默认值（`root`/`defaultRoot`、`envKey`/`defaultEnvKey`、`adapter`/`defaultAdapter`/`adapterSetting`、对应 `*Override` 与 `extraRoots`）。外部管理器持有主根时拒绝显式写入主根，只允许添加只读扫描根或切到 `native` 后自定义根；`envKey` 须匹配变量名语法、禁止 `PATH` 且不得与其他运行时的 home/辅助变量冲突；保存 `NODE_HOME` 等新变量名后需要重新执行一次 `runtime_use` 才会按新变量名写入 PATH 与环境，旧变量不会自动删除。失败或拒绝的补丁在写盘前校验，不产生半写状态。
+
 ## 6.4 版本源与镜像
 
 ```
 type SourceKind = 'official' | 'custom' | 'mirror'
 type SourceFormat =
-  | 'node' | 'go' | 'npm' | 'maven' | 'gradle' | 'adoptium'
+  | 'node' | 'go' | 'npm' | 'maven' | 'gradle' | 'adoptium' | 'python'
   | 'json' | 'text' | 'github' | 'html'
 
 interface SourceSpec {
@@ -385,82 +398,91 @@ interface SourceSpec {
 }
 ```
 
-`format` 决定解析器：`node`/`go`/`adoptium`/`maven`/`gradle`/`npm` 解析官方 API 或元数据；`github` 解析 GitHub Releases 数组并按当前 OS/arch 选择资产；`html` 从官网页面的归档链接提取版本；`json` 是通用 `[{version,url,sha256?,size?}]`；`text` 是每行 `version url [sha256]`。
+`format` 决定解析器：`node`/`go`/`adoptium`/`python`/`maven`/`gradle`/`npm` 解析官方 API 或元数据（`python` 读取 astral python-build-standalone 单个 release 对象或 release 数组，按当前 OS/arch 选择 `install_only.tar.gz` 并要求 SHA-256 digest）；`github` 解析 GitHub Releases 数组并按当前 OS/arch 选择资产；`html` 从官网页面的归档链接提取版本；`json` 是通用 `[{version,url,sha256?,size?}]`；`text` 是每行 `version url [sha256]`。
 
 interface Mirror {
-  id: string
-  sourceId: string
-  name: string
-  baseUrl: string
-  priority: number
-  enabled: boolean
-  region?: string
-  auth?: 'none' | 'basic' | 'token'
-  stats?: { latencyMs: number; speedBps: number; successRate: number; updatedAt: number }
+id: string
+sourceId: string
+name: string
+baseUrl: string
+priority: number
+enabled: boolean
+region?: string
+auth?: 'none' | 'basic' | 'token'
+stats?: { latencyMs: number; speedBps: number; successRate: number; updatedAt: number }
 }
+
 ```
 
 ## 6.5 适配器
 
 ```
+
 interface RuntimeAdapter {
-  kind: ManagerKind
-  detect(): Promise<{ available: boolean; root?: string; version?: string }>
-  listInstalled(runtimeId: string): Promise<RuntimeVersion[]>
-  listRemote(runtimeId: string, source: SourceSpec): Promise<RuntimeVersion[]>
-  install(runtimeId: string, version: string, source: SourceSpec): Promise<InstallResult>
-  uninstall(runtimeId: string, version: string): Promise<void>
-  activate(runtimeId: string, version: string, scope: Scope): Promise<EnvPatch>
-  homePath(runtimeId: string, version: string): Promise<string>
-  detectInstalledVersion(path: string): Promise<string | undefined>
+kind: ManagerKind
+detect(): Promise<{ available: boolean; root?: string; version?: string }>
+listInstalled(runtimeId: string): Promise<RuntimeVersion[]>
+listRemote(runtimeId: string, source: SourceSpec): Promise<RuntimeVersion[]>
+install(runtimeId: string, version: string, source: SourceSpec): Promise<InstallResult>
+uninstall(runtimeId: string, version: string): Promise<void>
+activate(runtimeId: string, version: string, scope: Scope): Promise<EnvPatch>
+homePath(runtimeId: string, version: string): Promise<string>
+detectInstalledVersion(path: string): Promise<string | undefined>
 }
+
 ```
 
 `EnvPatch` 是适配器对环境的唯一输出形式，禁止直接改系统环境。
 
 ```
+
 interface EnvPatch {
-  set?: Record<string, string>       // HOME 变量等
-  prependPath?: string[]
-  appendPath?: string[]
-  unset?: string[]
+set?: Record<string, string> // HOME 变量等
+prependPath?: string[]
+appendPath?: string[]
+unset?: string[]
 }
+
 ```
 
 ## 6.6 变更、快照、审计
 
 ```
+
 interface ChangeSet {
-  id: string
-  type: 'env.write' | 'runtime.install' | 'runtime.switch' | 'runtime.remove' | 'scope.apply' | 'rollback'
-  scopeIds: string[]
-  before: SnapshotRef
-  after?: SnapshotRef
-  status: 'pending' | 'applied' | 'verified' | 'committed' | 'rolledback' | 'failed'
-  operator: 'user' | `tool:${string}`
-  createdAt: number
-  diff?: DiffItem[]
-  error?: { code: string; message: string }
+id: string
+type: 'env.write' | 'runtime.install' | 'runtime.switch' | 'runtime.remove' | 'scope.apply' | 'rollback'
+scopeIds: string[]
+before: SnapshotRef
+after?: SnapshotRef
+status: 'pending' | 'applied' | 'verified' | 'committed' | 'rolledback' | 'failed'
+operator: 'user' | `tool:${string}`
+createdAt: number
+diff?: DiffItem[]
+error?: { code: string; message: string }
 }
 
 interface DiffItem {
-  key: string
-  scopeId: string
-  before?: string
-  after?: string
-  action: 'add' | 'update' | 'remove' | 'noop'
+key: string
+scopeId: string
+before?: string
+after?: string
+action: 'add' | 'update' | 'remove' | 'noop'
 }
+
 ```
 
 ## 6.7 会话
 
 ```
+
 interface SessionEnv {
-  sessionId: string
-  entries: Entry[]        // 仅内存，进程结束即失效
-  createdAt: number
-  expiresAt?: number
+sessionId: string
+entries: Entry[] // 仅内存，进程结束即失效
+createdAt: number
+expiresAt?: number
 }
+
 ```
 
 ---
@@ -679,9 +701,11 @@ $
 变更集状态机：
 
 ```
+
 pending → applied → verified → committed
-   │         │          │
-   └─────────┴──────────┴──→ rolledback / failed
+│ │ │
+└─────────┴──────────┴──→ rolledback / failed
+
 ```
 
 不变量：
@@ -717,11 +741,13 @@ pending → applied → verified → committed
 ## 8.1 作用域树
 
 ```
+
 sys
 └── user
-    └── dshGlobal(u)
-        └── profile(p)
-            └── project(j)   ← session 作为旁路层插入在 profile 与 project 之间
+└── dshGlobal(u)
+└── profile(p)
+└── project(j) ← session 作为旁路层插入在 profile 与 project 之间
+
 ```
 
 实现：以 `id` 为键的邻接表 + 到根的路径缓存。合并只沿当前路径取值，不遍历全树。
@@ -729,23 +755,25 @@ sys
 ## 8.2 合并算法
 
 ```
+
 function resolveEnv(ctx):
-    layers = orderedVisibleLayers(ctx)      # [sys, user, dshGlobal, profile, session, project]
-    acc = Map()
-    for layer in layers:
-        for (key, entry) in layer.entries:
-            acc[key] = mergeEntry(acc.get(key), entry)
-    return acc
+layers = orderedVisibleLayers(ctx) # [sys, user, dshGlobal, profile, session, project]
+acc = Map()
+for layer in layers:
+for (key, entry) in layer.entries:
+acc[key] = mergeEntry(acc.get(key), entry)
+return acc
 
 function mergeEntry(low, high):
-    if high == null: return low
-    if low == null:
-        return high.strategy == 'mask' ? MASKED : high
-    switch high.strategy:
-        case 'mask':     return MASKED
-        case 'override': return high
-        case 'prepend':  return concat(high, low)    # 仅 path 类型，前置
-        case 'append':   return concat(low, high)    # 仅 path 类型，后置
+if high == null: return low
+if low == null:
+return high.strategy == 'mask' ? MASKED : high
+switch high.strategy:
+case 'mask': return MASKED
+case 'override': return high
+case 'prepend': return concat(high, low) # 仅 path 类型，前置
+case 'append': return concat(low, high) # 仅 path 类型，后置
+
 ```
 
 约束：`prepend` / `append` 只允许用于 `kind = path` 的条目。标量条目误用这两种策略时返回 `E_STRATEGY_INVALID`，不做静默降级。
@@ -757,14 +785,13 @@ function mergeEntry(low, high):
 核心思想：不盲目追加，而是 "记录我加了什么，再把现状收敛到我期望的样子"。
 
 ```
-function reconcilePath(current: string[], desiredManaged: string[], ledger: Ledger):
-    # 1. 移除账本中登记过的旧条目
-    base = current.filter(p => !ledger.contains(p))
-    # 2. 规范化
-    base = dedupFirst(base.map(canonicalize))
-    managed = dedupFirst(desiredManaged.map(canonicalize)).filter(p => !base.includes(p))
-    # 3. 前置受管条目
-    return concat(managed, base)
+
+function reconcilePath(current: string[], desiredManaged: string[], ledger: Ledger): # 1. 移除账本中登记过的旧条目
+base = current.filter(p => !ledger.contains(p)) # 2. 规范化
+base = dedupFirst(base.map(canonicalize))
+managed = dedupFirst(desiredManaged.map(canonicalize)).filter(p => !base.includes(p)) # 3. 前置受管条目
+return concat(managed, base)
+
 ```
 
 性质：
@@ -778,18 +805,21 @@ function reconcilePath(current: string[], desiredManaged: string[], ledger: Ledg
 ## 8.4 版本列表拉取
 
 ```
+
 function listRemote(runtime, source, mirror):
-    body = fetch(mirror.baseUrl or source.url)
-    raw = source.format switch:
-        node | go | adoptium -> json(body) 的官方文件/二进制数组
-        npm                  -> json(body).versions{}
-        maven                -> XML <version> 节点
-        gradle               -> json(body) 的 final release 数组
-        github               -> json(body) 的 releases[].assets[]（按 OS/arch 选资产）
-        html                 -> 页面 <a href> 中的归档链接与版本
-        json                 -> json(body) 的 [{version,url,sha256?,size?}]
-        text                 -> 每行 version url [sha256]
-    return raw.map(normalizeVersion).dedupFirst().filter(stableOnly).sortDesc()
+body = fetch(mirror.baseUrl or source.url)
+raw = source.format switch:
+node | go | adoptium -> json(body) 的官方二进制数组
+python -> python-build-standalone release 的 assets[]（按 OS/arch 选 install_only.tar.gz，读取 sha256 digest）
+npm -> json(body).versions{}
+maven -> XML <version> 节点
+gradle -> json(body) 的 final release 数组
+github -> json(body) 的 releases[].assets[]（按 OS/arch 选资产）
+html -> 页面 <a href> 中的归档链接与版本
+json -> json(body) 的 [{version,url,sha256?,size?}]
+text -> 每行 version url [sha256]
+return raw.map(normalizeVersion).dedupFirst().filter(stableOnly).sortDesc()
+
 ```
 
 稳定性过滤：默认只保留 `stable` 与 `lts`；预发布版本需版本号自带 `-rc`/`-beta` 等后缀并显式开启。`github` 的预发布标记若落在干净 semver tag 上会被跳过，避免 `latest` 误选。
@@ -797,16 +827,18 @@ function listRemote(runtime, source, mirror):
 ## 8.5 安装
 
 ```
+
 function install(runtime, version, source):
-    mirror = pickMirror(source)
-    url = expand(source.downloadUrlTemplate, version, platform)
-    part = downloadWithResume(url, dest + '.part')
-    if source.checksum: verify(part, source.checksum) else warn('未校验')
-    extract(part, stagingDir)
-    probe = runVersionCommand(stagingDir)
-    if probe != version: cleanup(); throw VersionMismatch
-    atomicMove(stagingDir, installPath)
-    upsert(RuntimeVersion{ status: 'installed', real: probe })
+mirror = pickMirror(source)
+url = expand(source.downloadUrlTemplate, version, platform)
+part = downloadWithResume(url, dest + '.part')
+if source.checksum: verify(part, source.checksum) else warn('未校验')
+extract(part, stagingDir)
+probe = runVersionCommand(stagingDir)
+if probe != version: cleanup(); throw VersionMismatch
+atomicMove(stagingDir, installPath)
+upsert(RuntimeVersion{ status: 'installed', real: probe })
+
 ```
 
 关键点：**先校验再落位**。落位使用原子重命名，避免半安装状态。
@@ -814,49 +846,55 @@ function install(runtime, version, source):
 ## 8.6 切换
 
 ```
+
 function switch(runtime, version, scope):
-    tx = beginChangeSet(['runtime.switch'])
-    backup = snapshotScopes(tx.scopeIds)
-    patch  = adapter.activate(runtime, version, scope)   # 只返回 EnvPatch
-    applyPatch(scope, patch)                             # 写变量 + 协调 PATH
-    real = probeVersion(runtime, version)
-    if real != version:
-        rollback(backup)
-        mark(version, 'mismatch')
-        throw VersionMismatch
-    commit(tx)
+tx = beginChangeSet(['runtime.switch'])
+backup = snapshotScopes(tx.scopeIds)
+patch = adapter.activate(runtime, version, scope) # 只返回 EnvPatch
+applyPatch(scope, patch) # 写变量 + 协调 PATH
+real = probeVersion(runtime, version)
+if real != version:
+rollback(backup)
+mark(version, 'mismatch')
+throw VersionMismatch
+commit(tx)
+
 ```
 
 ## 8.7 冲突检测
 
 ```
+
 function detect(ctx):
-    env = resolveEnv(ctx)
-    out = []
-    for each runtime with active version:
-        hits = env.PATH.filter(p => isUnder(p, runtime.root))
-        if hits.length > 1: out.push(C_dup(runtime, hits))
-        if env[runtime.homeVar] != adapter.homePath(...): out.push(C_ver(...))
-    for each ledger entry not exists: out.push(C_miss(...))
-    pathLayers = layers that still contribute after mask/replace resets
-    for each duplicated segment in pathLayers: out.push(C_dup(segment))
-    for each scope with key spellings differing only by case: out.push(C_amb(key))
-    for each key with shadow(key): out.push(C_shadow(key))
-    return out
+env = resolveEnv(ctx)
+out = []
+for each runtime with active version:
+hits = env.PATH.filter(p => isUnder(p, runtime.root))
+if hits.length > 1: out.push(C_dup(runtime, hits))
+if env[runtime.homeVar] != adapter.homePath(...): out.push(C_ver(...))
+for each ledger entry not exists: out.push(C_miss(...))
+pathLayers = layers that still contribute after mask/replace resets
+for each duplicated segment in pathLayers: out.push(C_dup(segment))
+for each scope with key spellings differing only by case: out.push(C_amb(key))
+for each key with shadow(key): out.push(C_shadow(key))
+return out
+
 ```
 
 ## 8.8 快照差异
 
 ```
+
 function diff(a: Map, b: Map):
-    keys = union(a.keys, b.keys)
-    return keys.map(k => ({
-        key: k,
-        action: a.has(k) && b.has(k) ? (a[k] == b[k] ? 'noop' : 'update')
-              : a.has(k) ? 'remove' : 'add',
-        before: mask(a.get(k)),
-        after:  mask(b.get(k))
-    })).filter(d => d.action != 'noop')
+keys = union(a.keys, b.keys)
+return keys.map(k => ({
+key: k,
+action: a.has(k) && b.has(k) ? (a[k] == b[k] ? 'noop' : 'update')
+: a.has(k) ? 'remove' : 'add',
+before: mask(a.get(k)),
+after: mask(b.get(k))
+})).filter(d => d.action != 'noop')
+
 ```
 
 `mask` 对密钥字段返回固定占位符，保证 diff 不泄露明文。
@@ -907,6 +945,8 @@ function diff(a: Map, b: Map):
 | FR-RT-09 | 切换版本并写 HOME + PATH                          | P0     | 新终端生效           |
 | FR-RT-10 | 切换后真实版本校验                                | P0     | 不符则回滚           |
 | FR-RT-11 | 多包管理器共存（npm/pnpm 同 Node）                | P1     | 互不覆盖             |
+| FR-RT-12 | 内置族安装根/安装方式/Home 变量配置与恢复默认     | P0     | 外部主根拒绝写入并给指引；切到 native 可自定义根；Node 可改用 NODE_HOME |
+| FR-RT-13 | 内置族只读附加扫描根增删（含外部管理器族，最多 8 个） | P1     | 外部版本可见、可切换、不可通过扫描根安装或删除 |
 
 ## 9.4 版本源与镜像
 
@@ -935,7 +975,8 @@ function diff(a: Map, b: Map):
 | FR-AUD-01 | 每次变更生成快照与审计记录 | P0     | 可查操作人、时间、diff |
 | FR-AUD-02 | 任意历史快照一键回滚       | P0     | 环境恢复一致           |
 | FR-AUD-03 | 保留策略可配置             | P1     | 超期自动清理           |
-| FR-AUD-04 | 审计导出                   | P1     | JSON/CSV               |
+| FR-AUD-04 | 审计导出                   | P1     | JSON/CSV 完整过滤轨迹；面板分页查看，交互上限 2000 行，超过走导出 |
+| FR-AUD-05 | 独立 append-only 审计归档  | P1     | 已提交记录按 UTC 月追加到 `audit/YYYY-MM.ndjson`，不受 journal 保留期影响；失败可从 `auditArchiveErrors()` 诊断 |
 
 ## 9.7 体检
 
@@ -956,6 +997,13 @@ function diff(a: Map, b: Map):
 | FR-TOOL-04 | `runtime_install` / `runtime_update` / `runtime_switch` / `runtime_remove` | 生命周期   |
 | FR-TOOL-05 | `source_add` / `source_remove` / `source_test`（镜像用 `source_add` 的 `kind:"mirror"` 与 `priority`） | 源与镜像 |
 | FR-TOOL-06 | `diagnose`                                              | 体检       |
+
+## 9.9 界面与本地偏好
+
+| ID       | 需求                                                     | 优先级 | 验收                                               |
+| -------- | -------------------------------------------------------- | ------ | -------------------------------------------------- |
+| FR-UI-01 | 总览指标卡片与分区可显隐、排序、折叠；支持紧凑模式       | P1     | 布局即时生效，刷新/重启后保持，可一键恢复默认      |
+| FR-UI-02 | 运行时页卡片/列表布局、紧凑模式、族显隐与排序、按安装状态筛选、次要操作收纳 | P1 | 筛选与自定义可组合；隐藏项可在自定义面板恢复；偏好仅保存在本机 localStorage，损坏/不可读自动回退默认且不阻塞面板挂载 |
 
 ---
 
@@ -1061,12 +1109,14 @@ Agent 通过工具调用时，默认可写范围仅 `session` 与 `project`。�
 ## 11.3 密钥生命周期
 
 ```
+
 创建：用户在 vault 插件中创建凭证
 引用：env 中保存 refId
 注入：进程启动前取值，写入子进程环境
 销毁：进程结束后清除内存副本
 轮换：vault 中轮换，env 引用不变
 撤销：vault 删除后，引用标记 dangling，注入失败并告警
+
 ```
 
 ## 11.4 系统环境写入防护
@@ -1143,13 +1193,15 @@ Agent 通过工具调用时，默认可写范围仅 `session` 与 `project`。�
 - 返回统一结构：
 
 ```
+
 {
-  "ok": true,
-  "data": {},
-  "diff": [],
-  "warnings": [],
-  "traceId": "..."
+"ok": true,
+"data": {},
+"diff": [],
+"warnings": [],
+"traceId": "..."
 }
+
 ```
 
 ## 13.2 Client 通道
@@ -1176,9 +1228,11 @@ Agent 通过工具调用时，默认可写范围仅 `session` 与 `project`。�
 ## 14.1 版本状态
 
 ```
+
 available → installing → installed → (mismatch | corrupted)
-     ↑                        │
-     └──────── remove ────────┘
+↑ │
+└──────── remove ────────┘
+
 ```
 
 - 只有 `installed` 可被激活。
@@ -1344,3 +1398,4 @@ available → installing → installed → (mismatch | corrupted)
 | 期望版本 | Expected Version      | 声明版本                 |
 | 实际版本 | Real Version          | 命令输出解析版本         |
 | 降级     | Degrade               | 依赖缺失时的受限运行     |
+```

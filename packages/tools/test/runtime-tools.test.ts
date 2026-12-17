@@ -39,6 +39,11 @@ function fakeRuntime(calls: Call[]) {
     },
     remove: record("remove", undefined),
     setInstallRoot: record("setInstallRoot", { id: "node", root: "D:\\sdk\\node" }),
+    configureRuntime: record("configureRuntime", {
+      id: "node",
+      envKey: "NODE_HOME",
+      adapter: "native",
+    }),
     addInstallRoot: record("addInstallRoot", { id: "node", extraRoots: ["D:\\ext"] }),
     removeInstallRoot: record("removeInstallRoot", { id: "node", extraRoots: [] }),
     use: record("use", { scope: "project", applied: 1 }),
@@ -447,6 +452,28 @@ describe("runtime tool surface", () => {
     expect(calls.at(-1)).toEqual({
       method: "setInstallRoot",
       args: ["node", "D:\\sdk\\node"],
+    });
+
+    await tool(ctx, "runtime_set_root").execute!(
+      {
+        runtimeId: "node",
+        root: " D:\\sdk\\node ",
+        envKey: " NODE_HOME ",
+        adapter: " native ",
+      },
+      {} as never,
+    );
+    expect(calls.at(-1)).toEqual({
+      method: "configureRuntime",
+      args: ["node", { root: "D:\\sdk\\node", envKey: "NODE_HOME", adapter: "native" }],
+    });
+    await tool(ctx, "runtime_set_root").execute!(
+      { runtimeId: "node", envKey: "", adapter: "" },
+      {} as never,
+    );
+    expect(calls.at(-1)).toEqual({
+      method: "configureRuntime",
+      args: ["node", { envKey: null, adapter: null }],
     });
 
     await tool(ctx, "runtime_set_root").execute!(

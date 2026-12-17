@@ -81,7 +81,10 @@ function chromePath() {
 function waitForUrl(child, timeoutMs = 90_000) {
   return new Promise((resolveUrl, reject) => {
     let output = "";
-    const timer = setTimeout(() => reject(new Error(`server did not start:\n${output}`)), timeoutMs);
+    const timer = setTimeout(
+      () => reject(new Error(`server did not start:\n${output}`)),
+      timeoutMs,
+    );
     const onData = (chunk) => {
       output += String(chunk);
       const match = output.match(/dsh web: (http:\/\/127\.0\.0\.1:\d+\/\?token=[^\s]+)/u);
@@ -128,7 +131,9 @@ async function startMock() {
     for await (const chunk of request) body += chunk;
     if (request.method === "GET" && request.url?.endsWith("/models")) {
       response.writeHead(200, { "content-type": "application/json" });
-      response.end(JSON.stringify({ object: "list", data: [{ id: "mock-tool", object: "model" }] }));
+      response.end(
+        JSON.stringify({ object: "list", data: [{ id: "mock-tool", object: "model" }] }),
+      );
       return;
     }
     let payload = {};
@@ -307,7 +312,7 @@ async function main() {
   check("turn process expanded", (await turn.getAttribute("aria-expanded")) === "true");
 
   const group = page
-    .locator('div[data-step-process]:has(.dsh-env-toolview) button[data-process-activity]')
+    .locator("div[data-step-process]:has(.dsh-env-toolview) button[data-process-activity]")
     .first();
   await group.waitFor({ state: "visible", timeout: 30_000 });
   if ((await group.getAttribute("aria-expanded")) !== "true") {
@@ -320,8 +325,11 @@ async function main() {
   await card.waitFor({ state: "visible", timeout: 30_000 });
   check("toolview rendered", await card.isVisible());
   check("toolview result phase", (await card.getAttribute("data-phase")) === "result");
-  check("toolview accessible group", (await card.getAttribute("role")) === "group" &&
-    (await card.getAttribute("aria-label")) === "系统环境");
+  check(
+    "toolview accessible group",
+    (await card.getAttribute("role")) === "group" &&
+      (await card.getAttribute("aria-label")) === "系统环境",
+  );
 
   const title = (await card.locator(".dsh-env-toolview-title").innerText()).trim();
   const badges = await card
@@ -338,19 +346,36 @@ async function main() {
   check("card title", title === "系统环境", title);
   check("action badge", badges.includes("读取"), badges.join(" | "));
   check("scope badge", badges.includes("项目"), badges.join(" | "));
-  check("domain rows", domains.length === 3 && domains.every((text) => /\d+$/u.test(text)),
-    domains.join(" | "));
-  check("read summary", meta.some((text) => text.includes("各域") && text.includes("项")),
-    meta.join(" | "));
-  check("scan metadata", meta.some((text) => /\d+\/\d+ 域/u.test(text)), meta.join(" | "));
+  check(
+    "domain rows",
+    domains.length === 3 && domains.every((text) => /\d+$/u.test(text)),
+    domains.join(" | "),
+  );
+  check(
+    "read summary",
+    meta.some((text) => text.includes("各域") && text.includes("项")),
+    meta.join(" | "),
+  );
+  check(
+    "scan metadata",
+    meta.some((text) => /\d+\/\d+ 域/u.test(text)),
+    meta.join(" | "),
+  );
   check(
     "no raw values in card",
     !/C:\\Users|D:\\|HKCU\\Environment/u.test(html.replace(/title="[^"]*"/gu, "")),
     "card shows counts and labels only",
   );
-  check("mock tool call issued", mockServer.state.toolCalls === 1, `calls=${mockServer.state.toolCalls}`);
-  check("mock final completion issued", mockServer.state.completions === 1,
-    `completions=${mockServer.state.completions}`);
+  check(
+    "mock tool call issued",
+    mockServer.state.toolCalls === 1,
+    `calls=${mockServer.state.toolCalls}`,
+  );
+  check(
+    "mock final completion issued",
+    mockServer.state.completions === 1,
+    `completions=${mockServer.state.completions}`,
+  );
   const body = await page.locator("body").innerText();
   check("assistant final text", body.includes("已读取系统环境变量状态"));
   check("no browser errors", errors.length === 0, errors.slice(0, 3).join(" | "));

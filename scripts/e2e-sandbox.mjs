@@ -315,8 +315,8 @@ async function main() {
   // Hosts without EventSource use the JSON long poll instead; it must answer
   // only after a shared document moves, not on a fixed interval.
   await page.evaluate(() => {
-    window.__dshEnvPoll = fetch("/api/dsh-env/changes?cursor=0&timeoutMs=3000").then(
-      (response) => response.json(),
+    window.__dshEnvPoll = fetch("/api/dsh-env/changes?cursor=0&timeoutMs=3000").then((response) =>
+      response.json(),
     );
   });
   await new Promise((resolve) => setTimeout(resolve, 400));
@@ -439,7 +439,12 @@ async function main() {
   if (!panel.includes("DSH 全局")) {
     await page.screenshot({ path: join(root, "dist", "e2e-sandbox-panel.png"), fullPage: false });
     console.log(`panel body: ${panel.slice(0, 1200)}`);
-    console.log(`frames: ${page.frames().map((frame) => frame.url()).join(" | ")}`);
+    console.log(
+      `frames: ${page
+        .frames()
+        .map((frame) => frame.url())
+        .join(" | ")}`,
+    );
   }
 
   for (const tab of ["总览", "变量", "运行时", "PATH", "快照", "体检", "审计"]) {
@@ -492,6 +497,41 @@ async function main() {
     "project row offers variables",
     overviewText.includes("e2e-demo") && overviewText.includes("查看变量"),
   );
+  const customizeOverview = page.getByText("自定义总览", { exact: true }).first();
+  if (await customizeOverview.count()) {
+    await customizeOverview.click({ force: true });
+    await page.waitForTimeout(250);
+    const customizeText = await page.locator("body").innerText();
+    check(
+      "overview customize panel opens",
+      customizeText.includes("总览界面自定义") &&
+        customizeText.includes("指标卡片") &&
+        customizeText.includes("显示分区"),
+    );
+    const compactOverview = page
+      .locator(".dsh-env-customize label")
+      .filter({ hasText: "紧凑模式" })
+      .first()
+      .locator("input");
+    await compactOverview.check();
+    await page.waitForTimeout(200);
+    check(
+      "overview compact class applies",
+      (await page.locator(".dsh-env-overview.dsh-env-compact").count()) === 1,
+    );
+    await page.getByText("恢复默认", { exact: true }).first().click({ force: true });
+    await page.waitForTimeout(200);
+    check(
+      "overview customization resets",
+      (await page.locator(".dsh-env-overview.dsh-env-compact").count()) === 0,
+    );
+    await page.getByText("完成", { exact: true }).first().click({ force: true });
+    await page.waitForTimeout(200);
+  } else {
+    check("overview customize panel opens", false, "自定义总览 missing");
+    check("overview compact class applies", false, "自定义总览 missing");
+    check("overview customization resets", false, "自定义总览 missing");
+  }
 
   const openScope = page.getByText("查看变量", { exact: true }).first();
   if (await openScope.count()) {
@@ -604,6 +644,124 @@ async function main() {
     const filtered = await page.locator(".dsh-env-runtime").count();
     check("runtime search filters", filtered === 1, `rows=${filtered}`);
     await runtimeSearch.fill("");
+  }
+  const rootButtons = page
+    .locator(".dsh-env-runtime button")
+    .filter({ hasText: /^安装根$/u });
+  const rootButtonCount = await rootButtons.count();
+  check(
+    "built-in families expose install root",
+    rootButtonCount >= 9,
+    `buttons=${rootButtonCount}`,
+  );
+  if (rootButtonCount > 0) {
+    await rootButtons.first().click({ force: true });
+    await page.waitForTimeout(300);
+    const modalText = await page.locator("body").innerText();
+    check(
+      "install root modal covers adapter, env key and scan roots",
+      modalText.includes("安装根与环境 ·") &&
+        modalText.includes("安装方式") &&
+        modalText.includes("Home 环境变量") &&
+        modalText.includes("改用 NODE_HOME") &&
+        modalText.includes("附加只读扫描根"),
+    );
+    const useNodeHome = page.getByText("改用 NODE_HOME", { exact: true }).first();
+    if (await useNodeHome.count()) {
+      await useNodeHome.click({ force: true });
+      await page.getByText("保存配置", { exact: true }).first().click({ force: true });
+      await page.waitForTimeout(1000);
+      const changed = await api("runtime_list", {});
+      const changedNode = (changed.body.data?.runtimes || []).find((row) => row.id === "node");
+      check(
+        "node home env key switches to NODE_HOME",
+        changedNode?.envKey === "NODE_HOME" && changedNode?.envKeyOverride === "NODE_HOME",
+        `envKey=${changedNode?.envKey}`,
+      );
+      await page
+        .locator(".dsh-env-runtime button")
+        .filter({ hasText: /^安装根$/u })
+        .first()
+        .click({ force: true });
+      await page.waitForTimeout(400);
+      const envInput = page.getByPlaceholder("DSH_NODE_HOME").first();
+      if (await envInput.count()) {
+        await envInput.fill("");
+        await page.getByText("保存配置", { exact: true }).first().click({ force: true });
+        await page.waitForTimeout(900);
+      } else {
+        await page.getByText("取消", { exact: true }).first().click({ force: true });
+      }
+      const restored = await api("runtime_list", {});
+      const restoredNode = (restored.body.data?.runtimes || []).find((row) => row.id === "node");
+      check(
+        "node home env key restores DSH_NODE_HOME",
+        restoredNode?.envKey === "DSH_NODE_HOME" && !restoredNode?.envKeyOverride,
+        `envKey=${restoredNode?.envKey}`,
+      );
+    } else {
+      await page.getByText("取消", { exact: true }).first().click({ force: true });
+      check("node home env key switches to NODE_HOME", false, "改用 NODE_HOME missing");
+      check("node home env key restores DSH_NODE_HOME", false, "skipped");
+    }
+  } else {
+    check("install root modal covers adapter, env key and scan roots", false, "no install root buttons");
+    check("node home env key switches to NODE_HOME", false, "no install root buttons");
+    check("node home env key restores DSH_NODE_HOME", false, "no install root buttons");
+  }
+  const customizeRuntime = page.getByText("自定义界面", { exact: true }).first();
+  if (await customizeRuntime.count()) {
+    await customizeRuntime.click({ force: true });
+    await page.waitForTimeout(250);
+    const customizeBody = await page.locator("body").innerText();
+    check(
+      "runtime customize panel opens",
+      customizeBody.includes("运行时界面自定义") &&
+        customizeBody.includes("卡片显示与顺序") &&
+        customizeBody.includes("列表视图"),
+    );
+    await page.getByText("列表视图", { exact: true }).first().click({ force: true });
+    await page.waitForTimeout(200);
+    check(
+      "runtime list layout applies",
+      (await page.locator(".dsh-env-runtime-list").count()) === 1,
+    );
+    const compactRuntime = page
+      .locator(".dsh-env-customize label")
+      .filter({ hasText: "紧凑模式" })
+      .first()
+      .locator("input");
+    await compactRuntime.check();
+    await page.waitForTimeout(200);
+    check(
+      "runtime compact class applies",
+      (await page.locator(".dsh-env-runtime-list.dsh-env-compact").count()) === 1,
+    );
+    await page.getByText("总览", { exact: true }).first().click({ force: true });
+    await page.waitForTimeout(600);
+    await page.getByText("运行时", { exact: true }).first().click({ force: true });
+    await page.waitForTimeout(600);
+    check(
+      "runtime preferences survive tab switches",
+      (await page.locator(".dsh-env-runtime-list.dsh-env-compact").count()) === 1,
+    );
+    if (!(await page.locator(".dsh-env-customize").count())) {
+      await page.getByText("自定义界面", { exact: true }).first().click({ force: true });
+      await page.waitForTimeout(200);
+    }
+    await page.getByText("恢复默认", { exact: true }).first().click({ force: true });
+    await page.waitForTimeout(250);
+    check(
+      "runtime customization resets to cards",
+      (await page.locator(".dsh-env-runtime-grid").count()) === 1 &&
+        (await page.locator(".dsh-env-runtime-list").count()) === 0,
+    );
+  } else {
+    check("runtime customize panel opens", false, "自定义界面 missing");
+    check("runtime list layout applies", false, "自定义界面 missing");
+    check("runtime compact class applies", false, "自定义界面 missing");
+    check("runtime preferences survive tab switches", false, "自定义界面 missing");
+    check("runtime customization resets to cards", false, "自定义界面 missing");
   }
   const selectButton = page.getByText("自选配置", { exact: true }).first();
   if (await selectButton.count()) {

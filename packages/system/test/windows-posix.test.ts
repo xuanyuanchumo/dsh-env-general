@@ -16,7 +16,11 @@ import { readPosix, writePosix } from "../src/posix.js";
 const temporary: string[] = [];
 
 afterEach(async () => {
-  await Promise.all(temporary.splice(0).map((path) => rm(path, { recursive: true, force: true })));
+  await Promise.all(
+    temporary
+      .splice(0)
+      .map((path) => rm(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })),
+  );
 });
 
 function fakeRegistry(initial: Record<string, string>, ignoreWrites = false) {

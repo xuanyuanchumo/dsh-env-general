@@ -11,7 +11,11 @@ const temporary: string[] = [];
 
 afterEach(async () => {
   vi.restoreAllMocks();
-  await Promise.all(temporary.splice(0).map((path) => rm(path, { recursive: true, force: true })));
+  await Promise.all(
+    temporary
+      .splice(0)
+      .map((path) => rm(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })),
+  );
 });
 
 async function dataDir(prefix: string): Promise<string> {
@@ -134,10 +138,20 @@ describe("install-root management guards", () => {
     await expect(service.addInstallRoot("deno", extra)).rejects.toMatchObject({
       code: "E_VALUE_INVALID",
     });
-    await expect(service.addInstallRoot("node", extra)).rejects.toMatchObject({
+    await expect(service.addInstallRoot("go", "   ")).rejects.toMatchObject({
       code: "E_VALUE_INVALID",
     });
+    await expect(service.removeInstallRoot("go", "   ")).rejects.toMatchObject({
+      code: "E_VALUE_INVALID",
+    });
+    // A manager-owned family still accepts read-only scan roots; only the
+    // primary install root stays owned by the manager.
+    const addedNode = await service.addInstallRoot("node", extra);
+    expect(addedNode.extraRoots).toEqual([extra]);
     await expect(service.addInstallRoot("go", root)).rejects.toMatchObject({
+      code: "E_VALUE_INVALID",
+    });
+    await expect(service.setInstallRoot("node", extra)).rejects.toMatchObject({
       code: "E_VALUE_INVALID",
     });
 
@@ -212,23 +226,37 @@ describe("custom runtime validation and cleanup", () => {
     const internals = service as unknown as {
       doc: {
         locks?: Record<string, string>;
+        installs?: Record<string, string>;
         rootOverrides?: Record<string, string>;
+        envKeyOverrides?: Record<string, string>;
+        adapterOverrides?: Record<string, string>;
         extraRoots?: Record<string, string[]>;
       };
     };
     internals.doc.locks = { deno: "1.0.0" };
+    internals.doc.installs = { deno: join(dir, "deno") };
     internals.doc.rootOverrides = { deno: join(dir, "old") };
+    internals.doc.envKeyOverrides = { deno: "OLD_DENO_HOME" };
+    internals.doc.adapterOverrides = { deno: "native" };
     internals.doc.extraRoots = { deno: [join(dir, "extra")] };
 
     await service.addRuntime(spec);
     expect(internals.doc.rootOverrides?.deno).toBeUndefined();
+    expect(internals.doc.envKeyOverrides?.deno).toBeUndefined();
+    expect(internals.doc.adapterOverrides?.deno).toBeUndefined();
     expect(internals.doc.extraRoots?.deno).toBeUndefined();
 
+    internals.doc.installs = { deno: join(dir, "deno") };
     internals.doc.rootOverrides = { deno: join(dir, "old") };
+    internals.doc.envKeyOverrides = { deno: "OLD_DENO_HOME" };
+    internals.doc.adapterOverrides = { deno: "native" };
     internals.doc.extraRoots = { deno: [join(dir, "extra")] };
     await service.removeRuntime("deno", { force: true });
     expect(internals.doc.locks?.deno).toBeUndefined();
+    expect(internals.doc.installs?.deno).toBeUndefined();
     expect(internals.doc.rootOverrides?.deno).toBeUndefined();
+    expect(internals.doc.envKeyOverrides?.deno).toBeUndefined();
+    expect(internals.doc.adapterOverrides?.deno).toBeUndefined();
     expect(internals.doc.extraRoots?.deno).toBeUndefined();
   });
 });
@@ -418,6 +446,120 @@ describe("command, roots and source maintenance", () => {
     expect(internals.doc.extraRoots?.go).toEqual([second]);
   });
 
+  it("configures adapter, envKey and root together for manager-owned families", async () => {
+    const dir = await dataDir("dsh-env-configure-");
+    const nativeRoot = join(dir, "node-native");
+    const customRoot = join(dir, "custom-node");
+    const service = serviceWith(dir, [
+      runtime({
+        id: "node",
+        displayName: "Node.js",
+        envKey: "DSH_NODE_HOME",
+        root: nativeRoot,
+        exe: "node",
+        adapter: "nvm",
+      }),
+      runtime({ id: "java", envKey: "JAVA_HOME", root: join(dir, "java") }),
+      runtime({
+        id: "maven",
+        envKey: "MAVEN_HOME",
+        root: join(dir, "maven"),
+        env: [{ key: "M2_HOME", value: "{home}" }],
+      }),
+    ]);
+    vi.spyOn(
+      service as never as {
+        runCommand: (
+          command: string,
+          args: string[],
+        ) => Promise<{ stdout: string; stderr: string }>;
+      },
+      "runCommand",
+    ).mockResolvedValue({ stdout: nativeRoot + "\n", stderr: "" });
+    const native = await service.configureRuntime("node", {
+      adapter: "native",
+      root: customRoot,
+      envKey: "NODE_HOME",
+    });
+    expect(native.adapter).toBe("native");
+    expect(native.adapterSetting).toBe("native");
+    expect(native.adapterOverride).toBe("native");
+    expect(native.root).toBe(customRoot);
+    expect(native.rootOverride).toBe(customRoot);
+    expect(native.defaultRoot).toBe(nativeRoot);
+    expect(native.envKey).toBe("NODE_HOME");
+    expect(native.envKeyOverride).toBe("NODE_HOME");
+    expect(native.defaultEnvKey).toBe("DSH_NODE_HOME");
+    expect(service.spec("node")).toMatchObject({
+      adapter: "native",
+      envKey: "NODE_HOME",
+      root: customRoot,
+    });
+
+    // Switching back to the configured manager drops the native-only root
+    // override, while resetting envKey restores the built-in name.
+    const managed = await service.configureRuntime("node", {
+      adapter: null,
+      envKey: "",
+    });
+    expect(managed.adapter).toBe("nvm");
+    expect(managed.adapterOverride).toBeUndefined();
+    expect(managed.root).toBe(nativeRoot);
+    expect(managed.rootOverride).toBeUndefined();
+    expect(managed.envKey).toBe("DSH_NODE_HOME");
+    expect(managed.envKeyOverride).toBeUndefined();
+    const doc = (service as unknown as { doc: Record<string, unknown> }).doc;
+    expect(doc.rootOverrides).toBeUndefined();
+    expect(doc.adapterOverrides).toBeUndefined();
+    expect(doc.envKeyOverrides).toBeUndefined();
+  });
+
+  it("validates configure patches before writing the runtime document", async () => {
+    const dir = await dataDir("dsh-env-configure-guard-");
+    const root = join(dir, "go");
+    const service = serviceWith(dir, [
+      runtime({ root }),
+      runtime({ id: "java", envKey: "JAVA_HOME", root: join(dir, "java") }),
+    ]);
+    await expect(service.configureRuntime("java", { envKey: "DSH_GO_HOME" })).rejects.toMatchObject(
+      { code: "E_VALUE_INVALID" },
+    );
+    await expect(service.configureRuntime("java", { envKey: "PATH" })).rejects.toMatchObject({
+      code: "E_VALUE_INVALID",
+    });
+    await expect(service.configureRuntime("java", { envKey: "1BAD" })).rejects.toMatchObject({
+      code: "E_VALUE_INVALID",
+    });
+    await expect(
+      service.configureRuntime("java", { adapter: "bogus" as never }),
+    ).rejects.toMatchObject({ code: "E_VALUE_INVALID" });
+    await expect(service.configureRuntime("deno", { envKey: "DENO_HOME" })).rejects.toMatchObject({
+      code: "E_VALUE_INVALID",
+    });
+    // Setting a root that resolves to native while overriding an explicit
+    // manager is allowed; setting the same as the configured root does not
+    // create a redundant override.
+    const same = await service.configureRuntime("go", { root });
+    expect(same.rootOverride).toBeUndefined();
+    const doc = (service as unknown as { doc: Record<string, unknown> }).doc;
+    expect(doc.rootOverrides).toBeUndefined();
+    expect(doc.envKeyOverrides).toBeUndefined();
+    expect(doc.adapterOverrides).toBeUndefined();
+  });
+
+  it("switches a built-in family from an explicit native adapter to auto", async () => {
+    const dir = await dataDir("dsh-env-configure-auto-");
+    const root = join(dir, "go");
+    const service = serviceWith(dir, [runtime({ root, adapter: "native" })]);
+    const auto = await service.configureRuntime("go", { adapter: "auto" });
+    expect(auto.adapterSetting).toBe("auto");
+    expect(auto.adapterOverride).toBe("auto");
+    expect(auto.defaultAdapter).toBe("native");
+    const restored = await service.configureRuntime("go", { adapter: null });
+    expect(restored.adapterSetting).toBe("native");
+    expect(restored.adapterOverride).toBeUndefined();
+  });
+
   it("marks primary installs as local and keeps duplicate ranks stable", async () => {
     const dir = await dataDir("dsh-env-external-");
     const root = join(dir, "go");
@@ -431,6 +573,47 @@ describe("command, roots and source maintenance", () => {
     const versions = await service.versions("go");
     expect(versions.versions.find((row) => row.version === "1.2.3")?.external).toBe(false);
     expect(await service.installedVersions(spec)).toEqual(["1.2.3"]);
+  });
+
+  it("merges native fallbacks with manager versions and removes each copy from its owner", async () => {
+    const dir = await dataDir("dsh-env-adapter-native-merge-");
+    const nativeRoot = join(dir, "node");
+    const adapterRoot = join(dir, "nvm");
+    await mkdir(join(nativeRoot, "1.2.3", "bin"), { recursive: true });
+    await writeFile(join(nativeRoot, "1.2.3", "bin", "node"), "");
+    await mkdir(join(adapterRoot, "v20.1.0"), { recursive: true });
+    const spec = runtime({
+      id: "node",
+      displayName: "Node",
+      adapter: "nvm",
+      root: nativeRoot,
+      envKey: "DSH_NODE_HOME",
+      exe: "node",
+    });
+    const service = serviceWith(dir, [spec]);
+    const internals = service as unknown as {
+      runCommand: (command: string, args: string[]) => Promise<{ stdout: string; stderr: string }>;
+    };
+    vi.spyOn(internals, "runCommand").mockImplementation(async (_command, args) => {
+      if (args[0] === "list") return { stdout: "       v20.1.0\n", stderr: "" };
+      if (args[0] === "root") return { stdout: `${adapterRoot}\n`, stderr: "" };
+      if (args[0] === "uninstall") {
+        await rm(join(adapterRoot, `v${args[1]}`), { recursive: true, force: true });
+        return { stdout: "", stderr: "" };
+      }
+      return { stdout: "", stderr: "" };
+    });
+    expect(await service.installedVersions(spec)).toEqual(["20.1.0", "1.2.3"]);
+    const versions = await service.versions("node");
+    expect(versions.versions.map((row) => row.version)).toEqual(["20.1.0", "1.2.3"]);
+    expect(versions.versions.every((row) => row.installed && row.external === false)).toBe(true);
+    expect(await service.versionPath(spec, "1.2.3")).toBe(join(nativeRoot, "1.2.3"));
+    expect(await service.versionPath(spec, "20.1.0")).toBe(join(adapterRoot, "v20.1.0"));
+
+    await service.remove("node", "1.2.3");
+    await expect(stat(join(nativeRoot, "1.2.3"))).rejects.toMatchObject({ code: "ENOENT" });
+    await service.remove("node", "20.1.0");
+    await expect(stat(join(adapterRoot, "v20.1.0"))).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   it("keeps one user source when another is removed", async () => {

@@ -1,4 +1,5 @@
 import type {
+  AuditData,
   DiagnosticView,
   EffectiveEntryView,
   EnvEntryView,
@@ -20,6 +21,7 @@ import type {
 import { conflictFields, errorText, isConfigConflict } from "./types.js";
 import { REPO_URL } from "./feedback.js";
 import {
+  fetchAuditTrail,
   useAudit,
   useOsStatus,
   useOverview,
@@ -27,6 +29,7 @@ import {
   useUpdateReport,
   useVariableFilters,
 } from "./hooks.js";
+import { useUiPrefs } from "./ui-prefs.js";
 
 export function createApp(ui: Ui, parts: ClientParts) {
   const {
@@ -85,6 +88,13 @@ export function createApp(ui: Ui, parts: ClientParts) {
     const [modal, setModal] = useState<ModalState | null>(null);
     const [runtimeFilter, setRuntimeFilter] = useState("");
     const [auditScoped, setAuditScoped] = useState(false);
+    const {
+      prefs: uiPrefs,
+      setOverviewPrefs,
+      setRuntimePrefs,
+      resetOverviewPrefs,
+      resetRuntimePrefs,
+    } = useUiPrefs(ui);
     /** Bumped whenever a write settles so lazily loaded tabs re-read their own data. */
     const [refreshToken, setRefreshToken] = useState(0);
     const { toast, notify } = useToast(ui);
@@ -377,50 +387,65 @@ export function createApp(ui: Ui, parts: ClientParts) {
         setError(errorText(reason));
       }
     };
-    const downloadAudit = () => {
-      const payload = {
-        exportedAt: new Date().toISOString(),
-        scope: auditScoped ? scope : "all",
-        summary: audit?.summary,
-        records: audit?.records || [],
-      };
-      downloadText(
-        `dsh-env-audit-${auditScoped ? scope.replace(/[^a-z0-9_-]/gi, "_") : "all"}-${Date.now()}.json`,
-        JSON.stringify(payload, null, 2),
+    const fetchAllAudit = () =>
+      fetchAuditTrail(
+        (name, args) => callTool<AuditData>(name, args),
+        auditScoped ? { scope } : {},
       );
-      notify(`已下载 ${payload.records.length} 条审计记录`);
-    };
-    const downloadAuditCsv = () => {
-      const rows = audit?.records || [];
-      const columns = [
-        "seq",
-        "ts",
-        "op",
-        "scope",
-        "actor",
-        "result",
-        "before",
-        "after",
-        "keys",
-        "warnings",
-      ];
-      const cell = (value: unknown) => {
-        const text = Array.isArray(value)
-          ? value.join(" ")
-          : value === undefined || value === null
-            ? ""
-            : String(value);
-        return /[",\n\r]/u.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
-      };
-      const lines = [columns.join(",")];
-      for (const row of rows) {
-        lines.push(columns.map((column) => cell(row[column])).join(","));
+    const downloadAudit = async () => {
+      try {
+        const full = await fetchAllAudit();
+        const payload = {
+          exportedAt: new Date().toISOString(),
+          scope: auditScoped ? scope : "all",
+          summary: full.summary,
+          records: full.records ?? [],
+        };
+        downloadText(
+          `dsh-env-audit-${auditScoped ? scope.replace(/[^a-z0-9_-]/gi, "_") : "all"}-${Date.now()}.json`,
+          JSON.stringify(payload, null, 2),
+        );
+        notify(`已下载 ${payload.records.length} 条审计记录`);
+      } catch (reason) {
+        setError(errorText(reason));
       }
-      downloadText(
-        `dsh-env-audit-${auditScoped ? scope.replace(/[^a-z0-9_-]/gi, "_") : "all"}-${Date.now()}.csv`,
-        `${lines.join("\n")}\n`,
-      );
-      notify(`已下载 ${rows.length} 条审计记录（CSV）`);
+    };
+    const downloadAuditCsv = async () => {
+      try {
+        const full = await fetchAllAudit();
+        const rows = full.records ?? [];
+        const columns = [
+          "seq",
+          "ts",
+          "op",
+          "scope",
+          "actor",
+          "result",
+          "before",
+          "after",
+          "keys",
+          "warnings",
+        ];
+        const cell = (value: unknown) => {
+          const text = Array.isArray(value)
+            ? value.join(" ")
+            : value === undefined || value === null
+              ? ""
+              : String(value);
+          return /[",\n\r]/u.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+        };
+        const lines = [columns.join(",")];
+        for (const row of rows) {
+          lines.push(columns.map((column) => cell(row[column])).join(","));
+        }
+        downloadText(
+          `dsh-env-audit-${auditScoped ? scope.replace(/[^a-z0-9_-]/gi, "_") : "all"}-${Date.now()}.csv`,
+          `${lines.join("\n")}\n`,
+        );
+        notify(`已下载 ${rows.length} 条审计记录（CSV）`);
+      } catch (reason) {
+        setError(errorText(reason));
+      }
     };
     const reveal = (entry: EnvEntryView) =>
       setModal({
@@ -599,6 +624,12 @@ export function createApp(ui: Ui, parts: ClientParts) {
       warnings,
       updateTime,
       updateCounts,
+      overviewPrefs: uiPrefs.overview,
+      runtimePrefs: uiPrefs.runtimes,
+      setOverviewPrefs,
+      setRuntimePrefs,
+      resetOverviewPrefs,
+      resetRuntimePrefs,
       setModal,
       setTab,
       setFilter,

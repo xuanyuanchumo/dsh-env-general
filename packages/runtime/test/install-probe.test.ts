@@ -24,7 +24,11 @@ afterEach(async () => {
         }),
     ),
   );
-  await Promise.all(temporary.splice(0).map((path) => rm(path, { recursive: true, force: true })));
+  await Promise.all(
+    temporary
+      .splice(0)
+      .map((path) => rm(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })),
+  );
 });
 
 async function archiveReporting(dir: string, version: string, exe: string): Promise<string> {

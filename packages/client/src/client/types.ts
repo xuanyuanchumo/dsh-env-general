@@ -10,6 +10,7 @@ import type {
   ScopeView,
   UpdateReportView,
 } from "./contracts.js";
+import type { OverviewPrefs, RuntimePrefs } from "./ui-prefs.js";
 
 export type AnyRecord = Record<string, any>;
 export type AnyProps = Record<string, any>;
@@ -95,6 +96,12 @@ export interface PanelModel {
   warnings: number;
   updateTime: string;
   updateCounts: { update: number; available: number; current: number; unavailable: number };
+  overviewPrefs: OverviewPrefs;
+  runtimePrefs: RuntimePrefs;
+  setOverviewPrefs: (value: OverviewPrefs) => void;
+  setRuntimePrefs: (value: RuntimePrefs) => void;
+  resetOverviewPrefs: Handler;
+  resetRuntimePrefs: Handler;
   setModal: (value: ModalState | null) => void;
   setTab: (value: string) => void;
   openScope: (value: string) => void;
@@ -150,9 +157,13 @@ export type OverviewPageProps = Pick<
   | "warnings"
   | "diagnostics"
   | "runtimeRows"
+  | "overviewPrefs"
+  | "setOverviewPrefs"
+  | "resetOverviewPrefs"
   | "setModal"
   | "setTab"
   | "openVersions"
+  | "openInstall"
   | "openProject"
   | "openScope"
   | "callTool"
@@ -215,6 +226,9 @@ export type RuntimePageProps = Pick<
   | "updateTime"
   | "updateCounts"
   | "updateBadge"
+  | "runtimePrefs"
+  | "setRuntimePrefs"
+  | "resetRuntimePrefs"
   | "openVersions"
   | "openInstall"
   | "openLock"

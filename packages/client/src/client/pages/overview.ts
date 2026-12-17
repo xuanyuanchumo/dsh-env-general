@@ -1,6 +1,8 @@
 import type { ProjectView } from "../contracts.js";
 import type { OverviewPageProps, Ui } from "../types.js";
 import { errorText } from "../types.js";
+import { moveListItem } from "../ui-prefs.js";
+import type { OverviewMetricId, OverviewPrefs, OverviewSectionId } from "../ui-prefs.js";
 
 export function createOverviewPage(ui: Ui) {
   const { React, h, icon, badge, formatTime, t, useState } = ui;
@@ -16,9 +18,13 @@ export function createOverviewPage(ui: Ui) {
       warnings,
       diagnostics,
       runtimeRows,
+      overviewPrefs,
+      setOverviewPrefs,
+      resetOverviewPrefs,
       setModal,
       setTab,
       openVersions,
+      openInstall,
       openProject,
       openScope,
       callTool,
@@ -31,6 +37,33 @@ export function createOverviewPage(ui: Ui) {
     } = props;
     const [projectBusy, setProjectBusy] = useState("");
     const [pendingDelete, setPendingDelete] = useState("");
+    const [customizeOpen, setCustomizeOpen] = useState(false);
+    const updateOverview = (patch: Partial<OverviewPrefs>) =>
+      setOverviewPrefs({ ...overviewPrefs, ...patch });
+    const toggleMetric = (id: OverviewMetricId) => {
+      const visible = overviewPrefs.metrics.includes(id);
+      updateOverview({
+        metrics: visible
+          ? overviewPrefs.metrics.filter((item) => item !== id)
+          : [...overviewPrefs.metrics, id],
+      });
+    };
+    const toggleSection = (id: OverviewSectionId) => {
+      const visible = overviewPrefs.sections.includes(id);
+      updateOverview({
+        sections: visible
+          ? overviewPrefs.sections.filter((item) => item !== id)
+          : [...overviewPrefs.sections, id],
+      });
+    };
+    const toggleCollapsed = (id: OverviewSectionId) => {
+      const collapsed = overviewPrefs.collapsed.includes(id);
+      updateOverview({
+        collapsed: collapsed
+          ? overviewPrefs.collapsed.filter((item) => item !== id)
+          : [...overviewPrefs.collapsed, id],
+      });
+    };
     const removeProject = async (row: ProjectView) => {
       setProjectBusy(row.id);
       try {
@@ -99,195 +132,376 @@ export function createOverviewPage(ui: Ui) {
                 : osScan.stale
                   ? `缓存于 ${osScan.finishedAt ? formatTime(osScan.finishedAt) : "较早时间"}，正在刷新…`
                   : `${osScan.entries} 项 · ${osScan.finishedAt ? formatTime(osScan.finishedAt) : "已扫描"}`;
-    return h(
-      React.Fragment,
-      null,
+
+    const metricCards: Record<OverviewMetricId, any> = {
+      effective: h(
+        "div",
+        { className: "dsh-env-card" },
+        h("div", { className: "dsh-env-metric-label" }, icon("layers", 14), "生效变量"),
+        h(
+          "div",
+          { className: "dsh-env-metric-value" },
+          String(
+            Array.isArray(data?.effective)
+              ? effectiveEntries.length
+              : typeof data?.effectiveCount === "number"
+                ? data.effectiveCount
+                : scopes.reduce((n: number, s) => n + (s.count || 0), 0),
+          ),
+        ),
+        h(
+          "div",
+          { className: "dsh-env-metric-hint" },
+          Array.isArray(data?.effective) || typeof data?.effectiveCount === "number"
+            ? "当前作用域跨层合并"
+            : "六个作用域合计",
+        ),
+      ),
+      runtimes: h(
+        "div",
+        { className: "dsh-env-card" },
+        h("div", { className: "dsh-env-metric-label" }, icon("box", 14), "运行时"),
+        h(
+          "div",
+          { className: "dsh-env-metric-value" },
+          pending ? pendingValue : String(selectedRuntimes.length),
+        ),
+        pending
+          ? pendingHint("正在加载运行时…")
+          : h(
+              "div",
+              { className: "dsh-env-metric-hint" },
+              `${installedCount} 个已安装版本${runtimeRows.length > selectedRuntimes.length ? ` · ${runtimeRows.length - selectedRuntimes.length} 个未选` : ""}`,
+            ),
+      ),
+      system: h(
+        "div",
+        { className: "dsh-env-card" },
+        h("div", { className: "dsh-env-metric-label" }, icon("terminal", 14), "系统环境"),
+        h(
+          "div",
+          { className: "dsh-env-metric-value" },
+          osScan ? `${osScan.available}/${osScan.total}` : "…",
+        ),
+        h(
+          "div",
+          { className: "dsh-env-metric-hint", title: osHint },
+          osScanning && !osStatus ? "启动扫描中…" : osScan?.state === "error" ? "扫描失败" : osHint,
+          (osStatusError || osStatusExhausted || osScan?.state === "error") &&
+            h(
+              "button",
+              {
+                className: "dsh-env-link",
+                style: { marginLeft: "6px" },
+                onClick: () => void reloadOsStatus(),
+              },
+              t("overview.os.retry"),
+            ),
+        ),
+      ),
+      diagnostics: h(
+        "div",
+        { className: "dsh-env-card" },
+        h("div", { className: "dsh-env-metric-label" }, icon("alert", 14), "诊断"),
+        h(
+          "div",
+          { className: "dsh-env-metric-value" },
+          pending ? pendingValue : String(errors + warnings),
+        ),
+        pending
+          ? pendingHint("正在加载诊断…")
+          : h(
+              "div",
+              { className: "dsh-env-metric-hint" },
+              errors ? `${errors} 个错误` : warnings ? `${warnings} 个警告` : "没有阻塞项",
+            ),
+      ),
+      snapshots: h(
+        "div",
+        { className: "dsh-env-card" },
+        h("div", { className: "dsh-env-metric-label" }, icon("clock", 14), "快照"),
+        h(
+          "div",
+          { className: "dsh-env-metric-value" },
+          pending ? pendingValue : String((data?.snapshots || []).length),
+        ),
+        pending
+          ? pendingHint("正在加载快照…")
+          : h("div", { className: "dsh-env-metric-hint" }, "可回滚的历史版本"),
+      ),
+    };
+
+    const metricLabel: Record<OverviewMetricId, string> = {
+      effective: "生效变量",
+      runtimes: "运行时",
+      system: "系统环境",
+      diagnostics: "诊断",
+      snapshots: "快照",
+    };
+    const sectionLabel: Record<OverviewSectionId, string> = {
+      runtimes: "运行时概览",
+      projects: "项目作用域",
+      jobs: "后台任务",
+      diagnostics: "最近诊断",
+      journal: "最近变更",
+    };
+    const customizeRow = (
+      key: string,
+      label: string,
+      visible: boolean,
+      index: number,
+      total: number,
+      onToggle: () => void,
+      onMove: (delta: number) => void,
+    ) =>
       h(
         "div",
-        { className: "dsh-env-grid" },
+        { className: "dsh-env-customize-row", key },
         h(
-          "div",
-          { className: "dsh-env-card" },
-          h("div", { className: "dsh-env-metric-label" }, icon("layers", 14), "生效变量"),
-          h(
-            "div",
-            { className: "dsh-env-metric-value" },
-            String(
-              Array.isArray(data?.effective)
-                ? effectiveEntries.length
-                : typeof data?.effectiveCount === "number"
-                  ? data.effectiveCount
-                  : scopes.reduce((n: number, s) => n + (s.count || 0), 0),
-            ),
-          ),
-          h(
-            "div",
-            { className: "dsh-env-metric-hint" },
-            Array.isArray(data?.effective) || typeof data?.effectiveCount === "number"
-              ? "当前作用域跨层合并"
-              : "六个作用域合计",
-          ),
+          "label",
+          { className: "dsh-env-check" },
+          h("input", { type: "checkbox", checked: visible, onChange: onToggle }),
+          label,
         ),
         h(
           "div",
-          { className: "dsh-env-card" },
-          h("div", { className: "dsh-env-metric-label" }, icon("box", 14), "运行时"),
+          { className: "dsh-env-customize-actions" },
           h(
-            "div",
-            { className: "dsh-env-metric-value" },
-            pending ? pendingValue : String(selectedRuntimes.length),
+            "button",
+            {
+              className: "dsh-env-btn ghost",
+              type: "button",
+              title: "上移",
+              "aria-label": "上移",
+              disabled: index <= 0,
+              onClick: () => onMove(-1),
+            },
+            "↑",
           ),
-          pending
-            ? pendingHint("正在加载运行时…")
-            : h(
-                "div",
-                { className: "dsh-env-metric-hint" },
-                `${installedCount} 个已安装版本${runtimeRows.length > selectedRuntimes.length ? ` · ${runtimeRows.length - selectedRuntimes.length} 个未选` : ""}`,
-              ),
+          h(
+            "button",
+            {
+              className: "dsh-env-btn ghost",
+              type: "button",
+              title: "下移",
+              "aria-label": "下移",
+              disabled: index >= total - 1,
+              onClick: () => onMove(1),
+            },
+            "↓",
+          ),
         ),
-        h(
+      );
+
+    const customizePanel = customizeOpen
+      ? h(
           "div",
-          { className: "dsh-env-card" },
-          h("div", { className: "dsh-env-metric-label" }, icon("terminal", 14), "系统环境"),
+          { className: "dsh-env-customize" },
           h(
             "div",
-            { className: "dsh-env-metric-value" },
-            osScan ? `${osScan.available}/${osScan.total}` : "…",
-          ),
-          h(
-            "div",
-            { className: "dsh-env-metric-hint", title: osHint },
-            osScanning && !osStatus
-              ? "启动扫描中…"
-              : osScan?.state === "error"
-                ? "扫描失败"
-                : osHint,
-            (osStatusError || osStatusExhausted || osScan?.state === "error") &&
+            { className: "dsh-env-customize-head" },
+            h("div", { className: "dsh-env-section-title" }, "总览界面自定义"),
+            h(
+              "div",
+              { className: "dsh-env-customize-actions" },
               h(
                 "button",
                 {
                   className: "dsh-env-link",
-                  style: { marginLeft: "6px" },
-                  onClick: () => void reloadOsStatus(),
+                  type: "button",
+                  onClick: () => resetOverviewPrefs(),
                 },
-                t("overview.os.retry"),
+                "恢复默认",
               ),
+              h(
+                "button",
+                {
+                  className: "dsh-env-link",
+                  type: "button",
+                  onClick: () => setCustomizeOpen(false),
+                },
+                "完成",
+              ),
+            ),
           ),
-        ),
-        h(
-          "div",
-          { className: "dsh-env-card" },
-          h("div", { className: "dsh-env-metric-label" }, icon("alert", 14), "诊断"),
+          h(
+            "label",
+            { className: "dsh-env-check", style: { marginBottom: "10px" } },
+            h("input", {
+              type: "checkbox",
+              checked: overviewPrefs.compact,
+              onChange: (event: any) => updateOverview({ compact: event.target.checked }),
+            }),
+            "紧凑模式",
+          ),
           h(
             "div",
-            { className: "dsh-env-metric-value" },
-            pending ? pendingValue : String(errors + warnings),
-          ),
-          pending
-            ? pendingHint("正在加载诊断…")
-            : h(
-                "div",
-                { className: "dsh-env-metric-hint" },
-                errors ? `${errors} 个错误` : warnings ? `${warnings} 个警告` : "没有阻塞项",
+            { className: "dsh-env-customize-group" },
+            h("div", { className: "dsh-env-customize-label" }, "指标卡片"),
+            overviewPrefs.metrics.map((id, index) =>
+              customizeRow(
+                "metric-" + id,
+                metricLabel[id],
+                true,
+                index,
+                overviewPrefs.metrics.length,
+                () => toggleMetric(id),
+                (delta) =>
+                  updateOverview({
+                    metrics: moveListItem(overviewPrefs.metrics, index, delta),
+                  }),
               ),
-        ),
-        h(
-          "div",
-          { className: "dsh-env-card" },
-          h("div", { className: "dsh-env-metric-label" }, icon("clock", 14), "快照"),
+            ),
+            OVERVIEW_ALL_METRICS.filter((id) => !overviewPrefs.metrics.includes(id)).map((id) =>
+              customizeRow(
+                "metric-" + id,
+                metricLabel[id],
+                false,
+                0,
+                1,
+                () => toggleMetric(id),
+                () => {},
+              ),
+            ),
+          ),
           h(
             "div",
-            { className: "dsh-env-metric-value" },
-            pending ? pendingValue : String((data?.snapshots || []).length),
+            { className: "dsh-env-customize-group" },
+            h("div", { className: "dsh-env-customize-label" }, "显示分区"),
+            overviewPrefs.sections.map((id, index) =>
+              customizeRow(
+                "section-" + id,
+                sectionLabel[id],
+                true,
+                index,
+                overviewPrefs.sections.length,
+                () => toggleSection(id),
+                (delta) =>
+                  updateOverview({
+                    sections: moveListItem(overviewPrefs.sections, index, delta),
+                  }),
+              ),
+            ),
+            OVERVIEW_ALL_SECTIONS.filter((id) => !overviewPrefs.sections.includes(id)).map((id) =>
+              customizeRow(
+                "section-" + id,
+                sectionLabel[id],
+                false,
+                0,
+                1,
+                () => toggleSection(id),
+                () => {},
+              ),
+            ),
           ),
-          pending
-            ? pendingHint("正在加载快照…")
-            : h("div", { className: "dsh-env-metric-hint" }, "可回滚的历史版本"),
-        ),
-      ),
-      data?.warnings?.length
-        ? h("div", { className: "dsh-env-banner" }, "部分数据源不可用：" + data.warnings.join("；"))
-        : null,
-      h(
+        )
+      : null;
+
+    const sectionHeader = (id: OverviewSectionId, actions: any) => {
+      const collapsed = overviewPrefs.collapsed.includes(id);
+      return h(
         "div",
         { className: "dsh-env-section" },
-        h("div", { className: "dsh-env-section-title" }, "运行时概览"),
         h(
-          React.Fragment,
-          null,
+          "div",
+          { className: "dsh-env-section-title" },
           h(
             "button",
             {
-              className: "dsh-env-link",
-              onClick: () => setModal({ kind: "runtime-select", runtimes: runtimeRows }),
+              className: "dsh-env-btn ghost dsh-env-collapse-btn",
+              type: "button",
+              title: collapsed ? "展开分区" : "收起分区",
+              "aria-label": collapsed ? "展开分区" : "收起分区",
+              "aria-expanded": !collapsed,
+              onClick: () => toggleCollapsed(id),
             },
-            "自选配置",
+            collapsed ? "▸" : "▾",
           ),
-          h("button", { className: "dsh-env-link", onClick: () => setTab("runtimes") }, "查看全部"),
+          sectionLabel[id],
         ),
-      ),
-      selectedRuntimes.length
-        ? h(
-            "div",
-            { className: "dsh-env-runtime-grid" },
-            selectedRuntimes.map((row) =>
+        actions,
+      );
+    };
+    const isCollapsed = (id: OverviewSectionId) => overviewPrefs.collapsed.includes(id);
+
+    const runtimeSectionBody = selectedRuntimes.length
+      ? h(
+          "div",
+          { className: "dsh-env-runtime-grid" },
+          selectedRuntimes.map((row) =>
+            h(
+              "div",
+              { className: "dsh-env-runtime", key: row.id },
               h(
                 "div",
-                { className: "dsh-env-runtime", key: row.id },
+                { className: "dsh-env-runtime-top" },
                 h(
                   "div",
-                  { className: "dsh-env-runtime-top" },
-                  h(
-                    "div",
-                    { className: "dsh-env-runtime-name" },
-                    row.displayName || row.id,
-                    badge(row.adapter || "native", "path"),
-                    row.locked ? badge(`锁定 ${row.locked}`, "lock") : null,
-                  ),
+                  { className: "dsh-env-runtime-name" },
+                  row.displayName || row.id,
+                  badge(row.adapter || "native", "path"),
+                  row.envKeyOverride ? badge("变量已覆盖", "path") : null,
+                  row.locked ? badge(`锁定 ${row.locked}`, "lock") : null,
+                ),
+                h(
+                  "div",
+                  { className: "dsh-env-card-actions" },
                   h(
                     "button",
                     { className: "dsh-env-link", onClick: () => openVersions(row.id) },
                     "版本",
                   ),
-                ),
-                h("div", { className: "dsh-env-muted" }, row.root || "未探测到根目录"),
-                h(
-                  "div",
-                  { className: "dsh-env-chips" },
-                  (row.installed || []).slice(0, 8).map((version: string) =>
-                    h(
-                      "span",
-                      {
-                        className:
-                          "dsh-env-chip" +
-                          ((row.scopeVersion || row.active) === version ? " active" : ""),
-                        key: version,
-                      },
-                      version,
-                    ),
+                  h(
+                    "button",
+                    { className: "dsh-env-link", onClick: () => openInstall(row.id) },
+                    "安装",
                   ),
-                  (row.installed || []).length === 0
-                    ? h("span", { className: "dsh-env-muted" }, "尚未安装")
-                    : null,
                 ),
               ),
+              h(
+                "div",
+                {
+                  className: "dsh-env-muted dsh-env-runtime-root",
+                  title: row.root || "未探测到根目录",
+                },
+                row.root || "未探测到根目录",
+              ),
+              h("div", { className: "dsh-env-runtime-meta" }, h("span", null, row.envKey || "—")),
+              h(
+                "div",
+                { className: "dsh-env-chips" },
+                (row.installed || []).slice(0, 8).map((version: string) =>
+                  h(
+                    "span",
+                    {
+                      className:
+                        "dsh-env-chip" +
+                        ((row.scopeVersion || row.active) === version ? " active" : ""),
+                      key: version,
+                    },
+                    version,
+                  ),
+                ),
+                (row.installed || []).length === 0
+                  ? h("span", { className: "dsh-env-muted" }, "尚未安装")
+                  : null,
+              ),
             ),
-          )
-        : h(
-            "div",
-            { className: "dsh-env-empty" },
-            pending
-              ? "正在加载运行时…"
-              : runtimeRows.length
-                ? "未选择运行环境。点击「自选配置」勾选需要管理的运行时。"
-                : "运行时服务尚未返回数据。",
           ),
-      h(
-        "div",
-        { className: "dsh-env-section" },
-        h("div", { className: "dsh-env-section-title" }, "项目作用域"),
-        h("button", { className: "dsh-env-link", onClick: openProject }, "绑定目录"),
-      ),
+        )
+      : h(
+          "div",
+          { className: "dsh-env-empty" },
+          pending
+            ? "正在加载运行时…"
+            : runtimeRows.length
+              ? "未选择运行环境。点击「自选配置」勾选需要管理的运行时。"
+              : "运行时服务尚未返回数据。",
+        );
+
+    const projectSectionBody = h(
+      React.Fragment,
+      null,
       data?.activeProject
         ? h(
             "div",
@@ -389,113 +603,199 @@ export function createOverviewPage(ui: Ui) {
             { className: "dsh-env-empty" },
             pending ? "正在加载项目…" : "还没有绑定项目目录。子目录会继承最深匹配的项目变量。",
           ),
-      h(
-        "div",
-        { className: "dsh-env-section" },
-        h("div", { className: "dsh-env-section-title" }, "后台任务"),
-        h("button", { className: "dsh-env-link", onClick: () => load() }, "刷新"),
-      ),
-      (data?.jobs || []).length
-        ? (data?.jobs || []).slice(0, 4).map((row, index: number) =>
+    );
+
+    const jobsSectionBody = (data?.jobs || []).length
+      ? (data?.jobs || []).slice(0, 4).map((row, index: number) =>
+          h(
+            "div",
+            { className: "dsh-env-diag", key: row.id || index },
+            h("span", {
+              className:
+                "dsh-env-diag-dot " +
+                (row.status === "failed" || row.status === "interrupted" ? "error" : "info"),
+            }),
             h(
               "div",
-              { className: "dsh-env-diag", key: row.id || index },
-              h("span", {
-                className:
-                  "dsh-env-diag-dot " +
-                  (row.status === "failed" || row.status === "interrupted" ? "error" : "info"),
-              }),
+              { className: "dsh-env-diag-body" },
+              h("div", { className: "dsh-env-diag-msg" }, row.label || row.id),
+              h(
+                "div",
+                { className: "dsh-env-diag-meta" },
+                `${row.status}${row.progress ? ` · ${row.progress}` : ""}${
+                  row.error?.message ? ` · ${row.error.message}` : ""
+                }`,
+              ),
+            ),
+          ),
+        )
+      : h(
+          "div",
+          { className: "dsh-env-empty" },
+          pending ? "正在加载后台任务…" : "没有后台安装任务。",
+        );
+
+    const diagnosticsSectionBody = diagnostics.length
+      ? diagnostics
+          .slice(0, 4)
+          .map((row, index: number) =>
+            h(
+              "div",
+              { className: "dsh-env-diag", key: index },
+              h("span", { className: "dsh-env-diag-dot " + row.severity }),
               h(
                 "div",
                 { className: "dsh-env-diag-body" },
-                h("div", { className: "dsh-env-diag-msg" }, row.label || row.id),
+                h("div", { className: "dsh-env-diag-msg" }, row.message),
                 h(
                   "div",
                   { className: "dsh-env-diag-meta" },
-                  `${row.status}${row.progress ? ` · ${row.progress}` : ""}${
-                    row.error?.message ? ` · ${row.error.message}` : ""
-                  }`,
+                  `${row.scope} · ${row.code}` + (row.key ? ` · ${row.key}` : ""),
                 ),
               ),
             ),
           )
-        : h(
-            "div",
-            { className: "dsh-env-empty" },
-            pending ? "正在加载后台任务…" : "没有后台安装任务。",
-          ),
-      h(
-        "div",
-        { className: "dsh-env-section" },
-        h("div", { className: "dsh-env-section-title" }, "最近诊断"),
+      : h(
+          "div",
+          { className: "dsh-env-empty" },
+          pending ? "正在加载诊断…" : "当前作用域没有诊断项。",
+        );
+
+    const journalSectionBody = (data?.journal || []).length
+      ? (data?.journal || [])
+          .slice(0, 4)
+          .map((row) =>
+            h(
+              "div",
+              { className: "dsh-env-diag", key: row.seq },
+              h("span", { className: "dsh-env-diag-dot info" }),
+              h(
+                "div",
+                { className: "dsh-env-diag-body" },
+                h(
+                  "div",
+                  { className: "dsh-env-diag-msg" },
+                  badge(row.op, row.op === "rollback" ? "warn" : "success"),
+                  " ",
+                  (row.keys || []).slice(0, 6).join(", ") || row.after || "(无键)",
+                ),
+                h(
+                  "div",
+                  { className: "dsh-env-diag-meta" },
+                  `${row.scope} · ${formatTime(row.ts)} · ${row.actor || "unknown"}`,
+                ),
+              ),
+            ),
+          )
+      : h(
+          "div",
+          { className: "dsh-env-empty" },
+          pending ? "正在加载最近变更…" : "还没有已提交的变更记录。",
+        );
+
+    const sectionActions: Record<OverviewSectionId, any> = {
+      runtimes: h(
+        React.Fragment,
+        null,
         h(
           "button",
-          { className: "dsh-env-link", onClick: () => setTab("diagnostics") },
-          "打开体检",
+          {
+            className: "dsh-env-link",
+            onClick: () => setModal({ kind: "runtime-select", runtimes: runtimeRows }),
+          },
+          "自选配置",
         ),
+        h("button", { className: "dsh-env-link", onClick: () => setTab("runtimes") }, "查看全部"),
       ),
-      diagnostics.length
-        ? diagnostics
-            .slice(0, 4)
-            .map((row, index: number) =>
-              h(
-                "div",
-                { className: "dsh-env-diag", key: index },
-                h("span", { className: "dsh-env-diag-dot " + row.severity }),
-                h(
-                  "div",
-                  { className: "dsh-env-diag-body" },
-                  h("div", { className: "dsh-env-diag-msg" }, row.message),
-                  h(
-                    "div",
-                    { className: "dsh-env-diag-meta" },
-                    `${row.scope} · ${row.code}` + (row.key ? ` · ${row.key}` : ""),
-                  ),
-                ),
-              ),
-            )
-        : h(
-            "div",
-            { className: "dsh-env-empty" },
-            pending ? "正在加载诊断…" : "当前作用域没有诊断项。",
-          ),
+      projects: h("button", { className: "dsh-env-link", onClick: openProject }, "绑定目录"),
+      jobs: h("button", { className: "dsh-env-link", onClick: () => load() }, "刷新"),
+      diagnostics: h(
+        "button",
+        { className: "dsh-env-link", onClick: () => setTab("diagnostics") },
+        "打开体检",
+      ),
+      journal: h(
+        "button",
+        { className: "dsh-env-link", onClick: () => setTab("audit") },
+        "审计轨迹",
+      ),
+    };
+    const sectionBodies: Record<OverviewSectionId, any> = {
+      runtimes: runtimeSectionBody,
+      projects: projectSectionBody,
+      jobs: jobsSectionBody,
+      diagnostics: diagnosticsSectionBody,
+      journal: journalSectionBody,
+    };
+
+    return h(
+      React.Fragment,
+      null,
       h(
         "div",
-        { className: "dsh-env-section" },
-        h("div", { className: "dsh-env-section-title" }, "最近变更"),
-        h("button", { className: "dsh-env-link", onClick: () => setTab("audit") }, "审计轨迹"),
-      ),
-      (data?.journal || []).length
-        ? (data?.journal || [])
-            .slice(0, 4)
-            .map((row) =>
+        { className: "dsh-env-overview" + (overviewPrefs.compact ? " dsh-env-compact" : "") },
+        h(
+          "div",
+          { className: "dsh-env-toolbar dsh-env-toolbar-between" },
+          h("span", { className: "dsh-env-muted" }, "可自定义总览卡片与分区，布局保存在本机。"),
+          h(
+            "button",
+            {
+              className: "dsh-env-btn ghost",
+              type: "button",
+              "aria-expanded": customizeOpen,
+              onClick: () => setCustomizeOpen(!customizeOpen),
+            },
+            icon("wrench", 13),
+            customizeOpen ? "完成" : "自定义总览",
+          ),
+        ),
+        customizePanel,
+        overviewPrefs.metrics.length
+          ? h(
+              "div",
+              { className: "dsh-env-grid" },
+              overviewPrefs.metrics.map((id) => metricCards[id]),
+            )
+          : null,
+        data?.warnings?.length
+          ? h(
+              "div",
+              { className: "dsh-env-banner" },
+              "部分数据源不可用：",
+              data.warnings.join("；"),
+            )
+          : null,
+        overviewPrefs.sections.length
+          ? overviewPrefs.sections.map((id) =>
               h(
-                "div",
-                { className: "dsh-env-diag", key: row.seq },
-                h("span", { className: "dsh-env-diag-dot info" }),
-                h(
-                  "div",
-                  { className: "dsh-env-diag-body" },
-                  h(
-                    "div",
-                    { className: "dsh-env-diag-msg" },
-                    badge(row.op, row.op === "rollback" ? "warn" : "success"),
-                    " ",
-                    (row.keys || []).slice(0, 6).join(", ") || row.after || "(无键)",
-                  ),
-                  h(
-                    "div",
-                    { className: "dsh-env-diag-meta" },
-                    `${row.scope} · ${formatTime(row.ts)} · ${row.actor || "unknown"}`,
-                  ),
-                ),
+                React.Fragment,
+                { key: id },
+                sectionHeader(id, sectionActions[id]),
+                isCollapsed(id) ? null : sectionBodies[id],
               ),
             )
-        : h(
-            "div",
-            { className: "dsh-env-empty" },
-            pending ? "正在加载最近变更…" : "还没有已提交的变更记录。",
-          ),
+          : h(
+              "div",
+              { className: "dsh-env-empty" },
+              "所有分区已隐藏，可在「自定义总览」中重新显示。",
+            ),
+      ),
     );
   };
 }
+
+const OVERVIEW_ALL_METRICS: OverviewMetricId[] = [
+  "effective",
+  "runtimes",
+  "system",
+  "diagnostics",
+  "snapshots",
+];
+const OVERVIEW_ALL_SECTIONS: OverviewSectionId[] = [
+  "runtimes",
+  "projects",
+  "jobs",
+  "diagnostics",
+  "journal",
+];

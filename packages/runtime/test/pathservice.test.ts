@@ -13,7 +13,11 @@ const originalPath = process.env.PATH;
 
 afterEach(async () => {
   process.env.PATH = originalPath;
-  await Promise.all(temporary.splice(0).map((path) => rm(path, { recursive: true, force: true })));
+  await Promise.all(
+    temporary
+      .splice(0)
+      .map((path) => rm(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })),
+  );
 });
 
 async function temp(prefix: string): Promise<string> {

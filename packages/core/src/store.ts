@@ -1,4 +1,13 @@
-import { mkdir, open, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import {
+  appendFile,
+  mkdir,
+  open,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { randomUUID } from "node:crypto";
@@ -36,6 +45,12 @@ export interface BlobStore {
    * directory before resolving; backends without a disk journal may ignore it.
    */
   put(name: string, data: string, options?: { durable?: boolean }): Promise<void>;
+  /**
+   * Append one record without rewriting earlier bytes. Used by the independent
+   * audit archive, whose contract is append-only and survives journal pruning.
+   * Backends that cannot append may omit this method; callers degrade safely.
+   */
+  append?(name: string, data: string, options?: { durable?: boolean }): Promise<void>;
   get(name: string): Promise<string | undefined>;
   delete(name: string): Promise<void>;
   /** One-level listing under a prefix such as `snapshots` or `journal`. */
@@ -104,6 +119,10 @@ export class MemoryBlobStore implements BlobStore {
     this.entries.set(name, data);
   }
 
+  async append(name: string, data: string): Promise<void> {
+    this.entries.set(name, `${this.entries.get(name) ?? ""}${data}`);
+  }
+
   async get(name: string): Promise<string | undefined> {
     return this.entries.get(name);
   }
@@ -136,6 +155,13 @@ export class FileBlobStore implements BlobStore {
 
   async put(name: string, data: string, options: { durable?: boolean } = {}): Promise<void> {
     await writeDurableFile(this.pathFor(name), data, options.durable === true);
+  }
+
+  async append(name: string, data: string, options: { durable?: boolean } = {}): Promise<void> {
+    const path = this.pathFor(name);
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+    await appendFile(path, data, { mode: 0o600 });
+    if (options.durable === true) await syncFile(path);
   }
 
   async get(name: string): Promise<string | undefined> {

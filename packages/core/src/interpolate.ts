@@ -10,21 +10,32 @@ import type { ResolvedValue } from "./types.js";
 const REFERENCE = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/;
 const ESCAPE = "\u0000";
 
-function expand(text: string, values: Map<string, ResolvedValue>, windows: boolean): string {
+interface Expanded {
+  value: string;
+  /** True when any referenced value carried secret material, directly or transitively. */
+  secret: boolean;
+}
+
+function expand(text: string, values: Map<string, ResolvedValue>, windows: boolean): Expanded {
   const stack: string[] = [];
-  const expandOne = (input: string): string => {
+  // Expansion is a pure function of the raw snapshot, so one reference reached
+  // from several values expands once. The cache also carries the secret taint
+  // of the referenced chain, keeping the lookup order-independent.
+  const memo = new Map<string, Expanded>();
+  const expandOne = (input: string): Expanded => {
     // Escapes are neutralized on every entry, including recursive expansion of
     // a referenced value, so `$${X}` stays literal even when another value
-    // inlines it through a `${VAR}` chain.
+    // inlines it through a `${VAR}` chain. Escaped references never taint.
     let output = input.replaceAll("$${", `${ESCAPE}{`);
     // Search resumes after each resolved or skipped reference. An unknown name
     // must not hide known references that follow it: `%A%;${UNKNOWN};${B}`
     // still has to expand B and leave only UNKNOWN literal.
     let offset = 0;
     let guard = 0;
+    let secret = false;
     while (offset < output.length) {
       const match = REFERENCE.exec(output.slice(offset));
-      if (!match) return output;
+      if (!match) return { value: output, secret };
       const start = offset + (match.index ?? 0);
       const name = match[1]!;
       const id = keyId(name, windows);
@@ -45,13 +56,18 @@ function expand(text: string, values: Map<string, ResolvedValue>, windows: boole
       if (guard > 64) {
         throw new EnvError(ErrorCode.referenceCycle, "reference expansion exceeded 64 steps");
       }
-      stack.push(id);
-      const replacement = expandOne(found.value);
-      stack.pop();
-      output = output.slice(0, start) + replacement + output.slice(start + match[0].length);
-      offset = start + replacement.length;
+      let nested = memo.get(id);
+      if (!nested) {
+        stack.push(id);
+        nested = expandOne(found.value);
+        stack.pop();
+        memo.set(id, nested);
+      }
+      if (found.secret || nested.secret) secret = true;
+      output = output.slice(0, start) + nested.value + output.slice(start + match[0].length);
+      offset = start + nested.value.length;
     }
-    return output;
+    return { value: output, secret };
   };
   return expandOne(text);
 }
@@ -62,6 +78,8 @@ function expand(text: string, values: Map<string, ResolvedValue>, windows: boole
  * Unknown names stay literal so OS templates such as `${HOME}` are not
  * destroyed; a cycle throws {@link ErrorCode.referenceCycle}. Escaped
  * `$${VAR}` is unescaped after expansion and never treated as a reference.
+ * Secretness propagates through references: a plain key that inlines a secret
+ * value is marked secret so every mask/export/reveal gate covers it as well.
  */
 export function interpolateValues(
   values: Map<string, ResolvedValue>,
@@ -74,9 +92,11 @@ export function interpolateValues(
   // merged layers and every entry sees the same references.
   const raw = new Map(values);
   for (const [key, item] of raw) {
+    const expanded = expand(item.value, raw, windows);
     values.set(key, {
       ...item,
-      value: expand(item.value, raw, windows).replaceAll(`${ESCAPE}{`, "${"),
+      value: expanded.value.replaceAll(`${ESCAPE}{`, "${"),
+      secret: item.secret || expanded.secret,
     });
   }
 }

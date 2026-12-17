@@ -9,7 +9,11 @@ import { createChangeFeed } from "../src/change-feed.js";
 const temporary: string[] = [];
 
 afterEach(async () => {
-  await Promise.all(temporary.splice(0).map((path) => rm(path, { recursive: true, force: true })));
+  await Promise.all(
+    temporary
+      .splice(0)
+      .map((path) => rm(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })),
+  );
 });
 
 function response(): { res: ServerResponse; frames: string[] } {
@@ -219,7 +223,12 @@ describe("cross-process change feed", () => {
     await feed.pollNow();
     await writeFile(join(dataDir, "runtime.json"), '{"sources":[]}\n');
     fire?.();
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    // Debounce + stat + frame write all run asynchronously; poll instead of a
+    // fixed 40 ms wait so a loaded coverage run cannot fail the assertion.
+    const deadline = Date.now() + 2000;
+    while (!frames.join("").includes("event: changed") && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
     expect(frames.join("")).toContain("event: changed");
     off();
     expect(closed).toHaveBeenCalled();

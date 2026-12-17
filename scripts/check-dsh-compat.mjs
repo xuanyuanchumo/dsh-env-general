@@ -28,7 +28,7 @@ const packages = ["core", "system", "runtime", "tools", "client", "bundle"];
 const FLOOR = "0.2.3-alpha.2";
 const expected = `>=${FLOOR}`;
 // Executed against a real host in CI or on a desktop.
-const tested = ["0.2.3-alpha.4", "0.3.0-rc.1"];
+const tested = ["0.2.3-alpha.4", "0.3.0-rc.1", "0.3.0-rc.2"];
 // Declared forward-compat lines, still only excluded at the floor.
 const forward = ["0.3.0", "0.3.1", "0.3.99"];
 // Every later release must install; the capability probe decides at runtime.
@@ -40,9 +40,7 @@ const contractTest = join(root, "packages", "core", "test", "host-contract.test.
 const failures = [];
 
 for (const name of packages) {
-  const manifest = JSON.parse(
-    readFileSync(join(root, "packages", name, "package.json"), "utf8"),
-  );
+  const manifest = JSON.parse(readFileSync(join(root, "packages", name, "package.json"), "utf8"));
   const engine = manifest.engines?.dsh;
   if (engine !== expected) {
     failures.push(`${name}: engines.dsh=${String(engine)} != ${expected}`);
@@ -94,6 +92,31 @@ if (!existsSync(contractFile)) {
 }
 if (!existsSync(contractTest)) {
   failures.push("packages/core/test/host-contract.test.ts is missing");
+}
+
+// Host 0.3 renamed the tool-host override (`environment` → `host`) and the
+// corresponding failure code. Env tools operate on the machine that runs the
+// plugin, so they must keep the field omitted in every host generation. These
+// banned strings catch an accidental remote-host claim before it ships.
+const toolSources = ["packages/tools/src/env-tools.ts", "packages/tools/src/runtime-tools.ts"];
+const bannedHostHints = [
+  "exec.environment",
+  "exec.host",
+  "resolveEnvironment",
+  "resolveHost",
+  'environment: "bound"',
+  'host: "bound"',
+];
+for (const file of toolSources) {
+  const source = readFileSync(join(root, file), "utf8");
+  for (const hint of bannedHostHints) {
+    if (source.includes(hint)) {
+      failures.push(`${file}: declares ${hint}; env tools must stay local-host only`);
+    }
+  }
+}
+if (!existsSync(join(root, "packages/tools/test/host-mode.test.ts"))) {
+  failures.push("packages/tools/test/host-mode.test.ts is missing");
 }
 
 const generated = join(root, "github-package", "package.json");

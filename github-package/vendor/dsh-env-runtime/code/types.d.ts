@@ -4,11 +4,13 @@ import type { RuntimeJobView } from "./jobs.js";
 /** Where a version list comes from. */
 export type SourceKind = "official" | "custom" | "mirror";
 /** Version managers that can own an installed runtime. */
-export type AdapterId = "native" | "nvm" | "fnm" | "volta" | "sdkman" | "pyenv" | "pyenv-win" | "gvm" | "rustup";
+export declare const ADAPTER_IDS: readonly ["native", "nvm", "fnm", "volta", "sdkman", "pyenv", "pyenv-win", "gvm", "rustup"];
+export type AdapterId = (typeof ADAPTER_IDS)[number];
 /** Configured adapter, including the auto-detect selector. */
-export type AdapterKind = AdapterId | "auto";
+export declare const ADAPTER_KINDS: readonly ["auto", "native", "nvm", "fnm", "volta", "sdkman", "pyenv", "pyenv-win", "gvm", "rustup"];
+export type AdapterKind = (typeof ADAPTER_KINDS)[number];
 /** Index formats understood by the resolver. */
-export declare const SOURCE_FORMATS: readonly ["node", "go", "json", "npm", "text", "adoptium", "maven", "gradle", "github", "html"];
+export declare const SOURCE_FORMATS: readonly ["node", "go", "json", "npm", "text", "adoptium", "python", "maven", "gradle", "github", "html"];
 export type SourceFormat = (typeof SOURCE_FORMATS)[number];
 /** Per-source checksum policy; `inherit` uses the service default. */
 export type SourceChecksumPolicy = "inherit" | "off" | "warn" | "require";
@@ -231,8 +233,20 @@ export interface RuntimeView extends RuntimeSpec {
     adapter: AdapterId;
     /** Effective install root, which may belong to nvm, pyenv or rustup. */
     root: string;
+    /** Configured adapter setting before auto-detection (for example `auto` or `native`). */
+    adapterSetting?: AdapterKind;
+    /** Built-in default adapter setting, used to explain resets in the panel. */
+    defaultAdapter?: AdapterKind;
+    /** Persisted adapter override, when one is set. */
+    adapterOverride?: AdapterKind;
+    /** Built-in default install root before overrides. */
+    defaultRoot?: string;
     /** Persisted built-in override, when one is set. */
     rootOverride?: string;
+    /** Built-in default home environment variable before overrides. */
+    defaultEnvKey?: string;
+    /** Persisted home environment variable override, when one is set. */
+    envKeyOverride?: string;
     /** User-added additional roots, eligible for removal from the panel. */
     extraRoots?: string[];
     installed: string[];
@@ -475,6 +489,15 @@ export interface RuntimeLockApplyResult extends RuntimeLockVerifyResult {
         reason: string;
     }>;
 }
+/** Patch accepted when configuring a built-in runtime family. */
+export interface RuntimeConfigurePatch {
+    /** Empty or null restores the configured root. */
+    root?: string | null;
+    /** Empty or null restores the built-in home variable. */
+    envKey?: string | null;
+    /** Empty or null restores the built-in adapter setting. */
+    adapter?: AdapterKind | null;
+}
 /** Persisted runtime document. */
 export interface RuntimeDoc {
     version: 1;
@@ -488,14 +511,26 @@ export interface RuntimeDoc {
     /** User-added runtime families that need no code change. */
     custom?: RuntimeSpec[];
     /**
-     * Per-runtime install-root overrides for built-in native families. The
-     * configured `root` stays untouched, so clearing the entry restores it.
+     * Per-runtime install-root overrides for built-in families. The configured
+     * `root` stays untouched, so clearing the entry restores it. Only a family
+     * whose resolved adapter is `native` uses the override.
      */
     rootOverrides?: Record<string, string>;
     /**
-     * User-added read-only install roots for built-in native families. The
-     * configured `installRoots` stay untouched, so removing an entry here never
-     * hides a vendor-managed root.
+     * Per-runtime home environment variable overrides for built-in families.
+     * Existing activated variables under the old name are not rewritten; the
+     * next `runtime_use` writes the new variable.
+     */
+    envKeyOverrides?: Record<string, string>;
+    /**
+     * Per-runtime adapter overrides for built-in families. For example Node can
+     * be switched from `auto` (nvm detection) to `native` to use a custom root.
+     */
+    adapterOverrides?: Record<string, AdapterKind>;
+    /**
+     * User-added read-only install roots for built-in families. The configured
+     * `installRoots` stay untouched, so removing an entry here never hides a
+     * vendor-managed root.
      */
     extraRoots?: Record<string, string[]>;
     /** Manual PATH probe selection: scopes plus extra directories. */

@@ -175,13 +175,15 @@ export function createMachineModeBar(ui: Ui) {
               status?.mode === "desktop"
                 ? status?.canRelaunch
                   ? "当前 DSH 桌面不是管理员权限。Windows 不能原地提升进程令牌，DSH 的单实例锁也会让第二个实例直接退出。请先完全退出 DSH，然后在 PowerShell 中运行下面复制的命令（会弹出标准 UAC），或右键 DSH 程序选择“以管理员身份运行”。重新打开后再回到本面板点击“手动开启”。"
-                  : "当前 DSH 桌面不是管理员权限，且无法生成精确的重启命令（" +
-                    (status?.reason === "missing-executable"
-                      ? "找不到桌面程序路径"
-                      : status?.reason === "generic-process"
-                        ? "宿主使用通用运行时进程"
-                        : "当前环境不支持") +
-                    "）。请关闭 DSH，右键 DSH 程序选择“以管理员身份运行”。"
+                  : [
+                      "当前 DSH 桌面不是管理员权限，且无法生成精确的重启命令（",
+                      status?.reason === "missing-executable"
+                        ? "找不到桌面程序路径"
+                        : status?.reason === "generic-process"
+                          ? "宿主使用通用运行时进程"
+                          : "当前环境不支持",
+                      "）。请关闭 DSH，右键 DSH 程序选择“以管理员身份运行”。",
+                    ]
                 : status?.mode === "cli"
                   ? "当前 DSH 以命令行方式运行。请关闭 DSH，在“以管理员身份运行”的终端中重新执行 dsh，再回到本面板点击“手动开启”。"
                   : "当前宿主不是 Windows 桌面端，无法切换管理员权限。机器级写入仅在 Windows 上可用。",

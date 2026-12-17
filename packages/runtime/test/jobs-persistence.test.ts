@@ -104,7 +104,7 @@ describe("runtime job persistence", () => {
     );
     await service.chosen();
     // Replace the directory with a file so the next save cannot mkdir.
-    await rm(dataDir, { recursive: true, force: true });
+    await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     await writeFile(dataDir, "not a directory");
 
     const id = service.installBackground("node", "0.0.0-offline");
@@ -122,7 +122,7 @@ describe("runtime job persistence", () => {
       Config({ dataDir, offline: true, runtimes: [] }),
     );
     await service.chosen();
-    await rm(dataDir, { recursive: true, force: true });
+    await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     await writeFile(dataDir, "not a directory");
 
     await expect(service.setPathSettings({ sources: ["user"] })).rejects.toThrow();
@@ -244,7 +244,7 @@ describe("runtime job persistence", () => {
     await service.chosen();
 
     // Replace the directory with a file so every save fails until restored.
-    await rm(dataDir, { recursive: true, force: true });
+    await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     await writeFile(dataDir, "blocked");
     const id = service.installBackground("node", "0.0.0-offline");
     await waitFor(async () => Boolean(service.persistenceWarning()));

@@ -17,7 +17,11 @@ const options: EnvToolOptions = {
 };
 
 afterEach(async () => {
-  await Promise.all(temporary.splice(0).map((path) => rm(path, { recursive: true, force: true })));
+  await Promise.all(
+    temporary
+      .splice(0)
+      .map((path) => rm(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })),
+  );
 });
 
 async function setup(overrides: Partial<EnvToolOptions> = {}) {
@@ -161,6 +165,15 @@ describe("env tool workflows", () => {
     const text = await readFile(String(exported.path), "utf8");
     expect(text).toContain("TOKEN=abc");
     expect(exported.keys).toBe(2);
+    const exportAudit = await core.journal({ op: "reveal" });
+    expect(exportAudit.records).toHaveLength(1);
+    expect(exportAudit.records[0]).toMatchObject({
+      op: "reveal",
+      scope: "project",
+      actor: "tool:env_export",
+      keys: ["SAFE", "TOKEN"],
+    });
+    expect(JSON.stringify(exportAudit.records[0])).not.toContain("abc");
 
     await expect(run("env_export", { scope: "project", format: "toml" })).rejects.toMatchObject({
       code: "E_VALUE_INVALID",
@@ -553,7 +566,7 @@ describe("env tool workflows", () => {
   });
 
   it("masks reveal unless approval or explicit confirmation succeeds", async () => {
-    const { run } = await setup();
+    const { run, core } = await setup();
     await run("env_set", {
       scope: "project",
       key: "TOKEN",
@@ -578,6 +591,8 @@ describe("env tool workflows", () => {
     expect(denied.layers).toEqual(
       expect.arrayContaining([expect.objectContaining({ scope: "project" })]),
     );
+    // A denied reveal disclosed nothing, so it must not leave an audit row.
+    expect((await core.journal({ op: "reveal" })).records).toHaveLength(0);
 
     const confirmed = await run("env_get", {
       scope: "project",
@@ -586,9 +601,29 @@ describe("env tool workflows", () => {
       confirmReveal: true,
     });
     expect(confirmed.value).toBe("secret");
+    const audited = await core.journal({ op: "reveal" });
+    expect(audited.records).toHaveLength(1);
+    expect(audited.records[0]).toMatchObject({
+      op: "reveal",
+      scope: "project",
+      actor: "tool:env_get",
+      keys: ["TOKEN"],
+    });
+    expect(JSON.stringify(audited.records[0])).not.toContain("secret");
 
     const listed = await run("env_list", { scope: "project", reveal: true });
     expect((listed.entries as Array<{ value: string }>)[0]?.value).toBe("****");
+    expect((await core.journal({ op: "reveal" })).records).toHaveLength(1);
+
+    const listedClear = await run("env_list", {
+      scope: "project",
+      reveal: true,
+      confirmReveal: true,
+    });
+    expect((listedClear.entries as Array<{ value: string }>)[0]?.value).toBe("secret");
+    const listAudit = await core.journal({ op: "reveal" });
+    expect(listAudit.records).toHaveLength(2);
+    expect(listAudit.records[0]).toMatchObject({ actor: "tool:env_list", keys: ["TOKEN"] });
   });
 });
 
@@ -776,16 +811,27 @@ describe("env tool export and audit branches", () => {
     expect(dataDir).toBeTruthy();
   });
 
-  it("exports the audit trail as csv and writes it to disk", async () => {
+  it("exports the complete audit trail even when a page limit is set", async () => {
     const { run } = await setup();
-    await run("env_set", { scope: "project", key: "FOO", value: "1", dryRun: false });
+    for (const key of ["FOO", "BAR", "BAZ"]) {
+      await run("env_set", { scope: "project", key, value: "1", dryRun: false });
+    }
     const csv = await run("env_journal", { scope: "project", format: "csv", limit: 5 });
     expect(csv.format).toBe("csv");
     expect(typeof csv.csv).toBe("string");
-    const exported = await run("env_journal", { format: "json", export: true, limit: 5 });
+    const page = await run("env_journal", { scope: "project", limit: 1 });
+    expect(page.records).toHaveLength(1);
+    expect(page.total).toBe(3);
+    expect(page.offset).toBe(0);
+    const older = await run("env_journal", { scope: "project", limit: 1, offset: 1 });
+    expect(older.records[0]?.seq).toBe(2);
+    const exported = await run("env_journal", { format: "json", export: true, limit: 1 });
     expect(exported.path).toMatch(/audit-/u);
-    const file = await readFile(exported.path as string, "utf8");
-    expect(file).toContain('"records"');
+    expect(exported.records).toHaveLength(3);
+    const file = JSON.parse(await readFile(exported.path as string, "utf8")) as {
+      records: unknown[];
+    };
+    expect(file.records).toHaveLength(3);
   });
 });
 

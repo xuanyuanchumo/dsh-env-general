@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
-import { lstat, mkdir, readdir, readlink, rename, rm, stat } from "node:fs/promises";
+import { lstat, mkdir, readdir, readlink, rename, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -9,6 +9,8 @@ import { promisify } from "node:util";
 import { EnvError, ErrorCode } from "dsh-env-core";
 import { sanitizeEnv } from "dsh-env-system";
 import { verifySourceSignature } from "./signature.js";
+import { removeFile, removeTree } from "./fsx.js";
+import { idleTimeout } from "./idle-timeout.js";
 import type { SourceSignatureSpec } from "./types.js";
 
 const execFileAsync = promisify(execFile);
@@ -73,7 +75,7 @@ export async function sweepPartials(
           const tooLarge =
             options.maxBytes !== 0 && info.size > (options.maxBytes ?? 1024 * 1024 * 1024);
           if (info.isFile() && (tooOld || tooLarge)) {
-            await rm(file, { force: true });
+            await removeFile(file);
             removed += 1;
           }
         } catch {
@@ -187,142 +189,162 @@ async function downloadOnce(
     onProgress?: (received: number, total?: number) => void;
   },
 ): Promise<number> {
-  const timeout = AbortSignal.timeout(options.timeoutMs);
-  const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
-  const resume = options.resume !== false;
-  const part = resume ? partialPath(url, target) : target;
-  await mkdir(dirname(target), { recursive: true });
-  let start = 0;
-  if (resume && !options.expectedSha256 && !options.expectedSha512) {
-    await rm(part, { force: true });
-  } else if (resume) {
-    try {
-      const info = await stat(part);
-      const tooOld =
-        info.isFile() &&
-        options.partialMaxAgeMs !== 0 &&
-        Date.now() - info.mtimeMs > (options.partialMaxAgeMs ?? 24 * 60 * 60 * 1000);
-      const tooLarge =
-        info.isFile() &&
-        options.partialMaxBytes !== 0 &&
-        info.size > (options.partialMaxBytes ?? 1024 * 1024 * 1024);
-      if (info.isFile() && !tooOld && !tooLarge) {
-        start = info.size;
-      } else {
-        await rm(part, { force: true });
-      }
-    } catch {
-      // no partial yet
-    }
-  } else {
-    await rm(part, { force: true });
-  }
-
-  const request = async (from: number): Promise<Response> => {
-    try {
-      return await fetch(url, {
-        signal,
-        redirect: "follow",
-        headers: from > 0 ? { range: `bytes=${from}-` } : undefined,
-      });
-    } catch (error) {
-      throw new EnvError(ErrorCode.network, `download failed: ${(error as Error).message}`);
-    }
-  };
-  const restart = async (response: Response): Promise<Response> => {
-    await response.body?.cancel();
-    start = 0;
-    await rm(part, { force: true });
-    return request(0);
-  };
-
-  let response = await request(start);
-  if (response.status === 416 && start > 0) response = await restart(response);
-  if (!response.ok || !response.body) {
-    throw new EnvError(ErrorCode.network, `download failed: HTTP ${response.status}`, {
-      details: { status: response.status },
-    });
-  }
-  if (response.status === 206 && start > 0) {
-    const match = /^bytes (\d+)-(\d+)\/(\d+|\*)$/u.exec(
-      response.headers.get("content-range") ?? "",
-    );
-    if (!match || Number(match[1]) !== start) response = await restart(response);
-  } else if (response.status === 200 && start > 0) {
-    start = 0;
-  }
-
-  const body = Readable.fromWeb(response.body as Parameters<typeof Readable.fromWeb>[0]);
-  const length = Number(response.headers.get("content-length") ?? "0") || undefined;
-  const total = length === undefined ? undefined : start + length;
-  const cap = options.maxBytes !== undefined && options.maxBytes > 0 ? options.maxBytes : undefined;
-  let received = start;
-  let lastReport = 0;
-  const transform = new Transform({
-    transform(chunk: Buffer, _encoding, callback) {
-      received += chunk.length;
-      if (cap !== undefined && received > cap) {
-        callback(new DownloadTooLarge(cap));
-        return;
-      }
-      const now = Date.now();
-      if (options.onProgress && now - lastReport >= 500) {
-        lastReport = now;
-        options.onProgress(received, total);
-      }
-      callback(null, chunk);
-    },
-  });
+  const watchdog = idleTimeout(options.timeoutMs, options.signal);
+  const signal = watchdog.signal;
+  const window =
+    options.timeoutMs >= 1_000
+      ? `${Math.round(options.timeoutMs / 1_000)}s`
+      : `${options.timeoutMs}ms`;
+  const stalled = (): EnvError =>
+    new EnvError(ErrorCode.network, `download stalled: no data received for ${window}`);
   try {
-    await pipeline(body, transform, createWriteStream(part, { flags: start > 0 ? "a" : "w" }));
-  } catch (error) {
-    if (error instanceof DownloadTooLarge) {
-      await rm(part, { force: true });
-      throw new EnvError(
-        ErrorCode.valueInvalid,
-        `download exceeded ${error.cap} bytes for ${basename(url)}; raise downloadMaxBytes or fix the source`,
-      );
+    const resume = options.resume !== false;
+    const part = resume ? partialPath(url, target) : target;
+    await mkdir(dirname(target), { recursive: true });
+    let start = 0;
+    if (resume && !options.expectedSha256 && !options.expectedSha512) {
+      await removeFile(part);
+    } else if (resume) {
+      try {
+        const info = await stat(part);
+        const tooOld =
+          info.isFile() &&
+          options.partialMaxAgeMs !== 0 &&
+          Date.now() - info.mtimeMs > (options.partialMaxAgeMs ?? 24 * 60 * 60 * 1000);
+        const tooLarge =
+          info.isFile() &&
+          options.partialMaxBytes !== 0 &&
+          info.size > (options.partialMaxBytes ?? 1024 * 1024 * 1024);
+        if (info.isFile() && !tooOld && !tooLarge) {
+          start = info.size;
+        } else {
+          await removeFile(part);
+        }
+      } catch {
+        // no partial yet
+      }
+    } else {
+      await removeFile(part);
     }
-    throw error;
-  }
-  options.onProgress?.(received, total);
-  const info = await stat(part);
-  if (options.expectedSha256) {
-    const actual = await sha256File(part);
-    if (actual.toLowerCase() !== options.expectedSha256.toLowerCase()) {
-      await rm(part, { force: true });
-      throw new EnvError(
-        ErrorCode.checksumMismatch,
-        `checksum mismatch for ${basename(url)}: expected ${options.expectedSha256}, got ${actual}`,
-      );
-    }
-  }
-  if (options.expectedSha512) {
-    const actual = await sha512File(part);
-    if (actual.toLowerCase() !== options.expectedSha512.toLowerCase()) {
-      await rm(part, { force: true });
-      throw new EnvError(
-        ErrorCode.checksumMismatch,
-        `checksum mismatch for ${basename(url)}: expected ${options.expectedSha512}, got ${actual}`,
-      );
-    }
-  }
-  if (options.signature) {
-    try {
-      await verifySourceSignature(part, options.signature, url, {
-        timeoutMs: options.timeoutMs,
-        signal,
+
+    const request = async (from: number): Promise<Response> => {
+      watchdog.reset();
+      try {
+        const response = await fetch(url, {
+          signal,
+          redirect: "follow",
+          headers: from > 0 ? { range: `bytes=${from}-` } : undefined,
+        });
+        watchdog.reset();
+        return response;
+      } catch (error) {
+        if (watchdog.timedOut()) throw stalled();
+        throw new EnvError(ErrorCode.network, `download failed: ${(error as Error).message}`);
+      }
+    };
+    const restart = async (response: Response): Promise<Response> => {
+      await response.body?.cancel();
+      start = 0;
+      await removeFile(part);
+      return request(0);
+    };
+
+    let response = await request(start);
+    if (response.status === 416 && start > 0) response = await restart(response);
+    if (!response.ok || !response.body) {
+      throw new EnvError(ErrorCode.network, `download failed: HTTP ${response.status}`, {
+        details: { status: response.status },
       });
-    } catch (error) {
-      await rm(part, { force: true });
-      throw error;
     }
+    if (response.status === 206 && start > 0) {
+      const match = /^bytes (\d+)-(\d+)\/(\d+|\*)$/u.exec(
+        response.headers.get("content-range") ?? "",
+      );
+      if (!match || Number(match[1]) !== start) response = await restart(response);
+    } else if (response.status === 200 && start > 0) {
+      start = 0;
+    }
+
+    const body = Readable.fromWeb(response.body as Parameters<typeof Readable.fromWeb>[0]);
+    const length = Number(response.headers.get("content-length") ?? "0") || undefined;
+    const total = length === undefined ? undefined : start + length;
+    const cap =
+      options.maxBytes !== undefined && options.maxBytes > 0 ? options.maxBytes : undefined;
+    let received = start;
+    let lastReport = 0;
+    const transform = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        watchdog.reset();
+        received += chunk.length;
+        if (cap !== undefined && received > cap) {
+          callback(new DownloadTooLarge(cap));
+          return;
+        }
+        const now = Date.now();
+        if (options.onProgress && now - lastReport >= 500) {
+          lastReport = now;
+          options.onProgress(received, total);
+        }
+        callback(null, chunk);
+      },
+    });
+    try {
+      await pipeline(body, transform, createWriteStream(part, { flags: start > 0 ? "a" : "w" }));
+    } catch (error) {
+      if (error instanceof DownloadTooLarge) {
+        await removeFile(part);
+        throw new EnvError(
+          ErrorCode.valueInvalid,
+          `download exceeded ${error.cap} bytes for ${basename(url)}; raise downloadMaxBytes or fix the source`,
+        );
+      }
+      if (watchdog.timedOut()) throw stalled();
+      if (options.signal?.aborted) throw new EnvError(ErrorCode.aborted, "download aborted");
+      // Keep the partial file so the next attempt can resume with a Range request.
+      throw new EnvError(ErrorCode.network, `download interrupted: ${(error as Error).message}`);
+    }
+    watchdog.dispose();
+    options.onProgress?.(received, total);
+    const info = await stat(part);
+    if (options.expectedSha256) {
+      const actual = await sha256File(part);
+      if (actual.toLowerCase() !== options.expectedSha256.toLowerCase()) {
+        await removeFile(part);
+        throw new EnvError(
+          ErrorCode.checksumMismatch,
+          `checksum mismatch for ${basename(url)}: expected ${options.expectedSha256}, got ${actual}`,
+        );
+      }
+    }
+    if (options.expectedSha512) {
+      const actual = await sha512File(part);
+      if (actual.toLowerCase() !== options.expectedSha512.toLowerCase()) {
+        await removeFile(part);
+        throw new EnvError(
+          ErrorCode.checksumMismatch,
+          `checksum mismatch for ${basename(url)}: expected ${options.expectedSha512}, got ${actual}`,
+        );
+      }
+    }
+    if (options.signature) {
+      try {
+        await verifySourceSignature(part, options.signature, url, {
+          timeoutMs: options.timeoutMs,
+          signal: options.signal,
+        });
+      } catch (error) {
+        await removeFile(part);
+        throw error;
+      }
+    }
+    if (part !== target) {
+      await removeFile(target);
+      await rename(part, target);
+    }
+    return info.size;
+  } finally {
+    watchdog.dispose();
   }
-  if (part !== target) {
-    await rm(target, { force: true });
-    await rename(part, target);
-  }
-  return info.size;
 }
 
 /** Cache sweep counters. */
@@ -371,7 +393,7 @@ export async function sweepCache(
         const tooLarge =
           options.maxBytes !== 0 && info.size > (options.maxBytes ?? 1024 * 1024 * 1024);
         if (tooOld || tooLarge) {
-          await rm(file, { force: true });
+          await removeFile(file);
           removed += 1;
           bytes += info.size;
           return;
@@ -391,7 +413,7 @@ export async function sweepCache(
   for (const item of survivors.sort((left, right) => left.mtimeMs - right.mtimeMs)) {
     if (excess <= 0) break;
     if (Date.now() - item.mtimeMs < minAge) continue;
-    await rm(item.file, { force: true }).catch(() => undefined);
+    await removeFile(item.file).catch(() => undefined);
     removed += 1;
     bytes += item.size;
     excess -= item.size;
@@ -501,13 +523,13 @@ export async function extractArchive(
       const info = await stat(inner);
       if (info.isDirectory()) {
         await rename(inner, target);
-        await rm(staging, { recursive: true, force: true });
+        await removeTree(staging);
         return;
       }
     }
     await rename(staging, target);
   } catch (error) {
-    await rm(staging, { recursive: true, force: true });
+    await removeTree(staging);
     if (error instanceof EnvError) throw error;
     throw new EnvError(ErrorCode.providerFailed, `extract failed: ${(error as Error).message}`);
   }

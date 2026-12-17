@@ -1,6 +1,6 @@
 # DSH 宿主与社区插件实践
 
-> 状态：v0.9.57 调研稿。宿主基线 `@deepseek-ai/dsh-* 0.2.3-alpha.4`、`@deepseek-ai/cordis 4.1.0`，并实测 `0.3.0-rc.1`；本项目为 pnpm workspace 六包插件。本文只记录可核对的宿主契约、本项目现状和可落地差距，不把宿主内部实现当作稳定 API。
+> 状态：v0.9.62 调研稿。宿主基线 `@deepseek-ai/dsh-* 0.2.3-alpha.4`、`@deepseek-ai/cordis 4.1.0`，并实测 `0.3.0-rc.2`；本项目为 pnpm workspace 六包，但只有一个公开发布包 `dsh-env-general`。本文只记录可核对的宿主契约、本项目现状和可落地差距，不把宿主内部实现当作稳定 API。
 
 ## 1. 宿主能力基线
 
@@ -39,6 +39,12 @@ DSH 插件运行在 Cordis 容器中。`Service` 通过静态 `inject` 声明依
 
 宿主 `sidebar.panellist` 注册面板入口，插件可挂只监听回环的 HTTP 路由。本项目六条路由（静态页、`/api/*`、`/tool`）都校验回环地址，`/tool` 只转发白名单内的 43 个工具，避免面板变成任意工具调用代理。面板是 React 单页，无前端路由库，靠 `page` 状态切换；传输集中在 `client/api.ts`，组件不直接拼 URL；所有写操作都二次确认或显式按钮触发。
 
+### 1.5 工具宿主语义：0.2.3 的 `environment` 在 0.3 更名为 `host`
+
+对照 `@deepseek-ai/dsh-tools` 的 `contracts.d.ts`，0.3.0-rc.2 相对 0.2.3-alpha.4 做了一次**可选字段更名**：`ToolDefinition.environment?: ToolEnvironmentMode` → `host?: ToolHostMode`，`ToolEnvironmentTarget` → `ToolHostTarget`，`resolveEnvironment` → `resolveHost`，失败码 `ENVIRONMENT_UNSUPPORTED` → `HOST_UNSUPPORTED`，执行上下文 `exec.environment` → `exec.host`。两代契约的默认语义相同：**省略字段 = 只在本地主机执行，指向其他主机的调用在策略之前失败**。
+
+本项目的 43 个工具读写的是“运行插件这台机器”的注册表、PATH 与安装目录，没有远程执行面，因此正确做法不是补 `host:"bound"`（那会承诺远端可用），而是**保持省略**，并在 `packages/tools/test/host-mode.test.ts` 与 `scripts/check-dsh-compat.mjs` 双层钉住：任何定义出现 `environment`/`host`/`resolveEnvironment`/`resolveHost` 或源码出现 `exec.environment`/`exec.host` 都会失败。这样 0.2.3 与 0.3 两个宿主代都能加载，且未来真的新增远端主机时不会被误认为已支持。其余 API 面（`dsh-llm` 的 `HarnessError`/`ContentBlock`、`dsh-storage` 的 `KvUnit`）在该版本差中无签名变化，因此仍维持下限-only，不引入上界。
+
 ## 2. 本项目分层与依赖方向
 
 ```
@@ -61,17 +67,17 @@ bundle (宿主装配/配置 schema)
 
 ## 3. 与社区插件的能力对照
 
-| 能力 | 社区常见做法 | 本项目现状 | 判断 |
-| --- | --- | --- | --- |
-| 项目级版本声明 | `.nvmrc`、`.tool-versions`、`.ruby-version`、`package.json` Volta/packageManager/engines、`mise.toml`、`global.json` | 读取 `.dshenv.toml` 的 `[env]`；v0.9.9 起只读导入 11 个解析格式（13 个文件名），不直接接管 | 已支持（`runtime_import`，默认预览） |
-| 自动激活 | shell hook / 目录监听 | 宿主无 cwd 事件，需 `env_project activate`；有 marker watcher | 受宿主限制，文档已说明 |
-| 多版本共存 | 安装根下按版本目录 | `RuntimeVersion` 按 scope 账本派生，安装根可覆盖 | 已覆盖 |
-| 版本源 | nodejs.org/dist、GitHub Releases、HTML 索引 | 10 种格式，含 github/html，多源评分合并；每源校验策略已补 | 哈希策略已覆盖；发布者签名仍缺（见 `08-源发布者签名信任模型.md`） |
-| 锁文件/可复现 | `.tool-versions.lock`、`mise.lock` | v0.9.7 已有项目级 `dsh-env.runtime.lock.json`；v0.9.9 补目标机缺源时的校验和回退 | 已支持（`runtime_lockfile`） |
-| 密钥管理 | 1Password/Keychain/环境变量 | vault ref + 宿主 credentials，拒绝明文落盘 | 已覆盖，需补轮换审计 |
-| 诊断 | `doctor` 子命令 | `env_diagnose` + runtime `C_ver`，面板冲突提示 | 已覆盖 |
-| 性能 | 缓存索引、并发去重 | 源索引 `indexInflight` 合并、EMA 评分、summary 计数快路径 | 已覆盖 |
-| 可观测性 | 结构化日志/事件 | journal、`env/changed`、`runtime/*` 事件、`runtime_metrics` 聚合计数器与审计导出 | 已覆盖 |
+| 能力           | 社区常见做法                                                                                                         | 本项目现状                                                                                 | 判断                                                              |
+| -------------- | -------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ | ----------------------------------------------------------------- |
+| 项目级版本声明 | `.nvmrc`、`.tool-versions`、`.ruby-version`、`package.json` Volta/packageManager/engines、`mise.toml`、`global.json` | 读取 `.dshenv.toml` 的 `[env]`；v0.9.9 起只读导入 11 个解析格式（13 个文件名），不直接接管 | 已支持（`runtime_import`，默认预览）                              |
+| 自动激活       | shell hook / 目录监听                                                                                                | 宿主无 cwd 事件，需 `env_project activate`；有 marker watcher                              | 受宿主限制，文档已说明                                            |
+| 多版本共存     | 安装根下按版本目录                                                                                                   | `RuntimeVersion` 按 scope 账本派生，安装根可覆盖                                           | 已覆盖                                                            |
+| 版本源         | nodejs.org/dist、GitHub Releases、HTML 索引                                                                          | 10 种格式，含 github/html，多源评分合并；每源校验策略已补                                  | 哈希策略已覆盖；发布者签名仍缺（见 `08-源发布者签名信任模型.md`） |
+| 锁文件/可复现  | `.tool-versions.lock`、`mise.lock`                                                                                   | v0.9.7 已有项目级 `dsh-env.runtime.lock.json`；v0.9.9 补目标机缺源时的校验和回退           | 已支持（`runtime_lockfile`）                                      |
+| 密钥管理       | 1Password/Keychain/环境变量                                                                                          | vault ref + 宿主 credentials，拒绝明文落盘                                                 | 已覆盖，需补轮换审计                                              |
+| 诊断           | `doctor` 子命令                                                                                                      | `env_diagnose` + runtime `C_ver`，面板冲突提示                                             | 已覆盖                                                            |
+| 性能           | 缓存索引、并发去重                                                                                                   | 源索引 `indexInflight` 合并、EMA 评分、summary 计数快路径                                  | 已覆盖                                                            |
+| 可观测性       | 结构化日志/事件                                                                                                      | journal、`env/changed`、`runtime/*` 事件、`runtime_metrics` 聚合计数器与审计导出           | 已覆盖                                                            |
 
 对照结论：本项目在“作用域语义、计划/回滚、密钥引用、诊断闭环、生态版本文件导入”上比多数社区工具更完整；主要差距在**跨机器 lock、shell 自动激活、可观测性**，其中 lock 是 P1，后两项受宿主能力或运维需求约束。
 
@@ -101,7 +107,7 @@ bundle (宿主装配/配置 schema)
 - 事件命名用 `域/动作`（`env/changed`、`runtime/source-added`），payload 只带 id 与摘要，不带明文。
 - 测试按“纯函数单测 → 服务集成 → 工具契约 → 面板组件 → 沙箱 e2e → 真机 verify”分层；覆盖率阈值按包设置，core 最高。
 
-## 5. 已落地的改进（截至 v0.9.57）
+## 5. 已落地的改进（截至 v0.9.61）
 
 1. 插值遇未知引用不再中断后续已知引用，且保留环检测与 `$$` 转义。
 2. 命名 `profile:<name>`/`session:<name>` 不再叠加同级 active 选择，消除跨 profile/session 串值。
@@ -124,6 +130,8 @@ bundle (宿主装配/配置 schema)
 19. v0.9.29 端到端取消与边界收口：`callTool` 透传 `AbortSignal`，HTTP `aborted/close` 桥接工具 `exec.signal`；写工具成功才广播面板刷新，配置冲突有本地化提示与重载；锁超时/陈旧/重试配置化，shell 采样默认 `clean` 并支持 zsh/fish，Vault 列表报告轮换年龄与到期。测试 777 / 62 文件。
 20. v0.9.30 跨进程实时与字段级冲突：新增 `change-feed` 与 `GET /events` SSE，按共享 `dataDir` 的 `state.json`/`runtime.json` 元数据广播 `changed`；`EventSource` 与同上下文 `BroadcastChannel` 并存，本地写抑制 1.5 s，插件卸载 abort；`EnvError.details` 携带字段冲突，`POST /conflict` 支持逐字段 `mine`/`disk` 与放弃重载，面板逐字段预览。测试 791 / 63 文件。
 21. v0.9.31 跨进程取数与传输兜底：`/overview` 缓存签名加入 `state.json`/`runtime.json` 元数据戳，另一宿主改 runtime 配置/作业/日志不再命中旧 body；新增 `GET /changes` 长轮询与单调 revision，`EventSource` 失败或 `CLOSED` 时客户端切换 fetch，25 s/轮、错误退避 3 s，cursor 超前返回 `reset`；`change-feed` 等待者与 SSE 共用轮询生命周期。测试 801 / 63 文件。
+22. v0.9.58 明文读取审计与 Windows 删除韧性：新增 `op:"reveal"` journal（只记键名、不推进 revision、session 不落盘、持久化失败降级为 warning），覆盖 `env_list`/`env_get`/`env_export`/`env_os` 四个明文出口；`fs.rm` 的 `maxRetries/retryDelay` 收敛到 `removeTree`/`removeFile`，卸载、替换、staging 清理与 33 个测试清理点共享同一重试预算。测试 975 / 78 文件。
+23. v0.9.59 审计分页与全量导出：`env_journal` 增加 `offset`，`export:true` 忽略分页并写完整过滤轨迹；审计页“加载更多”按 `seq` 去重追加，JSON/CSV 下载遍历服务端 `total`；i18n 增加 zh/en 键集合对齐断言。测试 978 / 78 文件。
 
 ### 5.1 DSH 打包装配的可复现命令
 
@@ -142,16 +150,16 @@ dsh --profile pkgprobe --no-open --port 0
 
 ## 6. 后续迭代建议
 
-| 优先级 | 事项 | 理由 | 验收口径 |
-| --- | --- | --- | --- |
-| P1（已完成 v0.9.6） | 生态版本文件只读导入（`.nvmrc`/`.tool-versions`/`global.json`） | 降低迁移成本，不抢写入权 | 预览列出文件/请求/已安装/动作；应用只切换已安装版本，源文件与缺失版本不动 |
-| P1（已完成 v0.9.7） | 项目级运行时 lock | 跨机器/CI 需要固定版本与哈希 | lock 含版本、源 id、sha256/sha512；默认预览，严格应用写入前拒绝不可验证行 |
-| P1（已完成 v0.9.9） | mise/packageManager 版本声明与 lock 源回退 | 社区项目常用 mise 与 Corepack；目标机源集合可能不同 | `mise.toml` 只读预览；`packageManager`/`volta.yarn`/`engines.npm,pnpm` 映射；缺源按校验和回退，无校验和拒绝 |
-| P2（已完成 v0.9.6） | 源签名/哈希策略可配置 | github/html 源目前只校验 digest（若有） | 每源 `inherit/off/warn/require`；`require` 无摘要拒绝 |
-| P2（已完成） | 面板虚拟列表与增量刷新 | 大项目/多版本时全量渲染卡顿 | 5000 行下滚动 60fps，刷新只 diff |
-| P2（已完成） | 指标与审计导出 | 运维需要安装成功率、源延迟 | 暴露 counters，不记录明文 |
-| P2（已完成 v0.9.32–v0.9.41） | 变更信号低延迟与取消 | 750 ms 轮询是体验下限，但目录 watch 可毫秒级报告；watcher 在部分网络盘会失败或静默；慢 `stat` 会让轮询 tick 堆积；原子保存可能只报告临时名；关闭态订阅可能悬挂；已中止信号可能仍挂 waiter | `fs.watch` 80 ms 去抖快路径；显式失败 250 ms 快轮询 + 30→300 s 退避；静默句柄在连续两次轮询漏报后重建；同进程 `env/changed` 直接唤醒；并行文档戳；`pollInFlight` 单飞；任何事件都刷新存活时间；已关闭 feed 主动结束 SSE 响应；预中止 signal/请求立即收尾 |
-| P3 | shell 自动激活 | 受宿主 cwd 事件限制 | 宿主提供事件后再做，不自行轮询 |
+| 优先级                       | 事项                                                            | 理由                                                                                                                                                                                      | 验收口径                                                                                                                                                                                                                                                 |
+| ---------------------------- | --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| P1（已完成 v0.9.6）          | 生态版本文件只读导入（`.nvmrc`/`.tool-versions`/`global.json`） | 降低迁移成本，不抢写入权                                                                                                                                                                  | 预览列出文件/请求/已安装/动作；应用只切换已安装版本，源文件与缺失版本不动                                                                                                                                                                                |
+| P1（已完成 v0.9.7）          | 项目级运行时 lock                                               | 跨机器/CI 需要固定版本与哈希                                                                                                                                                              | lock 含版本、源 id、sha256/sha512；默认预览，严格应用写入前拒绝不可验证行                                                                                                                                                                                |
+| P1（已完成 v0.9.9）          | mise/packageManager 版本声明与 lock 源回退                      | 社区项目常用 mise 与 Corepack；目标机源集合可能不同                                                                                                                                       | `mise.toml` 只读预览；`packageManager`/`volta.yarn`/`engines.npm,pnpm` 映射；缺源按校验和回退，无校验和拒绝                                                                                                                                              |
+| P2（已完成 v0.9.6）          | 源签名/哈希策略可配置                                           | github/html 源目前只校验 digest（若有）                                                                                                                                                   | 每源 `inherit/off/warn/require`；`require` 无摘要拒绝                                                                                                                                                                                                    |
+| P2（已完成）                 | 面板虚拟列表与增量刷新                                          | 大项目/多版本时全量渲染卡顿                                                                                                                                                               | 5000 行下滚动 60fps，刷新只 diff                                                                                                                                                                                                                         |
+| P2（已完成）                 | 指标与审计导出                                                  | 运维需要安装成功率、源延迟                                                                                                                                                                | 暴露 counters，不记录明文                                                                                                                                                                                                                                |
+| P2（已完成 v0.9.32–v0.9.41） | 变更信号低延迟与取消                                            | 750 ms 轮询是体验下限，但目录 watch 可毫秒级报告；watcher 在部分网络盘会失败或静默；慢 `stat` 会让轮询 tick 堆积；原子保存可能只报告临时名；关闭态订阅可能悬挂；已中止信号可能仍挂 waiter | `fs.watch` 80 ms 去抖快路径；显式失败 250 ms 快轮询 + 30→300 s 退避；静默句柄在连续两次轮询漏报后重建；同进程 `env/changed` 直接唤醒；并行文档戳；`pollInFlight` 单飞；任何事件都刷新存活时间；已关闭 feed 主动结束 SSE 响应；预中止 signal/请求立即收尾 |
+| P3                           | shell 自动激活                                                  | 受宿主 cwd 事件限制                                                                                                                                                                       | 宿主提供事件后再做，不自行轮询                                                                                                                                                                                                                           |
 
 以上 P1 两项不改变现有数据模型：导入只产生 `Plan`，lock 只是 `Plan` 的序列化视图；P2 的源校验在 `SourceSpec` 上增加可选策略字段，保持向后兼容。
 
@@ -176,3 +184,11 @@ v0.9.55 把同一原则用到“管理员权限切换”。宿主桌面主进程
 v0.9.56 修的是门禁自身的跨平台误报：文档从两指标改成“语句/分支/函数/行”后，`hasCoverage` 仍把第二项当行覆盖；Windows 恰好命中历史两指标行，Linux 才暴露。修复为“首项=语句、末项=行”，保留 0.75 容差，不降低包内阈值。对插件的启示是：文档数字校验也属于 CI 逻辑，必须用多平台实际值做负向/正向断言，不能只在开发机碰巧通过。
 
 v0.9.57 把 v0.9.52 的“volatile 字段必须实时读取”推进到缓存内部：`inventoryCacheMs` 此前在 `OsInventoryCache` 构造时被固化成数字，设置页改动要等宿主重启；现在依赖注入接受 getter，服务每次 `get/status/project` 重新解析。面板桥接同时补了输入边界：`maxBodyBytes`/`timeoutMs` 归一到 64 B–8 MiB / 1–600 s，无 `Content-Length` 的分块体超限也返回 413，带 `warnings` 的概览不再写入缓存。这里没有新增宿主 API，也没有把告警当成可缓存的成功结果；对宿主升级的兼容策略仍是“能力探测 + 默认降级”，不依赖设置页的具体表单实现。
+
+v0.9.58 从两条线继续收口。第一条是**读路径的治理闭环**：此前 `env_list`/`env_get`/`env_export`/`env_os` 读出明文只受审批保护，审批通过后没有任何持久痕迹，审计页只能看到写操作。新增的 `op:"reveal"` 记录只写 scope、actor 与键名，不推进 revision、不广播变更，session 作用域按既有规则不落盘；持久化失败不阻断已批准的读取，而是把“审计未确认”作为 warning 返回。这样“谁在什么时候看了哪些密钥”与“谁改了什么”在同一时间线上可查，同时不把值复制进第二份存储。第二条是**Windows 删除韧性**：`fs.rm` 本就提供 `maxRetries/retryDelay` 处理 EBUSY/ENOTEMPTY/EPERM，但产品与测试都用单次删除，实测门禁在并发负载下会在 `afterEach` 删临时目录时偶发 `ENOTEMPTY`。把策略收敛到 `removeTree`/`removeFile` 后，卸载、替换安装、下载 staging、签名临时目录与测试清理共享同一预算；这属于“平台事实显式化”，而不是放宽断言。宿主侧同时把 0.3 的工具宿主字段更名（`environment`→`host`）写进契约测试与门禁，明确本项目保持“本地主机专用”，不误用 `bound` 承诺远端能力。2026-12-14 进一步把 `e2e-package` 参数化为 `DSH_BIN`，用 npm 安装的 `@deepseek-ai/dsh@0.2.3-alpha.4` 与 `0.3.0-rc.2` 各跑一遍“安装、Web 启动、health、六作用域”四检查，均 4/4；这把“下限-only”从静态范围声明变成了双版本装配证据。
+
+v0.9.59 与 v0.9.60 把审计从“可查”推进到“可证”。v0.9.59 先解决三处“全量”口径不一致：`env_journal` 增加 `offset`/`all`，`export:true` 强制写完整过滤轨迹，面板下载按 500 条/页遍历到 `total`，审计页提供“加载更多”并把交互上限压到 2000 行。v0.9.60 再把生命周期拆开：`BlobStore` 新增可选 `append`，已提交记录按 UTC 月追加到 `audit/YYYY-MM.ndjson`，与 `journalLimit`/段保留期解耦；写入只在 `store.save` 成功后发生，失败提交不会留下“ok”假行；启动时读最新月度文件最后一行的 `seq`，只补缺失尾部。这个设计把“状态文档是权威、审计文件是证据”两条边界写清楚：归档失败不回滚提交，但通过 `auditArchiveErrors()` 暴露；归档不是 WORM，需要防篡改时应外接不可变存储。Windows 侧同时把 5×100 ms 后仍失败的删除包装为 `E_FS_REMOVE_FAILED`，用 `transient/remediation` 区分“稍后重试”和“需要人工处理”。对宿主兼容的结论不变：`engines.dsh` 仍只有下限，能力探测负责运行期判定；审计归档是本地文件能力，不依赖宿主新 API，因此不会收窄未来宿主版本。
+
+v0.9.61 回到发布面本身。社区成熟插件通常只有一个包名，宿主 `dsh plugin add` 也只解析一个入口；本项目却从 0.9.4 起在 npm 同时存在组合包与五个实现层包，工作流按六包顺序发布，Release 还附五个层 tarball。这不是宿主限制，而是发布策略没有跟随 0.9.16 的 `bundledDependencies` 自包含改造。修正方式是：五层源码声明 `private`，只作为 workspace 边界；`build-npm-package` 在嵌套清单中移除 private；`publish.yml`/`release.yml` 只处理 `dsh-env-general`；`publish:check` 把“唯一公开包”变成门禁。registry 侧保留 0.9.4 历史包并标记 deprecated，而不是物理 unpublish，因为 npm 的不可变历史与旧版锁定用户比“搜索结果更干净”更重要。空目录 `npm install dsh-env-general@0.9.61` 只新增一个顶层包，五层从包内 `node_modules` 解析，说明“一个发布入口”不是文档承诺，而是可安装事实。i18n 同时从“仅报告”推进到“基线棘轮”：不阻塞全量迁移，但新增中文界面文本不能再让缺口无声增长。
+
+v0.9.62 把三条“已声明但未闭环”的边界补成实现事实。其一，插值密级传播：普通变量引用 secret（含链式与 PATH 引用）时展开结果标记 `secret:true`，`env_get/env_list/env_export` 与面板按密钥口径掩码，`$${VAR}` 逃逸与未知引用不污染普通值。其二，diff 双侧掩码：`secret` 与 `kind==="secret"` 任一成立即对 add/remove/update/unchanged 两侧都输出 `****`，避免密级升级或 PATH 叠加后计划与日志写入明文。其三，审计归档失败不再丢记录：失败不推进 watermark、停止后续月份、保留尾部并指数退避重试（`auditRetryMs` 默认 5 s，1–60 s），启动 watermark 扫描失败时恢复前不追加，`dispose()` 等待在途写；代价是归档保持 at-least-once，按 `seq` 去重。宿主兼容结论不变：`engines.dsh` 只设下限，运行期靠七项能力探测兜底；这轮改动都在 core 内部与客户端文案层，不依赖新的宿主 API。i18n 扫描器改为按 `translateText` 的真实口径（解码转义 + trim 查表）统计，静态缺口降到 0 并锁入基线；五个历史 npm 包受 registry 72 小时 unpublish 政策阻塞（422），保持 deprecated；2026-12-16 已通过 npm support 表单提交删除请求并收到受理提示，等待 npm 邮件回复。

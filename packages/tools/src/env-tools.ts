@@ -15,6 +15,8 @@ import {
   type Diagnostic,
   type EnvEntry,
   type EnvFileFormat,
+  type EntryView,
+  type EnvService,
   type ScopeId,
   type SetOptions,
 } from "dsh-env-core";
@@ -73,6 +75,36 @@ function defaultOsDomains(ctx: Context): OsDomain[] {
   );
   if (picked.length > 0) return picked;
   return process.platform === "win32" ? ["user", "sys", "volatile"] : ["user", "shell"];
+}
+
+/** Secret-classed keys whose clear text is visible in a revealed list row. */
+export function revealedSecretKeys(entries: readonly EntryView[]): string[] {
+  return entries
+    .filter((entry) => entry.masked !== true && (entry.kind === "secret" || entry.kind === "ref"))
+    .map((entry) => entry.key);
+}
+
+/**
+ * Append a reveal audit row without failing a read the user already approved.
+ *
+ * The values are the caller's business; this only records which keys left the
+ * plugin. A session scope or a failed save is surfaced as a warning so the
+ * caller can tell "revealed and audited" from "revealed, trail incomplete".
+ */
+export async function auditReveal(
+  core: EnvService,
+  scope: string,
+  keys: readonly string[] | undefined,
+  actor: string,
+): Promise<string[]> {
+  if (!keys || keys.length === 0) return [];
+  try {
+    const result = await core.recordReveal(scope, keys, actor);
+    if (result.recorded || result.reason === "session") return [];
+    return [`reveal audit not persisted (${result.reason ?? "unknown"})`];
+  } catch (error) {
+    return [`reveal audit failed: ${(error as Error).message}`];
+  }
 }
 
 /**
@@ -429,7 +461,8 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
   return [
     defineTool({
       name: "env_list",
-      description: "List entries owned by one environment scope, with secrets masked by default.",
+      description:
+        "List entries owned by one environment scope, with secrets masked by default. Revealed clear-text secrets are recorded in the audit journal by key name.",
       parameters: {
         scope: readScopeParam,
         prefix: { type: "string", description: "Only keys that start with this prefix." },
@@ -456,13 +489,16 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
             "env_list",
             `reveal secrets in ${scope}`,
           ));
-        return asJson(
-          await core.list(scope, {
-            prefix: args.prefix,
-            limit: args.limit,
-            reveal: args.reveal === true && approved,
-          }),
-        );
+        const revealed = args.reveal === true && approved;
+        const data = await core.list(scope, {
+          prefix: args.prefix,
+          limit: args.limit,
+          reveal: revealed,
+        });
+        const warnings = revealed
+          ? await auditReveal(core, scope, revealedSecretKeys(data.entries), "tool:env_list")
+          : [];
+        return asJson(warnings.length > 0 ? { ...data, warnings } : data);
       },
     }),
 
@@ -470,7 +506,8 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
       name: "env_get",
       description:
         "Read one resolved environment value with its provenance chain and one row per layer " +
-        "showing value, strategy, priority and whether it wins, is shadowed, composes PATH or is masked.",
+        "showing value, strategy, priority and whether it wins, is shadowed, composes PATH or is masked. " +
+        "A clear-text secret reveal is recorded in the audit journal by key name.",
       parameters: {
         key: { type: "string", description: "Variable name.", required: true },
         scope: readScopeParam,
@@ -505,6 +542,7 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
           });
         }
         const value = await core.get(args.key, scope, { reveal: wantsReveal });
+        const revealed = wantsReveal && value.masked === false;
         if (value.kind === "ref" && wantsReveal) {
           const ref = value.value;
           if (!ref) return asJson({ ...value, secret: true, masked: true });
@@ -519,6 +557,7 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
               warning: `vault reference ${ref} is not configured`,
             });
           }
+          const warnings = await auditReveal(core, scope, [args.key], "tool:env_get");
           return asJson({
             ...value,
             value: resolved.value,
@@ -526,9 +565,11 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
             masked: false,
             ref,
             source: resolved.source,
+            ...(warnings.length > 0 ? { warnings } : {}),
           });
         }
-        return asJson(value);
+        const warnings = revealed ? await auditReveal(core, scope, [args.key], "tool:env_get") : [];
+        return asJson(warnings.length > 0 ? { ...value, warnings } : value);
       },
     }),
 
@@ -739,6 +780,16 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
                   },
           };
         });
+        const auditKeys: string[] = [];
+        for (const row of rows) {
+          const secretPlugin =
+            row.plugin !== undefined &&
+            row.plugin.masked === false &&
+            (row.plugin.kind === "secret" || row.plugin.kind === "ref");
+          const secretOs = row.os !== undefined && row.os.masked === false && isSecretName(row.key);
+          if (secretPlugin || secretOs) auditKeys.push(row.key);
+        }
+        const warnings = showValues ? await auditReveal(core, scope, auditKeys, "tool:env_os") : [];
         return asJson({
           platform: read.platform,
           scope,
@@ -756,6 +807,7 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
           osDuplicates: diff.osDuplicates,
           reveal: showValues,
           ...(read.scan ? { scan: read.scan } : {}),
+          ...(warnings.length > 0 ? { warnings } : {}),
           hint:
             wantsReveal && !approved
               ? "Reveal was not approved; values stay masked."
@@ -1048,16 +1100,25 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
     defineTool({
       name: "env_journal",
       description:
-        "List recent audit records with the keys and masked diff of each committed change.",
+        "List recent audit records with the keys and masked diff of each committed change. " +
+        "Use offset to page older records; export writes the complete filtered trail.",
       parameters: {
         scope: { type: "string", description: "Only records of this scope." },
-        op: { type: "string", description: "Filter by operation: apply, rollback." },
-        limit: { type: "integer", description: "Maximum rows, default 50." },
+        op: {
+          type: "string",
+          description: "Filter by operation: apply, rollback, external, reveal.",
+        },
+        limit: { type: "integer", description: "Maximum rows per page, default 50, max 500." },
+        offset: {
+          type: "integer",
+          description: "Skip this many newest matching records, default 0.",
+        },
         format: { type: "string", description: "json (default) or csv." },
         export: {
           type: "boolean",
           description:
-            "Write the filtered audit trail to a JSON or CSV file in the data directory.",
+            "Write the complete filtered audit trail to a JSON or CSV file in the data directory; " +
+            "offset is ignored for exports.",
         },
       },
       output: { schema: OUT, render: renderJson },
@@ -1067,6 +1128,8 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
           scope: args.scope,
           op: args.op,
           limit: args.limit,
+          offset: args.offset,
+          all: args.export === true,
         });
         const format = args.format === "csv" ? "csv" : "json";
         if (args.export !== true) {
@@ -1167,6 +1230,9 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
               warnings.push(`${key}: vault reference ${ref} is not configured`);
             }
           }
+          warnings.push(
+            ...(await auditReveal(core, args.scope, data.secretKeys, "tool:env_export")),
+          );
         }
         const text = formatEnvExport(data.values, format);
         const inline = args.inline === true;

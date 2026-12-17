@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -18,7 +19,11 @@ afterEach(async () => {
         }),
     ),
   );
-  await Promise.all(temporary.splice(0).map((path) => rm(path, { recursive: true, force: true })));
+  await Promise.all(
+    temporary
+      .splice(0)
+      .map((path) => rm(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })),
+  );
 });
 
 async function serve(
@@ -108,6 +113,122 @@ describe("bounded retries", () => {
     ).resolves.toBe(body.length);
     expect(calls).toBe(2);
     expect(await readFile(target, "utf8")).toBe(body);
+  });
+
+  it("times out only when the body stalls, keeps the partial and resumes on retry", async () => {
+    const dir = await scratch("dsh-env-stall-");
+    const body = "hello-slow-archive";
+    const sha256 = createHash("sha256").update(body).digest("hex");
+    const ranges: Array<string | undefined> = [];
+    let calls = 0;
+    const url = await serve((request, response) => {
+      calls += 1;
+      ranges.push(request.headers.range);
+      if (calls === 1) {
+        response.setHeader("content-length", String(body.length));
+        response.write(body.slice(0, 4));
+        return;
+      }
+      if (request.headers.range) {
+        const start = Number(/bytes=(\d+)-/u.exec(request.headers.range)?.[1]);
+        response.statusCode = 206;
+        response.setHeader("content-range", `bytes ${start}-${body.length - 1}/${body.length}`);
+        response.setHeader("content-length", String(body.length - start));
+        response.end(body.slice(start));
+        return;
+      }
+      response.setHeader("content-length", String(body.length));
+      response.end(body);
+    });
+    const target = join(dir, "archive.tar.gz");
+    await expect(
+      download(url, target, {
+        timeoutMs: 120,
+        retries: 1,
+        retryDelayMs: 10,
+        expectedSha256: sha256,
+      }),
+    ).resolves.toBe(body.length);
+    expect(calls).toBe(2);
+    expect(ranges).toEqual([undefined, "bytes=4-"]);
+    expect(await readFile(target, "utf8")).toBe(body);
+    expect(await exists(partialPath(url, target))).toBe(false);
+  });
+
+  it("reports a stalled download without retry budget and keeps partial for later resume", async () => {
+    const dir = await scratch("dsh-env-stall-once-");
+    const body = "0123456789";
+    const url = await serve((_request, response) => {
+      response.setHeader("content-length", String(body.length));
+      response.write(body.slice(0, 3));
+    });
+    const target = join(dir, "archive.tar.gz");
+    await expect(
+      download(url, target, {
+        timeoutMs: 100,
+        retries: 0,
+        expectedSha256: createHash("sha256").update(body).digest("hex"),
+      }),
+    ).rejects.toMatchObject({
+      code: ErrorCode.network,
+      message: expect.stringContaining("download stalled"),
+    });
+    expect(await readFile(partialPath(url, target), "utf8")).toBe("012");
+  });
+
+  it("reports a stalled request when response headers never arrive", async () => {
+    const dir = await scratch("dsh-env-request-stall-");
+    const url = await serve((_request, response) => {
+      const timer = setTimeout(() => response.destroy(), 260);
+      timer.unref?.();
+    });
+    await expect(
+      download(url, join(dir, "archive.tar.gz"), { timeoutMs: 80, retries: 0 }),
+    ).rejects.toMatchObject({
+      code: ErrorCode.network,
+      message: expect.stringContaining("download stalled"),
+    });
+  });
+
+  it("reports an interrupted body without discarding the partial", async () => {
+    const dir = await scratch("dsh-env-interrupted-");
+    const body = "0123456789";
+    const url = await serve((_request, response) => {
+      response.setHeader("content-length", String(body.length));
+      response.write(body.slice(0, 4));
+      setTimeout(() => response.destroy(), 30);
+    });
+    const target = join(dir, "archive.tar.gz");
+    await expect(
+      download(url, target, {
+        timeoutMs: 1_000,
+        retries: 0,
+        expectedSha256: createHash("sha256").update(body).digest("hex"),
+      }),
+    ).rejects.toMatchObject({
+      code: ErrorCode.network,
+      message: expect.stringContaining("download interrupted"),
+    });
+    expect(await readFile(partialPath(url, target), "utf8")).toBe(body.slice(0, 4));
+  });
+
+  it("maps an external abort during the response body to E_ABORTED", async () => {
+    const dir = await scratch("dsh-env-body-abort-");
+    const body = "0123456789";
+    const url = await serve((_request, response) => {
+      response.setHeader("content-length", String(body.length));
+      const timer = setInterval(() => response.write("x"), 20);
+      response.on("close", () => clearInterval(timer));
+    });
+    const controller = new AbortController();
+    const pending = download(url, join(dir, "archive.tar.gz"), {
+      timeoutMs: 5_000,
+      retries: 0,
+      signal: controller.signal,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ code: ErrorCode.aborted });
   });
 
   it("does not retry a decided client error", async () => {

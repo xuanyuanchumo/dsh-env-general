@@ -1,8 +1,9 @@
 import type { AnyProps, AnyRecord, Ui } from "../types.js";
 import { errorText } from "../types.js";
+import { translateText } from "../text.js";
 
 export function createRuntimeEditor(ui: Ui) {
-  const { React, h, useState, callTool, Modal } = ui;
+  const { React, h, useState, callTool, Modal, getLocale } = ui;
 
   function RuntimeSelectModal(props: AnyProps) {
     const { runtimes, onClose, onDone } = props;
@@ -14,13 +15,36 @@ export function createRuntimeEditor(ui: Ui) {
             .map((row: AnyRecord) => row.id),
         ),
     );
+    const [query, setQuery] = useState("");
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState("");
+    const needle = query.trim().toLowerCase();
+    const visibleRows = (runtimes || []).filter(
+      (row: AnyRecord) =>
+        !needle ||
+        (String(row.id) + " " + String(row.displayName || "") + " " + String(row.adapter || ""))
+          .toLowerCase()
+          .includes(needle),
+    );
     const toggle = (id: string) => {
       setChecked((current: any) => {
         const next = new Set(current);
         if (next.has(id)) next.delete(id);
         else next.add(id);
+        return next;
+      });
+    };
+    const selectVisible = () => {
+      setChecked((current: any) => {
+        const next = new Set(current);
+        for (const row of visibleRows) next.add(row.id);
+        return next;
+      });
+    };
+    const clearVisible = () => {
+      setChecked((current: any) => {
+        const next = new Set(current);
+        for (const row of visibleRows) next.delete(row.id);
         return next;
       });
     };
@@ -62,27 +86,46 @@ export function createRuntimeEditor(ui: Ui) {
         { className: "dsh-env-muted" },
         "只记录需要管理的运行时；未安装的版本不会被自动安装，安装仍需在版本列表里手动触发。",
       ),
-      (runtimes || []).map((row: AnyRecord) =>
-        h(
-          "label",
-          {
-            className: "dsh-env-field",
-            key: row.id,
-            style: { flexDirection: "row", gap: "8px" },
-          },
-          h("input", {
-            type: "checkbox",
-            checked: checked.has(row.id),
-            onChange: () => toggle(row.id),
-          }),
-          h(
-            "span",
-            null,
-            `${row.displayName || row.id} · ${row.adapter || "native"} · ${
-              (row.installed || []).length ? `${row.installed.length} 个已安装` : "尚未安装"
-            }`,
-          ),
-        ),
+      h(
+        "div",
+        { className: "dsh-env-toolbar", style: { marginTop: "10px" } },
+        h("input", {
+          className: "dsh-env-input grow",
+          value: query,
+          placeholder: "搜索运行时",
+          "aria-label": "搜索运行时",
+          onChange: (event: any) => setQuery(event.target.value),
+        }),
+        h("button", { className: "dsh-env-link", type: "button", onClick: selectVisible }, "全选"),
+        h("button", { className: "dsh-env-link", type: "button", onClick: clearVisible }, "清空"),
+      ),
+      h(
+        "div",
+        { className: "dsh-env-select-list" },
+        visibleRows.length
+          ? visibleRows.map((row: AnyRecord) =>
+              h(
+                "label",
+                {
+                  className: "dsh-env-field dsh-env-select-row",
+                  key: row.id,
+                  style: { flexDirection: "row", gap: "8px" },
+                },
+                h("input", {
+                  type: "checkbox",
+                  checked: checked.has(row.id),
+                  onChange: () => toggle(row.id),
+                }),
+                h(
+                  "span",
+                  null,
+                  `${row.displayName || row.id} · ${row.adapter || "native"} · ${
+                    (row.installed || []).length ? `${row.installed.length} 个已安装` : "尚未安装"
+                  }`,
+                ),
+              ),
+            )
+          : h("div", { className: "dsh-env-empty" }, "没有匹配的运行时。"),
       ),
       error ? h("div", { className: "dsh-env-banner" }, error) : null,
     );
@@ -351,7 +394,25 @@ export function createRuntimeEditor(ui: Ui) {
 
   function RuntimeRootModal(props: AnyProps) {
     const { initial, onClose, onDone } = props;
-    const [root, setRoot] = useState(initial?.rootOverride || initial?.root || "");
+    const currentAdapter = initial.adapter || "native";
+    const managers: Record<string, string[]> = {
+      node: ["nvm", "fnm", "volta"],
+      java: ["sdkman"],
+      python: ["pyenv", "pyenv-win"],
+      go: ["gvm"],
+      rust: ["rustup"],
+    };
+    const adapterOptions = ["auto", "native", ...(managers[initial.id] || [])];
+    if (initial.adapterSetting && !adapterOptions.includes(initial.adapterSetting)) {
+      adapterOptions.push(initial.adapterSetting);
+    }
+    const [adapter, setAdapter] = useState(() => initial.adapterSetting || currentAdapter);
+    const [root, setRoot] = useState(
+      () =>
+        initial.rootOverride ||
+        (currentAdapter === "native" ? initial.root || "" : initial.defaultRoot || ""),
+    );
+    const [envKey, setEnvKey] = useState(() => initial.envKeyOverride || initial.envKey || "");
     const [additionalRoot, setAdditionalRoot] = useState("");
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState("");
@@ -359,19 +420,28 @@ export function createRuntimeEditor(ui: Ui) {
     const additional = (Array.isArray(initial?.installRoots) ? initial.installRoots : []).filter(
       (item: string) => item !== initial?.root,
     );
+    const previewAdapter = adapter === "auto" ? currentAdapter : adapter;
+    const rootEditable = previewAdapter === "native";
+    const defaultEnvKey = initial.defaultEnvKey || initial.envKey || "";
+    const defaultRoot = initial.defaultRoot || initial.root || "";
+    const adapterLabel = (value: string) =>
+      value === "auto"
+        ? "跟随宿主机（自动探测）"
+        : value === "native"
+          ? "内置下载 / 自定义根"
+          : value;
     const submit = async () => {
       setBusy(true);
       setError("");
       try {
-        await callTool("runtime_set_root", {
+        const payload: AnyRecord = {
           runtimeId: initial.id,
-          root: root.trim(),
-        });
-        onDone(
-          root.trim()
-            ? `已把 ${initial.id} 的安装根改为 ${root.trim()}`
-            : `已恢复 ${initial.id} 的默认安装根`,
-        );
+          adapter,
+          envKey: envKey.trim(),
+        };
+        if (rootEditable) payload.root = root.trim();
+        await callTool("runtime_set_root", payload);
+        onDone("安装配置已更新，切换版本后生效");
       } catch (reason) {
         setError(errorText(reason));
       } finally {
@@ -415,7 +485,7 @@ export function createRuntimeEditor(ui: Ui) {
     return h(
       Modal,
       {
-        title: `安装根 · ${initial.displayName || initial.id}`,
+        title: "安装根与环境 · " + (initial.displayName || initial.id),
         onClose,
         footer: h(
           React.Fragment,
@@ -425,26 +495,107 @@ export function createRuntimeEditor(ui: Ui) {
             "button",
             { className: "dsh-env-btn primary", onClick: submit, disabled: busy },
             busy ? h("span", { className: "dsh-env-spin" }) : null,
-            "保存主根",
+            "保存配置",
           ),
         ),
       },
       h(
         "div",
-        { className: "dsh-env-muted" },
-        `当前生效根：${initial.root || "—"}。覆盖只影响后续安装与扫描，旧根里的版本不会自动移动；` +
-          "清空并保存可恢复 Config 中的默认值。",
+        { className: "dsh-env-muted", style: { marginBottom: "8px" } },
+        "当前生效根：" + (initial.root || "—") + " · " + currentAdapter,
+      ),
+      h(
+        "div",
+        { className: "dsh-env-muted", style: { marginBottom: "10px" } },
+        rootEditable
+          ? "覆盖只影响后续安装与扫描，旧根里的版本不会自动移动；清空并保存可恢复默认根。"
+          : "当前主安装根由外部管理器持有；可添加只读扫描根，或把安装方式切换为内置后自定义主根。",
       ),
       h(
         "div",
         { className: "dsh-env-field" },
-        h("label", null, "新安装根目录"),
-        h("input", {
-          className: "dsh-env-input",
-          value: root,
-          placeholder: "D:\\SDK 或 ~/sdk；留空恢复默认",
-          onChange: (event: any) => setRoot(event.target.value),
-        }),
+        h("label", null, "安装方式"),
+        h(
+          "select",
+          {
+            className: "dsh-env-input",
+            value: adapter,
+            onChange: (event: any) => setAdapter(event.target.value),
+          },
+          adapterOptions.map((value: string) =>
+            h(
+              "option",
+              { key: value, value },
+              getLocale() === "en" ? translateText(adapterLabel(value)) : adapterLabel(value),
+            ),
+          ),
+        ),
+        adapter === "native" && initial.id === "rust"
+          ? h(
+              "div",
+              { className: "dsh-env-muted" },
+              "Rust 未配置内置版本源；内置模式仅使用主根与附加根中已有的版本，外部工具链可通过附加扫描根只读查看。",
+            )
+          : h(
+              "div",
+              { className: "dsh-env-muted" },
+              "自动会优先使用已安装的外部管理器；内置模式使用插件自己的下载与目录。",
+            ),
+      ),
+      rootEditable
+        ? h(
+            "div",
+            { className: "dsh-env-field" },
+            h("label", null, "主安装根目录"),
+            h("input", {
+              className: "dsh-env-input",
+              value: root,
+              placeholder: "D:\\SDK 或 ~/sdk；留空恢复默认",
+              onChange: (event: any) => setRoot(event.target.value),
+            }),
+            h(
+              "div",
+              { className: "dsh-env-muted", title: defaultRoot },
+              "默认根：" + (defaultRoot || "—"),
+            ),
+          )
+        : null,
+      h(
+        "div",
+        { className: "dsh-env-field" },
+        h("label", null, "Home 环境变量"),
+        h(
+          "div",
+          { style: { display: "flex", gap: "6px", alignItems: "center" } },
+          h("input", {
+            className: "dsh-env-input grow",
+            value: envKey,
+            placeholder: defaultEnvKey || "例如 NODE_HOME",
+            onChange: (event: any) => setEnvKey(event.target.value),
+          }),
+          defaultEnvKey === "DSH_NODE_HOME" && envKey.trim() !== "NODE_HOME"
+            ? h(
+                "button",
+                {
+                  className: "dsh-env-btn",
+                  type: "button",
+                  disabled: busy,
+                  onClick: () => setEnvKey("NODE_HOME"),
+                },
+                "改用 NODE_HOME",
+              )
+            : null,
+        ),
+        h(
+          "div",
+          { className: "dsh-env-muted" },
+          "默认变量：" + (defaultEnvKey || "—") + "。留空恢复默认变量。",
+        ),
+        h(
+          "div",
+          { className: "dsh-env-muted" },
+          "更改 Home 变量后，请重新切换一次版本以按新变量名写入环境变量与 PATH；旧变量不会自动删除。",
+        ),
       ),
       h(
         "div",
@@ -480,7 +631,7 @@ export function createRuntimeEditor(ui: Ui) {
           "div",
           { style: { display: "flex", gap: "6px" } },
           h("input", {
-            className: "dsh-env-input",
+            className: "dsh-env-input grow",
             value: additionalRoot,
             placeholder: "例如 D:\\other-jdks；只扫描，不写入",
             onChange: (event: any) => setAdditionalRoot(event.target.value),
@@ -499,6 +650,5 @@ export function createRuntimeEditor(ui: Ui) {
       error ? h("div", { className: "dsh-env-banner" }, error) : null,
     );
   }
-
   return { RuntimeSelectModal, RuntimeAddModal, RuntimeRootModal };
 }

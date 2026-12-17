@@ -2,9 +2,33 @@
 export const TEXT_EXTRA: Record<string, string> = {
   "导入会生成一份变更计划，确认后才写入；值不会被 shell 执行，${VAR} 保持字面量。":
     "Import builds a change plan and writes only after confirmation; values are never executed by the shell, and ${VAR} stays literal.",
+  审计轨迹: "Audit trail",
+  全部作用域: "All scopes",
+  当前作用域: "Current scope",
+  下载: "Download",
+  "下载 JSON": "Download JSON",
+  "下载 CSV": "Download CSV",
+  时间: "Time",
+  操作: "Operation",
+  作用域: "Scope",
+  变更: "Changes",
+  操作人: "Actor",
+  全部操作: "All operations",
+  应用: "Apply",
+  回滚: "Rollback",
+  外部写入: "External write",
+  读取密钥: "Secret reveal",
+  操作筛选: "Filter by operation",
+  "每条记录包含作用域、revision、操作人、触碰的键与掩码 diff；读取明文密钥只记录键名，密钥值不会写入审计文件。":
+    "Each row carries the scope, revision, actor, touched keys and a masked diff; a clear-text reveal records key names only, never values.",
+  "还没有审计记录。应用一次变更后会出现在这里。":
+    "No audit records yet. Apply a change and it appears here.",
+  审计范围: "Audit scope",
+  刷新: "Refresh",
 };
 
 export const TEXT_MORE_PATTERNS: Array<[RegExp, string]> = [
+  [/^同 (.+) 段$/u, "Shared with $1"],
   [/^(.+) 已安装$/u, "$1 installed"],
   [/^(.+) 已最新$/u, "$1 up to date"],
   [/^(.+) 可安装$/u, "$1 available"],
@@ -141,4 +165,11 @@ export const TEXT_MORE_PATTERNS: Array<[RegExp, string]> = [
   [/^转入 Vault · (.+)$/u, "Moved to Vault · $1"],
   [/^最近探测 (.+)$/u, "Last probed $1"],
   [/^JSON 解析失败：(.+)$/u, "JSON parse failed: $1"],
+  [/^当前筛选下没有审计记录（(.+)）$/u, "No audit records match this filter ($1)"],
+  [/^(\d+) \/ (\d+) 条$/u, "$1 / $2 entries"],
+  [
+    /^仅显示最近 (\d+) 条，共 (\d+) 条；导出可获取全部$/u,
+    "Showing the latest $1 of $2 entries; export to get all",
+  ],
+  [/^(.+) · 快照 (.+)$/u, "$1 · snapshot $2"],
 ];

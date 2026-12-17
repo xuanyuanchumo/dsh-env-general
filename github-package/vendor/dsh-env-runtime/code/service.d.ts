@@ -3,7 +3,7 @@ import Schema from "@deepseek-ai/schemastery";
 import { type ApplyResult } from "dsh-env-core";
 import { type RuntimeJobView } from "./jobs.js";
 import { type PathProbeResult, type VersionRunner } from "./pathprobe.js";
-import { type AdapterId, type InstallResult, type PathResolution, type PathScanSettings, type RuntimeLockApplyResult, type RuntimeLockExportResult, type RuntimeLockVerifyResult, type RuntimeScan, type RuntimeSpec, type RuntimeView, type SourceProbe, type SourceSpec, type SourceView, type UpdateReport, type UpdateResult, type UseResult, type VersionInfo } from "./types.js";
+import { type AdapterId, type InstallResult, type PathResolution, type PathScanSettings, type RuntimeConfigurePatch, type RuntimeLockApplyResult, type RuntimeLockExportResult, type RuntimeLockVerifyResult, type RuntimeScan, type RuntimeSpec, type RuntimeView, type SourceProbe, type SourceSpec, type SourceView, type UpdateReport, type UpdateResult, type UseResult, type VersionInfo } from "./types.js";
 import { type VersionPin } from "./version-files.js";
 import { type MetricAuditRow, type RuntimeMetrics } from "./metrics.js";
 /** Plugin configuration. */
@@ -180,9 +180,20 @@ export declare class EnvRuntimeService extends Service {
     select(ids: string[]): Promise<RuntimeView[]>;
     /** Resolve one runtime spec. */
     spec(id: string): RuntimeSpec;
-    /** Persist an install-root override for a built-in native family. */
+    /**
+     * Persist configuration patches for a built-in family: install root,
+     * additional scan roots, home environment variable and adapter mode.
+     * Validation happens before the document is touched, so a rejected patch
+     * never leaves a half-written runtime.json.
+     */
+    configureRuntime(id: string, patch: RuntimeConfigurePatch): Promise<RuntimeView>;
+    /** Persist an install-root override for a built-in family. */
     setInstallRoot(id: string, root: string | null): Promise<RuntimeView>;
-    /** Add a read-only scan root to one built-in native family. */
+    /**
+     * Add a read-only scan root to one built-in family. This works regardless of
+     * the active adapter: versions in the extra root remain visible beside nvm,
+     * rustup or other manager-owned installations.
+     */
     addInstallRoot(id: string, root: string): Promise<RuntimeView>;
     /** Remove one user-added scan root; configured roots are never removed. */
     removeInstallRoot(id: string, root: string): Promise<RuntimeView>;

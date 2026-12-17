@@ -55,7 +55,7 @@ describe("host version discovery", () => {
       await writeFile(manifest, JSON.stringify({ version: 7 }));
       expect(readHostVersion({}, resolve)).toBeUndefined();
     } finally {
-      await rm(dir, { recursive: true, force: true });
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 

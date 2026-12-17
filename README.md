@@ -6,7 +6,9 @@
 
 DeepSeek Harness（DSH）的统一环境与运行时管理器。用一个插件管理六层作用域的环境变量，以及 Node、npm、pnpm、Python、Java、Maven、Go、Rust 等运行时的版本安装与切换。
 
-> 当前状态：**v0.9.57 面板传输边界与系统库存缓存热更新**。面板的 `maxBodyBytes` / `timeoutMs` 现在按安全区间归一化，非法设置不会再让请求在进入处理器前抛错；无 `Content-Length` 的流式超限体返回 413，带告警的概览不再写入缓存，避免瞬时故障被固定到下一次写入。系统库存缓存的 `inventoryCacheMs` 改为每次读取时解析，设置页修改后无需重启宿主。v0.9.56 的四指标文档门禁、v0.9.55 的桌面管理员“精确引导，不自动提权”保持不变。六个包的 `engines.dsh` 仍只声明下限 `>=0.2.3-alpha.2`，挂载时探测七项结构能力，宿主小版本更新无需重发插件。本地 962 个测试 / 74 文件通过，沙箱 54/54、Web 卡片 17/17、真机只读 19/19、双宿主打包装配各 4/4、npm 单包 4/4。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §112](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
+> 当前状态：**v0.9.64 安装根/环境变量配置与总览/运行时界面自定义**。内置运行时族统一提供「安装根」入口：`configureRuntime` 可同时配置安装方式（auto/native/外部管理器）、主安装根与 Home 环境变量，外部管理器持有主根时拒绝写主根并允许添加只读扫描根；Node 默认变量 `DSH_NODE_HOME` 可一键或手动改为 `NODE_HOME`，留空恢复默认，旧变量不自动删除并提示重新切换版本。总览支持指标卡片与分区的显隐、排序、折叠和紧凑模式；运行时页支持卡片/列表布局、紧凑模式、运行时显隐排序、按安装状态筛选与「更多」操作收纳；偏好通过 `localStorage`（`dsh-env.ui-prefs.v1`）持久化、可恢复默认，损坏或不可读存储自动回退默认。i18n 基线为 605 词条 / 0 静态未命中 / 151 模板字面量；六个清单的 `engines.dsh` 仍只声明下限 `>=0.2.3-alpha.2`，挂载时探测七项结构能力。本地 1026 个测试 / 82 文件通过，沙箱/Web 卡片/真机/npm/首屏结果见测试报告 §2.81。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §119](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
+>
+> 历史 npm 包说明：`dsh-env-core/system/runtime/tools/client` 五个 0.9.4 实现层包与 `dsh-env-general@0.9.4` 已 `deprecate` 并指向 `dsh-env-general@latest`。npm 自服务 `unpublish` 对超过 72 小时且存在 dependents/周下载 >300 的包返回 422 `{"success":false}`；本轮已通过网页登录 + WebAuthn 2FA 实测确认该策略阻塞；2026-12-16 已由账号所有者通过 npm support 表单提交删除请求并收到受理提示，等待 npm 邮件回复（见审计报告 §117.3），不会绕过 registry 策略。
 
 ## 解决什么问题
 
@@ -21,18 +23,18 @@ DSH 的 profile、项目与会话各自有环境需求，但环境变量和运�
 
 ## 设计要点
 
-| 主题     | 结论                                                                                                                                                                                        |
-| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 作用域   | 六层：`sys` → `user` → `dshGlobal` → `profile` → `session` → `project`                                                                                                                      |
-| 写入模型 | 工具只产出 plan 与 diff，确认后才由 Provider 落盘                                                                                                                                           |
-| 存储     | `ctx.storage` KV + 原子写文档层，默认 JSON，无原生依赖                                                                                                                                      |
-| 系统写入 | Windows 注册表 / POSIX shell rc，带 PATH 账本与快照回滚；机器级写入默认关闭，仅面板在管理员进程中显式开启；桌面端未提权时给出精确的管理员重启命令，不自动 UAC |
+| 主题     | 结论                                                                                                                                                                                                                                            |
+| -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 作用域   | 六层：`sys` → `user` → `dshGlobal` → `profile` → `session` → `project`                                                                                                                                                                          |
+| 写入模型 | 工具只产出 plan 与 diff，确认后才由 Provider 落盘                                                                                                                                                                                               |
+| 存储     | `ctx.storage` KV + 原子写文档层，默认 JSON，无原生依赖                                                                                                                                                                                          |
+| 系统写入 | Windows 注册表 / POSIX shell rc，带 PATH 账本与快照回滚；机器级写入默认关闭，仅面板在管理员进程中显式开启；桌面端未提权时给出精确的管理员重启命令，不自动 UAC                                                                                   |
 | 运行时   | 适配器模式：native / nvm / sdkman / pyenv / gvm / rustup，统一 `list / install / remove / use / detect`；一个主安装根加多个只读附加根、每版本安装路径可见，切换写 home + 辅助变量 + PATH，PATH 分段探测、版本识别与冲突标记、读回校验与自动回滚 |
-| 密钥     | `ref` 值只存 vault refId，明文由 `ctx.credentials` 在写入/导出/显示时短暂解析                                                                                                               |
-| 前端     | 左侧边栏「环境与运行时」入口；同源回环 API，只转发已注册工具；PATH 页签可勾选探测来源                                                                                                               |
-| 测试     | 962 个单元/集成测试 + 五包覆盖率阈值；真实 Chrome 首屏基准 + 沙箱 E2E + 真实 Web 工具卡片 E2E + 真机只读校验 + 打包产物装配                                                                                                                        |
-| 版本     | 根目录 `VERSION` 单一来源，`pnpm version:check` 校验全部包                                                                                                                                  |
-| 技术栈   | Vite+ 单链 + Node 24 + TypeScript 7 + Vitest 5                                                                                                                                              |
+| 密钥     | `ref` 值只存 vault refId，明文由 `ctx.credentials` 在写入/导出/显示时短暂解析                                                                                                                                                                   |
+| 前端     | 左侧边栏「环境与运行时」入口；同源回环 API，只转发已注册工具；PATH 页签可勾选探测来源                                                                                                                                                           |
+| 测试     | 1026 个单元/集成测试 + 五包覆盖率阈值；真实 Chrome 首屏基准 + 沙箱 E2E + 真实 Web 工具卡片 E2E + 真机只读校验 + 打包产物装配                                                                                                                      |
+| 版本     | 根目录 `VERSION` 单一来源，`pnpm version:check` 校验全部包                                                                                                                                                                                      |
+| 技术栈   | Vite+ 单链 + Node 24 + TypeScript 7 + Vitest 5                                                                                                                                                                                                  |
 
 ## 文档
 
@@ -45,7 +47,7 @@ DSH 的 profile、项目与会话各自有环境需求，但环境变量和运�
 - [数据与存储设计](./docs/design/05-数据与存储设计.md)
 - [接口契约](./docs/design/06-接口契约.md)
 - [测试与验收](./docs/design/07-测试与验收.md) ｜ [实施计划](./docs/design/08-实施计划.md)
-- [实现说明（v0.9.57）](./docs/implementation/00-实现说明.md)
+- [实现说明（v0.9.64）](./docs/implementation/00-实现说明.md)
 - [一致性审计与优化建议](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)
 - 参考项目研究：[XuanSysEnv 研究](./docs/research/00-项目研究总览.md)
 
@@ -58,18 +60,20 @@ packages/
 ├── runtime/   dsh-env-runtime  运行时：适配器、版本源、下载校验与可选 Ed25519 签名、解包、激活
 ├── tools/     dsh-env-tools    43 个工具（环境 18 / 运行时 21 / 版本源 4）
 ├── client/    dsh-env-client   Web 面板、左侧边栏入口与回环 HTTP 桥
-└── bundle/    dsh-env-general  组合包与 cordis.patch.yml
+└── bundle/    dsh-env-general  组合包与 cordis.patch.yml（唯一公开发布包）
 ```
+
+除 `bundle` 外，五个实现层都声明 `"private": true`，只用于工作区边界与测试；它们不单独发布、不出现在 GitHub Release 资产中，`publish:check` 会在 CI 前置拦截误发布。
 
 ## 环境要求
 
-| 项         | 版本                            |
-| ---------- | ------------------------------- |
-| DSH 桌面版 | `>=0.2.3-alpha.2`（不设上限；挂载时按能力探测决定可用性，0.2.3-alpha.4 与 0.3.0-rc.1 已实测） |
-| Node       | `>=24.11.0`（宿主内置 24.22.3） |
-| pnpm       | 11.x（宿主随包 11.28.5）        |
-| TypeScript | 7.0.x                           |
-| Vite+      | 1.9.x                           |
+| 项         | 版本                                                                                          |
+| ---------- | --------------------------------------------------------------------------------------------- |
+| DSH 桌面版 | `>=0.2.3-alpha.2`（不设上限；挂载时按能力探测决定可用性，0.2.3-alpha.4 与 0.3.0-rc.2 已实测） |
+| Node       | `>=24.11.0`（宿主内置 24.22.3）                                                               |
+| pnpm       | 11.x（宿主随包 11.28.5）                                                                      |
+| TypeScript | 7.0.x                                                                                         |
+| Vite+      | 1.9.x                                                                                         |
 
 ## 开发命令
 
@@ -77,8 +81,8 @@ packages/
 pnpm install
 pnpm engine:check     # Node >=24.11.0；gate 首步也会执行
 pnpm -r run check     # 每个包格式 + Lint + 类型
-pnpm -r run test      # 962 个测试
-pnpm test:coverage    # 962 个测试 + 分包含覆盖率阈值
+pnpm -r run test      # 1026 个测试
+pnpm test:coverage    # 1026 个测试 + 分包含覆盖率阈值
 pnpm eol:check        # 校验 LF；.bat/.cmd 允许 CRLF
 pnpm docs:check       # 对照覆盖率和测试数，校验文档硬数字
 pnpm -r run build     # vp pack + tsc 声明
@@ -86,12 +90,16 @@ pnpm package:github   # 生成可直装的 github-package/（需先 build）
 pnpm e2e:sandbox      # 临时 DSH_HOME/profile + 真实 Chrome 冒烟
 pnpm e2e:tool-card    # 真实 DSH Web 会话 + mock provider 的 env_os 卡片 E2E
 pnpm e2e:package      # 临时 DSH_HOME 装配 github-package 并启动 Web
+                       # 可用 DSH_BIN=<dsh>/lib/bin.js 指定宿主版本做矩阵验证
 pnpm e2e:dsh-package  # 用 dsh plugin add 安装单包 tarball（走 pnpm）并启动 Web
 pnpm e2e:first-screen # 真实 Chrome 首屏基准（4 作用域×2000 条）
 pnpm verify:real      # 真机只读：注册表、shell profile、运行时探测
 pnpm verify           # gate + 沙箱 E2E + 工具卡片 E2E + 首屏基准 + 真机校验
+pnpm i18n:coverage    # i18n 保守覆盖报告（静态未命中 + 模板字面量）
+pnpm i18n:check       # i18n 基线门禁：词条不减少、缺口不增长
+pnpm publish:check    # 校验公开发布面只有 dsh-env-general，五层均为 private
 pnpm version:check    # 校验 VERSION 与六个 package.json 一致
-pnpm --filter dsh-env-general pack --pack-destination dist
+pnpm package:npm      # 生成唯一公开包 dist/dsh-env-general-<version>.tgz
 ```
 
 ## 仓库约定
@@ -105,7 +113,7 @@ pnpm --filter dsh-env-general pack --pack-destination dist
 
 ## 安装
 
-桌面端与网页端共用 profile 机制。组合包版本为 `0.9.16`，推荐直接安装：
+桌面端与网页端共用 profile 机制。当前候选版本为 `0.9.62`，推荐直接安装唯一公开包：
 
 ```bash
 # 桌面端
@@ -116,7 +124,7 @@ dsh plugin --profile web add dsh-env-general
 dsh web
 ```
 
-从 0.9.16 起，`dsh-env-general` 是自包含单包：`dsh-env-client`、`dsh-env-core`、`dsh-env-system`、`dsh-env-runtime`、`dsh-env-tools` 五层实现以 `bundledDependencies` 内联在 tarball 内，`dsh` 只解析这一个包，不再需要单独拉取五个实现包；也不需要本地 workspace 或 `file:` 链接。
+从 0.9.16 起，`dsh-env-general` 是自包含单包：`dsh-env-client`、`dsh-env-core`、`dsh-env-system`、`dsh-env-runtime`、`dsh-env-tools` 五层实现以 `bundledDependencies` 内联在 tarball 内，`dsh` 只解析这一个包，不再需要单独拉取五个实现包；也不需要本地 workspace 或 `file:` 链接。从 0.9.61 起，这五个实现层在 npm 上标记为 deprecated 且源码声明 `private`，不会再产生新版本；npm 自服务物理删除受 72 小时/依赖方/周下载策略限制（registry 返回 422），当前保持 deprecated，2026-12-16 已提交 npm support 删除请求，等待 npm 回复。
 
 如果不想使用 npm registry，也可以直接从 GitHub 仓库安装自包含直装包：
 
@@ -151,8 +159,9 @@ dsh plugin --profile desktop add file:D:/Projects/TraeProjects/dsh-env-general/g
 
 - `dsh-env-general-<版本>.tgz`：自包含单包（五层实现已 bundled），`npm i ./dsh-env-general-<版本>.tgz` 即可离线安装
 - `dsh-env-general-<版本>-github-package.tar.gz`：自包含直装包，解压后按上面的 `file:` 方式安装
-- `dsh-env-<包>-<版本>.tgz`：五个实现包的独立 tarball，仅在需要单独锁定某一层时使用
-- `SHA256SUMS.txt`：全部附件的校验和
+- `SHA256SUMS.txt`：两个附件的校验和
+
+五个实现层不再单独产出 tarball；npm registry 只发布 `dsh-env-general` 一个包。
 
 单包产物由 `pnpm package:npm` 生成。两条验证路径都覆盖：`pnpm e2e:npm-package` 在空白目录用 npm 安装 tarball，`pnpm e2e:dsh-package` 走 DSH 真实的 `dsh plugin add`（内部 pnpm）路径安装同一个 tarball，两者都会跑一遍 DSH 装配检查。
 

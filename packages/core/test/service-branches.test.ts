@@ -19,7 +19,11 @@ import {
 const temporary: string[] = [];
 
 afterEach(async () => {
-  await Promise.all(temporary.splice(0).map((path) => rm(path, { recursive: true, force: true })));
+  await Promise.all(
+    temporary
+      .splice(0)
+      .map((path) => rm(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })),
+  );
 });
 
 const config: Config = {
@@ -597,7 +601,12 @@ describe("secret views and snapshot blobs", () => {
     );
     await core.apply((await core.planSet("user", "A", "1")).id);
     await core.apply((await core.planSet("user", "A", "1")).id);
-    await rm(join(dataDir, "snapshots"), { recursive: true, force: true });
+    await rm(join(dataDir, "snapshots"), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 100,
+    });
     await core.apply((await core.planSet("user", "A", "1")).id);
     expect((await readdir(join(dataDir, "snapshots"))).length).toBe(1);
     await core.dispose();

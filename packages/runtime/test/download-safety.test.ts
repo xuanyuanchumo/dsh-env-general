@@ -8,7 +8,11 @@ import { assertContainedSymlinks, extractArchive, symlinkEscapes } from "../src/
 const temporary: string[] = [];
 
 afterEach(async () => {
-  await Promise.all(temporary.splice(0).map((path) => rm(path, { recursive: true, force: true })));
+  await Promise.all(
+    temporary
+      .splice(0)
+      .map((path) => rm(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })),
+  );
 });
 
 async function scratch(prefix: string): Promise<string> {

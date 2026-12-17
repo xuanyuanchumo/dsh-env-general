@@ -1,5 +1,8 @@
 import type { AnyProps, AnyRecord, Ui } from "../types.js";
 import { errorText } from "../types.js";
+import { jobOutcomeError, waitForJob } from "../runtime-jobs.js";
+
+const PAGE_SIZE = 120;
 
 export function createVersionsModal(ui: Ui) {
   const { React, h, useCallback, useEffect, useState, callTool, icon, badge, Modal, ConfirmModal } =
@@ -8,6 +11,7 @@ export function createVersionsModal(ui: Ui) {
   function VersionsModal(props: AnyProps) {
     const { runtimeId, locked, focusVersion, onClose, onChanged } = props;
     const [data, setData] = useState<any>(null);
+    const [loading, setLoading] = useState(false);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState("");
     const [pendingRemove, setPendingRemove] = useState<any>(null);
@@ -15,6 +19,9 @@ export function createVersionsModal(ui: Ui) {
     const [prerelease, setPrerelease] = useState(false);
     const [notice, setNotice] = useState("");
     const [versionFilter, setVersionFilter] = useState(focusVersion || "");
+    const [onlyInstalled, setOnlyInstalled] = useState(false);
+    const [onlyLts, setOnlyLts] = useState(false);
+    const [pageLimit, setPageLimit] = useState(PAGE_SIZE);
     const [job, setJob] = useState<any>(null);
     const mounted = React.useRef(true);
     const activeLoad = React.useRef<AbortController | null>(null);
@@ -29,11 +36,27 @@ export function createVersionsModal(ui: Ui) {
       },
       [],
     );
+    useEffect(() => {
+      setData(null);
+      setError("");
+      setNotice("");
+      setJob(null);
+      setOnlyInstalled(false);
+      setOnlyLts(false);
+      setPageLimit(PAGE_SIZE);
+    }, [runtimeId]);
+    useEffect(() => {
+      setPageLimit(PAGE_SIZE);
+    }, [versionFilter, onlyInstalled, onlyLts, prerelease]);
     const load = useCallback(
       async (includePrerelease: boolean) => {
         activeLoad.current?.abort();
         const controller = new AbortController();
         activeLoad.current = controller;
+        if (mounted.current) {
+          setError("");
+          setLoading(true);
+        }
         try {
           const next = await callTool(
             "runtime_versions",
@@ -43,11 +66,17 @@ export function createVersionsModal(ui: Ui) {
             },
             { signal: controller.signal },
           );
-          if (mounted.current) setData(next);
+          if (mounted.current && activeLoad.current === controller) {
+            setData(next);
+            setError("");
+          }
         } catch (reason) {
           if (!controller.signal.aborted && mounted.current) setError(errorText(reason));
         } finally {
-          if (activeLoad.current === controller) activeLoad.current = null;
+          if (activeLoad.current === controller) {
+            activeLoad.current = null;
+            if (mounted.current) setLoading(false);
+          }
         }
       },
       [runtimeId],
@@ -79,6 +108,7 @@ export function createVersionsModal(ui: Ui) {
     const install = async (version: string, sourceId?: string) => {
       setInstalling(version);
       setError("");
+      setNotice("");
       setJob(null);
       activeJob.current?.abort();
       const controller = new AbortController();
@@ -97,26 +127,16 @@ export function createVersionsModal(ui: Ui) {
         if (!mounted.current) return;
         if (!started?.jobId) throw new Error("后台任务未返回 jobId");
         setJob({ id: started.jobId, status: "running", progress: "已排队" });
-        let last = null;
-        for (let tick = 0; tick < 240; tick += 1) {
-          await new Promise((resolve) => setTimeout(resolve, 700));
-          if (!mounted.current || controller.signal.aborted) return;
-          const result = await callTool(
-            "runtime_job",
-            { action: "get", jobId: started.jobId },
-            { signal: controller.signal },
-          );
-          if (!mounted.current || controller.signal.aborted) return;
-          last = result?.job;
-          setJob(last);
-          if (!last || last.status !== "running") break;
-        }
+        const last = await waitForJob(callTool, started.jobId, controller.signal, (next) => {
+          if (mounted.current && !controller.signal.aborted) setJob(next);
+        });
+        if (!mounted.current || controller.signal.aborted) return;
         if (last?.status === "completed") {
           setNotice(`已安装 ${last.result?.version || version}`);
           await load(prerelease);
           onChanged();
         } else if (last?.status === "failed") {
-          setError(last.error?.message || "安装失败");
+          setError(jobOutcomeError(last, "安装失败"));
         } else if (last?.status === "killed") {
           setNotice("安装已取消");
         } else if (last?.status === "interrupted") {
@@ -146,10 +166,21 @@ export function createVersionsModal(ui: Ui) {
       }
     };
     const versionQuery = versionFilter.trim().toLowerCase();
-    const versions = allVersions.filter(
+    const baseVersions = allVersions.filter(
+      (row: AnyRecord) =>
+        (!onlyInstalled || row.installed === true) && (!onlyLts || Boolean(row.lts)),
+    );
+    const versions = baseVersions.filter(
       (row: AnyRecord) =>
         !versionQuery || `${row.version} ${row.display || ""}`.toLowerCase().includes(versionQuery),
     );
+    const filtering = Boolean(versionQuery) || onlyInstalled || onlyLts;
+    const visibleVersions = versions.slice(0, pageLimit);
+    const clearFilters = () => {
+      setVersionFilter("");
+      setOnlyInstalled(false);
+      setOnlyLts(false);
+    };
     return h(
       React.Fragment,
       null,
@@ -168,7 +199,7 @@ export function createVersionsModal(ui: Ui) {
             "span",
             { className: "dsh-env-muted" },
             `${allVersions.filter((row: AnyRecord) => row.installed).length} 已安装 · ${
-              versionQuery
+              filtering
                 ? `${versions.length}/${allVersions.length} 可见`
                 : `${allVersions.length} 可用`
             }`,
@@ -180,8 +211,29 @@ export function createVersionsModal(ui: Ui) {
             style: { maxWidth: "170px" },
             value: versionFilter,
             placeholder: "筛选版本号",
+            "aria-label": "筛选版本号",
             onChange: (event: any) => setVersionFilter(event.target.value),
           }),
+          h(
+            "label",
+            { className: "dsh-env-check" },
+            h("input", {
+              type: "checkbox",
+              checked: onlyInstalled,
+              onChange: (event: any) => setOnlyInstalled(event.target.checked),
+            }),
+            "仅已安装",
+          ),
+          h(
+            "label",
+            { className: "dsh-env-check" },
+            h("input", {
+              type: "checkbox",
+              checked: onlyLts,
+              onChange: (event: any) => setOnlyLts(event.target.checked),
+            }),
+            "仅 LTS",
+          ),
           h(
             "label",
             { className: "dsh-env-check" },
@@ -194,8 +246,12 @@ export function createVersionsModal(ui: Ui) {
           ),
           h(
             "button",
-            { className: "dsh-env-btn ghost", onClick: () => load(prerelease) },
-            icon("refresh", 12),
+            {
+              className: "dsh-env-btn ghost",
+              onClick: () => load(prerelease),
+              disabled: loading,
+            },
+            loading ? h("span", { className: "dsh-env-spin" }) : icon("refresh", 12),
             "刷新",
           ),
         ),
@@ -206,7 +262,42 @@ export function createVersionsModal(ui: Ui) {
               `已定位到 ${focusVersion}；清空筛选可查看全部版本。`,
             )
           : null,
-        error ? h("div", { className: "dsh-env-banner" }, error) : null,
+        loading
+          ? h(
+              "div",
+              { className: "dsh-env-banner info", style: { marginBottom: "10px" } },
+              h("span", { className: "dsh-env-spin" }),
+              data ? "正在刷新版本索引…" : "正在读取版本索引…",
+            )
+          : null,
+        error
+          ? h(
+              "div",
+              { className: "dsh-env-banner dsh-env-banner-row", style: { marginBottom: "10px" } },
+              h("span", null, error),
+              h(
+                "div",
+                { className: "dsh-env-banner-actions" },
+                h(
+                  "button",
+                  {
+                    className: "dsh-env-btn ghost",
+                    onClick: () => load(prerelease),
+                    disabled: loading,
+                  },
+                  "重试",
+                ),
+              ),
+            )
+          : null,
+        data?.warning
+          ? h(
+              "div",
+              { className: "dsh-env-banner", style: { marginBottom: "10px" } },
+              "版本索引提示：",
+              data.warning,
+            )
+          : null,
         notice
           ? h("div", { className: "dsh-env-banner info", style: { marginBottom: "10px" } }, notice)
           : null,
@@ -214,7 +305,8 @@ export function createVersionsModal(ui: Ui) {
           ? h(
               "div",
               { className: "dsh-env-banner info", style: { marginBottom: "10px" } },
-              `${job.status === "running" ? "后台安装中" : "后台任务"} · ${job.progress || job.status}`,
+              job.status === "running" ? "后台安装中" : "后台任务",
+              h("span", { style: { marginLeft: "6px" } }, job.progress || job.status),
               job.status === "running"
                 ? h(
                     "button",
@@ -239,120 +331,158 @@ export function createVersionsModal(ui: Ui) {
                 : null,
             )
           : null,
-        data ? null : h("div", { className: "dsh-env-muted" }, "正在读取版本索引…"),
         allVersions.length
           ? versions.length
             ? h(
-                "table",
-                { className: "dsh-env-table" },
+                React.Fragment,
+                null,
                 h(
-                  "thead",
-                  null,
+                  "table",
+                  { className: "dsh-env-table" },
                   h(
-                    "tr",
+                    "thead",
                     null,
-                    h("th", null, "版本"),
-                    h("th", null, "状态"),
-                    h("th", null, "安装路径"),
-                    h("th", null, "来源"),
-                    h("th", null, "操作"),
-                  ),
-                ),
-                h(
-                  "tbody",
-                  null,
-                  versions.slice(0, 120).map((row: AnyRecord) =>
                     h(
                       "tr",
-                      { key: row.version },
+                      null,
+                      h("th", null, "版本"),
+                      h("th", null, "状态"),
+                      h("th", null, "安装路径"),
+                      h("th", null, "来源"),
+                      h("th", null, "操作"),
+                    ),
+                  ),
+                  h(
+                    "tbody",
+                    null,
+                    visibleVersions.map((row: AnyRecord) =>
                       h(
-                        "td",
-                        { className: "dsh-env-key" },
-                        row.display || row.version,
-                        row.active
-                          ? h("span", { style: { marginLeft: "5px" } }, badge("生效", "success"))
-                          : null,
-                        locked === row.version
-                          ? h("span", { style: { marginLeft: "5px" } }, badge("锁定", "lock"))
-                          : null,
-                        row.lts
-                          ? h(
-                              "span",
-                              { style: { marginLeft: "5px" } },
-                              badge(
-                                typeof row.lts === "string" ? `LTS ${row.lts}` : "LTS",
-                                "success",
-                              ),
-                            )
-                          : null,
-                      ),
-                      h(
-                        "td",
-                        null,
-                        row.installed ? badge("已安装", "success") : badge("可安装", ""),
-                      ),
-                      h(
-                        "td",
-                        {
-                          className: "dsh-env-muted",
-                          style: { maxWidth: "260px", wordBreak: "break-all" },
-                        },
-                        row.path || "—",
-                        row.external
-                          ? h("span", { style: { marginLeft: "5px" } }, badge("外部安装", "path"))
-                          : null,
-                      ),
-                      h(
-                        "td",
-                        { className: "dsh-env-muted" },
-                        row.url ? "远端索引" : row.installed ? "本地" : "—",
-                      ),
-                      h(
-                        "td",
-                        null,
+                        "tr",
+                        { key: row.version },
                         h(
-                          "div",
-                          { className: "dsh-env-row-actions" },
-                          row.installed
+                          "td",
+                          { className: "dsh-env-key" },
+                          row.display || row.version,
+                          row.active
+                            ? h("span", { style: { marginLeft: "5px" } }, badge("生效", "success"))
+                            : null,
+                          locked === row.version
+                            ? h("span", { style: { marginLeft: "5px" } }, badge("锁定", "lock"))
+                            : null,
+                          row.lts
                             ? h(
-                                "button",
-                                {
-                                  className: "dsh-env-btn ghost danger",
-                                  disabled: busy || locked === row.version,
-                                  title: row.external
-                                    ? "外部安装：确认后会删除该目录，请先确认没有其他工具在使用"
-                                    : locked === row.version
-                                      ? "已锁定，请先解锁"
-                                      : "删除此版本",
-                                  onClick: () => setPendingRemove(row.version),
-                                },
-                                "删除",
+                                "span",
+                                { style: { marginLeft: "5px" } },
+                                badge(
+                                  typeof row.lts === "string" ? `LTS ${row.lts}` : "LTS",
+                                  "success",
+                                ),
                               )
-                            : h(
-                                "button",
-                                {
-                                  className: "dsh-env-btn ghost",
-                                  disabled: Boolean(installing) || busy,
-                                  onClick: () => install(row.version),
-                                },
-                                installing === row.version
-                                  ? h("span", { className: "dsh-env-spin" })
-                                  : null,
-                                installing === row.version ? "安装中" : "安装",
-                              ),
+                            : null,
+                        ),
+                        h(
+                          "td",
+                          null,
+                          row.installed ? badge("已安装", "success") : badge("可安装", ""),
+                        ),
+                        h(
+                          "td",
+                          {
+                            className: "dsh-env-muted",
+                            style: { maxWidth: "260px", wordBreak: "break-all" },
+                          },
+                          row.path || "—",
+                          row.external
+                            ? h("span", { style: { marginLeft: "5px" } }, badge("外部安装", "path"))
+                            : null,
+                        ),
+                        h(
+                          "td",
+                          { className: "dsh-env-muted" },
+                          row.url ? "远端索引" : row.installed ? "本地" : "—",
+                        ),
+                        h(
+                          "td",
+                          null,
+                          h(
+                            "div",
+                            { className: "dsh-env-row-actions" },
+                            row.installed
+                              ? h(
+                                  "button",
+                                  {
+                                    className: "dsh-env-btn ghost danger",
+                                    disabled: busy || locked === row.version,
+                                    title: row.external
+                                      ? "外部安装：确认后会删除该目录，请先确认没有其他工具在使用"
+                                      : locked === row.version
+                                        ? "已锁定，请先解锁"
+                                        : "删除此版本",
+                                    onClick: () => setPendingRemove(row.version),
+                                  },
+                                  "删除",
+                                )
+                              : h(
+                                  "button",
+                                  {
+                                    className: "dsh-env-btn ghost",
+                                    disabled: Boolean(installing) || busy,
+                                    onClick: () => install(row.version),
+                                  },
+                                  installing === row.version
+                                    ? h("span", { className: "dsh-env-spin" })
+                                    : null,
+                                  installing === row.version ? "安装中" : "安装",
+                                ),
+                          ),
                         ),
                       ),
                     ),
                   ),
                 ),
+                versions.length > pageLimit
+                  ? h(
+                      "div",
+                      { className: "dsh-env-toolbar", style: { marginTop: "8px" } },
+                      h(
+                        "span",
+                        { className: "dsh-env-muted" },
+                        `仅显示前 ${pageLimit} 个，共 ${versions.length} 个`,
+                      ),
+                      h(
+                        "button",
+                        {
+                          className: "dsh-env-link",
+                          onClick: () => setPageLimit((value) => value + PAGE_SIZE),
+                        },
+                        "显示更多",
+                      ),
+                    )
+                  : null,
               )
-            : h("div", { className: "dsh-env-empty" }, "没有匹配的版本。")
+            : h(
+                "div",
+                { className: "dsh-env-empty" },
+                "没有匹配的版本。",
+                h(
+                  "button",
+                  {
+                    className: "dsh-env-link",
+                    style: { marginLeft: "6px" },
+                    onClick: clearFilters,
+                  },
+                  "清空筛选",
+                ),
+              )
           : data
-            ? h("div", { className: "dsh-env-empty" }, "没有可用版本。")
+            ? h(
+                "div",
+                { className: "dsh-env-empty" },
+                data.warning
+                  ? "暂时无法获取版本列表，请检查版本源或网络后重试。"
+                  : "没有可用版本。",
+              )
             : null,
-        data?.warning
-          ? h("div", { className: "dsh-env-banner", style: { marginTop: "10px" } }, data.warning)
-          : null,
       ),
       pendingRemove
         ? h(ConfirmModal, {

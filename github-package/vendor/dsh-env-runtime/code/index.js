@@ -60,6 +60,83 @@ function metricsAuditRows(now = Date.now()) {
 		rows
 	};
 }
+// src/fsx.ts
+/**
+* File-system removals with Windows-friendly retry semantics.
+*
+* `fs.rm` exposes `maxRetries`/`retryDelay` for exactly the transient Windows
+* failures that writers hit in practice: EBUSY, EPERM, ENOTEMPTY, EMFILE and
+* ENFILE, produced by antivirus scanners, the search indexer, or a child
+* process whose handle is released a few milliseconds after exit. Product
+* removals used a single attempt, so an uninstall or a staging cleanup could
+* fail while the operating system still held a handle that was about to clear.
+*
+* POSIX ignores the retry budget unless one of those codes appears, so the
+* same helper is safe on every platform.
+*
+* A permanent lock (an ACL, a scanner quarantine, or a process that never
+* exits) still fails after the budget. Those failures are wrapped in
+* `E_FS_REMOVE_FAILED` with the target, retry budget and a concrete
+* remediation, so a caller can show an actionable message instead of a raw
+* `EPERM`.
+*
+* @module dsh-env-runtime/fsx
+*/
+/** Attempts per removal; five covers a scanner's first pass without stalling. */
+const REMOVE_RETRIES = 5;
+/** Delay between attempts; Node applies this linearly per retry. */
+const REMOVE_RETRY_DELAY_MS = 100;
+/** Codes that usually mean a transient share violation on Windows. */
+const TRANSIENT_CODES = /* @__PURE__ */ new Set([
+	"EBUSY",
+	"EPERM",
+	"EACCES",
+	"ENOTEMPTY",
+	"EMFILE",
+	"ENFILE"
+]);
+function removalError(target, error) {
+	const code = error.code;
+	const transient = code !== void 0 && TRANSIENT_CODES.has(code);
+	return new EnvError(ErrorCode.fsRemoveFailed, `cannot remove ${target} after 5 attempts` + (code ? ` (${code})` : "") + (transient ? "; a process, antivirus scanner or ACL still holds it" : ""), {
+		cause: error instanceof Error ? error : void 0,
+		details: {
+			target,
+			code,
+			retries: 5,
+			retryDelayMs: 100,
+			transient,
+			remediation: transient ? "Close programs using the target, exclude the data directory from antivirus real-time scanning, then retry. A reboot clears a leaked handle." : "Check the path, permissions and free space, then retry."
+		}
+	});
+}
+/** Remove one path, retrying transient share violations. */
+async function removeTree(target, remover = rm) {
+	try {
+		await remover(target, {
+			recursive: true,
+			force: true,
+			maxRetries: 5,
+			retryDelay: 100
+		});
+	} catch (error) {
+		if (error instanceof EnvError) throw error;
+		throw removalError(target, error);
+	}
+}
+/** Remove one file with the same transient-failure policy. */
+async function removeFile(target, remover = rm) {
+	try {
+		await remover(target, {
+			force: true,
+			maxRetries: 5,
+			retryDelay: 100
+		});
+	} catch (error) {
+		if (error instanceof EnvError) throw error;
+		throw removalError(target, error);
+	}
+}
 // src/signature.ts
 const execFileAsync$3 = promisify(execFile);
 /** Size cap for a detached signature file or base64 payload. */
@@ -495,10 +572,7 @@ async function verifyGpgSignature(file, signature, archiveUrl, options) {
 		if (result.code !== 0) fail(`gpg verification failed for ${archiveUrl}: ${result.stderr.slice(0, 200)}`);
 		recordMetric("signatureAccepted");
 	} finally {
-		await rm(dir, {
-			recursive: true,
-			force: true
-		});
+		await removeTree(dir);
 	}
 }
 /**
@@ -527,6 +601,43 @@ async function verifySourceSignatureBytes(content, signature, targetUrl, options
 		throw new EnvError(ErrorCode.signatureInvalid, "gpg signatures are only supported for archive files, not in-memory indexes");
 	}
 	return verifyDigestSignature(createHash("sha256").update(content).digest(), signature, targetUrl, options);
+}
+// src/idle-timeout.ts
+/** Create an inactivity watchdog; external aborts propagate immediately. */
+function idleTimeout(timeoutMs, external) {
+	const controller = new AbortController();
+	let timedOut = false;
+	let timer;
+	const onAbort = () => controller.abort(external?.reason);
+	if (external) {
+		if (external.aborted) controller.abort(external.reason);
+		else external.addEventListener("abort", onAbort, { once: true });
+	}
+	const arm = () => {
+		if (controller.signal.aborted) return;
+		timer = setTimeout(() => {
+			timedOut = true;
+			controller.abort(/* @__PURE__ */ new Error(`no data received for ${timeoutMs} ms`));
+		}, timeoutMs);
+		timer.unref?.();
+	};
+	arm();
+	return {
+		signal: controller.signal,
+		timedOut: () => timedOut,
+		reset: () => {
+			if (controller.signal.aborted) return;
+			if (timer) clearTimeout(timer);
+			arm();
+		},
+		dispose: () => {
+			if (timer) {
+				clearTimeout(timer);
+				timer = void 0;
+			}
+			external?.removeEventListener("abort", onAbort);
+		}
+	};
 }
 // src/download.ts
 const execFileAsync$2 = promisify(execFile);
@@ -574,7 +685,7 @@ async function sweepPartials(dir, options = {}) {
 			const tooOld = options.maxAgeMs !== 0 && Date.now() - info.mtimeMs > (options.maxAgeMs ?? 864e5);
 			const tooLarge = options.maxBytes !== 0 && info.size > (options.maxBytes ?? 0x40000000);
 			if (info.isFile() && (tooOld || tooLarge)) {
-				await rm(file, { force: true });
+				await removeFile(file);
 				removed += 1;
 			}
 		} catch {}
@@ -642,103 +753,117 @@ async function download(url, target, options) {
 }
 /** One attempt; the caller owns retry policy. */
 async function downloadOnce(url, target, options) {
-	const timeout = AbortSignal.timeout(options.timeoutMs);
-	const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
-	const resume = options.resume !== false;
-	const part = resume ? partialPath(url, target) : target;
-	await mkdir(dirname(target), { recursive: true });
-	let start = 0;
-	if (resume && !options.expectedSha256 && !options.expectedSha512) await rm(part, { force: true });
-	else if (resume) try {
-		const info = await stat(part);
-		const tooOld = info.isFile() && options.partialMaxAgeMs !== 0 && Date.now() - info.mtimeMs > (options.partialMaxAgeMs ?? 864e5);
-		const tooLarge = info.isFile() && options.partialMaxBytes !== 0 && info.size > (options.partialMaxBytes ?? 0x40000000);
-		if (info.isFile() && !tooOld && !tooLarge) start = info.size;
-		else await rm(part, { force: true });
-	} catch {}
-	else await rm(part, { force: true });
-	const request = async (from) => {
+	const watchdog = idleTimeout(options.timeoutMs, options.signal);
+	const signal = watchdog.signal;
+	const window = options.timeoutMs >= 1e3 ? `${Math.round(options.timeoutMs / 1e3)}s` : `${options.timeoutMs}ms`;
+	const stalled = () => new EnvError(ErrorCode.network, `download stalled: no data received for ${window}`);
+	try {
+		const resume = options.resume !== false;
+		const part = resume ? partialPath(url, target) : target;
+		await mkdir(dirname(target), { recursive: true });
+		let start = 0;
+		if (resume && !options.expectedSha256 && !options.expectedSha512) await removeFile(part);
+		else if (resume) try {
+			const info = await stat(part);
+			const tooOld = info.isFile() && options.partialMaxAgeMs !== 0 && Date.now() - info.mtimeMs > (options.partialMaxAgeMs ?? 864e5);
+			const tooLarge = info.isFile() && options.partialMaxBytes !== 0 && info.size > (options.partialMaxBytes ?? 0x40000000);
+			if (info.isFile() && !tooOld && !tooLarge) start = info.size;
+			else await removeFile(part);
+		} catch {}
+		else await removeFile(part);
+		const request = async (from) => {
+			watchdog.reset();
+			try {
+				const response = await fetch(url, {
+					signal,
+					redirect: "follow",
+					headers: from > 0 ? { range: `bytes=${from}-` } : void 0
+				});
+				watchdog.reset();
+				return response;
+			} catch (error) {
+				if (watchdog.timedOut()) throw stalled();
+				throw new EnvError(ErrorCode.network, `download failed: ${error.message}`);
+			}
+		};
+		const restart = async (response) => {
+			await response.body?.cancel();
+			start = 0;
+			await removeFile(part);
+			return request(0);
+		};
+		let response = await request(start);
+		if (response.status === 416 && start > 0) response = await restart(response);
+		if (!response.ok || !response.body) throw new EnvError(ErrorCode.network, `download failed: HTTP ${response.status}`, { details: { status: response.status } });
+		if (response.status === 206 && start > 0) {
+			const match = /^bytes (\d+)-(\d+)\/(\d+|\*)$/u.exec(response.headers.get("content-range") ?? "");
+			if (!match || Number(match[1]) !== start) response = await restart(response);
+		} else if (response.status === 200 && start > 0) start = 0;
+		const body = Readable.fromWeb(response.body);
+		const length = Number(response.headers.get("content-length") ?? "0") || void 0;
+		const total = length === void 0 ? void 0 : start + length;
+		const cap = options.maxBytes !== void 0 && options.maxBytes > 0 ? options.maxBytes : void 0;
+		let received = start;
+		let lastReport = 0;
+		const transform = new Transform({ transform(chunk, _encoding, callback) {
+			watchdog.reset();
+			received += chunk.length;
+			if (cap !== void 0 && received > cap) {
+				callback(new DownloadTooLarge(cap));
+				return;
+			}
+			const now = Date.now();
+			if (options.onProgress && now - lastReport >= 500) {
+				lastReport = now;
+				options.onProgress(received, total);
+			}
+			callback(null, chunk);
+		} });
 		try {
-			return await fetch(url, {
-				signal,
-				redirect: "follow",
-				headers: from > 0 ? { range: `bytes=${from}-` } : void 0
+			await pipeline(body, transform, createWriteStream(part, { flags: start > 0 ? "a" : "w" }));
+		} catch (error) {
+			if (error instanceof DownloadTooLarge) {
+				await removeFile(part);
+				throw new EnvError(ErrorCode.valueInvalid, `download exceeded ${error.cap} bytes for ${basename(url)}; raise downloadMaxBytes or fix the source`);
+			}
+			if (watchdog.timedOut()) throw stalled();
+			if (options.signal?.aborted) throw new EnvError(ErrorCode.aborted, "download aborted");
+			throw new EnvError(ErrorCode.network, `download interrupted: ${error.message}`);
+		}
+		watchdog.dispose();
+		options.onProgress?.(received, total);
+		const info = await stat(part);
+		if (options.expectedSha256) {
+			const actual = await sha256File(part);
+			if (actual.toLowerCase() !== options.expectedSha256.toLowerCase()) {
+				await removeFile(part);
+				throw new EnvError(ErrorCode.checksumMismatch, `checksum mismatch for ${basename(url)}: expected ${options.expectedSha256}, got ${actual}`);
+			}
+		}
+		if (options.expectedSha512) {
+			const actual = await sha512File(part);
+			if (actual.toLowerCase() !== options.expectedSha512.toLowerCase()) {
+				await removeFile(part);
+				throw new EnvError(ErrorCode.checksumMismatch, `checksum mismatch for ${basename(url)}: expected ${options.expectedSha512}, got ${actual}`);
+			}
+		}
+		if (options.signature) try {
+			await verifySourceSignature(part, options.signature, url, {
+				timeoutMs: options.timeoutMs,
+				signal: options.signal
 			});
 		} catch (error) {
-			throw new EnvError(ErrorCode.network, `download failed: ${error.message}`);
+			await removeFile(part);
+			throw error;
 		}
-	};
-	const restart = async (response) => {
-		await response.body?.cancel();
-		start = 0;
-		await rm(part, { force: true });
-		return request(0);
-	};
-	let response = await request(start);
-	if (response.status === 416 && start > 0) response = await restart(response);
-	if (!response.ok || !response.body) throw new EnvError(ErrorCode.network, `download failed: HTTP ${response.status}`, { details: { status: response.status } });
-	if (response.status === 206 && start > 0) {
-		const match = /^bytes (\d+)-(\d+)\/(\d+|\*)$/u.exec(response.headers.get("content-range") ?? "");
-		if (!match || Number(match[1]) !== start) response = await restart(response);
-	} else if (response.status === 200 && start > 0) start = 0;
-	const body = Readable.fromWeb(response.body);
-	const length = Number(response.headers.get("content-length") ?? "0") || void 0;
-	const total = length === void 0 ? void 0 : start + length;
-	const cap = options.maxBytes !== void 0 && options.maxBytes > 0 ? options.maxBytes : void 0;
-	let received = start;
-	let lastReport = 0;
-	const transform = new Transform({ transform(chunk, _encoding, callback) {
-		received += chunk.length;
-		if (cap !== void 0 && received > cap) {
-			callback(new DownloadTooLarge(cap));
-			return;
+		if (part !== target) {
+			await removeFile(target);
+			await rename(part, target);
 		}
-		const now = Date.now();
-		if (options.onProgress && now - lastReport >= 500) {
-			lastReport = now;
-			options.onProgress(received, total);
-		}
-		callback(null, chunk);
-	} });
-	try {
-		await pipeline(body, transform, createWriteStream(part, { flags: start > 0 ? "a" : "w" }));
-	} catch (error) {
-		if (error instanceof DownloadTooLarge) {
-			await rm(part, { force: true });
-			throw new EnvError(ErrorCode.valueInvalid, `download exceeded ${error.cap} bytes for ${basename(url)}; raise downloadMaxBytes or fix the source`);
-		}
-		throw error;
+		return info.size;
+	} finally {
+		watchdog.dispose();
 	}
-	options.onProgress?.(received, total);
-	const info = await stat(part);
-	if (options.expectedSha256) {
-		const actual = await sha256File(part);
-		if (actual.toLowerCase() !== options.expectedSha256.toLowerCase()) {
-			await rm(part, { force: true });
-			throw new EnvError(ErrorCode.checksumMismatch, `checksum mismatch for ${basename(url)}: expected ${options.expectedSha256}, got ${actual}`);
-		}
-	}
-	if (options.expectedSha512) {
-		const actual = await sha512File(part);
-		if (actual.toLowerCase() !== options.expectedSha512.toLowerCase()) {
-			await rm(part, { force: true });
-			throw new EnvError(ErrorCode.checksumMismatch, `checksum mismatch for ${basename(url)}: expected ${options.expectedSha512}, got ${actual}`);
-		}
-	}
-	if (options.signature) try {
-		await verifySourceSignature(part, options.signature, url, {
-			timeoutMs: options.timeoutMs,
-			signal
-		});
-	} catch (error) {
-		await rm(part, { force: true });
-		throw error;
-	}
-	if (part !== target) {
-		await rm(target, { force: true });
-		await rename(part, target);
-	}
-	return info.size;
 }
 /**
 * Sweep a runtime download cache.
@@ -771,7 +896,7 @@ async function sweepCache(dir, options = {}) {
 			const tooOld = options.maxAgeMs !== 0 && age > (options.maxAgeMs ?? 864e5);
 			const tooLarge = options.maxBytes !== 0 && info.size > (options.maxBytes ?? 0x40000000);
 			if (tooOld || tooLarge) {
-				await rm(file, { force: true });
+				await removeFile(file);
 				removed += 1;
 				bytes += info.size;
 				return;
@@ -798,7 +923,7 @@ async function sweepCache(dir, options = {}) {
 	for (const item of survivors.sort((left, right) => left.mtimeMs - right.mtimeMs)) {
 		if (excess <= 0) break;
 		if (Date.now() - item.mtimeMs < minAge) continue;
-		await rm(item.file, { force: true }).catch(() => void 0);
+		await removeFile(item.file).catch(() => void 0);
 		removed += 1;
 		bytes += item.size;
 		excess -= item.size;
@@ -884,19 +1009,13 @@ async function extractArchive(archive, target, options = {}) {
 			const inner = join(staging, entries[0]);
 			if ((await stat(inner)).isDirectory()) {
 				await rename(inner, target);
-				await rm(staging, {
-					recursive: true,
-					force: true
-				});
+				await removeTree(staging);
 				return;
 			}
 		}
 		await rename(staging, target);
 	} catch (error) {
-		await rm(staging, {
-			recursive: true,
-			force: true
-		});
+		await removeTree(staging);
 		if (error instanceof EnvError) throw error;
 		throw new EnvError(ErrorCode.providerFailed, `extract failed: ${error.message}`);
 	}
@@ -1257,10 +1376,7 @@ async function adapterInstall(kind, version, run, options) {
 async function adapterRemove(kind, version, run, timeoutMs) {
 	if (kind === "nvm") await run(commandFor("nvm"), ["uninstall", version], { timeoutMs });
 	else if (kind === "fnm") await run(commandFor("fnm"), ["uninstall", version], { timeoutMs });
-	else if (kind === "volta") await rm(await adapterVersionPath("volta", version, run), {
-		recursive: true,
-		force: true
-	});
+	else if (kind === "volta") await removeTree(await adapterVersionPath("volta", version, run));
 	else if (kind === "pyenv") await run(commandFor("pyenv"), [
 		"uninstall",
 		"-f",
@@ -1312,6 +1428,20 @@ function adapterBinSubdir(kind, platform = process.platform) {
 	return "";
 }
 // src/types.ts
+/** Version managers that can own an installed runtime. */
+const ADAPTER_IDS = [
+	"native",
+	"nvm",
+	"fnm",
+	"volta",
+	"sdkman",
+	"pyenv",
+	"pyenv-win",
+	"gvm",
+	"rustup"
+];
+/** Configured adapter, including the auto-detect selector. */
+const ADAPTER_KINDS = ["auto", ...ADAPTER_IDS];
 /** Index formats understood by the resolver. */
 const SOURCE_FORMATS = [
 	"node",
@@ -1320,6 +1450,7 @@ const SOURCE_FORMATS = [
 	"npm",
 	"text",
 	"adoptium",
+	"python",
 	"maven",
 	"gradle",
 	"github",
@@ -1805,6 +1936,58 @@ function adoptiumEntry(raw) {
 		size: typeof record.size === "number" ? record.size : void 0
 	};
 }
+/** Derive the python-build-standalone target triple for this platform. */
+function pythonTarget(platform, arch) {
+	const cpu = arch === "x64" ? "x86_64" : arch === "arm64" ? "aarch64" : void 0;
+	if (!cpu) return void 0;
+	if (platform === "win32") return `${cpu}-pc-windows-msvc`;
+	if (platform === "darwin") return `${cpu}-apple-darwin`;
+	if (platform === "linux") return `${cpu}-unknown-linux-gnu`;
+}
+/**
+* python-build-standalone release payload. GitHub returns one release object
+* (`/releases/latest`) or an array (`/releases?per_page=N`); both are accepted.
+* Assets are named `cpython-<version>[<pre>]+<release>-<target>-install_only.tar.gz`.
+*/
+function pythonEntries(payload, platform, arch) {
+	const target = pythonTarget(platform, arch);
+	if (!target) return [];
+	let data;
+	try {
+		data = JSON.parse(payload);
+	} catch {
+		throw new EnvError(ErrorCode.providerFailed, "Python index is not valid JSON");
+	}
+	if (!data || typeof data !== "object") throw new EnvError(ErrorCode.providerFailed, "Python index must be an object or array");
+	const releases = Array.isArray(data) ? data : [data];
+	const rows = [];
+	const seen = /* @__PURE__ */ new Set();
+	for (const item of releases) {
+		if (!item || typeof item !== "object") continue;
+		const release = item;
+		if (release.draft === true || release.prerelease === true || !Array.isArray(release.assets)) continue;
+		for (const raw of release.assets) {
+			if (!raw || typeof raw !== "object") continue;
+			const asset = raw;
+			if (typeof asset.name !== "string" || typeof asset.browser_download_url !== "string") continue;
+			const match = /^cpython-(\d+\.\d+\.\d+)((?:a|b|rc)\d+)?\+([^-]+)-(.+)-install_only\.tar\.gz$/u.exec(asset.name);
+			if (!match || match[4] !== target) continue;
+			const core = match[1];
+			const pre = match[2];
+			const version = pre ? `${core}-${pre}` : core;
+			if (seen.has(version)) continue;
+			seen.add(version);
+			const digest = typeof asset.digest === "string" ? asset.digest.replace(/^sha256:/iu, "") : void 0;
+			pushRow(rows, {
+				version,
+				url: asset.browser_download_url,
+				sha256: digest && /^[0-9a-f]{64}$/iu.test(digest) ? digest.toLowerCase() : void 0,
+				size: typeof asset.size === "number" ? asset.size : void 0
+			});
+		}
+	}
+	return rows.sort((left, right) => compareVersions(right.version, left.version));
+}
 /** Derive the repository base from a Maven metadata URL so mirrors stay mirrors. */
 function mavenBase(sourceUrl) {
 	const official = "https://repo.maven.apache.org/maven2";
@@ -1946,6 +2129,7 @@ function parseIndex(format, payload, platform = process.platform, arch = process
 	if (format === "maven") return mavenEntries(payload, sourceUrl);
 	if (format === "npm") return npmEntries(payload);
 	if (format === "gradle") return gradleEntries(payload);
+	if (format === "python") return pythonEntries(payload, platform, arch);
 	if (format === "github") return githubEntries(payload, platform, arch);
 	if (format === "html") return htmlEntries(payload, sourceUrl);
 	let data;
@@ -1965,7 +2149,7 @@ function parseIndex(format, payload, platform = process.platform, arch = process
 	return rows;
 }
 /** Read an index body with a hard cap, cancelling the stream once it is exceeded. */
-async function readIndexBody(response, url) {
+async function readIndexBody(response, url, onActivity) {
 	const length = Number(response.headers.get("content-length") ?? "0") || void 0;
 	if (length !== void 0 && length > 16777216) throw new EnvError(ErrorCode.network, `index ${url} is larger than ${MAX_SOURCE_INDEX_BYTES} bytes`);
 	const body = response.body;
@@ -1978,6 +2162,7 @@ async function readIndexBody(response, url) {
 			const { done, value } = await reader.read();
 			if (done) break;
 			if (!value) continue;
+			onActivity?.();
 			total += value.byteLength;
 			if (total > 16777216) {
 				await reader.cancel().catch(() => void 0);
@@ -1995,36 +2180,53 @@ async function readIndexBody(response, url) {
 }
 /** Fetch and parse one source index with optional ETag revalidation. */
 async function fetchIndexMeta(source, timeoutMs, signal, etag) {
-	const timeout = AbortSignal.timeout(timeoutMs);
-	const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
-	let response;
+	const watchdog = idleTimeout(timeoutMs, signal);
+	const window = timeoutMs >= 1e3 ? `${Math.round(timeoutMs / 1e3)}s` : `${timeoutMs}ms`;
+	const stalled = () => new EnvError(ErrorCode.network, `index stalled: no data from ${source.url} for ${window}`);
 	try {
-		response = await fetch(source.url, {
-			signal: combined,
-			redirect: "follow",
-			headers: etag ? { "if-none-match": etag } : void 0
+		let response;
+		try {
+			response = await fetch(source.url, {
+				signal: watchdog.signal,
+				redirect: "follow",
+				headers: {
+					"user-agent": "dsh-env-general",
+					...etag ? { "if-none-match": etag } : {}
+				}
+			});
+			watchdog.reset();
+		} catch (error) {
+			if (watchdog.timedOut()) throw stalled();
+			throw new EnvError(ErrorCode.network, `cannot fetch ${source.url}: ${error.message}`);
+		}
+		if (response.status === 304 && etag) return {
+			rows: [],
+			etag: response.headers.get("etag") ?? etag,
+			notModified: true
+		};
+		if (!response.ok) throw new EnvError(ErrorCode.network, `${source.url} returned HTTP ${response.status}`);
+		let content;
+		try {
+			content = await readIndexBody(response, source.url, () => watchdog.reset());
+		} catch (error) {
+			if (watchdog.timedOut()) throw stalled();
+			throw error;
+		}
+		watchdog.dispose();
+		let signature;
+		if (source.indexSignature) signature = await verifySourceSignatureBytes(content, source.indexSignature, source.url, {
+			timeoutMs,
+			signal
 		});
-	} catch (error) {
-		throw new EnvError(ErrorCode.network, `cannot fetch ${source.url}: ${error.message}`);
+		return {
+			rows: parseIndex(source.format, content.toString("utf8"), process.platform, process.arch, source.url),
+			etag: response.headers.get("etag") ?? void 0,
+			notModified: false,
+			...signature ? { signature } : {}
+		};
+	} finally {
+		watchdog.dispose();
 	}
-	if (response.status === 304 && etag) return {
-		rows: [],
-		etag: response.headers.get("etag") ?? etag,
-		notModified: true
-	};
-	if (!response.ok) throw new EnvError(ErrorCode.network, `${source.url} returned HTTP ${response.status}`);
-	const content = await readIndexBody(response, source.url);
-	let signature;
-	if (source.indexSignature) signature = await verifySourceSignatureBytes(content, source.indexSignature, source.url, {
-		timeoutMs,
-		signal
-	});
-	return {
-		rows: parseIndex(source.format, content.toString("utf8"), process.platform, process.arch, source.url),
-		etag: response.headers.get("etag") ?? void 0,
-		notModified: false,
-		...signature ? { signature } : {}
-	};
 }
 /** Fetch and parse one source index. */
 async function fetchIndex(source, timeoutMs, signal) {
@@ -3520,7 +3722,12 @@ function defaultRuntimes(dataDir) {
 			versionArgs: ["--version"],
 			probeUnknown: true,
 			pathSegments: WINDOWS ? ["{env}", "{env}/Scripts"] : ["{env}/{bin}"],
-			sources: []
+			sources: [{
+				id: "python-standalone",
+				kind: "official",
+				url: "https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest",
+				format: "python"
+			}]
 		},
 		{
 			id: "java",
@@ -3696,13 +3903,13 @@ const Config = Schema.object({
 	defaultMirror: Schema.union(["official", "custom"]).default("official"),
 	offline: Schema.boolean().default(false).volatile().description("Refuse all network access"),
 	dataDir: Schema.string(),
-	downloadTimeoutMs: Schema.natural().default(18e4).volatile().description("Archive download timeout in milliseconds"),
+	downloadTimeoutMs: Schema.natural().default(18e4).volatile().description("Archive download inactivity timeout in milliseconds (reset on progress)"),
 	partialMaxAgeMs: Schema.natural().default(864e5).volatile().description("Discard a .part file older than this (0 disables)"),
 	partialMaxBytes: Schema.natural().default(0x40000000).volatile().description("Discard a .part file larger than this (0 disables)"),
 	downloadMaxBytes: Schema.natural().default(0x80000000).volatile().description("Hard cap on one archive download in bytes (0 disables)"),
 	downloadRetries: Schema.natural().default(1).volatile().description("Extra attempts after a retryable download failure"),
 	cacheMaxBytes: Schema.natural().default(0x80000000).volatile().description("Download-cache budget per runtime; oldest archives evicted first (0 disables)"),
-	indexTimeoutMs: Schema.natural().default(3e4).volatile().description("Version index request timeout in milliseconds"),
+	indexTimeoutMs: Schema.natural().default(3e4).volatile().description("Version index inactivity timeout in milliseconds (reset on progress)"),
 	probeTimeoutMs: Schema.natural().default(1e4).volatile().description("One version probe timeout in milliseconds"),
 	probeBudgetMs: Schema.natural().default(15e3).volatile().description("Wall-clock budget of one PATH probe in milliseconds"),
 	checksumPolicy: Schema.union([
@@ -4155,11 +4362,18 @@ var EnvRuntimeService = class extends Service {
 			const spec = this.spec(base.id);
 			const installed = await this.installedVersions(spec);
 			const adapter = await this.adapter(spec);
+			const builtin = this.specs.find((item) => item.id === base.id);
 			rows.push({
 				...spec,
 				adapter,
+				adapterSetting: spec.adapter ?? "auto",
+				defaultAdapter: builtin?.adapter,
+				adapterOverride: this.doc.adapterOverrides?.[spec.id],
 				root: await this.root(spec),
+				defaultRoot: builtin?.root,
 				rootOverride: this.doc.rootOverrides?.[spec.id],
+				defaultEnvKey: builtin?.envKey,
+				envKeyOverride: this.doc.envKeyOverrides?.[spec.id],
 				extraRoots: this.doc.extraRoots?.[spec.id] ?? [],
 				installed,
 				active: await this.active(spec),
@@ -4199,48 +4413,129 @@ var EnvRuntimeService = class extends Service {
 	spec(id) {
 		const found = this.allSpecs().find((item) => item.id === id);
 		if (!found) throw new EnvError(ErrorCode.versionNotFound, `unknown runtime: ${id}`);
-		const override = this.doc.rootOverrides?.[id];
-		const extra = this.doc.extraRoots?.[id] ?? [];
-		const merged = {
+		const builtin = this.specs.some((item) => item.id === id);
+		const override = builtin ? this.doc.rootOverrides?.[id] : void 0;
+		const envKeyOverride = builtin ? this.doc.envKeyOverrides?.[id] : void 0;
+		const adapterOverride = builtin ? this.doc.adapterOverrides?.[id] : void 0;
+		const extra = builtin ? this.doc.extraRoots?.[id] ?? [] : [];
+		let merged = {
 			...found,
 			installRoots: [.../* @__PURE__ */ new Set([...found.installRoots ?? [], ...extra])]
 		};
-		return override ? {
+		if (override) merged = {
 			...merged,
 			root: override
-		} : merged;
-	}
-	/** Persist an install-root override for a built-in native family. */
-	async setInstallRoot(id, root) {
-		await this.loaded;
-		const spec = this.spec(id);
-		const kind = await this.adapter(spec);
-		if (kind !== "native") throw new EnvError(ErrorCode.valueInvalid, `${id} is managed by ${kind}; its install root belongs to that version manager`);
-		if (root === null || root.trim() === "") {
-			if (this.doc.rootOverrides) delete this.doc.rootOverrides[id];
-			await this.saveDoc();
-			this.invalidateRuntime(id);
-			return (await this.list()).find((row) => row.id === id);
-		}
-		const target = resolve(root.trim());
-		if (!target) throw new EnvError(ErrorCode.valueInvalid, "install root cannot be empty");
-		this.doc.rootOverrides = {
-			...this.doc.rootOverrides,
-			[id]: target
 		};
+		if (envKeyOverride) merged = {
+			...merged,
+			envKey: envKeyOverride
+		};
+		if (adapterOverride) merged = {
+			...merged,
+			adapter: adapterOverride
+		};
+		return merged;
+	}
+	/**
+	* Persist configuration patches for a built-in family: install root,
+	* additional scan roots, home environment variable and adapter mode.
+	* Validation happens before the document is touched, so a rejected patch
+	* never leaves a half-written runtime.json.
+	*/
+	async configureRuntime(id, patch) {
+		await this.loaded;
+		const base = this.specs.find((item) => item.id === id);
+		if (!base) throw new EnvError(ErrorCode.valueInvalid, `${id} is a custom runtime; edit its fields with runtime_add`);
+		const current = this.spec(id);
+		let nextAdapterSetting = current.adapter ?? "auto";
+		if ("adapter" in patch) {
+			const raw = patch.adapter?.trim() || "";
+			if (!raw) nextAdapterSetting = base.adapter ?? "auto";
+			else if (!ADAPTER_KINDS.includes(raw)) throw new EnvError(ErrorCode.valueInvalid, `invalid adapter: ${raw}`);
+			else nextAdapterSetting = raw;
+		}
+		let nextEnvKey = current.envKey;
+		if ("envKey" in patch) {
+			const raw = patch.envKey?.trim() || "";
+			if (!raw) nextEnvKey = base.envKey;
+			else {
+				if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(raw) || raw.toUpperCase() === "PATH") throw new EnvError(ErrorCode.valueInvalid, `invalid envKey: ${raw}`);
+				const normalized = WINDOWS ? raw.toLowerCase() : raw;
+				if (this.allSpecs().some((other) => {
+					if (other.id === id) return false;
+					const otherSpec = this.spec(other.id);
+					return [otherSpec.envKey, ...(otherSpec.env ?? []).map((item) => item.key)].some((key) => (WINDOWS ? key.toLowerCase() : key) === normalized);
+				})) throw new EnvError(ErrorCode.valueInvalid, `envKey conflicts with another runtime variable: ${raw}`);
+				nextEnvKey = raw;
+			}
+		}
+		let nextRootOverride = this.doc.rootOverrides?.[id];
+		if ("root" in patch) {
+			const raw = patch.root?.trim() || "";
+			if (!raw) nextRootOverride = void 0;
+			else nextRootOverride = resolve(raw);
+		}
+		const candidate = {
+			...current,
+			root: nextRootOverride ?? base.root,
+			envKey: nextEnvKey,
+			adapter: nextAdapterSetting
+		};
+		this.adapterCache.delete(id);
+		const resolved = await this.adapter(candidate);
+		this.adapterCache.delete(id);
+		if (resolved !== "native") {
+			if ("root" in patch && patch.root?.trim()) throw new EnvError(ErrorCode.valueInvalid, `${id} is managed by ${resolved}; its install root belongs to that version manager`);
+			nextRootOverride = void 0;
+		}
+		if ("root" in patch || resolved !== "native") {
+			if (!nextRootOverride || resolve(nextRootOverride) === resolve(base.root)) {
+				if (this.doc.rootOverrides) delete this.doc.rootOverrides[id];
+			} else this.doc.rootOverrides = {
+				...this.doc.rootOverrides,
+				[id]: nextRootOverride
+			};
+		}
+		if (nextEnvKey === base.envKey) {
+			if (this.doc.envKeyOverrides) delete this.doc.envKeyOverrides[id];
+		} else this.doc.envKeyOverrides = {
+			...this.doc.envKeyOverrides,
+			[id]: nextEnvKey
+		};
+		if (nextAdapterSetting === (base.adapter ?? "auto")) {
+			if (this.doc.adapterOverrides) delete this.doc.adapterOverrides[id];
+		} else this.doc.adapterOverrides = {
+			...this.doc.adapterOverrides,
+			[id]: nextAdapterSetting
+		};
+		for (const key of [
+			"rootOverrides",
+			"envKeyOverrides",
+			"adapterOverrides"
+		]) {
+			const map = this.doc[key];
+			if (map && Object.keys(map).length === 0) delete this.doc[key];
+		}
 		await this.saveDoc();
 		this.invalidateRuntime(id);
 		return (await this.list()).find((row) => row.id === id);
 	}
-	/** Add a read-only scan root to one built-in native family. */
+	/** Persist an install-root override for a built-in family. */
+	async setInstallRoot(id, root) {
+		return this.configureRuntime(id, { root });
+	}
+	/**
+	* Add a read-only scan root to one built-in family. This works regardless of
+	* the active adapter: versions in the extra root remain visible beside nvm,
+	* rustup or other manager-owned installations.
+	*/
 	async addInstallRoot(id, root) {
 		await this.loaded;
 		if (!this.specs.find((item) => item.id === id)) throw new EnvError(ErrorCode.valueInvalid, `${id} is a custom runtime; edit its install roots with runtime_add`);
 		const spec = this.spec(id);
-		const kind = await this.adapter(spec);
-		if (kind !== "native") throw new EnvError(ErrorCode.valueInvalid, `${id} is managed by ${kind}; its install roots belong to that version manager`);
-		const target = resolve(root.trim());
-		if (!target) throw new EnvError(ErrorCode.valueInvalid, "install root cannot be empty");
+		const raw = root.trim();
+		if (!raw) throw new EnvError(ErrorCode.valueInvalid, "install root cannot be empty");
+		const target = resolve(raw);
 		if ([...spec.installRoots ?? [], spec.root].map((item) => resolve(item)).some((item) => item === target)) throw new EnvError(ErrorCode.valueInvalid, `${target} is already an install root`);
 		const current = this.doc.extraRoots?.[id] ?? [];
 		if (current.length >= 8) throw new EnvError(ErrorCode.valueInvalid, "at most 8 extra install roots are allowed");
@@ -4255,8 +4550,9 @@ var EnvRuntimeService = class extends Service {
 	/** Remove one user-added scan root; configured roots are never removed. */
 	async removeInstallRoot(id, root) {
 		await this.loaded;
-		const target = resolve(root.trim());
-		if (!target) throw new EnvError(ErrorCode.valueInvalid, "install root cannot be empty");
+		const raw = root.trim();
+		if (!raw) throw new EnvError(ErrorCode.valueInvalid, "install root cannot be empty");
+		const target = resolve(raw);
 		const current = this.doc.extraRoots?.[id] ?? [];
 		const next = current.filter((item) => resolve(item) !== target);
 		if (next.length === current.length) throw new EnvError(ErrorCode.valueInvalid, `${target} is not a user-added install root`);
@@ -4288,6 +4584,8 @@ var EnvRuntimeService = class extends Service {
 		if (!Array.isArray(spec.versionArgs) || spec.versionArgs.length === 0) throw new EnvError(ErrorCode.valueInvalid, "versionArgs must not be empty");
 		this.doc.custom = [...(this.doc.custom ?? []).filter((item) => item.id !== spec.id), spec];
 		if (this.doc.rootOverrides) delete this.doc.rootOverrides[spec.id];
+		if (this.doc.envKeyOverrides) delete this.doc.envKeyOverrides[spec.id];
+		if (this.doc.adapterOverrides) delete this.doc.adapterOverrides[spec.id];
 		if (this.doc.extraRoots) delete this.doc.extraRoots[spec.id];
 		await this.saveDoc();
 		this.invalidateRuntime(spec.id);
@@ -4319,6 +4617,8 @@ var EnvRuntimeService = class extends Service {
 		if (this.doc.locks) delete this.doc.locks[id];
 		if (this.doc.installs) delete this.doc.installs[id];
 		if (this.doc.rootOverrides) delete this.doc.rootOverrides[id];
+		if (this.doc.envKeyOverrides) delete this.doc.envKeyOverrides[id];
+		if (this.doc.adapterOverrides) delete this.doc.adapterOverrides[id];
 		if (this.doc.extraRoots) delete this.doc.extraRoots[id];
 		delete this.doc.sources[id];
 		this.forgetIndexSequences(id);
@@ -4566,13 +4866,14 @@ var EnvRuntimeService = class extends Service {
 		const cached = this.installedCache.get(spec.id);
 		if (!force && cached && Date.now() - cached.at < this.config.runtimeCacheMs) return [...cached.versions];
 		const kind = await this.adapter(spec);
-		let versions;
+		const native = [...(await this.nativeLocations(spec, force)).keys()];
+		let versions = native;
 		if (kind !== "native") try {
-			versions = (await adapterInstalled(kind, this.runCommand)).sort((a, b) => compareVersions(b, a));
+			versions = [.../* @__PURE__ */ new Set([...await adapterInstalled(kind, this.runCommand), ...native])];
 		} catch {
-			versions = [];
+			versions = native;
 		}
-		else versions = [...(await this.nativeLocations(spec, force)).keys()].sort((a, b) => compareVersions(b, a));
+		versions = [...versions].sort((a, b) => compareVersions(b, a));
 		this.installedCache.set(spec.id, {
 			at: Date.now(),
 			versions
@@ -4598,15 +4899,17 @@ var EnvRuntimeService = class extends Service {
 		const cached = this.versionPathCache.get(cacheKey);
 		if (cached) return cached;
 		const kind = await this.adapter(spec);
-		const path = kind === "native" ? (await this.nativeLocations(spec)).get(version) ?? join(spec.root, version) : await adapterVersionPath(kind, version, this.runCommand);
+		const path = (await this.nativeLocations(spec)).get(version) ?? (kind === "native" ? join(spec.root, version) : await adapterVersionPath(kind, version, this.runCommand));
 		this.versionPathCache.set(cacheKey, path);
 		return path;
 	}
 	/** Executable path of one installed version. */
 	async binaryPath(spec, version) {
 		const kind = await this.adapter(spec);
-		const binSubdir = kind === "native" ? spec.binSubdir : adapterBinSubdir(kind);
-		return join(await this.versionPath(spec, version), binSubdir, spec.exe);
+		const dir = await this.versionPath(spec, version);
+		const native = (await this.nativeLocations(spec)).get(version);
+		const binSubdir = kind === "native" || native !== void 0 && resolve(native) === resolve(dir) ? spec.binSubdir : adapterBinSubdir(kind);
+		return join(dir, binSubdir, spec.exe);
 	}
 	/** Version encoded in a managed segment, or its parent for `bin` folders. */
 	versionOfSegment(segment) {
@@ -4637,6 +4940,11 @@ var EnvRuntimeService = class extends Service {
 		const installed = new Set(await this.installedVersions(spec));
 		const active = await this.active(spec);
 		const root = resolve(spec.root);
+		const adapterRoot = kind === "native" ? root : resolve(await this.root(spec));
+		const internalPath = (target) => {
+			const normalized = resolve(target);
+			return [root, adapterRoot].some((base) => normalized === base || normalized.startsWith(`${base}${sep}`));
+		};
 		const rows = /* @__PURE__ */ new Map();
 		for (const version of installed) {
 			const path = await this.versionPath(spec, version);
@@ -4645,7 +4953,7 @@ var EnvRuntimeService = class extends Service {
 				display: version.includes(".") ? `v${version}` : version,
 				installed: true,
 				path,
-				external: kind === "native" && !resolve(path).startsWith(root + (WINDOWS ? "\\" : "/")),
+				external: !internalPath(path),
 				active: active === version
 			});
 		}
@@ -5056,12 +5364,13 @@ var EnvRuntimeService = class extends Service {
 		const spec = this.spec(id);
 		if (sourceId && expected?.sourceId && sourceId !== expected.sourceId) throw new EnvError(ErrorCode.valueInvalid, `source ${sourceId} does not match lock source ${expected.sourceId}`);
 		const wantedSource = sourceId ?? expected?.sourceId;
-		const primaryRoot = resolve(await this.root(spec));
-		const withinPrimary = (target) => {
-			const normalized = resolve(target);
-			return normalized === primaryRoot || normalized.startsWith(`${primaryRoot}${sep}`);
-		};
 		const kind = await this.adapter(spec);
+		const nativeRoot = resolve(spec.root);
+		const adapterRoot = kind === "native" ? nativeRoot : resolve(await this.root(spec));
+		const within = (base, target) => {
+			const normalized = resolve(target);
+			return normalized === base || normalized.startsWith(`${base}${sep}`);
+		};
 		let requested = kind === "native" ? parseVersion(version) : version.trim();
 		if (kind === "native" && !requested) {
 			const picked = selectVersion((await this.versions(id, { prerelease: true })).versions, version);
@@ -5072,45 +5381,72 @@ var EnvRuntimeService = class extends Service {
 		if (!requested || !isSafeVersion(requested)) throw new EnvError(ErrorCode.versionNotFound, `invalid version: ${version}`);
 		return this.lock(`${id}@${requested}`, async () => {
 			const installed = await this.installedVersions(spec);
-			const already = installed.find((item) => item === requested) ?? installed.find((item) => item.startsWith(`${requested}.`)) ?? installed.find((item) => item.startsWith(`${requested}-`)) ?? requested;
-			const existing = kind === "native" ? (await this.nativeLocations(spec)).get(already) ?? join(spec.root, requested) : await adapterVersionPath(kind, already, this.runCommand);
-			if (await this.exists(existing)) {
-				if (spec.launchers && spec.launchers.length > 0 ? await this.exists(await this.binaryPath(spec, already)) : true) return {
+			let targetVersion = installed.find((item) => item === requested) ?? installed.find((item) => item.startsWith(`${requested}.`)) ?? installed.find((item) => item.startsWith(`${requested}-`)) ?? requested;
+			let existingIsNative = kind === "native";
+			let existing;
+			const nativeHit = (await this.nativeLocations(spec)).get(targetVersion);
+			if (nativeHit) {
+				existing = nativeHit;
+				existingIsNative = true;
+			} else if (kind === "native") {
+				existing = join(spec.root, requested);
+				existingIsNative = true;
+			} else existing = await adapterVersionPath(kind, targetVersion, this.runCommand);
+			const tryReuse = async () => {
+				if (!await this.exists(existing)) return void 0;
+				if (spec.launchers && spec.launchers.length > 0 ? await this.exists(await this.binaryPath(spec, targetVersion)) : true) return {
 					runtimeId: id,
-					version: already,
+					version: targetVersion,
 					path: existing,
 					bytes: 0,
 					source: "installed"
 				};
-				if (!withinPrimary(existing)) throw new EnvError(ErrorCode.stateInconsistent, `${existing} is incomplete but outside the primary install root; refusing to delete it (add/repair that copy yourself, or remove the root)`);
-				await rm(existing, {
-					recursive: true,
-					force: true
-				});
-			}
+				if (!within(existingIsNative ? nativeRoot : adapterRoot, existing)) throw new EnvError(ErrorCode.stateInconsistent, `${existing} is incomplete but outside the primary install root; refusing to delete it (add/repair that copy yourself, or remove the root)`);
+				await removeTree(existing);
+			};
+			const reused = await tryReuse();
+			if (reused) return reused;
 			if (this.config.offline) throw new EnvError(ErrorCode.network, "offline mode is enabled");
 			if (kind !== "native") {
 				onProgress?.(`通过 ${kind} 安装 ${requested}`);
-				const result = await adapterInstall(kind, requested, this.runCommand, {
-					timeoutMs: this.config.downloadTimeoutMs,
-					signal
-				});
-				const resolved = await this.canonicalVersion(spec, requested);
-				const binary = await this.binaryPath(spec, resolved);
-				if (!await this.exists(binary)) throw new EnvError(ErrorCode.verifyFailed, `${kind} reported ${requested} but ${binary} is missing`);
-				this.emit("runtime/installed", {
-					runtimeId: id,
-					version: resolved,
-					path: result.path
-				});
-				this.invalidateRuntime(id);
-				return {
-					runtimeId: id,
-					version: resolved,
-					path: result.path,
-					bytes: 0,
-					source: result.source
-				};
+				try {
+					const result = await adapterInstall(kind, requested, this.runCommand, {
+						timeoutMs: this.config.downloadTimeoutMs,
+						signal
+					});
+					this.invalidateRuntime(id);
+					const resolved = await this.canonicalVersion(spec, requested);
+					const binary = await this.binaryPath(spec, resolved);
+					if (!await this.exists(binary)) throw new EnvError(ErrorCode.verifyFailed, `${kind} reported ${requested} but ${binary} is missing`);
+					this.emit("runtime/installed", {
+						runtimeId: id,
+						version: resolved,
+						path: result.path
+					});
+					this.invalidateRuntime(id);
+					return {
+						runtimeId: id,
+						version: resolved,
+						path: result.path,
+						bytes: 0,
+						source: result.source
+					};
+				} catch (error) {
+					if (signal?.aborted || error instanceof EnvError && error.code === ErrorCode.aborted || this.sourcesFor(spec).length === 0) throw error;
+					onProgress?.(`${kind} 安装失败：${error.message}；改用内置下载`);
+					const parsed = parseVersion(version);
+					if (parsed) targetVersion = parsed;
+					else {
+						const picked = selectVersion((await this.versions(id, { prerelease: true })).versions, version);
+						if (!picked) throw error;
+						targetVersion = picked.row.version;
+						onProgress?.(`版本 ${version} 解析为 ${targetVersion}（内置下载回退）`);
+					}
+					existingIsNative = true;
+					existing = (await this.nativeLocations(spec)).get(targetVersion) ?? join(spec.root, targetVersion);
+					const fallbackReused = await tryReuse();
+					if (fallbackReused) return fallbackReused;
+				}
 			}
 			const sources = this.sourcesFor(spec);
 			await sweepCache(join(spec.root, ".cache"), {
@@ -5124,7 +5460,7 @@ var EnvRuntimeService = class extends Service {
 			let signatureError;
 			onProgress?.("读取远端版本索引");
 			for (const candidate of candidates) try {
-				const hit = (await this.indexFor(id, candidate, signal)).find((item) => item.version === requested);
+				const hit = (await this.indexFor(id, candidate, signal)).find((item) => item.version === targetVersion);
 				if (hit) matches.push({
 					source: candidate,
 					entry: hit
@@ -5135,7 +5471,7 @@ var EnvRuntimeService = class extends Service {
 			}
 			if (matches.length === 0) {
 				if (signatureError) throw signatureError;
-				throw new EnvError(ErrorCode.versionNotFound, `${id} ${requested} is not in ${candidates.map((item) => item.id).join(", ")}`);
+				throw new EnvError(ErrorCode.versionNotFound, `${id} ${targetVersion} is not in ${candidates.map((item) => item.id).join(", ")}`);
 			}
 			const failures = [];
 			let lastError;
@@ -5163,7 +5499,7 @@ var EnvRuntimeService = class extends Service {
 				if (!entry.sha256 && !entry.sha512 && !hasExpected && checksumPolicy === "warn") onProgress?.(`警告：${source.id} 未提供 SHA-256/SHA-512，跳过校验`);
 				const verifiedSha256 = expectedSha256 ?? (checksumPolicy === "off" ? void 0 : entry.sha256);
 				const verifiedSha512 = expectedSha512 ?? (checksumPolicy === "off" ? void 0 : entry.sha512);
-				const archiveName = archiveNameFor(entry.url, `runtime-${requested}`);
+				const archiveName = archiveNameFor(entry.url, `runtime-${targetVersion}`);
 				const archive = join(spec.root, ".cache", archiveName);
 				try {
 					const bytes = await download(entry.url, archive, {
@@ -5187,23 +5523,24 @@ var EnvRuntimeService = class extends Service {
 					onProgress?.("生成命令入口");
 					await this.materializeLaunchers(existing, this.launchersFor(entry, spec));
 					onProgress?.("校验安装结果");
-					await rm(archive, { force: true });
-					const binary = await this.binaryPath(spec, requested);
+					await removeFile(archive);
+					this.invalidateRuntime(id);
+					const binary = await this.binaryPath(spec, targetVersion);
 					if (!await this.exists(binary)) throw new EnvError(ErrorCode.verifyFailed, `archive did not contain ${spec.binSubdir}/${spec.exe}`);
 					const raw = await this.tryVersion(binary, spec.versionArgs, spec.probeHidden !== false);
 					if (raw !== void 0) {
 						const reported = parseVersion(raw);
-						if (reported && compareVersions(reported, requested) !== 0) throw new EnvError(ErrorCode.verifyFailed, `${spec.id} reports ${reported}, expected ${requested}`);
+						if (reported && compareVersions(reported, targetVersion) !== 0) throw new EnvError(ErrorCode.verifyFailed, `${spec.id} reports ${reported}, expected ${targetVersion}`);
 					} else onProgress?.(`警告：${spec.exe} 无法执行，跳过安装后版本探测`);
 					this.emit("runtime/installed", {
 						runtimeId: id,
-						version: requested,
+						version: targetVersion,
 						path: existing
 					});
 					this.invalidateRuntime(id);
-					await this.recordInstall(id, requested, {
+					await this.recordInstall(id, targetVersion, {
 						sourceId: source.id,
-						adapter: kind,
+						adapter: "native",
 						url: entry.url,
 						sha256: expectedSha256 ?? entry.sha256,
 						sha512: expectedSha512 ?? entry.sha512,
@@ -5211,7 +5548,7 @@ var EnvRuntimeService = class extends Service {
 					}, onProgress);
 					return {
 						runtimeId: id,
-						version: requested,
+						version: targetVersion,
 						path: existing,
 						bytes,
 						source: source.id
@@ -5219,17 +5556,14 @@ var EnvRuntimeService = class extends Service {
 				} catch (error) {
 					lastError = error;
 					failures.push(`${source.id}: ${error.message}`);
-					await rm(archive, { force: true });
-					if (withinPrimary(existing)) await rm(existing, {
-						recursive: true,
-						force: true
-					});
+					await removeFile(archive);
+					if (within(nativeRoot, existing)) await removeTree(existing);
 					onProgress?.(`源 ${source.id} 失败，尝试下一个源`);
 				}
 			}
 			const detail = failures.length > 0 ? ` (${failures.join("; ")})` : "";
-			if (lastError instanceof EnvError) throw new EnvError(lastError.code, `${id} ${requested} 安装失败${detail}`);
-			throw new EnvError(ErrorCode.network, `${id} ${requested} 安装失败${detail}`);
+			if (lastError instanceof EnvError) throw new EnvError(lastError.code, `${id} ${targetVersion} 安装失败${detail}`);
+			throw new EnvError(ErrorCode.network, `${id} ${targetVersion} 安装失败${detail}`);
 		});
 	}
 	/** Start an install in the background and return a pollable job id. */
@@ -5294,17 +5628,17 @@ var EnvRuntimeService = class extends Service {
 		const normalized = await this.canonicalVersion(spec, requested);
 		const target = await this.versionPath(spec, normalized);
 		const targetPath = resolve(target);
-		const primary = resolve(await this.root(spec));
-		const owner = [primary, ...(spec.installRoots ?? []).map((item) => resolve(item))].find((item) => targetPath.startsWith(item + (WINDOWS ? "\\" : "/")));
-		if (!owner) throw new EnvError(ErrorCode.valueInvalid, `refusing to remove path outside ${primary}`);
-		if (owner !== primary && options.allowExternal !== true) throw new EnvError(ErrorCode.valueInvalid, `${targetPath} is an external install under ${owner}; pass allowExternal to remove it`);
+		const within = (base) => targetPath === base || targetPath.startsWith(`${base}${sep}`);
+		const nativeRoot = resolve(spec.root);
+		const adapterRoot = kind === "native" ? nativeRoot : resolve(await this.root(spec));
+		const internalRoots = [.../* @__PURE__ */ new Set([nativeRoot, adapterRoot])];
+		const owner = [.../* @__PURE__ */ new Set([...internalRoots, ...(spec.installRoots ?? []).map((item) => resolve(item))])].find((item) => within(item));
+		if (!owner) throw new EnvError(ErrorCode.valueInvalid, `refusing to remove path outside ${internalRoots.join(" or ")}`);
+		if (!internalRoots.includes(owner) && options.allowExternal !== true) throw new EnvError(ErrorCode.valueInvalid, `${targetPath} is an external install under ${owner}; pass allowExternal to remove it`);
 		if (this.doc.locks?.[id] === normalized) throw new EnvError(ErrorCode.versionLocked, `${id} ${normalized} is locked; unlock it before removing it`);
 		if (await this.active(spec) === normalized) throw new EnvError(ErrorCode.providerFailed, `${id} ${normalized} is active; switch to another version first`);
 		if (!await this.exists(target)) throw new EnvError(ErrorCode.versionNotFound, `${id} ${normalized} is not installed`);
-		if (kind === "native") await rm(target, {
-			recursive: true,
-			force: true
-		});
+		if (kind === "native" || within(nativeRoot)) await removeTree(target);
 		else {
 			await adapterRemove(kind, normalized, this.runCommand, this.config.downloadTimeoutMs);
 			if (await this.exists(target)) throw new EnvError(ErrorCode.verifyFailed, `${id} ${normalized} is still present`);
@@ -6722,4 +7056,4 @@ function apply(ctx, config) {
 	configureSettings(ctx, "dsh-env-runtime: settings page");
 	new EnvRuntimeService(ctx, config);
 }
-export { Config, EnvRuntimeService, INDEX_MANIFEST_SCHEMA, INDEX_MANIFEST_VERSION, MANIFEST_MAX_VALIDITY_MS, MAX_HTML_INDEX_ANCHORS, MAX_SIGNATURE_KEYS, MAX_SOURCE_INDEX_BYTES, MAX_SOURCE_INDEX_ROWS, MAX_SOURCE_SIGNATURE_BYTES, METRIC_NAMES, PATH_SCOPES, RUNTIME_LOCK_FILE, RUNTIME_LOCK_SCHEMA, RUNTIME_LOCK_VERSION, RuntimeJobs, SOURCE_FORMATS, SOURCE_SIGNATURE_ALGORITHMS, SOURCE_SIGNATURE_FORMATS, VERSION_FILE_FORMATS, VERSION_FILE_PREVIEW_BYTES, activeSignatureKeys, apply, assertContainedSymlinks, assertSafeEntryName, cleanPathSegment, compareVersions, download, exeDirOf, exeNames, exeSubdirOf, expandPathValue, extractArchive, fetchIndex, folderVersion, indexManifestMessage, inject, isSourceFormat, matchExecutables, metricsAuditRows, metricsSnapshot, name, parseIndex, parseRuntimeLock, parseSignaturePublicKey, parseVersion, parseVersionFile, parseVersionName, partialPath, probeDirectory, probePath, recordMetric, renderPathSegment, resetMetrics, runVersionCommand, scanVersionFiles, selectVersion, serializeRuntimeLock, sha256File, signatureKeyList, signatureUrlFor, sortVersions, sweepCache, sweepPartials, symlinkEscapes, verifySourceSignature, verifySourceSignatureBytes };
+export { ADAPTER_IDS, ADAPTER_KINDS, Config, EnvRuntimeService, INDEX_MANIFEST_SCHEMA, INDEX_MANIFEST_VERSION, MANIFEST_MAX_VALIDITY_MS, MAX_HTML_INDEX_ANCHORS, MAX_SIGNATURE_KEYS, MAX_SOURCE_INDEX_BYTES, MAX_SOURCE_INDEX_ROWS, MAX_SOURCE_SIGNATURE_BYTES, METRIC_NAMES, PATH_SCOPES, REMOVE_RETRIES, REMOVE_RETRY_DELAY_MS, RUNTIME_LOCK_FILE, RUNTIME_LOCK_SCHEMA, RUNTIME_LOCK_VERSION, RuntimeJobs, SOURCE_FORMATS, SOURCE_SIGNATURE_ALGORITHMS, SOURCE_SIGNATURE_FORMATS, VERSION_FILE_FORMATS, VERSION_FILE_PREVIEW_BYTES, activeSignatureKeys, apply, assertContainedSymlinks, assertSafeEntryName, cleanPathSegment, compareVersions, download, exeDirOf, exeNames, exeSubdirOf, expandPathValue, extractArchive, fetchIndex, folderVersion, indexManifestMessage, inject, isSourceFormat, matchExecutables, metricsAuditRows, metricsSnapshot, name, parseIndex, parseRuntimeLock, parseSignaturePublicKey, parseVersion, parseVersionFile, parseVersionName, partialPath, probeDirectory, probePath, recordMetric, removeFile, removeTree, renderPathSegment, resetMetrics, runVersionCommand, scanVersionFiles, selectVersion, serializeRuntimeLock, sha256File, signatureKeyList, signatureUrlFor, sortVersions, sweepCache, sweepPartials, symlinkEscapes, verifySourceSignature, verifySourceSignatureBytes };

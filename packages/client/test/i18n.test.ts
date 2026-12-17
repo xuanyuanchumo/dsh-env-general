@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { createI18n, normalizeLocale, translate } from "../src/client/i18n.js";
+import { createI18n, MESSAGES, normalizeLocale, translate } from "../src/client/i18n.js";
 import { hostLocaleOf } from "../src/client/main.js";
 import { TEXT_EN, translateText } from "../src/client/text.js";
 import { createUi } from "../src/client/ui.js";
@@ -13,10 +13,15 @@ describe("panel i18n", () => {
   });
 
   it("translates keys with placeholders and preserves unknown keys", () => {
+    expect(Object.keys(MESSAGES.en).sort()).toEqual(Object.keys(MESSAGES.zh).sort());
     expect(translate("zh", "app.refresh")).toBe("刷新");
     expect(translate("en", "app.title")).toBe("Environment & runtimes");
     expect(translate("en", "scope.project")).toBe("Project");
     expect(translate("en", "missing.key")).toBe("missing.key");
+    expect(translate("en", "audit.window", { shown: 1, total: 2 })).toBe(
+      "Showing the latest 1 of 2 entries",
+    );
+    expect(translate("zh", "audit.loadMoreCount", { count: 3 })).toBe("加载更多（3 条）");
     expect(translate("en", "app.languageTitle", { name: "x" })).toBe("切换到中文");
   });
 
@@ -165,6 +170,43 @@ describe("full-page text catalogue", () => {
     );
     expect(translateText("GPG 仅用于归档分离签名；缺少 gpg 或 keyring 时失败关闭。")).toBe(
       "GPG is for archive detached signatures only; it fails closed without gpg or a keyring.",
+    );
+  });
+
+  it("translates escaped placeholders and the shared PATH badge", () => {
+    expect(translateText("D:\\SDK 或 ~/sdk")).toBe("D:\\SDK or ~/sdk");
+    expect(translateText("手动加入目录，例如 D:\\sdk\\nodejs\\v24.11.0")).toBe(
+      "Add a directory manually, e.g. D:\\sdk\\nodejs\\v24.11.0",
+    );
+    expect(translateText("FOO=bar\nexport TOKEN=******\n# 支持注释、引号与空行")).toBe(
+      "FOO=bar\nexport TOKEN=******\n# comments, quotes, and blank lines are supported",
+    );
+    expect(translateText("同 系统/用户 段")).toBe("Shared with 系统/用户");
+  });
+
+  it("translates the v0.9.62 elevation, lockfile, and overview literals", () => {
+    expect(translateText("确认激活项目")).toBe("Confirm project activation");
+    expect(translateText("复制失败，请手动选择命令")).toBe(
+      "Copy failed; select the command manually",
+    );
+    expect(translateText("找不到桌面程序路径")).toBe("desktop executable path not found");
+    expect(translateText(" 将写入作用域 ")).toBe(" will be written to scope ");
+    expect(translateText("运行时锁文件")).toBe("Runtime lock file");
+    expect(translateText("ed25519-sha256 · 内置验签")).toBe(
+      "ed25519-sha256 · built-in verification",
+    );
+    expect(translateText("上次安装被宿主重启中断，请重试")).toBe(
+      "The last install was interrupted by a host restart; retry",
+    );
+    expect(translateText("合并视图按需加载，请点击「生效值」重试。")).toBe(
+      "The merged view loads on demand; click “Effective values” to retry.",
+    );
+    expect(
+      translateText(
+        "只读扫描 .nvmrc、.node-version、.python-version、.ruby-version、mise.toml、.tool-versions、rust-toolchain.toml、global.json、.sdkmanrc、.java-version、package.json 的 Volta/packageManager/engines 字段；不会修改这些文件，也不会自动安装缺失版本。",
+      ),
+    ).toBe(
+      "Read-only scan of .nvmrc, .node-version, .python-version, .ruby-version, mise.toml, .tool-versions, rust-toolchain.toml, global.json, .sdkmanrc, .java-version, and package.json Volta/packageManager/engines fields; files are never modified and missing versions are never installed automatically.",
     );
   });
 

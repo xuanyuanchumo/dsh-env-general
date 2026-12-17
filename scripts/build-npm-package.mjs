@@ -31,6 +31,9 @@ for (const file of ["cordis.patch.yml", "README.md", "LICENSE"]) {
 }
 
 const bundleManifest = await readJson(join(root, "packages", "bundle", "package.json"));
+if (bundleManifest.private === true) {
+  throw new Error("公开发布包 dsh-env-general 不能标记为 private");
+}
 bundleManifest.version = version;
 bundleManifest.dependencies = Object.fromEntries(names.map((name) => [name, version]));
 bundleManifest.bundledDependencies = names;
@@ -42,7 +45,13 @@ for (const layer of layers) {
   await mkdir(target, { recursive: true });
 
   const manifest = await readJson(join(source, "package.json"));
+  if (manifest.private !== true) {
+    throw new Error(`实现层 ${manifest.name} 必须标记为 private，避免绕过单包直接发布`);
+  }
   manifest.version = version;
+  // 嵌套清单仅用于运行时解析；去掉 private 以免部分 npm 版本把 bundled
+  // 依赖当成不可安装的私有包。源码清单仍保留 private 作为发布围栏。
+  delete manifest.private;
   for (const dependency of Object.keys(manifest.dependencies ?? {})) {
     if (dependency.startsWith("dsh-env-")) {
       manifest.dependencies[dependency] = version;

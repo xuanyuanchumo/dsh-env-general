@@ -204,10 +204,19 @@ describe("env_os read", () => {
     expect(revealed.rows.find((row: { key: string }) => row.key === "API_TOKEN")?.os?.value).toBe(
       "super-secret",
     );
+    const audit = await core.journal({ op: "reveal" });
+    expect(audit.records).toHaveLength(1);
+    expect(audit.records[0]).toMatchObject({
+      op: "reveal",
+      scope: "user",
+      actor: "tool:env_os",
+      keys: ["API_TOKEN"],
+    });
 
     const denied = await run({ domains: ["user"], reveal: true });
     expect(denied.reveal).toBe(false);
     expect(denied.hint).toContain("not approved");
+    expect((await core.journal({ op: "reveal" })).records).toHaveLength(1);
     await core.dispose();
   });
 

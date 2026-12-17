@@ -25,15 +25,14 @@ export declare function validateValue(value: string): string;
 export declare function createEntry(key: string, value: string, options?: SetOptions): EnvEntry;
 /** Apply plan operations to one scope's entries, returning a new map. */
 export declare function applyOps(entries: Readonly<Record<string, EnvEntry>>, ops: readonly EnvOp[]): Record<string, EnvEntry>;
+/** One side of a resolved diff; `secret` covers interpolated secret material. */
+export interface DiffValue {
+    key: string;
+    value: string;
+    kind?: string;
+    secret?: boolean;
+}
 /** Compare two resolved value maps. */
-export declare function diffValues(before: ReadonlyMap<string, {
-    key: string;
-    value: string;
-    kind?: string;
-}>, after: ReadonlyMap<string, {
-    key: string;
-    value: string;
-    kind?: string;
-}>): DiffItem[];
+export declare function diffValues(before: ReadonlyMap<string, DiffValue>, after: ReadonlyMap<string, DiffValue>): DiffItem[];
 /** Create an immutable plan for a scope. `now` lets callers share one clock. */
 export declare function createPlan(state: EnvState, scope: ScopeId, ops: EnvOp[], diff: DiffItem[], actor: string, ttlMs?: number, ledger?: PathLedger, now?: Date): ChangePlan;

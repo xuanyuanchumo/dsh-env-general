@@ -48,6 +48,13 @@ export {
 } from "./download.js";
 export type { CacheSweepResult } from "./download.js";
 export {
+  REMOVE_RETRIES,
+  REMOVE_RETRY_DELAY_MS,
+  removeFile,
+  removeTree,
+  type Remover,
+} from "./fsx.js";
+export {
   INDEX_MANIFEST_SCHEMA,
   INDEX_MANIFEST_VERSION,
   indexManifestMessage,
@@ -127,6 +134,7 @@ export type {
   PathResolution,
   PathScanSettings,
   PathScope,
+  RuntimeConfigurePatch,
   RuntimeDoc,
   RuntimeInstallRecord,
   RuntimeLockAction,
@@ -162,7 +170,13 @@ export type {
   UseResult,
   VersionInfo,
 } from "./types.js";
-export { SOURCE_FORMATS, SOURCE_SIGNATURE_ALGORITHMS, SOURCE_SIGNATURE_FORMATS } from "./types.js";
+export {
+  ADAPTER_IDS,
+  ADAPTER_KINDS,
+  SOURCE_FORMATS,
+  SOURCE_SIGNATURE_ALGORITHMS,
+  SOURCE_SIGNATURE_FORMATS,
+} from "./types.js";
 
 /** Plugin name used in logs. */
 export const name = "dsh-env-runtime";

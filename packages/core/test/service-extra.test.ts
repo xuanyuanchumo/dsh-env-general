@@ -16,7 +16,11 @@ import type { Config, EnvState } from "../src/index.js";
 const temporary: string[] = [];
 
 afterEach(async () => {
-  await Promise.all(temporary.splice(0).map((path) => rm(path, { recursive: true, force: true })));
+  await Promise.all(
+    temporary
+      .splice(0)
+      .map((path) => rm(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })),
+  );
 });
 
 const config: Config = {
@@ -197,6 +201,25 @@ describe("service accessors", () => {
     });
   });
 
+  it("pages the journal newest-first and returns the complete trail on demand", async () => {
+    const core = new EnvService(new Context(), config, { store: new MemoryStateStore() });
+    for (const key of ["A", "B", "C", "D", "E"]) {
+      await core.apply((await core.planSet("project", key, key)).id);
+    }
+    const first = await core.journal({ limit: 2 });
+    expect(first).toMatchObject({ total: 5, offset: 0 });
+    expect(first.records.map((row) => row.seq)).toEqual([5, 4]);
+    const second = await core.journal({ limit: 2, offset: 2 });
+    expect(second.records.map((row) => row.seq)).toEqual([3, 2]);
+    const third = await core.journal({ limit: 2, offset: 4 });
+    expect(third.records.map((row) => row.seq)).toEqual([1]);
+    expect((await core.journal({ limit: 2, offset: 99 })).records).toEqual([]);
+    const all = await core.journal({ all: true });
+    expect(all.records.map((row) => row.seq)).toEqual([5, 4, 3, 2, 1]);
+    expect(all).toMatchObject({ total: 5, limit: 5 });
+    await core.dispose();
+  });
+
   it("archives journal records outside the live window", async () => {
     const store = new MemoryStateStore();
     const core = new EnvService(new Context(), { ...config, journalLimit: 2 }, { store });
@@ -362,7 +385,12 @@ describe("snapshot payload fallbacks", () => {
     const core = new EnvService(new Context(), { ...config, dataDir }, { store });
     await core.apply((await core.planSet("project", "FOO", "one")).id);
     const snapshot = (await core.snapshots("project"))[0]!;
-    await rm(join(dataDir, "snapshots"), { recursive: true, force: true });
+    await rm(join(dataDir, "snapshots"), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 100,
+    });
     const list = await core.snapshots("project");
     expect(list[0]?.entries).toEqual({});
     await expect(core.rollback(snapshot.ref)).rejects.toMatchObject({ code: "E_SNAPSHOT_MISSING" });

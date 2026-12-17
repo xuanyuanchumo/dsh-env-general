@@ -350,6 +350,27 @@ describe("conditional index fetches", () => {
     });
   });
 
+  it("fails an index body that stalls after headers instead of waiting forever", async () => {
+    const url = await serve((_request, response) => {
+      response.write("[");
+    });
+    await expect(fetchIndexMeta(source(url), 120)).rejects.toMatchObject({
+      code: "E_NETWORK",
+      message: expect.stringContaining("index stalled"),
+    });
+  });
+
+  it("fails an index request whose headers never arrive", async () => {
+    const url = await serve((_request, response) => {
+      const timer = setTimeout(() => response.destroy(), 260);
+      timer.unref?.();
+    });
+    await expect(fetchIndexMeta(source(url), 80)).rejects.toMatchObject({
+      code: "E_NETWORK",
+      message: expect.stringContaining("index stalled"),
+    });
+  });
+
   it("verifies signed index bodies before parsing and fails closed on tamper", async () => {
     const pair = generateKeyPairSync("ed25519");
     const body = JSON.stringify([{ version: "1.2.3", url: "https://x.test/a.tgz" }]);

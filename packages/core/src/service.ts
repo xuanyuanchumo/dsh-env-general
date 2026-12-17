@@ -143,6 +143,14 @@ export interface Config {
   /** Flush journal files and the state pointer to disk before resolving. */
   journalFsync?: boolean;
   /**
+   * Mirror every journal record into a month-partitioned, append-only
+   * `audit/YYYY-MM.ndjson` file. The archive is independent of
+   * `journalLimit`/`journalRetentionDays`, so compliance evidence survives
+   * live-window pruning. Defaults to on; failures are advisory and never block
+   * the state commit.
+   */
+  auditArchive?: boolean;
+  /**
    * Deprecated compatibility key. Machine writes are now enabled only from
    * the panel for the current session; this value is accepted but ignored.
    */
@@ -190,6 +198,10 @@ export const Config: Schema<Config> = Schema.object({
     .volatile()
     .description("Journal archive retention in days (0 disables the age check)"),
   journalFsync: Schema.boolean().default(false),
+  auditArchive: Schema.boolean()
+    .default(true)
+    .volatile()
+    .description("Append journal records to an independent monthly audit archive"),
   allowSystemWrite: Schema.boolean().default(false),
   activeProfile: Schema.string().volatile().description("Named profile inserted into scope chains"),
   activeSession: Schema.string()
@@ -203,6 +215,8 @@ export const Config: Schema<Config> = Schema.object({
 export interface EnvServiceDeps {
   store?: StateStore;
   now?: () => Date;
+  /** Base delay before retrying a failed audit archive append (default 5000 ms). */
+  auditRetryMs?: number;
 }
 
 /** Resolved view of one scope. */
@@ -269,6 +283,20 @@ export class EnvService extends Service {
   private activeProjectOwner: WeakRef<object> | undefined;
   private journalChecked = false;
   private readonly journalDeletes: string[] = [];
+  /** Serialized append-only audit writes; serialization prevents interleaving. */
+  private auditWrites: Promise<void> = Promise.resolve();
+  /** Highest journal sequence confirmed present in the audit archive. */
+  private auditArchivedSeq = 0;
+  /** Records not yet confirmed archived; kept in seq order for prefix retries. */
+  private auditPending: JournalRecord[] = [];
+  /** True once the startup watermark scan completed (or append is unavailable). */
+  private auditRestored = false;
+  private auditRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  private auditRetryAttempt = 0;
+  private auditDisposed = false;
+  private readonly auditRetryMs: number;
+  /** Recent archive failures; advisory and bounded to avoid unbounded memory. */
+  private readonly auditErrors: string[] = [];
   /** Session-only human opt-in for machine-wide writes; never persisted. */
   private machineWrite = false;
   /** Commits that mutate the state document run one at a time. */
@@ -282,6 +310,10 @@ export class EnvService extends Service {
     super(ctx, "envCore");
     this.config = liveConfig(config);
     this.now = deps.now ?? (() => new Date());
+    this.auditRetryMs =
+      typeof deps.auditRetryMs === "number" && Number.isFinite(deps.auditRetryMs)
+        ? Math.max(1, Math.min(60_000, Math.trunc(deps.auditRetryMs)))
+        : 5_000;
     this.ownsStore = deps.store === undefined;
     const dataDir = config.dataDir ?? defaultDataDir();
     this.dataDir = dataDir;
@@ -309,6 +341,11 @@ export class EnvService extends Service {
         }
       }
       this.state = await this.store.load();
+      // Reconcile the append-only archive before serving writes: the newest
+      // archived sequence may lag the state document after a crash between
+      // `store.save` and the archive append. Backfill only the missing tail;
+      // an empty archive intentionally captures the existing live window once.
+      await this.restoreAuditArchive();
       let changed = this.purgeSessions();
       // A plan that was staged but never applied must not accumulate across
       // restarts. Ten-minute TTLs make this a bounded, cheap sweep.
@@ -634,6 +671,10 @@ export class EnvService extends Service {
   /** Persist everything except session-local scopes. */
   private persist(): Promise<void> {
     return this.store.save(this.persistableState()).then(async () => {
+      // Only committed records enter the append-only archive; if save above
+      // throws, the chain is untouched and a retry can archive exactly once.
+      this.queueAuditArchive();
+      await this.auditWrites;
       if (!this.ownsStore) return;
       // Backends differ: a host KV unit leaves no `state.json` to watch, so
       // write a tiny shared marker after every durable commit. The panel only
@@ -1455,16 +1496,16 @@ export class EnvService extends Service {
       scope: node.id,
       entries: node.id === scope ? nextEntries : (this.state.entries[node.id] ?? {}),
     }));
-    const before = new Map<string, { key: string; value: string; kind?: string }>(
+    const before = new Map<string, { key: string; value: string; kind?: string; secret: boolean }>(
       [...resolveLayers(beforeLayers).values].map(([id, value]) => [
         id,
-        { key: value.key, value: value.value, kind: value.kind },
+        { key: value.key, value: value.value, kind: value.kind, secret: value.secret },
       ]),
     );
-    const after = new Map<string, { key: string; value: string; kind?: string }>(
+    const after = new Map<string, { key: string; value: string; kind?: string; secret: boolean }>(
       [...resolveLayers(afterLayers).values].map(([id, value]) => [
         id,
-        { key: value.key, value: value.value, kind: value.kind },
+        { key: value.key, value: value.value, kind: value.kind, secret: value.secret },
       ]),
     );
     return diffValues(before, after);
@@ -1805,6 +1846,196 @@ export class EnvService extends Service {
     this.segmentJournal();
   }
 
+  /**
+   * Append newly committed records to the independent monthly audit archive.
+   *
+   * Called only after `store.save` resolves, so a failed or rolled-back commit
+   * never leaves a false "ok" line in the compliance archive. `auditArchivedSeq`
+   * advances only for records handed to the append chain; `restoreAuditArchive`
+   * seeds the watermark from the archive and backfills only the missing tail.
+   */
+  private queueAuditArchive(): void {
+    if (this.config.auditArchive === false || this.auditDisposed) return;
+    if (!this.auditRestored) {
+      // Never archive against an unverified watermark: a failed startup scan
+      // left the cursor at 0 and appending now would duplicate the archive.
+      this.scheduleAuditRetry();
+      return;
+    }
+    // Fast path for the many persists that do not add a journal record.
+    if ((this.state.journal.at(-1)?.seq ?? 0) <= this.auditArchivedSeq) return;
+    this.collectAuditPending();
+    if (this.auditPending.length === 0) return;
+    const blobs = this.blobs;
+    if (!blobs?.append) {
+      this.acknowledgeAuditPending();
+      return;
+    }
+    this.auditWrites = this.auditWrites.then(() => this.flushAuditArchive());
+  }
+
+  /** Add every unarchived state record to the pending queue (idempotent). */
+  private collectAuditPending(): void {
+    const queued = new Set(this.auditPending.map((record) => record.seq));
+    for (const record of this.allJournal()) {
+      if (record.seq <= this.auditArchivedSeq || queued.has(record.seq)) continue;
+      this.auditPending.push(record);
+      queued.add(record.seq);
+    }
+    this.auditPending.sort((left, right) => left.seq - right.seq);
+  }
+
+  /** Drop pending records without writing (backend has no append capability). */
+  private acknowledgeAuditPending(): void {
+    const last = this.auditPending.at(-1)?.seq;
+    if (last !== undefined) this.auditArchivedSeq = Math.max(this.auditArchivedSeq, last);
+    this.auditPending = [];
+  }
+
+  /**
+   * Append pending records month by month.
+   *
+   * Sequence order is preserved and the loop stops at the first failed month:
+   * a later record must never overtake an earlier unarchived one, otherwise a
+   * restart reading only the newest file would treat the gap as archived. On
+   * failure the unarchived tail stays queued and a bounded backoff retry runs;
+   * an append that already reached the file before failing can therefore be
+   * retried (at-least-once), which is safer than silently dropping records.
+   */
+  private async flushAuditArchive(): Promise<void> {
+    if (this.config.auditArchive === false || this.auditDisposed || !this.auditRestored) return;
+    this.collectAuditPending();
+    if (this.auditPending.length === 0) return;
+    const blobs = this.blobs;
+    if (!blobs?.append) {
+      this.acknowledgeAuditPending();
+      return;
+    }
+    // Group consecutive months so a first-enable backfill of a 1000-record
+    // window costs one append per month, not one syscall per record.
+    const groups: Array<{ month: string; records: JournalRecord[]; data: string }> = [];
+    for (const record of this.auditPending) {
+      const month = /^\d{4}-\d{2}/.test(record.ts)
+        ? record.ts.slice(0, 7)
+        : this.now().toISOString().slice(0, 7);
+      const tail = groups.at(-1);
+      const line = `${JSON.stringify(record)}\n`;
+      if (tail && tail.month === month) {
+        tail.records.push(record);
+        tail.data += line;
+      } else {
+        groups.push({ month, records: [record], data: line });
+      }
+    }
+    let archivedCount = 0;
+    let lastSeq = this.auditArchivedSeq;
+    for (const group of groups) {
+      try {
+        await blobs.append(`audit/${group.month}.ndjson`, group.data, {
+          durable: this.config.journalFsync === true,
+        });
+      } catch (error) {
+        this.recordAuditError(`${group.month}: ${(error as Error).message}`);
+        this.scheduleAuditRetry();
+        break;
+      }
+      archivedCount += group.records.length;
+      lastSeq = Math.max(lastSeq, group.records.at(-1)?.seq ?? lastSeq);
+    }
+    if (archivedCount > 0) {
+      this.auditPending = this.auditPending.slice(archivedCount);
+      this.auditArchivedSeq = lastSeq;
+    }
+    if (this.auditPending.length === 0) {
+      this.auditRetryAttempt = 0;
+      this.clearAuditRetry();
+    }
+  }
+
+  private recordAuditError(message: string): void {
+    this.auditErrors.push(message);
+    if (this.auditErrors.length > 20) this.auditErrors.shift();
+  }
+
+  private clearAuditRetry(): void {
+    if (this.auditRetryTimer !== undefined) {
+      clearTimeout(this.auditRetryTimer);
+      this.auditRetryTimer = undefined;
+    }
+  }
+
+  /** Retry a failed restore/flush with exponential backoff, capped at 60s. */
+  private scheduleAuditRetry(): void {
+    if (this.auditDisposed || this.auditRetryTimer !== undefined) return;
+    if (this.config.auditArchive === false) return;
+    const delay = Math.min(60_000, this.auditRetryMs * 2 ** Math.min(this.auditRetryAttempt, 5));
+    this.auditRetryAttempt += 1;
+    this.auditRetryTimer = setTimeout(() => {
+      this.auditRetryTimer = undefined;
+      if (this.auditDisposed || this.config.auditArchive === false) return;
+      this.auditWrites = this.auditWrites.then(() =>
+        this.auditRestored ? this.flushAuditArchive() : this.restoreAuditArchive(),
+      );
+    }, delay);
+    this.auditRetryTimer.unref?.();
+  }
+
+  /**
+   * Find the newest archived sequence and append any state records the
+   * archive missed. Monthly files sort chronologically; only the newest file
+   * can contain the largest sequence, so startup reads one small tail file
+   * rather than the whole archive history. A failed scan leaves the cursor
+   * unverified and retries before any append may run.
+   */
+  private async restoreAuditArchive(): Promise<void> {
+    const blobs = this.blobs;
+    if (!blobs?.append) {
+      this.auditRestored = true;
+      return;
+    }
+    try {
+      const files = (await blobs.list("audit"))
+        .filter((name) => /^audit\/\d{4}-\d{2}\.ndjson$/.test(name))
+        .sort();
+      const newest = files.at(-1);
+      this.auditArchivedSeq = 0;
+      if (newest) {
+        const text = await blobs.get(newest);
+        const lines = text?.trimEnd().split("\n") ?? [];
+        // A crash can leave a partial trailing line. Walk back to the newest
+        // complete JSON record so a partial tail does not re-archive the
+        // whole live window.
+        for (let index = lines.length - 1; index >= 0; index -= 1) {
+          try {
+            const seq = (JSON.parse(lines[index] ?? "") as { seq?: unknown }).seq;
+            if (typeof seq === "number" && Number.isSafeInteger(seq) && seq > 0) {
+              this.auditArchivedSeq = seq;
+              break;
+            }
+          } catch {
+            // Try the previous complete line.
+          }
+        }
+      }
+      this.auditRestored = true;
+      this.auditRetryAttempt = 0;
+      this.clearAuditRetry();
+      // Read the archive watermark even when the setting is currently off, so
+      // turning it on later does not re-append an existing archive.
+      if (this.config.auditArchive === false) return;
+      await this.flushAuditArchive();
+    } catch (error) {
+      this.auditRestored = false;
+      this.recordAuditError(`restore: ${(error as Error).message}`);
+      this.scheduleAuditRetry();
+    }
+  }
+
+  /** Recent append-only audit failures, newest last (bounded to 20). */
+  auditArchiveErrors(): readonly string[] {
+    return this.auditErrors.slice();
+  }
+
   private segmentJournal(): void {
     const limit = Math.max(1, this.config.journalLimit);
     while (this.state.journal.length > limit) {
@@ -1897,31 +2128,106 @@ export class EnvService extends Service {
     }
   }
 
-  /** Recent audit records, newest first. Archived segments remain visible. */
-  async journal(options: { scope?: string; op?: string; limit?: number } = {}): Promise<{
+  /**
+   * Recent audit records, newest first.
+   *
+   * `offset` skips that many newest records so a caller can page through the
+   * archived trail without loading everything at once. `all` returns the whole
+   * filtered trail in one call; it is intended for file export, not for the
+   * interactive panel.
+   */
+  async journal(
+    options: { scope?: string; op?: string; limit?: number; offset?: number; all?: boolean } = {},
+  ): Promise<{
     records: JournalRecord[];
     total: number;
+    offset: number;
+    limit: number;
     summary: { byOp: Record<string, number>; byScope: Record<string, number>; lastAt?: string };
+    archive: { enabled: boolean; errors: string[] };
   }> {
     await this.ready();
     const scope = options.scope ? this.scopeId(options.scope) : undefined;
-    const limit = Math.min(Math.max(options.limit ?? 50, 1), 500);
-    const all = this.allJournal().filter(
+    const all = this.allJournal();
+    const filtered = all.filter(
       (record) =>
         (scope ? record.scope === scope || record.scope.startsWith(`${scope}:`) : true) &&
         (options.op ? record.op === options.op : true),
     );
+    const limit = Math.min(Math.max(options.limit ?? 50, 1), 500);
+    const offset = options.all ? 0 : Math.min(Math.max(options.offset ?? 0, 0), filtered.length);
+    const end = filtered.length - offset;
+    const start = options.all ? 0 : Math.max(0, end - limit);
     const byOp: Record<string, number> = {};
     const byScope: Record<string, number> = {};
-    for (const record of this.allJournal()) {
+    for (const record of all) {
       byOp[record.op] = (byOp[record.op] ?? 0) + 1;
       byScope[record.scope] = (byScope[record.scope] ?? 0) + 1;
     }
     return {
-      records: all.slice(-limit).reverse(),
-      total: all.length,
-      summary: { byOp, byScope, lastAt: this.allJournal().at(-1)?.ts },
+      records: filtered.slice(start, end).reverse(),
+      total: filtered.length,
+      offset,
+      limit: options.all ? filtered.length : limit,
+      summary: { byOp, byScope, lastAt: all.at(-1)?.ts },
+      archive: {
+        enabled: this.config.auditArchive !== false && Boolean(this.blobs?.append),
+        errors: this.auditErrors.slice(-5),
+      },
     };
+  }
+
+  /**
+   * Record that clear-text secret values left the plugin.
+   *
+   * Reveals are reads, so this never advances a scope revision; it only appends
+   * an audit row carrying the scope, actor and key names. Values are never
+   * stored. Session scopes stay in memory by design, matching apply/rollback,
+   * which skip session audits for the same reason.
+   *
+   * @param scope scope whose resolved view was revealed
+   * @param keys keys whose clear-text value was disclosed
+   * @param actor stable caller id such as `tool:env_get`
+   * @returns whether the row was persisted, the normalized keys and, when it
+   *   was not, a machine-readable reason
+   */
+  async recordReveal(
+    scope: string,
+    keys: readonly string[],
+    actor = "tool:env_get",
+  ): Promise<{ recorded: boolean; keys: string[]; seq?: number; reason?: string }> {
+    await this.ready();
+    const id = this.scopeId(scope);
+    const normalized = [
+      ...new Set(keys.map((key) => String(key).trim()).filter((key) => key.length > 0)),
+    ].sort();
+    if (normalized.length === 0) return { recorded: false, keys: [], reason: "no-keys" };
+    if (isSessionScope(id)) return { recorded: false, keys: normalized, reason: "session" };
+    // A failing commit restores the journal/seq snapshot it took before its
+    // own write. Serialize the audit append with the same queue so a reveal
+    // that lands mid-commit cannot be dropped by that rollback.
+    return this.commits.run(async () => {
+      this.state.seq += 1;
+      const seq = this.state.seq;
+      this.appendJournal({
+        seq,
+        ts: this.stamp(),
+        op: "reveal",
+        scope: id,
+        actor,
+        result: "ok",
+        warnings: [],
+        keys: normalized,
+      });
+      try {
+        await this.persist();
+      } catch {
+        // The in-memory row stays and rides the next successful save; the caller
+        // still gets the values and a warning that durability was not confirmed.
+        return { recorded: false, keys: normalized, seq, reason: "persist-failed" };
+      }
+      return { recorded: true, keys: normalized, seq };
+    });
   }
 
   /** Stage a PATH rewrite that replaces managed segments. */
@@ -2340,14 +2646,18 @@ export class EnvService extends Service {
     values: Record<string, string>;
     refs: Record<string, string>;
     redacted: boolean;
+    /** Keys whose resolved value carries secret material, in any form. */
+    secretKeys: string[];
   }> {
     await this.ready();
     const id = this.scopeId(scope);
     const resolved = await this.resolve(id);
     const values: Record<string, string> = {};
     const refs: Record<string, string> = {};
+    const secretKeys: string[] = [];
     let redacted = false;
     for (const [key, value] of Object.entries(resolved.values)) {
+      if (value.secret) secretKeys.push(key);
       if (value.secret && !includeSecrets) {
         values[key] = "****";
         redacted = true;
@@ -2362,6 +2672,7 @@ export class EnvService extends Service {
       values,
       refs,
       redacted,
+      secretKeys,
     };
   }
 
@@ -2497,9 +2808,15 @@ export class EnvService extends Service {
 
   /** Release the store, project watchers and the cross-process writer lease. */
   async dispose(): Promise<void> {
+    this.auditDisposed = true;
+    this.clearAuditRetry();
     for (const watch of this.projectWatches.values()) watch.handle.close();
     this.projectWatches.clear();
     try {
+      // Let an in-flight archive append finish before the store closes; a
+      // queued retry was already cancelled above and the state journal lets
+      // the next start backfill whatever was not confirmed yet.
+      await this.auditWrites;
       await this.store.close?.();
     } finally {
       const lease = this.ownerLease;

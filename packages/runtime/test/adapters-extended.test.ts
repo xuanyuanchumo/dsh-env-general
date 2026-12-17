@@ -17,7 +17,11 @@ const original = { ...process.env };
 
 afterEach(async () => {
   process.env = { ...original };
-  await Promise.all(temporary.splice(0).map((path) => rm(path, { recursive: true, force: true })));
+  await Promise.all(
+    temporary
+      .splice(0)
+      .map((path) => rm(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })),
+  );
 });
 
 function calls() {

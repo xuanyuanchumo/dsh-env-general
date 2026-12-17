@@ -168,7 +168,7 @@ describe("runtime document configuration conflicts", () => {
     await service.chosen();
 
     // Block the data directory so installs keep a retry timer alive.
-    await rm(dataDir, { recursive: true, force: true });
+    await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     await writeFile(dataDir, "blocked");
     service.installBackground("node", "0.0.0-offline");
     await waitFor(async () => Boolean(service.persistenceWarning()));
@@ -176,7 +176,7 @@ describe("runtime document configuration conflicts", () => {
 
     await rm(dataDir, { force: true });
     await mkdir(dataDir, { recursive: true });
-    await rm(dataDir, { recursive: true, force: true });
+    await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     await writeFile(dataDir, "blocked");
     service.installBackground("node", "0.0.0-offline");
     await waitFor(async () => Boolean(service.persistenceWarning()));

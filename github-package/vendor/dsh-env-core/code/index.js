@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { existsSync, readFileSync, rmSync, statSync, watch } from "node:fs";
 import { HarnessError } from "@deepseek-ai/dsh-llm";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute as isAbsolute$1, join, relative, resolve, sep } from "node:path";
 import { Service } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
@@ -102,6 +102,7 @@ const ErrorCode = {
 	stateInconsistent: "E_STATE_INCONSISTENT",
 	stateLocked: "E_STATE_LOCKED",
 	snapshotMissing: "E_SNAPSHOT_MISSING",
+	fsRemoveFailed: "E_FS_REMOVE_FAILED",
 	hostIncompatible: "E_HOST_INCOMPATIBLE",
 	aborted: "E_ABORTED"
 };
@@ -708,6 +709,9 @@ function applyOps(entries, ops) {
 	else for (const key of Object.keys(next)) if (keyId(key) === keyId(op.key)) delete next[key];
 	return next;
 }
+function isSecret(value) {
+	return value?.secret === true || value?.kind === "secret";
+}
 /** Compare two resolved value maps. */
 function diffValues(before, after) {
 	const keys = /* @__PURE__ */ new Set([...before.keys(), ...after.keys()]);
@@ -718,30 +722,31 @@ function diffValues(before, after) {
 		if (a && !b) items.push({
 			key: a.key,
 			action: "remove",
-			before: a.kind === "secret" ? "****" : a.value,
-			masked: a.kind === "secret"
+			before: isSecret(a) ? "****" : a.value,
+			masked: isSecret(a)
 		});
 		else if (!a && b) items.push({
 			key: b.key,
 			action: "add",
-			after: b.kind === "secret" ? "****" : b.value,
-			masked: b.kind === "secret"
+			after: isSecret(b) ? "****" : b.value,
+			masked: isSecret(b)
 		});
 		else if (a && b) {
-			const before = a.kind === "secret" ? "****" : a.value;
-			const after = b.kind === "secret" ? "****" : b.value;
+			const masked = isSecret(a) || isSecret(b);
+			const before = masked ? "****" : a.value;
+			const after = masked ? "****" : b.value;
 			items.push(a.value === b.value ? {
 				key: b.key,
 				action: "unchanged",
 				before,
 				after,
-				masked: b.kind === "secret"
+				masked
 			} : {
 				key: b.key,
 				action: "update",
 				before,
 				after,
-				masked: b.kind === "secret"
+				masked
 			});
 		}
 	}
@@ -835,13 +840,18 @@ const REFERENCE = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/;
 const ESCAPE = "\0";
 function expand(text, values, windows) {
 	const stack = [];
+	const memo = /* @__PURE__ */ new Map();
 	const expandOne = (input) => {
 		let output = input.replaceAll("$${", `${ESCAPE}{`);
 		let offset = 0;
 		let guard = 0;
+		let secret = false;
 		while (offset < output.length) {
 			const match = REFERENCE.exec(output.slice(offset));
-			if (!match) return output;
+			if (!match) return {
+				value: output,
+				secret
+			};
 			const start = offset + (match.index ?? 0);
 			const id = keyId(match[1], windows);
 			const found = values.get(id);
@@ -852,13 +862,21 @@ function expand(text, values, windows) {
 			if (stack.includes(id)) throw new EnvError(ErrorCode.referenceCycle, `circular reference: ${[...stack, id].join(" -> ")}`);
 			guard += 1;
 			if (guard > 64) throw new EnvError(ErrorCode.referenceCycle, "reference expansion exceeded 64 steps");
-			stack.push(id);
-			const replacement = expandOne(found.value);
-			stack.pop();
-			output = output.slice(0, start) + replacement + output.slice(start + match[0].length);
-			offset = start + replacement.length;
+			let nested = memo.get(id);
+			if (!nested) {
+				stack.push(id);
+				nested = expandOne(found.value);
+				stack.pop();
+				memo.set(id, nested);
+			}
+			if (found.secret || nested.secret) secret = true;
+			output = output.slice(0, start) + nested.value + output.slice(start + match[0].length);
+			offset = start + nested.value.length;
 		}
-		return output;
+		return {
+			value: output,
+			secret
+		};
 	};
 	return expandOne(text);
 }
@@ -868,13 +886,19 @@ function expand(text, values, windows) {
 * Unknown names stay literal so OS templates such as `${HOME}` are not
 * destroyed; a cycle throws {@link ErrorCode.referenceCycle}. Escaped
 * `$${VAR}` is unescaped after expansion and never treated as a reference.
+* Secretness propagates through references: a plain key that inlines a secret
+* value is marked secret so every mask/export/reveal gate covers it as well.
 */
 function interpolateValues(values, windows = process.platform === "win32") {
 	const raw = new Map(values);
-	for (const [key, item] of raw) values.set(key, {
-		...item,
-		value: expand(item.value, raw, windows).replaceAll(`${ESCAPE}{`, "${")
-	});
+	for (const [key, item] of raw) {
+		const expanded = expand(item.value, raw, windows);
+		values.set(key, {
+			...item,
+			value: expanded.value.replaceAll(`${ESCAPE}{`, "${"),
+			secret: item.secret || expanded.secret
+		});
+	}
 }
 // src/merge.ts
 /** Keep the first spelling of each canonical segment; order stays meaningful. */
@@ -1542,6 +1566,9 @@ var MemoryBlobStore = class {
 	async put(name, data) {
 		this.entries.set(name, data);
 	}
+	async append(name, data) {
+		this.entries.set(name, `${this.entries.get(name) ?? ""}${data}`);
+	}
 	async get(name) {
 		return this.entries.get(name);
 	}
@@ -1566,6 +1593,15 @@ var FileBlobStore = class {
 	}
 	async put(name, data, options = {}) {
 		await writeDurableFile(this.pathFor(name), data, options.durable === true);
+	}
+	async append(name, data, options = {}) {
+		const path = this.pathFor(name);
+		await mkdir(dirname(path), {
+			recursive: true,
+			mode: 448
+		});
+		await appendFile(path, data, { mode: 384 });
+		if (options.durable === true) await syncFile(path);
 	}
 	async get(name) {
 		try {
@@ -2005,6 +2041,7 @@ const Config = Schema.object({
 	journalMaxSegments: Schema.natural().default(50).volatile().description("Archived journal segments kept on disk"),
 	journalRetentionDays: Schema.natural().default(30).volatile().description("Journal archive retention in days (0 disables the age check)"),
 	journalFsync: Schema.boolean().default(false),
+	auditArchive: Schema.boolean().default(true).volatile().description("Append journal records to an independent monthly audit archive"),
 	allowSystemWrite: Schema.boolean().default(false),
 	activeProfile: Schema.string().volatile().description("Named profile inserted into scope chains"),
 	activeSession: Schema.string().volatile().description("Named session inserted into project chains"),
@@ -2045,6 +2082,20 @@ var EnvService = class extends Service {
 	activeProjectOwner;
 	journalChecked = false;
 	journalDeletes = [];
+	/** Serialized append-only audit writes; serialization prevents interleaving. */
+	auditWrites = Promise.resolve();
+	/** Highest journal sequence confirmed present in the audit archive. */
+	auditArchivedSeq = 0;
+	/** Records not yet confirmed archived; kept in seq order for prefix retries. */
+	auditPending = [];
+	/** True once the startup watermark scan completed (or append is unavailable). */
+	auditRestored = false;
+	auditRetryTimer;
+	auditRetryAttempt = 0;
+	auditDisposed = false;
+	auditRetryMs;
+	/** Recent archive failures; advisory and bounded to avoid unbounded memory. */
+	auditErrors = [];
 	/** Session-only human opt-in for machine-wide writes; never persisted. */
 	machineWrite = false;
 	/** Commits that mutate the state document run one at a time. */
@@ -2057,6 +2108,7 @@ var EnvService = class extends Service {
 		super(ctx, "envCore");
 		this.config = liveConfig(config);
 		this.now = deps.now ?? (() => /* @__PURE__ */ new Date());
+		this.auditRetryMs = typeof deps.auditRetryMs === "number" && Number.isFinite(deps.auditRetryMs) ? Math.max(1, Math.min(6e4, Math.trunc(deps.auditRetryMs))) : 5e3;
 		this.ownsStore = deps.store === void 0;
 		const dataDir = config.dataDir ?? defaultDataDir();
 		this.dataDir = dataDir;
@@ -2078,6 +2130,7 @@ var EnvService = class extends Service {
 				}
 			}
 			this.state = await this.store.load();
+			await this.restoreAuditArchive();
 			let changed = this.purgeSessions();
 			if (this.prunePlans()) changed = true;
 			if (changed) {
@@ -2350,6 +2403,8 @@ var EnvService = class extends Service {
 	/** Persist everything except session-local scopes. */
 	persist() {
 		return this.store.save(this.persistableState()).then(async () => {
+			this.queueAuditArchive();
+			await this.auditWrites;
 			if (!this.ownsStore) return;
 			try {
 				await writeFile(join(this.dataDir, CHANGE_MARKER), `${JSON.stringify({
@@ -2959,11 +3014,13 @@ var EnvService = class extends Service {
 		return diffValues(new Map([...resolveLayers(beforeLayers).values].map(([id, value]) => [id, {
 			key: value.key,
 			value: value.value,
-			kind: value.kind
+			kind: value.kind,
+			secret: value.secret
 		}])), new Map([...resolveLayers(afterLayers).values].map(([id, value]) => [id, {
 			key: value.key,
 			value: value.value,
-			kind: value.kind
+			kind: value.kind,
+			secret: value.secret
 		}])));
 	}
 	savePlan(plan) {
@@ -3207,6 +3264,164 @@ var EnvService = class extends Service {
 		this.state.journal.push(record);
 		this.segmentJournal();
 	}
+	/**
+	* Append newly committed records to the independent monthly audit archive.
+	*
+	* Called only after `store.save` resolves, so a failed or rolled-back commit
+	* never leaves a false "ok" line in the compliance archive. `auditArchivedSeq`
+	* advances only for records handed to the append chain; `restoreAuditArchive`
+	* seeds the watermark from the archive and backfills only the missing tail.
+	*/
+	queueAuditArchive() {
+		if (this.config.auditArchive === false || this.auditDisposed) return;
+		if (!this.auditRestored) {
+			this.scheduleAuditRetry();
+			return;
+		}
+		if ((this.state.journal.at(-1)?.seq ?? 0) <= this.auditArchivedSeq) return;
+		this.collectAuditPending();
+		if (this.auditPending.length === 0) return;
+		if (!this.blobs?.append) {
+			this.acknowledgeAuditPending();
+			return;
+		}
+		this.auditWrites = this.auditWrites.then(() => this.flushAuditArchive());
+	}
+	/** Add every unarchived state record to the pending queue (idempotent). */
+	collectAuditPending() {
+		const queued = new Set(this.auditPending.map((record) => record.seq));
+		for (const record of this.allJournal()) {
+			if (record.seq <= this.auditArchivedSeq || queued.has(record.seq)) continue;
+			this.auditPending.push(record);
+			queued.add(record.seq);
+		}
+		this.auditPending.sort((left, right) => left.seq - right.seq);
+	}
+	/** Drop pending records without writing (backend has no append capability). */
+	acknowledgeAuditPending() {
+		const last = this.auditPending.at(-1)?.seq;
+		if (last !== void 0) this.auditArchivedSeq = Math.max(this.auditArchivedSeq, last);
+		this.auditPending = [];
+	}
+	/**
+	* Append pending records month by month.
+	*
+	* Sequence order is preserved and the loop stops at the first failed month:
+	* a later record must never overtake an earlier unarchived one, otherwise a
+	* restart reading only the newest file would treat the gap as archived. On
+	* failure the unarchived tail stays queued and a bounded backoff retry runs;
+	* an append that already reached the file before failing can therefore be
+	* retried (at-least-once), which is safer than silently dropping records.
+	*/
+	async flushAuditArchive() {
+		if (this.config.auditArchive === false || this.auditDisposed || !this.auditRestored) return;
+		this.collectAuditPending();
+		if (this.auditPending.length === 0) return;
+		const blobs = this.blobs;
+		if (!blobs?.append) {
+			this.acknowledgeAuditPending();
+			return;
+		}
+		const groups = [];
+		for (const record of this.auditPending) {
+			const month = /^\d{4}-\d{2}/.test(record.ts) ? record.ts.slice(0, 7) : this.now().toISOString().slice(0, 7);
+			const tail = groups.at(-1);
+			const line = `${JSON.stringify(record)}\n`;
+			if (tail && tail.month === month) {
+				tail.records.push(record);
+				tail.data += line;
+			} else groups.push({
+				month,
+				records: [record],
+				data: line
+			});
+		}
+		let archivedCount = 0;
+		let lastSeq = this.auditArchivedSeq;
+		for (const group of groups) {
+			try {
+				await blobs.append(`audit/${group.month}.ndjson`, group.data, { durable: this.config.journalFsync === true });
+			} catch (error) {
+				this.recordAuditError(`${group.month}: ${error.message}`);
+				this.scheduleAuditRetry();
+				break;
+			}
+			archivedCount += group.records.length;
+			lastSeq = Math.max(lastSeq, group.records.at(-1)?.seq ?? lastSeq);
+		}
+		if (archivedCount > 0) {
+			this.auditPending = this.auditPending.slice(archivedCount);
+			this.auditArchivedSeq = lastSeq;
+		}
+		if (this.auditPending.length === 0) {
+			this.auditRetryAttempt = 0;
+			this.clearAuditRetry();
+		}
+	}
+	recordAuditError(message) {
+		this.auditErrors.push(message);
+		if (this.auditErrors.length > 20) this.auditErrors.shift();
+	}
+	clearAuditRetry() {
+		if (this.auditRetryTimer !== void 0) {
+			clearTimeout(this.auditRetryTimer);
+			this.auditRetryTimer = void 0;
+		}
+	}
+	/** Retry a failed restore/flush with exponential backoff, capped at 60s. */
+	scheduleAuditRetry() {
+		if (this.auditDisposed || this.auditRetryTimer !== void 0) return;
+		if (this.config.auditArchive === false) return;
+		const delay = Math.min(6e4, this.auditRetryMs * 2 ** Math.min(this.auditRetryAttempt, 5));
+		this.auditRetryAttempt += 1;
+		this.auditRetryTimer = setTimeout(() => {
+			this.auditRetryTimer = void 0;
+			if (this.auditDisposed || this.config.auditArchive === false) return;
+			this.auditWrites = this.auditWrites.then(() => this.auditRestored ? this.flushAuditArchive() : this.restoreAuditArchive());
+		}, delay);
+		this.auditRetryTimer.unref?.();
+	}
+	/**
+	* Find the newest archived sequence and append any state records the
+	* archive missed. Monthly files sort chronologically; only the newest file
+	* can contain the largest sequence, so startup reads one small tail file
+	* rather than the whole archive history. A failed scan leaves the cursor
+	* unverified and retries before any append may run.
+	*/
+	async restoreAuditArchive() {
+		const blobs = this.blobs;
+		if (!blobs?.append) {
+			this.auditRestored = true;
+			return;
+		}
+		try {
+			const newest = (await blobs.list("audit")).filter((name) => /^audit\/\d{4}-\d{2}\.ndjson$/.test(name)).sort().at(-1);
+			this.auditArchivedSeq = 0;
+			if (newest) {
+				const lines = (await blobs.get(newest))?.trimEnd().split("\n") ?? [];
+				for (let index = lines.length - 1; index >= 0; index -= 1) try {
+					const seq = JSON.parse(lines[index] ?? "").seq;
+					if (typeof seq === "number" && Number.isSafeInteger(seq) && seq > 0) {
+						this.auditArchivedSeq = seq;
+						break;
+					}
+				} catch {}
+			}
+			this.auditRestored = true;
+			this.auditRetryAttempt = 0;
+			this.clearAuditRetry();
+			if (this.config.auditArchive === false) return;
+			await this.flushAuditArchive();
+		} catch (error) {
+			this.auditRestored = false;
+			this.recordAuditError(`restore: ${error.message}`);
+			this.scheduleAuditRetry();
+		}
+	}
+	/** Recent append-only audit failures, newest last (bounded to 20). */
+	auditArchiveErrors() {
+		return this.auditErrors.slice();
+	}
 	segmentJournal() {
 		const limit = Math.max(1, this.config.journalLimit);
 		while (this.state.journal.length > limit) {
@@ -3275,27 +3490,102 @@ var EnvService = class extends Service {
 			await this.blobs.delete(name);
 		} catch {}
 	}
-	/** Recent audit records, newest first. Archived segments remain visible. */
+	/**
+	* Recent audit records, newest first.
+	*
+	* `offset` skips that many newest records so a caller can page through the
+	* archived trail without loading everything at once. `all` returns the whole
+	* filtered trail in one call; it is intended for file export, not for the
+	* interactive panel.
+	*/
 	async journal(options = {}) {
 		await this.ready();
 		const scope = options.scope ? this.scopeId(options.scope) : void 0;
+		const all = this.allJournal();
+		const filtered = all.filter((record) => (scope ? record.scope === scope || record.scope.startsWith(`${scope}:`) : true) && (options.op ? record.op === options.op : true));
 		const limit = Math.min(Math.max(options.limit ?? 50, 1), 500);
-		const all = this.allJournal().filter((record) => (scope ? record.scope === scope || record.scope.startsWith(`${scope}:`) : true) && (options.op ? record.op === options.op : true));
+		const offset = options.all ? 0 : Math.min(Math.max(options.offset ?? 0, 0), filtered.length);
+		const end = filtered.length - offset;
+		const start = options.all ? 0 : Math.max(0, end - limit);
 		const byOp = {};
 		const byScope = {};
-		for (const record of this.allJournal()) {
+		for (const record of all) {
 			byOp[record.op] = (byOp[record.op] ?? 0) + 1;
 			byScope[record.scope] = (byScope[record.scope] ?? 0) + 1;
 		}
 		return {
-			records: all.slice(-limit).reverse(),
-			total: all.length,
+			records: filtered.slice(start, end).reverse(),
+			total: filtered.length,
+			offset,
+			limit: options.all ? filtered.length : limit,
 			summary: {
 				byOp,
 				byScope,
-				lastAt: this.allJournal().at(-1)?.ts
+				lastAt: all.at(-1)?.ts
+			},
+			archive: {
+				enabled: this.config.auditArchive !== false && Boolean(this.blobs?.append),
+				errors: this.auditErrors.slice(-5)
 			}
 		};
+	}
+	/**
+	* Record that clear-text secret values left the plugin.
+	*
+	* Reveals are reads, so this never advances a scope revision; it only appends
+	* an audit row carrying the scope, actor and key names. Values are never
+	* stored. Session scopes stay in memory by design, matching apply/rollback,
+	* which skip session audits for the same reason.
+	*
+	* @param scope scope whose resolved view was revealed
+	* @param keys keys whose clear-text value was disclosed
+	* @param actor stable caller id such as `tool:env_get`
+	* @returns whether the row was persisted, the normalized keys and, when it
+	*   was not, a machine-readable reason
+	*/
+	async recordReveal(scope, keys, actor = "tool:env_get") {
+		await this.ready();
+		const id = this.scopeId(scope);
+		const normalized = [...new Set(keys.map((key) => String(key).trim()).filter((key) => key.length > 0))].sort();
+		if (normalized.length === 0) return {
+			recorded: false,
+			keys: [],
+			reason: "no-keys"
+		};
+		if (isSessionScope(id)) return {
+			recorded: false,
+			keys: normalized,
+			reason: "session"
+		};
+		return this.commits.run(async () => {
+			this.state.seq += 1;
+			const seq = this.state.seq;
+			this.appendJournal({
+				seq,
+				ts: this.stamp(),
+				op: "reveal",
+				scope: id,
+				actor,
+				result: "ok",
+				warnings: [],
+				keys: normalized
+			});
+			try {
+				await this.persist();
+			} catch {
+				return {
+					recorded: false,
+					keys: normalized,
+					seq,
+					reason: "persist-failed"
+				};
+			}
+			return {
+				recorded: true,
+				keys: normalized,
+				seq
+			};
+		});
 	}
 	/** Stage a PATH rewrite that replaces managed segments. */
 	async planPath(scope, value, managed, order, actor = "tool:runtime_use") {
@@ -3643,8 +3933,10 @@ var EnvService = class extends Service {
 		const resolved = await this.resolve(id);
 		const values = {};
 		const refs = {};
+		const secretKeys = [];
 		let redacted = false;
 		for (const [key, value] of Object.entries(resolved.values)) {
+			if (value.secret) secretKeys.push(key);
 			if (value.secret && !includeSecrets) {
 				values[key] = "****";
 				redacted = true;
@@ -3656,7 +3948,8 @@ var EnvService = class extends Service {
 			scopes: scopeChain(this.state, id, this.activeScopes()).map((node) => node.id),
 			values,
 			refs,
-			redacted
+			redacted,
+			secretKeys
 		};
 	}
 	/** Raw entry map of one scope, used by providers before writing. */
@@ -3762,9 +4055,12 @@ var EnvService = class extends Service {
 	}
 	/** Release the store, project watchers and the cross-process writer lease. */
 	async dispose() {
+		this.auditDisposed = true;
+		this.clearAuditRetry();
 		for (const watch of this.projectWatches.values()) watch.handle.close();
 		this.projectWatches.clear();
 		try {
+			await this.auditWrites;
 			await this.store.close?.();
 		} finally {
 			const lease = this.ownerLease;

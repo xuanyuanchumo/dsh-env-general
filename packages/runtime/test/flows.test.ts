@@ -30,7 +30,11 @@ afterEach(async () => {
   await Promise.all(
     servers.splice(0).map((server) => new Promise<void>((done) => server.close(() => done()))),
   );
-  await Promise.all(temporary.splice(0).map((path) => rm(path, { recursive: true, force: true })));
+  await Promise.all(
+    temporary
+      .splice(0)
+      .map((path) => rm(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })),
+  );
   delete process.env.DSH_DEMO_HOME;
 });
 
@@ -396,6 +400,70 @@ describe("runtime service native lifecycle", () => {
       path: "7.7.7",
       raw: "7.7.7",
     });
+    expect(await core.ready()).toBeUndefined();
+  });
+
+  it("falls back to the built-in downloader when the external manager cannot install", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-fallback-"));
+    temporary.push(dataDir);
+    const archive = await buildArchive(dataDir);
+    let base = "";
+    const url = await serve(
+      () =>
+        JSON.stringify([
+          { version: "1.2.3", url: `${base}/demo.tgz`, sha256: archive.sha256 },
+          { version: "1.2.4", url: `${base}/demo.tgz`, sha256: archive.sha256 },
+        ]),
+      archive.file,
+    );
+    base = url;
+    const ctx = new Context();
+    const core = new EnvService(
+      ctx,
+      {
+        storageBackend: "json",
+        dataDir,
+        defaultProjectFile: ".dshenv.toml",
+        planTtlMs: 600_000,
+        maxSnapshots: 5,
+        journalLimit: 100,
+      },
+      { store: new MemoryStateStore() },
+    );
+    const spec: RuntimeSpec = {
+      id: "demo",
+      displayName: "Demo",
+      adapter: "nvm",
+      envKey: "DSH_DEMO_HOME",
+      root: join(dataDir, "runtimes", "demo"),
+      binSubdir: "bin",
+      exe: "demo",
+      versionArgs: ["--version"],
+      sources: [{ id: "local", kind: "custom", url: `${base}/index.json`, format: "json" }],
+    };
+    const service = new EnvRuntimeService(ctx, Config({ dataDir, runtimes: [spec] }));
+    const internals = service as unknown as {
+      runCommand: (command: string, args: string[]) => Promise<{ stdout: string; stderr: string }>;
+    };
+    vi.spyOn(internals, "runCommand").mockRejectedValue(
+      new Error("nvm failed: Node.js v1.2.3 is not yet released or is not available"),
+    );
+    const progress: string[] = [];
+    const result = await service.install("demo", "1.2.3", undefined, undefined, (line) =>
+      progress.push(line),
+    );
+    expect(result).toMatchObject({
+      runtimeId: "demo",
+      version: "1.2.3",
+      source: "local",
+    });
+    expect(progress.some((line) => line.includes("改用内置下载"))).toBe(true);
+    expect(await readFile(join(spec.root!, "1.2.3", "bin", "demo"), "utf8")).toContain(
+      "demo 1.2.3",
+    );
+    const rows = await service.list();
+    expect(rows[0]?.installed).toEqual(["1.2.3"]);
+    expect(rows[0]?.adapter).toBe("nvm");
     expect(await core.ready()).toBeUndefined();
   });
 

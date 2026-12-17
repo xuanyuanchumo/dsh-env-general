@@ -1,8 +1,9 @@
 name: publish
 
-# 通过 npm Trusted Publishing（OIDC）发布六个包，流程中不出现任何长期 npm 令牌。
+# 发布唯一公开包 dsh-env-general。五个实现层是 private workspace 包，
+# 只作为 bundledDependencies 内联在单包 tarball 中，不再单独发布。
 #
-# 前置条件（npmjs.com 上逐个包配置，且与本文件严格一致）：
+# 前置条件（只需在 npmjs.com 为 dsh-env-general 配置）：
 #   Publisher: GitHub Actions
 #   Organization or user: xuanyuanchumo
 #   Repository: dsh-env-general
@@ -10,24 +11,17 @@ name: publish
 #   Environment: 留空
 #   Allowed action: npm publish
 #
-# 六个包都必须已存在（首次发布需人工 2FA + token 完成），当前 0.9.4 已存在。
-# 配置完成后，在仓库 Actions variables 中设置 NPM_PUBLISH_ENABLED=true，
-# 标签推送才会进入发布；未设置时 job 跳过，避免未配置的标签产生红色构建。
-#
-# 触发方式：
-#   1. 推送 v* 标签（NPM_PUBLISH_ENABLED=true 时）
-#   2. Actions 页面手动 Run workflow，填入标签名（如 v0.9.16）；dry_run 可只打包
-#
-# 注意：发布步骤不得注入 NODE_AUTH_TOKEN / NPM_TOKEN，否则 npm 会优先使用令牌而放弃 OIDC。
+# 标签发布受仓库变量 NPM_PUBLISH_ENABLED=true 控制；未设置时 job 跳过。
+# 手动 workflow_dispatch 可填标签名；dry_run 只构建和校验，不发布。
 
 on:
   push:
     tags:
-      - 'v*'
+      - "v*"
   workflow_dispatch:
     inputs:
       tag:
-        description: 要发布的标签名（例如 v0.9.16）
+        description: 要发布的标签名（例如 v0.9.61）
         required: true
         type: string
       dry_run:
@@ -46,9 +40,9 @@ concurrency:
 
 env:
   NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
-  NPM_CONFIG_PROVENANCE: 'true'
-  NPM_CONFIG_FUND: 'false'
-  NPM_CONFIG_AUDIT: 'false'
+  NPM_CONFIG_PROVENANCE: "true"
+  NPM_CONFIG_FUND: "false"
+  NPM_CONFIG_AUDIT: "false"
 
 jobs:
   publish:
@@ -69,7 +63,8 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v6
         with:
-          node-version: '24'
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
 
       - name: Ensure npm CLI supports trusted publishing
         run: |
@@ -97,38 +92,31 @@ jobs:
       - name: Gate
         run: pnpm gate
 
-      - name: Pack
+      - name: Pack single package
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/tarballs"
-          for pkg in core system runtime tools client bundle; do
-            ( cd "packages/$pkg" && pnpm pack --pack-destination "$RUNNER_TEMP/tarballs" )
-          done
-          ls -l "$RUNNER_TEMP/tarballs"
+          pnpm package:npm
+          tgz="dist/dsh-env-general-${PACKAGE_VERSION}.tgz"
+          test -f "$tgz"
+          echo "SINGLE_TARBALL=$GITHUB_WORKSPACE/$tgz" >> "$GITHUB_ENV"
+          ls -l "$tgz"
 
       - name: Publish
         if: ${{ github.event.inputs.dry_run != 'true' }}
         run: |
           set -euo pipefail
-          order="dsh-env-core dsh-env-system dsh-env-runtime dsh-env-tools dsh-env-client dsh-env-general"
-          for name in $order; do
-            tarball="$RUNNER_TEMP/tarballs/${name}-${PACKAGE_VERSION}.tgz"
-            if [ ! -f "$tarball" ]; then
-              echo "::error::missing $tarball"
-              exit 1
-            fi
-            if npm view "${name}@${PACKAGE_VERSION}" version >/dev/null 2>&1; then
-              echo "skip ${name}@${PACKAGE_VERSION}: already published"
-              continue
-            fi
-            echo "publishing ${name}@${PACKAGE_VERSION}"
-            npm publish "$tarball" --access public --tag latest
-          done
+          if npm view "dsh-env-general@${PACKAGE_VERSION}" version >/dev/null 2>&1; then
+            echo "skip dsh-env-general@${PACKAGE_VERSION}: already published"
+            exit 0
+          fi
+          echo "publishing dsh-env-general@${PACKAGE_VERSION}"
+          npm publish "$SINGLE_TARBALL" --access public --tag latest
 
       - name: Verify registry state
         if: ${{ github.event.inputs.dry_run != 'true' }}
         run: |
           set -euo pipefail
-          for name in dsh-env-core dsh-env-system dsh-env-runtime dsh-env-tools dsh-env-client dsh-env-general; do
-            printf '%-18s %s\n' "$name" "$(npm view "$name" version)"
+          printf '%-18s %s\n' "dsh-env-general" "$(npm view dsh-env-general version)"
+          for legacy in dsh-env-core dsh-env-system dsh-env-runtime dsh-env-tools dsh-env-client; do
+            printf '%-18s deprecated=%s\n' "$legacy" "$(npm view "$legacy" deprecated 2>/dev/null || true)"
           done

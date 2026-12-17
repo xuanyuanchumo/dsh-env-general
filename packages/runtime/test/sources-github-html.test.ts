@@ -158,6 +158,91 @@ describe("HTML index", () => {
   });
 });
 
+describe("python-build-standalone index", () => {
+  const asset = (name: string, digest?: string) => ({
+    name,
+    browser_download_url: `https://github.test/${name}`,
+    size: 1234,
+    ...(digest ? { digest } : {}),
+  });
+  const releases = [
+    {
+      tag_name: "20261215",
+      draft: false,
+      prerelease: false,
+      assets: [
+        asset(
+          "cpython-3.12.16+20261215-x86_64-pc-windows-msvc-install_only.tar.gz",
+          `sha256:${SHA}`,
+        ),
+        asset("cpython-3.13.18+20261215-x86_64-pc-windows-msvc-install_only.tar.gz"),
+        asset("cpython-3.14.11+20261215-aarch64-apple-darwin-install_only.tar.gz"),
+        asset("cpython-3.15.0a1+20261215-x86_64-pc-windows-msvc-install_only.tar.gz"),
+        asset("cpython-3.14.11+20261215-x86_64-unknown-linux-gnu-install_only.tar.gz"),
+        asset("cpython-3.12.16+20261215-x86_64-pc-windows-msvc-install_only.pdb"),
+      ],
+    },
+  ];
+
+  it("parses single release objects for the current platform and keeps digests", () => {
+    const rows = parseIndex("python", JSON.stringify(releases[0]), "win32", "x64");
+    expect(rows.map((row) => row.version)).toEqual(["3.15.0-a1", "3.13.18", "3.12.16"]);
+    expect(rows.find((row) => row.version === "3.12.16")).toEqual({
+      version: "3.12.16",
+      url: "https://github.test/cpython-3.12.16+20261215-x86_64-pc-windows-msvc-install_only.tar.gz",
+      sha256: SHA,
+      size: 1234,
+    });
+    expect(rows.find((row) => row.version === "3.13.18")?.sha256).toBeUndefined();
+  });
+
+  it("accepts release arrays, skips drafts and unavailable targets", () => {
+    const rows = parseIndex(
+      "python",
+      JSON.stringify([
+        releases[0],
+        {
+          tag_name: "draft",
+          draft: true,
+          assets: [asset("cpython-3.9.9+1-x86_64-apple-darwin-install_only.tar.gz")],
+        },
+      ]),
+      "darwin",
+      "arm64",
+    );
+    expect(rows.map((row) => row.version)).toEqual(["3.14.11"]);
+    expect(parseIndex("python", JSON.stringify(releases[0]), "aix", "x64")).toEqual([]);
+    expect(parseIndex("python", JSON.stringify(releases[0]), "win32", "ia32")).toEqual([]);
+    expect(parseIndex("python", JSON.stringify(releases[0]), "linux", "x64")).toEqual([
+      expect.objectContaining({
+        version: "3.14.11",
+        url: "https://github.test/cpython-3.14.11+20261215-x86_64-unknown-linux-gnu-install_only.tar.gz",
+      }),
+    ]);
+    const noisy = JSON.stringify([
+      null,
+      42,
+      {
+        assets: [
+          null,
+          { name: 7, browser_download_url: "https://github.test/bad" },
+          asset("cpython-3.12.16+20261215-x86_64-pc-windows-msvc-install_only.tar.gz"),
+          asset("cpython-3.12.16+20261215-x86_64-pc-windows-msvc-install_only.tar.gz"),
+        ],
+      },
+    ]);
+    expect(parseIndex("python", noisy, "win32", "x64").map((row) => row.version)).toEqual([
+      "3.12.16",
+    ]);
+    expect(() => parseIndex("python", "nope")).toThrow(
+      expect.objectContaining({ code: "E_PROVIDER_FAILED" }),
+    );
+    expect(() => parseIndex("python", "null")).toThrow(
+      expect.objectContaining({ code: "E_PROVIDER_FAILED" }),
+    );
+  });
+});
+
 describe("source format validation", () => {
   it("recognises every documented format", () => {
     for (const format of [
@@ -167,6 +252,7 @@ describe("source format validation", () => {
       "npm",
       "text",
       "adoptium",
+      "python",
       "maven",
       "gradle",
       "github",

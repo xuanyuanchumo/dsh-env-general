@@ -140,10 +140,22 @@ export function applyOps(
   return next;
 }
 
+/** One side of a resolved diff; `secret` covers interpolated secret material. */
+export interface DiffValue {
+  key: string;
+  value: string;
+  kind?: string;
+  secret?: boolean;
+}
+
+function isSecret(value: DiffValue | undefined): boolean {
+  return value?.secret === true || value?.kind === "secret";
+}
+
 /** Compare two resolved value maps. */
 export function diffValues(
-  before: ReadonlyMap<string, { key: string; value: string; kind?: string }>,
-  after: ReadonlyMap<string, { key: string; value: string; kind?: string }>,
+  before: ReadonlyMap<string, DiffValue>,
+  after: ReadonlyMap<string, DiffValue>,
 ): DiffItem[] {
   const keys = new Set<string>([...before.keys(), ...after.keys()]);
   const items: DiffItem[] = [];
@@ -154,19 +166,23 @@ export function diffValues(
       items.push({
         key: a.key,
         action: "remove",
-        before: a.kind === "secret" ? "****" : a.value,
-        masked: a.kind === "secret",
+        before: isSecret(a) ? "****" : a.value,
+        masked: isSecret(a),
       });
     } else if (!a && b) {
       items.push({
         key: b.key,
         action: "add",
-        after: b.kind === "secret" ? "****" : b.value,
-        masked: b.kind === "secret",
+        after: isSecret(b) ? "****" : b.value,
+        masked: isSecret(b),
       });
     } else if (a && b) {
-      const before = a.kind === "secret" ? "****" : a.value;
-      const after = b.kind === "secret" ? "****" : b.value;
+      // A key that becomes secret without changing its literal text must not
+      // expose the old plaintext through the "before" half of the diff. Mask
+      // both sides whenever either side carries secret material.
+      const masked = isSecret(a) || isSecret(b);
+      const before = masked ? "****" : a.value;
+      const after = masked ? "****" : b.value;
       items.push(
         a.value === b.value
           ? {
@@ -174,14 +190,14 @@ export function diffValues(
               action: "unchanged",
               before,
               after,
-              masked: b.kind === "secret",
+              masked,
             }
           : {
               key: b.key,
               action: "update",
               before,
               after,
-              masked: b.kind === "secret",
+              masked,
             },
       );
     }

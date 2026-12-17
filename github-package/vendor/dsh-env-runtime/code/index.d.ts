@@ -14,6 +14,7 @@ export type { VersionFileFormat, VersionFileScan, VersionPin } from "./version-f
 export { RUNTIME_LOCK_FILE, RUNTIME_LOCK_SCHEMA, RUNTIME_LOCK_VERSION, parseRuntimeLock, serializeRuntimeLock, } from "./lockfile.js";
 export { assertContainedSymlinks, assertSafeEntryName, download, extractArchive, partialPath, sha256File, sweepCache, sweepPartials, symlinkEscapes, } from "./download.js";
 export type { CacheSweepResult } from "./download.js";
+export { REMOVE_RETRIES, REMOVE_RETRY_DELAY_MS, removeFile, removeTree, type Remover, } from "./fsx.js";
 export { INDEX_MANIFEST_SCHEMA, INDEX_MANIFEST_VERSION, indexManifestMessage, activeSignatureKeys, MANIFEST_MAX_VALIDITY_MS, MAX_SIGNATURE_KEYS, MAX_SOURCE_SIGNATURE_BYTES, parseSignaturePublicKey, signatureKeyList, signatureUrlFor, verifySourceSignature, verifySourceSignatureBytes, } from "./signature.js";
 export type { IndexManifestFields, ParsedSignatureKey, SourceSignatureMetadata, GpgRunner, } from "./signature.js";
 export { METRIC_NAMES, metricsAuditRows, metricsSnapshot, recordMetric, resetMetrics, type MetricAuditRow, type RuntimeMetrics, } from "./metrics.js";
@@ -25,8 +26,8 @@ export { compareVersions, parseVersion, parseVersionName, selectVersion, sortVer
 export type { VersionCandidate, VersionMatch } from "./versions.js";
 export { PATH_SCOPES, cleanPathSegment, exeDirOf, exeNames, exeSubdirOf, expandPathValue, folderVersion, matchExecutables, probeDirectory, probePath, renderPathSegment, runVersionCommand, } from "./pathprobe.js";
 export type { PathConflict, PathOrigin, PathProbeResult, PathScopeId, PathSegmentView, PathValue, ProbeInput, RuntimeHit, VersionRunner, } from "./pathprobe.js";
-export type { AdapterId, AdapterKind, InstallResult, PathResolution, PathScanSettings, PathScope, RuntimeDoc, RuntimeInstallRecord, RuntimeLockAction, RuntimeLockApplyResult, RuntimeLockChecksum, RuntimeLockEntry, RuntimeLockExportResult, RuntimeLockFile, RuntimeLockRow, RuntimeLockVerifyResult, RuntimeEnvVar, RuntimeScan, RuntimeScanRow, RuntimeSpec, RuntimeView, ScanOrigin, SourceFormat, SourceChecksumPolicy, SourceKind, SourceProbe, SourceHealth, SourceSignatureAlgorithm, SourceSignatureFormat, SourceSignatureKey, SourceSignatureSpec, SourceIndexSequence, SourceSpec, SourceView, UpdateCheck, UpdateReport, UpdateResult, UpdateStatus, UseResult, VersionInfo, } from "./types.js";
-export { SOURCE_FORMATS, SOURCE_SIGNATURE_ALGORITHMS, SOURCE_SIGNATURE_FORMATS } from "./types.js";
+export type { AdapterId, AdapterKind, InstallResult, PathResolution, PathScanSettings, PathScope, RuntimeConfigurePatch, RuntimeDoc, RuntimeInstallRecord, RuntimeLockAction, RuntimeLockApplyResult, RuntimeLockChecksum, RuntimeLockEntry, RuntimeLockExportResult, RuntimeLockFile, RuntimeLockRow, RuntimeLockVerifyResult, RuntimeEnvVar, RuntimeScan, RuntimeScanRow, RuntimeSpec, RuntimeView, ScanOrigin, SourceFormat, SourceChecksumPolicy, SourceKind, SourceProbe, SourceHealth, SourceSignatureAlgorithm, SourceSignatureFormat, SourceSignatureKey, SourceSignatureSpec, SourceIndexSequence, SourceSpec, SourceView, UpdateCheck, UpdateReport, UpdateResult, UpdateStatus, UseResult, VersionInfo, } from "./types.js";
+export { ADAPTER_IDS, ADAPTER_KINDS, SOURCE_FORMATS, SOURCE_SIGNATURE_ALGORITHMS, SOURCE_SIGNATURE_FORMATS, } from "./types.js";
 /** Plugin name used in logs. */
 export declare const name = "dsh-env-runtime";
 /** The runtime manager writes through the engine. */

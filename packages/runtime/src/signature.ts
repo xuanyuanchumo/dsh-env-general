@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash, createPublicKey, verify, type KeyObject } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -9,6 +9,7 @@ import { promisify } from "node:util";
 import { EnvError, ErrorCode } from "dsh-env-core";
 import { sanitizeEnv } from "dsh-env-system";
 import { recordMetric } from "./metrics.js";
+import { removeTree } from "./fsx.js";
 import type { SourceSignatureFormat, SourceSignatureKey, SourceSignatureSpec } from "./types.js";
 
 const execFileAsync = promisify(execFile);
@@ -706,7 +707,7 @@ async function verifyGpgSignature(
     }
     recordMetric("signatureAccepted");
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await removeTree(dir);
   }
 }
 

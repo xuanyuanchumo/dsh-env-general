@@ -2,6 +2,8 @@ import type { Context } from "@deepseek-ai/cordis";
 import { defineTool, type ToolDefinition } from "@deepseek-ai/dsh-tools";
 import { EnvError, ErrorCode } from "dsh-env-core";
 import type {
+  AdapterKind,
+  RuntimeConfigurePatch,
   RuntimeSpec,
   SourceChecksumPolicy,
   SourceFormat,
@@ -819,20 +821,36 @@ export function runtimeTools(ctx: Context): ToolDefinition[] {
     defineTool({
       name: "runtime_set_root",
       description:
-        "Change the primary install root, or add/remove an additional read-only scan root, for a " +
-        "built-in native runtime family. Existing versions are not moved; switching roots never " +
-        "deletes files.",
+        "Configure a built-in runtime family: set the primary install root (native adapter), add or " +
+        "remove an additional read-only scan root (any adapter), change the home environment " +
+        "variable (for example DSH_NODE_HOME to NODE_HOME), or switch the adapter mode (auto / " +
+        "native / a manager). Existing versions are not moved and changing the home variable does " +
+        "not rewrite previously activated variables until the next runtime_use.",
       parameters: {
         runtimeId: runtimeIdParam,
         action: {
           type: "string",
-          description: "set (default), add a read-only scan root, or remove a user-added root.",
+          description:
+            "set (default) configures the family, add adds a read-only scan root, remove deletes a " +
+            "user-added scan root.",
         },
         root: {
           type: "string",
           description:
-            "Directory for set/add/remove; empty set restores the Config root. Additional roots " +
+            "Directory for set/add/remove; empty set restores the default root. Additional roots " +
             "are scanned but never receive installs or deletion.",
+        },
+        envKey: {
+          type: "string",
+          description:
+            "Home environment variable name for action=set; empty restores the built-in name. " +
+            "Must be a valid variable name and must not collide with another runtime.",
+        },
+        adapter: {
+          type: "string",
+          description:
+            "Adapter setting for action=set: auto, native, nvm, fnm, volta, sdkman, pyenv, " +
+            "pyenv-win, gvm or rustup; empty restores the built-in setting.",
         },
       },
       output: { schema: OUT, render: renderJson },
@@ -848,6 +866,18 @@ export function runtimeTools(ctx: Context): ToolDefinition[] {
           if (!root)
             throw new EnvError(ErrorCode.valueInvalid, "root is required for action=remove");
           return asJson({ runtime: await runtime.removeInstallRoot(args.runtimeId, root) });
+        }
+        const hasEnvKey = args.envKey !== undefined;
+        const hasAdapter = args.adapter !== undefined;
+        if (hasEnvKey || hasAdapter) {
+          const patch: RuntimeConfigurePatch = {};
+          if (args.root !== undefined) patch.root = root || null;
+          if (hasEnvKey) patch.envKey = args.envKey?.trim() || null;
+          if (hasAdapter) {
+            const adapter = args.adapter?.trim() || "";
+            patch.adapter = adapter ? (adapter as AdapterKind) : null;
+          }
+          return asJson({ runtime: await runtime.configureRuntime(args.runtimeId, patch) });
         }
         return asJson({ runtime: await runtime.setInstallRoot(args.runtimeId, root || null) });
       },
@@ -896,7 +926,7 @@ export function runtimeTools(ctx: Context): ToolDefinition[] {
         format: {
           type: "string",
           description:
-            "Index format: node, go, maven, gradle, npm, adoptium, github, html, json or text.",
+            "Index format: node, go, maven, gradle, npm, adoptium, python, github, html, json or text.",
           required: true,
         },
         kind: { type: "string", description: "official, custom or mirror. Defaults to custom." },

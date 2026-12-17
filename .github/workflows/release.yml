@@ -5,8 +5,9 @@ name: release
 # 附件内容：
 #   dsh-env-general-<version>.tgz                   自包含单包（五层实现 bundled，npm 可直接离线安装）
 #   dsh-env-general-<version>-github-package.tar.gz  自包含直装包（vendor 已内联）
-#   dsh-env-<pkg>-<version>.tgz                      五个实现层 tarball
 #   SHA256SUMS.txt                                   附件校验和
+#
+# 五个实现层是 private workspace 包，不再单独产出或发布 tarball。
 #
 # 安装方式（任选）：
 #   dsh plugin --profile desktop add dsh-env-general          （registry 安装单包）
@@ -17,7 +18,7 @@ name: release
 on:
   push:
     tags:
-      - 'v*'
+      - "v*"
   workflow_dispatch:
     inputs:
       tag:
@@ -39,8 +40,8 @@ concurrency:
 
 env:
   NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
-  NPM_CONFIG_FUND: 'false'
-  NPM_CONFIG_AUDIT: 'false'
+  NPM_CONFIG_FUND: "false"
+  NPM_CONFIG_AUDIT: "false"
 
 jobs:
   release:
@@ -57,7 +58,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v6
         with:
-          node-version: '24'
+          node-version: "24"
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -90,13 +91,10 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          # bundle 层不单独打包：它的文件名与单包相同，且 file: 依赖无法独立使用，
-          # 单包 dsh-env-general-<version>.tgz 已取代它的角色。
-          for pkg in core system runtime tools client; do
-            ( cd "packages/$pkg" && pnpm pack --pack-destination "$GITHUB_WORKSPACE/dist" )
-          done
+          # 只发布一个 npm 入口。五个实现层是 private workspace 包，
+          # 不产出独立 tarball；单包已通过 bundledDependencies 自包含。
           tar -czf "dist/dsh-env-general-${PACKAGE_VERSION}-github-package.tar.gz" github-package
-          ( cd dist && sha256sum ./*.tgz ./*.tar.gz > SHA256SUMS.txt )
+          ( cd dist && sha256sum "dsh-env-general-${PACKAGE_VERSION}.tgz" "dsh-env-general-${PACKAGE_VERSION}-github-package.tar.gz" > SHA256SUMS.txt )
           ls -l dist
           cat dist/SHA256SUMS.txt
 
@@ -155,7 +153,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          gh release upload "$RELEASE_TAG" dist/*.tgz dist/*.tar.gz dist/SHA256SUMS.txt --clobber
+          gh release upload "$RELEASE_TAG" \
+            "dist/dsh-env-general-${PACKAGE_VERSION}.tgz" \
+            "dist/dsh-env-general-${PACKAGE_VERSION}-github-package.tar.gz" \
+            "dist/SHA256SUMS.txt" \
+            --clobber
 
       - name: Summarize
         env:
