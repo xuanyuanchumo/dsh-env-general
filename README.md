@@ -113,7 +113,7 @@ pnpm package:npm      # 生成唯一公开包 dist/dsh-env-general-<version>.tgz
 
 ## 安装
 
-桌面端与网页端共用 profile 机制。当前候选版本为 `0.9.62`，推荐直接安装唯一公开包：
+桌面端与网页端共用 profile 机制。当前发布版本为 `0.9.64`，推荐直接安装唯一公开包：
 
 ```bash
 # 桌面端
