@@ -202,7 +202,7 @@ describe("partial sweeps and download recovery", () => {
     ).rejects.toMatchObject({ code: "E_CHECKSUM_MISMATCH" });
   });
 
-  it("wraps an already-aborted signal as a network error", async () => {
+  it("maps an already-aborted signal to E_ABORTED", async () => {
     const dir = await mkdtemp(join(tmpdir(), "dsh-env-abort-"));
     temporary.push(dir);
     const controller = new AbortController();
@@ -212,7 +212,7 @@ describe("partial sweeps and download recovery", () => {
         timeoutMs: 5_000,
         signal: controller.signal,
       }),
-    ).rejects.toMatchObject({ code: "E_NETWORK" });
+    ).rejects.toMatchObject({ code: "E_ABORTED" });
   });
 
   it("writes a chunked body without a progress callback", async () => {

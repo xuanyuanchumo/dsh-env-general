@@ -2,6 +2,7 @@ import { Service, type Context } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
 import { type WindowsScope, type WindowsWriteScope } from "./windows.js";
 import { type OsDomain, type OsDomainRead } from "./domains.js";
+import { type ShellProfileRead as OsShellProfileRead } from "./shell-profiles.js";
 import { type OsInventory, type OsInventoryOptions, type OsScanView } from "./inventory.js";
 import { type ElevationStatus } from "./elevation.js";
 /** Plugin configuration for system providers. */
@@ -44,6 +45,8 @@ export interface EnvSystemDeps {
     writeWindows?: (scope: WindowsWriteScope, changes: SystemWrite) => Promise<void>;
     readPosix?: () => Promise<Record<string, string>>;
     writePosix?: (changes: SystemWrite) => Promise<void>;
+    /** Optional shell rc/profile reader; defaults by platform. */
+    readShell?: () => Promise<OsShellProfileRead>;
     isElevated?: () => Promise<boolean>;
 }
 /** Injectable elevation inputs; never used by a normal read/write. */

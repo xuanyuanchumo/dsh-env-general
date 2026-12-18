@@ -7,8 +7,17 @@ export { Config, EnvSystemService } from "./service.js";
 export type { ElevationDeps, EnvSystemDeps, SystemWrite } from "./service.js";
 export { describeElevation } from "./elevation.js";
 export type { ElevationInput, ElevationMode, ElevationStatus, RelaunchBlock } from "./elevation.js";
-export { posixProfilePath, readPosix, writePosix } from "./posix.js";
 export {
+  posixProfilePath,
+  posixProfileTargets,
+  readPosix,
+  readPosixProfiles,
+  writePosix,
+  writePosixProfiles,
+} from "./posix.js";
+export type { PosixProfileDialect, PosixProfileTarget } from "./posix.js";
+export {
+  POWERSHELL_SAMPLE_COMMAND,
   SHELL_SAMPLE_CANDIDATES,
   SHELL_SAMPLE_COMMAND,
   SHELL_SAMPLE_DEFAULTS,
@@ -16,6 +25,8 @@ export {
   runShellCommand,
   sampleShellEnvironment,
   shellSampleArgs,
+  shellSampleChildEnv,
+  windowsShellSampleCandidates,
 } from "./shell-sample.js";
 export type { ShellSample, ShellSampleMode, ShellSampleOptions } from "./shell-sample.js";
 export {
@@ -35,9 +46,12 @@ export {
   OS_DOMAINS,
   OS_MERGE_ORDER,
   mergeDomains,
+  parsePowerShellProfile,
   parseShellProfile,
+  powershellProfileFiles,
   readOsDomains,
   readShellProfiles,
+  readWindowsShellProfiles,
   shellProfileFiles,
 } from "./domains.js";
 export type { OsDomain, OsDomainDeps, OsDomainRead, ShellProfileRead } from "./domains.js";

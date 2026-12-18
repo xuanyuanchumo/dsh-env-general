@@ -5,12 +5,23 @@
  * @module dsh-env-system/domains
  */
 
-import { readFile } from "node:fs/promises";
-import { homedir } from "node:os";
-import { join } from "node:path";
-
 import { REGISTRY_PATHS, readWindows, type WindowsScope } from "./windows.js";
-import { readPosix } from "./posix.js";
+import { readPosixProfiles } from "./posix.js";
+import {
+  readShellProfiles,
+  readWindowsShellProfiles,
+  type ShellProfileRead,
+} from "./shell-profiles.js";
+
+export {
+  parsePowerShellProfile,
+  parseShellProfile,
+  powershellProfileFiles,
+  readShellProfiles,
+  readWindowsShellProfiles,
+  shellProfileFiles,
+} from "./shell-profiles.js";
+export type { ShellProfileRead } from "./shell-profiles.js";
 
 /** Every domain a read may cover. */
 export const OS_DOMAINS = ["process", "user", "sys", "volatile", "shell"] as const;
@@ -33,14 +44,6 @@ export interface OsDomainRead {
   unresolved?: string[];
 }
 
-/** Shell rc inventory with provenance. */
-export interface ShellProfileRead {
-  files: string[];
-  values: Record<string, string>;
-  /** Keys whose value contains `$`, `${…}` or backticks rather than a literal. */
-  unresolved: string[];
-}
-
 /** Injectable readers, primarily for hermetic tests. */
 export interface OsDomainDeps {
   platform?: NodeJS.Platform;
@@ -53,83 +56,6 @@ export interface OsDomainDeps {
   /** Machine writes need both the panel opt-in and an elevated process. */
   machineWritable?: boolean;
   elevated?: boolean;
-}
-
-/** Candidate shell rc files, in the order a login shell would source them. */
-export function shellProfileFiles(home = homedir()): string[] {
-  return [".profile", ".bash_profile", ".bashrc", ".zshrc", ".config/fish/config.fish"].map(
-    (name) => join(home, name),
-  );
-}
-
-const EXPORT_LINE = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$/u;
-const FISH_LINE = /^set\s+(?:-[A-Za-z]+\s+)*([A-Za-z_][A-Za-z0-9_]*)\s+(.+)$/u;
-// `$` and backticks mean the value is an expression, not a literal we can copy.
-const EXPANSION = /[$`]/u;
-
-/** Strip one matched quote pair and any trailing unquoted comment. */
-function shellValue(raw: string): string {
-  const text = raw.trim();
-  const head = text[0];
-  if (text.length >= 2 && (head === '"' || head === "'") && text.endsWith(head)) {
-    return text.slice(1, -1).trim();
-  }
-  // A `#` only starts a comment after whitespace; paths such as `a#b` stay whole.
-  const comment = text.search(/\s#/u);
-  return (comment === -1 ? text : text.slice(0, comment)).trim();
-}
-
-/**
- * Parse `export KEY=VALUE`, bare `KEY=VALUE` and fish `set -gx KEY VALUE` lines
- * at column zero. Lines inside `if`/function bodies are indented and therefore
- * skipped: the reader reports what a shell would export, not what it might
- * conditionally export.
- */
-export function parseShellProfile(text: string): {
-  values: Record<string, string>;
-  unresolved: string[];
-} {
-  const values: Record<string, string> = {};
-  const unresolved: string[] = [];
-  for (const line of text.split(/\r?\n/u)) {
-    if (!line || /^[\s#]/u.test(line)) continue;
-    const match = FISH_LINE.exec(line) ?? EXPORT_LINE.exec(line);
-    if (!match?.[1] || match[2] === undefined) continue;
-    const key = match[1];
-    const value = shellValue(match[2]);
-    if (value === "") continue;
-    values[key] = value;
-    if (EXPANSION.test(value)) {
-      if (!unresolved.includes(key)) unresolved.push(key);
-    } else {
-      const index = unresolved.indexOf(key);
-      if (index !== -1) unresolved.splice(index, 1);
-    }
-  }
-  return { values, unresolved };
-}
-
-/** Read every existing rc file; later files win, matching shell sourcing order. */
-export async function readShellProfiles(files = shellProfileFiles()): Promise<ShellProfileRead> {
-  const values: Record<string, string> = {};
-  const unresolved = new Set<string>();
-  const read: string[] = [];
-  for (const file of files) {
-    let text: string;
-    try {
-      text = await readFile(file, "utf8");
-    } catch {
-      continue;
-    }
-    read.push(file);
-    const parsed = parseShellProfile(text);
-    for (const [key, value] of Object.entries(parsed.values)) {
-      values[key] = value;
-      if (parsed.unresolved.includes(key)) unresolved.add(key);
-      else unresolved.delete(key);
-    }
-  }
-  return { files: read, values, unresolved: [...unresolved] };
 }
 
 function messageOf(error: unknown): string {
@@ -175,8 +101,8 @@ export async function readOsDomains(
   // Bind real readers by reference so tests can inject without leaving unused
   // closures behind in the coverage denominator.
   const readRegistry = deps.readRegistry ?? readWindows;
-  const readProfile = deps.readProfile ?? readPosix;
-  const readShell = deps.readShell ?? readShellProfiles;
+  const readProfile = deps.readProfile ?? readPosixProfiles;
+  const readShell = deps.readShell ?? (windows ? readWindowsShellProfiles : readShellProfiles);
   const ready = { ...deps, readRegistry } as Required<Pick<OsDomainDeps, "readRegistry">> &
     OsDomainDeps;
   const out: OsDomainRead[] = [];
@@ -192,16 +118,6 @@ export async function readOsDomains(
       continue;
     }
     if (id === "shell") {
-      if (windows) {
-        out.push({
-          id,
-          available: false,
-          reason: "Windows 没有等价的 shell 配置域；用户与系统值已由注册表覆盖",
-          writable: false,
-          values: {},
-        });
-        continue;
-      }
       try {
         let shell: ShellProfileRead;
         let source: string;
@@ -218,7 +134,8 @@ export async function readOsDomains(
           }
         } else {
           shell = await readShell();
-          source = shell.files.join(", ") || "未找到 shell 配置文件";
+          const empty = windows ? "未找到 PowerShell 或 shell 配置文件" : "未找到 shell 配置文件";
+          source = shell.files.join(", ") || empty;
         }
         out.push({
           id,
@@ -268,7 +185,13 @@ export async function readOsDomains(
     }
     try {
       const values = await readProfile();
-      out.push({ id, available: true, writable: true, values, source: "~/.profile" });
+      out.push({
+        id,
+        available: true,
+        writable: true,
+        values,
+        source: "~/.profile 与已有 shell rc 受管块",
+      });
     } catch (error) {
       out.push({ id, available: false, reason: messageOf(error), writable: false, values: {} });
     }

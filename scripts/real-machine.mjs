@@ -12,6 +12,7 @@ import {
   readOsDomains,
   mergeDomains,
   OsInventoryCache,
+  sampleShellEnvironment,
 } from "../packages/system/lib/index.js";
 import { diffScopeWithOs } from "../packages/core/lib/index.js";
 
@@ -79,17 +80,36 @@ try {
     );
     check("drift report leaves HKCU unchanged", digest(await readWindows("user")) === beforeDigest);
 
+    const shellDomains = await readOsDomains(["shell"]);
+    const shellDomain = shellDomains[0];
+    check(
+      "Windows PowerShell/Git Bash shell domain readable",
+      shellDomain?.available === true && shellDomain?.writable === false,
+      shellDomain?.source ?? "unavailable",
+    );
+    try {
+      const sampled = await sampleShellEnvironment({ platform: "win32", timeoutMs: 5_000 });
+      const pathKey = Object.keys(sampled.values).find((key) => key.toLowerCase() === "path");
+      check(
+        "PowerShell shell sample returns PATH",
+        Boolean(pathKey && sampled.values[pathKey]),
+        sampled.shell,
+      );
+    } catch (error) {
+      check("PowerShell shell sample returns PATH", false, error.message);
+    }
+
     const inventory = new OsInventoryCache({
       read: (ids) => readOsDomains(ids),
-      defaultDomains: () => ["user", "sys", "volatile"],
+      defaultDomains: () => ["user", "sys", "volatile", "shell"],
     });
-    const cold = await inventory.get(["user", "sys", "volatile"]);
+    const cold = await inventory.get(["user", "sys", "volatile", "shell"]);
     check(
       "inventory cold scan settles",
-      cold.scan.state !== "error" && cold.scan.available >= 1,
+      cold.scan.state === "ready" && cold.scan.available === 4 && cold.scan.total === 4,
       `${cold.scan.state} ${cold.scan.available}/${cold.scan.total} domains`,
     );
-    const warm = await inventory.get(["user", "sys", "volatile"]);
+    const warm = await inventory.get(["user", "sys", "volatile", "shell"]);
     check(
       "inventory warm scan reuses snapshot",
       warm.scan.revision === cold.scan.revision && warm.scan.stale === false,

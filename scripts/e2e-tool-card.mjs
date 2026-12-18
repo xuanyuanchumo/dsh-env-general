@@ -348,7 +348,9 @@ async function main() {
   check("scope badge", badges.includes("项目"), badges.join(" | "));
   check(
     "domain rows",
-    domains.length === 3 && domains.every((text) => /\d+$/u.test(text)),
+    domains.length >= 2 &&
+      domains.some((text) => /^Shell \d+$/u.test(text)) &&
+      domains.every((text) => /\d+$/u.test(text)),
     domains.join(" | "),
   );
   check(

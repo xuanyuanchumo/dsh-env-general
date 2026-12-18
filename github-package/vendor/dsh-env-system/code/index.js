@@ -1,7 +1,7 @@
 import { EnvError, ErrorCode, configureSettings, liveConfig } from "dsh-env-core";
 import { Service } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
-import { access, chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, posix, win32 } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -11,9 +11,66 @@ import { constants, existsSync } from "node:fs";
 // src/posix.ts
 const BEGIN = "# >>> dsh-env-general >>>";
 const END = "# <<< dsh-env-general <<<";
+/**
+* Startup files a user's terminal may read. `~/.profile` is always written
+* (the historical target); the other files are updated only when they already
+* exist, so the plugin never creates a zsh/bash/fish configuration a user does
+* not have.
+*/
+const PROFILE_CANDIDATES = [
+	{
+		name: ".profile",
+		dialect: "posix"
+	},
+	{
+		name: ".bash_profile",
+		dialect: "posix"
+	},
+	{
+		name: ".bash_login",
+		dialect: "posix"
+	},
+	{
+		name: ".bashrc",
+		dialect: "posix"
+	},
+	{
+		name: ".zprofile",
+		dialect: "posix"
+	},
+	{
+		name: ".zshrc",
+		dialect: "posix"
+	},
+	{
+		name: ".config/fish/config.fish",
+		dialect: "fish"
+	}
+];
 /** File that carries the managed block. */
 function posixProfilePath() {
 	return join(homedir(), ".profile");
+}
+/** Files and syntax this platform should keep in sync for new terminals. */
+async function posixProfileTargets(home = homedir()) {
+	const targets = [];
+	for (const [index, candidate] of PROFILE_CANDIDATES.entries()) {
+		const file = join(home, candidate.name);
+		if (index === 0) {
+			targets.push({
+				file,
+				dialect: candidate.dialect
+			});
+			continue;
+		}
+		try {
+			if ((await stat(file)).isFile()) targets.push({
+				file,
+				dialect: candidate.dialect
+			});
+		} catch {}
+	}
+	return targets;
 }
 function shellQuote(value) {
 	return `'${value.replace(/'/g, `'\\''`)}'`;
@@ -82,6 +139,90 @@ function decodeShellWord(value) {
 	}
 	return out;
 }
+/**
+* Quote a fish value without letting command/glob expansion run. Literal
+* pieces use single quotes; variable references stay expandable (`"$VAR"` or
+* fish's brace form `{$VAR}`) only for PATH templates, mirroring POSIX.
+*/
+function fishWord(value, expand) {
+	if (!expand || !value.includes("$")) return `'${value.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
+	let out = "";
+	let last = 0;
+	for (const match of value.matchAll(VAR_TOKEN)) {
+		const index = match.index ?? 0;
+		if (index > last) out += `'${value.slice(last, index).replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
+		const token = match[0];
+		if (token.startsWith("${")) out += `{$${token.slice(2, -1)}}`;
+		else out += `"${token}"`;
+		last = index + token.length;
+	}
+	if (last < value.length) out += `'${value.slice(last).replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
+	return out || "''";
+}
+/** Decode the subset of fish quoting this module writes, keeping `$VAR` text. */
+function decodeFishWord(value) {
+	const text = value.trim();
+	let out = "";
+	let index = 0;
+	while (index < text.length) {
+		const char = text[index];
+		if (char === "'") {
+			index += 1;
+			while (index < text.length) {
+				const inner = text[index];
+				if (inner === "'") {
+					index += 1;
+					break;
+				}
+				if (inner === "\\" && index + 1 < text.length) {
+					const next = text[index + 1];
+					if (next === "'" || next === "\\") {
+						out += next;
+						index += 2;
+						continue;
+					}
+				}
+				out += inner;
+				index += 1;
+			}
+			continue;
+		}
+		if (char === "\"") {
+			index += 1;
+			while (index < text.length) {
+				const inner = text[index];
+				if (inner === "\"") {
+					index += 1;
+					break;
+				}
+				if (inner === "\\" && index + 1 < text.length && "\"\\$".includes(text[index + 1])) {
+					out += text[index + 1];
+					index += 2;
+					continue;
+				}
+				out += inner;
+				index += 1;
+			}
+			continue;
+		}
+		if (char === "{") {
+			const braced = /^\{\$([A-Za-z_][A-Za-z0-9_]*)\}/u.exec(text.slice(index));
+			if (braced?.[1]) {
+				out += `\${${braced[1]}}`;
+				index += braced[0].length;
+				continue;
+			}
+		}
+		if (char === "\\" && index + 1 < text.length) {
+			out += text[index + 1];
+			index += 2;
+			continue;
+		}
+		out += char;
+		index += 1;
+	}
+	return out;
+}
 function splitBlock(text) {
 	const lines = text.split("\n");
 	const begin = lines.findIndex((line) => line.trim() === BEGIN);
@@ -94,8 +235,13 @@ function splitBlock(text) {
 	};
 	const values = {};
 	for (const line of lines.slice(begin + 1, end)) {
-		const match = line.match(/^\s*export\s+([A-Za-z_][A-Za-z0-9_]*)=(.*)$/);
-		if (match?.[1] && match[2] !== void 0) values[match[1]] = decodeShellWord(match[2]);
+		const exported = line.match(/^\s*export\s+([A-Za-z_][A-Za-z0-9_]*)=(.*)$/);
+		if (exported?.[1] && exported[2] !== void 0) {
+			values[exported[1]] = decodeShellWord(exported[2]);
+			continue;
+		}
+		const fish = line.match(/^\s*set\s+-gx\s+([A-Za-z_][A-Za-z0-9_]*)\s+(.*)$/);
+		if (fish?.[1] && fish[2] !== void 0) values[fish[1]] = decodeFishWord(fish[2]);
 	}
 	return {
 		before: lines.slice(0, begin),
@@ -103,6 +249,16 @@ function splitBlock(text) {
 		after: lines.slice(end + 1),
 		found: true
 	};
+}
+function dialectOf(file) {
+	return file.endsWith(".fish") ? "fish" : "posix";
+}
+function renderBlockLines(values, dialect) {
+	const lines = [BEGIN];
+	for (const [key, value] of Object.entries(values)) if (dialect === "fish") lines.push(`set -gx ${key} ${fishWord(value, key === "PATH")}`);
+	else lines.push(`export ${key}=${key === "PATH" ? shellWord(value) : shellQuote(value)}`);
+	lines.push(END);
+	return lines;
 }
 /** Read values managed in the shell profile block. */
 async function readPosix(file = posixProfilePath()) {
@@ -113,8 +269,7 @@ async function readPosix(file = posixProfilePath()) {
 		throw error;
 	}
 }
-/** Merge set/unset operations into the managed block and rewrite the profile. */
-async function writePosix(changes, file = posixProfilePath()) {
+async function writeOne(changes, file, dialect) {
 	let text = "";
 	try {
 		text = await readFile(file, "utf8");
@@ -129,11 +284,7 @@ async function writePosix(changes, file = posixProfilePath()) {
 	for (const key of changes.unset) delete values[key];
 	const lines = [...block.before];
 	if (lines.length > 0 && lines[lines.length - 1]?.trim() !== "") lines.push("");
-	if (Object.keys(values).length > 0) {
-		lines.push(BEGIN);
-		for (const [key, value] of Object.entries(values)) lines.push(`export ${key}=${key === "PATH" ? shellWord(value) : shellQuote(value)}`);
-		lines.push(END);
-	}
+	if (Object.keys(values).length > 0) lines.push(...renderBlockLines(values, dialect));
 	if (block.after.length > 0) {
 		if (lines[lines.length - 1]?.trim() !== "") lines.push("");
 		lines.push(...block.after);
@@ -146,6 +297,24 @@ async function writePosix(changes, file = posixProfilePath()) {
 	const after = await readPosix(file);
 	for (const [key, value] of Object.entries(changes.set)) if (after[key] !== value) throw new EnvError(ErrorCode.verifyFailed, `profile read-back mismatch for ${key}`);
 	for (const key of changes.unset) if (key in after) throw new EnvError(ErrorCode.verifyFailed, `profile still contains ${key} after removal`);
+}
+/** Merge set/unset operations into the managed block and rewrite the profile. */
+async function writePosix(changes, file = posixProfilePath()) {
+	await writeOne(changes, file, dialectOf(file));
+}
+/** Read the managed blocks of every profile that exists for this home. */
+async function readPosixProfiles(home = homedir()) {
+	const values = {};
+	for (const target of await posixProfileTargets(home)) Object.assign(values, await readPosix(target.file));
+	return values;
+}
+/**
+* Write one consistent managed block to every existing startup file: `.profile`
+* plus the bash/zsh/fish files the user already has. A failed read-back throws
+* so the system service can restore every scope from its pre-write snapshot.
+*/
+async function writePosixProfiles(changes, home = homedir()) {
+	for (const target of await posixProfileTargets(home)) await writeOne(changes, target.file, target.dialect);
 }
 // src/sanitize.ts
 /** Environment variables removed before spawning child processes. */
@@ -311,22 +480,15 @@ async function writeWindows(scope, changes, run = reg, broadcast) {
 		await broadcast(ENVIRONMENT_BROADCAST_CHANNEL);
 	} catch {}
 }
-// src/domains.ts
+// src/shell-profiles.ts
 /**
-* Read-only inventory of the environment domains around the plugin: the DSH
-* process, the Windows registry (user, machine and session volatile), the POSIX
-* profile block and the shell rc files a user actually sources.
-* @module dsh-env-system/domains
+* Static inventory of shell startup files. POSIX rc files are parsed for
+* `export`/bare/fish assignments; Windows additionally reads the PowerShell 7
+* and Windows PowerShell 5.1 profiles so the shell domain covers the host's
+* native terminal as well as Git Bash.
+* @module dsh-env-system/shell-profiles
 */
-/** Every domain a read may cover. */
-const OS_DOMAINS = [
-	"process",
-	"user",
-	"sys",
-	"volatile",
-	"shell"
-];
-/** Candidate shell rc files, in the order a login shell would source them. */
+/** Candidate POSIX shell rc files, in the order a login shell would source them. */
 function shellProfileFiles(home = homedir()) {
 	return [
 		".profile",
@@ -356,7 +518,7 @@ function shellValue(raw) {
 function parseShellProfile(text) {
 	const values = {};
 	const unresolved = [];
-	for (const line of text.split(/\r?\n/u)) {
+	for (const line of text.replace(/^\uFEFF/u, "").split(/\r?\n/u)) {
 		if (!line || /^[\s#]/u.test(line)) continue;
 		const match = FISH_LINE.exec(line) ?? EXPORT_LINE.exec(line);
 		if (!match?.[1] || match[2] === void 0) continue;
@@ -402,6 +564,169 @@ async function readShellProfiles(files = shellProfileFiles()) {
 		unresolved: [...unresolved]
 	};
 }
+/**
+* PowerShell profile candidates for the current user, in load order. Windows
+* PowerShell 5.1 comes before PowerShell 7 so the newer host profile wins when
+* both define the same key.
+*/
+function powershellProfileFiles(home = homedir(), env = process.env) {
+	const documents = [join(home, "Documents")];
+	if (env.OneDrive) documents.push(join(env.OneDrive, "Documents"));
+	if (env.USERPROFILE && env.USERPROFILE.toLowerCase() !== home.toLowerCase()) documents.push(join(env.USERPROFILE, "Documents"));
+	const files = [];
+	for (const base of documents) for (const folder of ["WindowsPowerShell", "PowerShell"]) for (const name of ["profile.ps1", "Microsoft.PowerShell_profile.ps1"]) {
+		const file = join(base, folder, name);
+		if (!files.includes(file)) files.push(file);
+	}
+	return files;
+}
+const PS_ENV_LINE = /^\$env:([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+?)\s*$/u;
+const PS_SET_ITEM_LINE = /^Set-Item\s+-Path\s+['"]?Env:([A-Za-z_][A-Za-z0-9_]*)['"]?\s+-Value\s+(.+?)\s*$/iu;
+function parsePowerShellWord(raw) {
+	const text = raw.trim();
+	if (!text) return void 0;
+	const head = text[0];
+	if (head === "'") {
+		let out = "";
+		let index = 1;
+		while (index < text.length) {
+			const char = text[index];
+			if (char === "'") {
+				if (text[index + 1] === "'") {
+					out += "'";
+					index += 2;
+					continue;
+				}
+				const rest = text.slice(index + 1).trim();
+				if (rest && !rest.startsWith("#")) return void 0;
+				return {
+					value: out,
+					unresolved: false
+				};
+			}
+			out += char;
+			index += 1;
+		}
+		return;
+	}
+	if (head === "\"") {
+		let out = "";
+		let index = 1;
+		let unresolved = false;
+		while (index < text.length) {
+			const char = text[index];
+			if (char === "\"") {
+				if (text[index + 1] === "\"") {
+					out += "\"";
+					index += 2;
+					continue;
+				}
+				const rest = text.slice(index + 1).trim();
+				if (rest && !rest.startsWith("#")) return void 0;
+				return {
+					value: out,
+					unresolved
+				};
+			}
+			if (char === "`" && index + 1 < text.length) {
+				out += text[index + 1];
+				index += 2;
+				continue;
+			}
+			if (char === "$") unresolved = true;
+			out += char;
+			index += 1;
+		}
+		return;
+	}
+	const comment = text.search(/\s#/u);
+	const value = (comment === -1 ? text : text.slice(0, comment)).trim();
+	if (!value) return void 0;
+	return {
+		value,
+		unresolved: /[$`(;|]/u.test(value)
+	};
+}
+/**
+* Parse unconditional column-zero PowerShell environment assignments:
+* `$env:NAME = 'literal'` and `Set-Item -Path Env:NAME -Value 'literal'`.
+* Double-quoted values with `$` expansion stay verbatim and are marked
+* unresolved, matching the POSIX reader's contract.
+*/
+function parsePowerShellProfile(text) {
+	const values = {};
+	const unresolved = [];
+	for (const line of text.replace(/^\uFEFF/u, "").split(/\r?\n/u)) {
+		if (!line || /^[\s#]/u.test(line)) continue;
+		const match = PS_ENV_LINE.exec(line) ?? PS_SET_ITEM_LINE.exec(line);
+		if (!match?.[1] || match[2] === void 0) continue;
+		const parsed = parsePowerShellWord(match[2]);
+		if (!parsed || parsed.value === "") continue;
+		const key = match[1];
+		values[key] = parsed.value;
+		if (parsed.unresolved) {
+			if (!unresolved.includes(key)) unresolved.push(key);
+		} else {
+			const index = unresolved.indexOf(key);
+			if (index !== -1) unresolved.splice(index, 1);
+		}
+	}
+	return {
+		values,
+		unresolved
+	};
+}
+/**
+* Read the Windows terminal environment statically: Git Bash rc files first,
+* then Windows PowerShell 5.1 and PowerShell 7 profiles (PowerShell 7 last).
+*/
+async function readWindowsShellProfiles(home = homedir(), env = process.env) {
+	const values = {};
+	const unresolved = /* @__PURE__ */ new Set();
+	const files = [];
+	const apply = (parsed) => {
+		for (const [key, value] of Object.entries(parsed.values)) {
+			values[key] = value;
+			if (parsed.unresolved.includes(key)) unresolved.add(key);
+			else unresolved.delete(key);
+		}
+	};
+	const bash = await readShellProfiles(shellProfileFiles(home));
+	files.push(...bash.files);
+	apply(bash);
+	for (const file of powershellProfileFiles(home, env)) {
+		let text;
+		try {
+			text = await readFile(file, "utf8");
+		} catch {
+			continue;
+		}
+		files.push(file);
+		const parsed = parsePowerShellProfile(text);
+		apply(parsed);
+		for (const key of parsed.unresolved) unresolved.add(key);
+	}
+	return {
+		files,
+		values,
+		unresolved: [...unresolved]
+	};
+}
+// src/domains.ts
+/**
+* Read-only inventory of the environment domains around the plugin: the DSH
+* process, the Windows registry (user, machine and session volatile), the POSIX
+* profile block and the shell rc files a user actually sources.
+* @module dsh-env-system/domains
+*/
+/** Every domain a read may cover. */
+const OS_DOMAINS = [
+	"process",
+	"user",
+	"sys",
+	"volatile",
+	"shell"
+];
 function messageOf$3(error) {
 	return error instanceof Error ? error.message : String(error);
 }
@@ -437,8 +762,8 @@ async function readWindowsDomain(id, deps) {
 async function readOsDomains(ids = OS_DOMAINS, deps = {}) {
 	const windows = (deps.platform ?? process.platform) === "win32";
 	const readRegistry = deps.readRegistry ?? readWindows;
-	const readProfile = deps.readProfile ?? readPosix;
-	const readShell = deps.readShell ?? readShellProfiles;
+	const readProfile = deps.readProfile ?? readPosixProfiles;
+	const readShell = deps.readShell ?? (windows ? readWindowsShellProfiles : readShellProfiles);
 	const ready = {
 		...deps,
 		readRegistry
@@ -456,16 +781,6 @@ async function readOsDomains(ids = OS_DOMAINS, deps = {}) {
 			continue;
 		}
 		if (id === "shell") {
-			if (windows) {
-				out.push({
-					id,
-					available: false,
-					reason: "Windows 没有等价的 shell 配置域；用户与系统值已由注册表覆盖",
-					writable: false,
-					values: {}
-				});
-				continue;
-			}
 			try {
 				let shell;
 				let source;
@@ -478,7 +793,8 @@ async function readOsDomains(ids = OS_DOMAINS, deps = {}) {
 				}
 				else {
 					shell = await readShell();
-					source = shell.files.join(", ") || "未找到 shell 配置文件";
+					const empty = windows ? "未找到 PowerShell 或 shell 配置文件" : "未找到 shell 配置文件";
+					source = shell.files.join(", ") || empty;
 				}
 				out.push({
 					id,
@@ -538,7 +854,7 @@ async function readOsDomains(ids = OS_DOMAINS, deps = {}) {
 				available: true,
 				writable: true,
 				values,
-				source: "~/.profile"
+				source: "~/.profile 与已有 shell rc 受管块"
 			});
 		} catch (error) {
 			out.push({
@@ -877,18 +1193,20 @@ var OsInventoryCache = class {
 * produce by running a fixed command, without taking any user-supplied input.
 *
 * Safety boundaries:
-* - POSIX only; Windows has no equivalent rc chain.
+* - POSIX shells and Windows PowerShell 7 / Windows PowerShell 5.1 only.
 * - The binary is picked from a fixed allowlist, never from `PATH`.
-* - The command is the constant `env -0`; callers cannot pass arguments.
+* - The command is a module constant; callers cannot pass arguments.
 * - The child gets a minimal environment (no plugin secrets) and a 2 s timeout.
-* - `clean` (default) skips rc files; `login` must be explicitly selected.
+* - `clean` (default) skips rc/profile files; `login` must be explicitly selected.
 * - Output is capped at 256 KiB and parsed as NUL-separated `KEY=VALUE` pairs.
 * - Sampling is off by default and only runs when the host explicitly enables it.
 * @module dsh-env-system/shell-sample
 */
-/** Constant command; no caller input reaches the shell. */
+/** Constant POSIX command; no caller input reaches the shell. */
 const SHELL_SAMPLE_COMMAND = "env -0";
-/** Absolute candidates, tried in order; `PATH` is never consulted. */
+/** Constant PowerShell command emitting the same NUL-separated pair format. */
+const POWERSHELL_SAMPLE_COMMAND = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; foreach ($e in [Environment]::GetEnvironmentVariables().GetEnumerator()) { [Console]::Out.Write([string]$e.Key + '=' + [string]$e.Value + [char]0) }";
+/** Absolute POSIX candidates, tried in order; `PATH` is never consulted. */
 const SHELL_SAMPLE_CANDIDATES = [
 	"/bin/bash",
 	"/usr/bin/bash",
@@ -901,6 +1219,18 @@ const SHELL_SAMPLE_CANDIDATES = [
 	"/bin/dash",
 	"/usr/bin/dash"
 ];
+/** Absolute Windows PowerShell candidates, tried in order; `PATH` is not read. */
+function windowsShellSampleCandidates(env = process.env) {
+	const programFiles = env.ProgramFiles || "C:\\Program Files";
+	const programFilesX86 = env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
+	const systemRoot = env.SystemRoot || env.WINDIR || "C:\\Windows";
+	return [
+		win32.join(programFiles, "PowerShell", "7", "pwsh.exe"),
+		win32.join(programFiles, "PowerShell", "7-preview", "pwsh.exe"),
+		win32.join(programFilesX86, "PowerShell", "7", "pwsh.exe"),
+		win32.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+	];
+}
 /** Defaults chosen to bound a runaway rc file. */
 const SHELL_SAMPLE_DEFAULTS = {
 	timeoutMs: 2e3,
@@ -913,14 +1243,32 @@ const KEY = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 function messageOf$1(error) {
 	return error instanceof Error ? error.message : String(error);
 }
-async function defaultResolveShell() {
-	for (const file of SHELL_SAMPLE_CANDIDATES) try {
-		await access(file, constants.X_OK);
+function isPowerShell(shell) {
+	const name = shell.split(/[\\/]/u).pop()?.toLowerCase() ?? "";
+	return name.includes("powershell") || name.startsWith("pwsh");
+}
+async function defaultResolveShell(platform) {
+	const windows = platform === "win32";
+	const candidates = windows ? windowsShellSampleCandidates() : SHELL_SAMPLE_CANDIDATES;
+	for (const file of candidates) try {
+		await access(file, windows ? constants.F_OK : constants.X_OK);
 		return file;
 	} catch {}
 }
 /** Fixed argument lists; no caller-provided shell code can enter. */
 function shellSampleArgs(shell, mode = SHELL_SAMPLE_DEFAULTS.mode) {
+	if (isPowerShell(shell)) return mode === "clean" ? [
+		"-NoLogo",
+		"-NoProfile",
+		"-NonInteractive",
+		"-Command",
+		POWERSHELL_SAMPLE_COMMAND
+	] : [
+		"-NoLogo",
+		"-NonInteractive",
+		"-Command",
+		POWERSHELL_SAMPLE_COMMAND
+	];
 	const name = shell.split(/[\\/]/u).pop()?.toLowerCase() ?? "";
 	if (name.includes("fish")) return mode === "clean" ? [
 		"--no-config",
@@ -963,7 +1311,7 @@ function runShellCommand(file, args, options) {
 function parseShellSample(stdout, maxEntries = SHELL_SAMPLE_DEFAULTS.maxEntries) {
 	const values = {};
 	let count = 0;
-	for (const entry of stdout.split("\0")) {
+	for (const entry of stdout.replace(/^\uFEFF/u, "").split("\0")) {
 		if (!entry) continue;
 		const separator = entry.indexOf("=");
 		if (separator <= 0) continue;
@@ -981,14 +1329,43 @@ function parseShellSample(stdout, maxEntries = SHELL_SAMPLE_DEFAULTS.maxEntries)
 		truncated: false
 	};
 }
+/** Minimal child environment: no plugin secrets, reproducible output. */
+function shellSampleChildEnv(platform, shell, env = process.env) {
+	if (platform === "win32" && isPowerShell(shell)) {
+		const systemRoot = env.SystemRoot ?? env.WINDIR ?? "C:\\Windows";
+		const userProfile = env.USERPROFILE ?? env.HOME ?? "C:\\";
+		const temp = env.TEMP ?? `${systemRoot}\\Temp`;
+		return {
+			SystemRoot: systemRoot,
+			WINDIR: systemRoot,
+			SystemDrive: env.SystemDrive ?? "C:",
+			ComSpec: env.ComSpec ?? `${systemRoot}\\System32\\cmd.exe`,
+			USERPROFILE: userProfile,
+			HOME: userProfile,
+			TEMP: temp,
+			TMP: env.TMP ?? temp,
+			PATH: `${systemRoot}\\System32;${systemRoot}`,
+			PATHEXT: ".COM;.EXE;.BAT;.CMD"
+		};
+	}
+	return {
+		HOME: env.HOME ?? "/",
+		PATH: "/usr/local/bin:/usr/bin:/bin",
+		TERM: "dumb",
+		LANG: "C"
+	};
+}
 /**
 * Run the fixed sampling command. Throws `E_PROVIDER_FAILED` when the platform
-* has no POSIX shell, no allowlisted binary exists, or the command fails.
+* has no allowlisted shell, no candidate binary exists, or the command fails.
 */
 async function sampleShellEnvironment(options = {}) {
-	if ((options.platform ?? process.platform) === "win32") throw new EnvError(ErrorCode.providerFailed, "shell sampling is not available on Windows; use the registry domains");
-	const shell = await (options.resolveShell ?? defaultResolveShell)();
-	if (!shell) throw new EnvError(ErrorCode.providerFailed, `no allowlisted shell found (${SHELL_SAMPLE_CANDIDATES.join(", ")})`);
+	const platform = options.platform ?? process.platform;
+	const shell = await (options.resolveShell ?? (() => defaultResolveShell(platform)))();
+	if (!shell) {
+		const candidates = platform === "win32" ? windowsShellSampleCandidates() : SHELL_SAMPLE_CANDIDATES;
+		throw new EnvError(ErrorCode.providerFailed, `no allowlisted shell found (${candidates.join(", ")})`);
+	}
 	const run = options.run ?? runShellCommand;
 	const mode = options.mode ?? SHELL_SAMPLE_DEFAULTS.mode;
 	let stdout;
@@ -996,12 +1373,7 @@ async function sampleShellEnvironment(options = {}) {
 		({stdout} = await run(shell, shellSampleArgs(shell, mode), {
 			timeout: options.timeoutMs ?? SHELL_SAMPLE_DEFAULTS.timeoutMs,
 			maxBuffer: options.maxBytes ?? SHELL_SAMPLE_DEFAULTS.maxBytes,
-			env: {
-				HOME: process.env.HOME ?? "/",
-				PATH: "/usr/local/bin:/usr/bin:/bin",
-				TERM: "dumb",
-				LANG: "C"
-			}
+			env: shellSampleChildEnv(platform, shell)
 		}));
 	} catch (error) {
 		throw new EnvError(ErrorCode.providerFailed, `shell sampling failed: ${messageOf$1(error)}`);
@@ -1163,8 +1535,9 @@ var EnvSystemService = class extends Service {
 			platform: deps.platform ?? process.platform,
 			readWindows: deps.readWindows ?? readWindows,
 			writeWindows: deps.writeWindows ?? writeWindows,
-			readPosix: deps.readPosix ?? readPosix,
-			writePosix: deps.writePosix ?? writePosix,
+			readPosix: deps.readPosix ?? readPosixProfiles,
+			writePosix: deps.writePosix ?? writePosixProfiles,
+			...deps.readShell ? { readShell: deps.readShell } : {},
 			isElevated: deps.isElevated ?? isElevatedWindows
 		};
 		this.elevationDeps = {
@@ -1241,7 +1614,8 @@ var EnvSystemService = class extends Service {
 			reads: windows ? [
 				"user",
 				"sys",
-				"volatile"
+				"volatile",
+				"shell"
 			] : ["user", "shell"],
 			writes: windows ? this.machineAllowed() ? ["user", "sys"] : ["user"] : ["user"]
 		};
@@ -1287,8 +1661,8 @@ var EnvSystemService = class extends Service {
 			platform: this.deps.platform,
 			readRegistry: (scope) => this.deps.readWindows(scope),
 			readProfile: () => this.deps.readPosix(),
-			readShell: () => readShellProfiles(),
-			...this.config.sampleShell && this.deps.platform !== "win32" ? { sampleShell: async () => {
+			readShell: () => this.deps.readShell ? this.deps.readShell() : this.deps.platform === "win32" ? readWindowsShellProfiles() : readShellProfiles(),
+			...this.config.sampleShell ? { sampleShell: async () => {
 				const sampled = await sampleShellEnvironment({
 					platform: this.deps.platform,
 					mode: this.config.shellSampleMode
@@ -1416,4 +1790,4 @@ function apply(ctx, config) {
 	const service = new EnvSystemService(ctx, config, { writeWindows: writeWindowsWithBroadcast });
 	ctx.effect(() => service.start(), "dsh-env-system: inventory warmup");
 }
-export { Config, ENVIRONMENT_BROADCAST_CHANNEL, EnvSystemService, OS_DOMAINS, OS_MERGE_ORDER, OsInventoryCache, REGISTRY_PATHS, SHELL_SAMPLE_CANDIDATES, SHELL_SAMPLE_COMMAND, SHELL_SAMPLE_DEFAULTS, apply, broadcastWindowsEnvironment, classifyRegistryError, describeElevation, isElevatedWindows, isSecretName, mergeDomains, name, parseRegQuery, parseShellProfile, parseShellSample, posixProfilePath, readOsDomains, readPosix, readShellProfiles, readWindows, registryValueType, runShellCommand, sampleShellEnvironment, sanitizeEnv, shellProfileFiles, shellSampleArgs, syncSystemScope, syncUserScope, writePosix, writeWindows, writeWindowsWithBroadcast };
+export { Config, ENVIRONMENT_BROADCAST_CHANNEL, EnvSystemService, OS_DOMAINS, OS_MERGE_ORDER, OsInventoryCache, POWERSHELL_SAMPLE_COMMAND, REGISTRY_PATHS, SHELL_SAMPLE_CANDIDATES, SHELL_SAMPLE_COMMAND, SHELL_SAMPLE_DEFAULTS, apply, broadcastWindowsEnvironment, classifyRegistryError, describeElevation, isElevatedWindows, isSecretName, mergeDomains, name, parsePowerShellProfile, parseRegQuery, parseShellProfile, parseShellSample, posixProfilePath, posixProfileTargets, powershellProfileFiles, readOsDomains, readPosix, readPosixProfiles, readShellProfiles, readWindows, readWindowsShellProfiles, registryValueType, runShellCommand, sampleShellEnvironment, sanitizeEnv, shellProfileFiles, shellSampleArgs, shellSampleChildEnv, syncSystemScope, syncUserScope, windowsShellSampleCandidates, writePosix, writePosixProfiles, writeWindows, writeWindowsWithBroadcast };

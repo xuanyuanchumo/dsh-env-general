@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -6,9 +6,12 @@ import { Context } from "@deepseek-ai/cordis";
 import {
   EnvSystemService,
   mergeDomains,
+  parsePowerShellProfile,
   parseShellProfile,
+  powershellProfileFiles,
   readOsDomains,
   readShellProfiles,
+  readWindowsShellProfiles,
   shellProfileFiles,
   type EnvSystemDeps,
 } from "../src/index.js";
@@ -78,6 +81,118 @@ describe("shell profile parsing", () => {
     const parsed = parseShellProfile("export PATH=$PATH:/a\nexport PATH=/b");
     expect(parsed.values.PATH).toBe("/b");
     expect(parsed.unresolved).toEqual([]);
+  });
+});
+
+describe("PowerShell profile parsing", () => {
+  it("reads unconditional $env and Set-Item assignments at column zero", () => {
+    const parsed = parsePowerShellProfile(
+      [
+        "\uFEFF# comment",
+        "$env:JAVA_HOME = 'C:\\Program Files\\Java\\jdk-25'",
+        '$env:MAVEN_OPTS = "-Xmx1g" # note',
+        "Set-Item -Path Env:EDITOR -Value 'code'",
+        "set-item -path 'Env:GRADLE_HOME' -value 'C:\\gradle'",
+        "$env:LITERAL_DOLLAR = '$HOME'",
+        '  $env:INDENTED = "skip"',
+        'if ($true) { $env:ONE_LINE = "skip" }',
+        "$env:EMPTY = ''",
+      ].join("\r\n"),
+    );
+    expect(parsed.values).toEqual({
+      JAVA_HOME: "C:\\Program Files\\Java\\jdk-25",
+      MAVEN_OPTS: "-Xmx1g",
+      EDITOR: "code",
+      GRADLE_HOME: "C:\\gradle",
+      LITERAL_DOLLAR: "$HOME",
+    });
+    expect(parsed.unresolved).toEqual([]);
+  });
+
+  it("marks expansion values unresolved and clears them on a later literal", () => {
+    const parsed = parsePowerShellProfile(
+      [
+        '$env:PATH = "$env:JAVA_HOME\\bin;$env:PATH"',
+        "$env:TOOL = (Get-Command node).Source",
+        '$env:JAVA_HOME = "C:\\jdk"',
+        '$env:ESCAPED = "`$literal"',
+      ].join("\n"),
+    );
+    expect(parsed.values.PATH).toBe("$env:JAVA_HOME\\bin;$env:PATH");
+    expect(parsed.values.TOOL).toBe("(Get-Command node).Source");
+    expect(parsed.values.JAVA_HOME).toBe("C:\\jdk");
+    expect(parsed.values.ESCAPED).toBe("$literal");
+    expect(parsed.unresolved).toEqual(["PATH", "TOOL"]);
+  });
+
+  it("handles doubled quotes, trailing comments and malformed values", () => {
+    expect(
+      parsePowerShellProfile(
+        [
+          "$env:QUOTE = 'it''s' # comment",
+          '$env:TEXT = "say ""hi"""',
+          "$env:BROKEN = 'unterminated",
+          '$env:BROKEN_DOUBLE = "unterminated',
+          "$env:TRAILING = 'value' extra",
+          "PATH_LOOKALIKE = 'ignored'",
+        ].join("\n"),
+      ),
+    ).toEqual({ values: { QUOTE: "it's", TEXT: 'say "hi"' }, unresolved: [] });
+  });
+});
+
+describe("Windows shell profile inventory", () => {
+  it("lists PowerShell 7 and Windows PowerShell candidates with pwsh last", () => {
+    const home = join(tmpdir(), "dsh-env-ps-home");
+    const oneDrive = join(tmpdir(), "dsh-env-ps-onedrive");
+    const files = powershellProfileFiles(home, { OneDrive: oneDrive });
+    const pwsh7 = join(home, "Documents", "PowerShell", "Microsoft.PowerShell_profile.ps1");
+    const ps51 = join(home, "Documents", "WindowsPowerShell", "Microsoft.PowerShell_profile.ps1");
+    expect(files).toContain(pwsh7);
+    expect(files).toContain(ps51);
+    expect(files).toContain(join(oneDrive, "Documents", "PowerShell", "profile.ps1"));
+    expect(files.indexOf(join(home, "Documents", "WindowsPowerShell", "profile.ps1"))).toBeLessThan(
+      files.indexOf(join(home, "Documents", "PowerShell", "profile.ps1")),
+    );
+    expect(new Set(files).size).toBe(files.length);
+  });
+
+  it("merges Git Bash rc files and PowerShell profiles with pwsh 7 winning", async () => {
+    const home = await tempDir();
+    await writeFile(join(home, ".bashrc"), "export EDITOR=bash\nexport BASH_ONLY=1\n");
+    const ps51 = join(home, "Documents", "WindowsPowerShell");
+    const pwsh7 = join(home, "Documents", "PowerShell");
+    await mkdir(ps51, { recursive: true });
+    await mkdir(pwsh7, { recursive: true });
+    await writeFile(join(ps51, "Microsoft.PowerShell_profile.ps1"), "$env:EDITOR = 'ps51'\n");
+    await writeFile(join(pwsh7, "profile.ps1"), '$env:PATH = "$env:JAVA_HOME\\bin;$env:PATH"\n');
+    await writeFile(
+      join(pwsh7, "Microsoft.PowerShell_profile.ps1"),
+      "$env:EDITOR = 'pwsh7'\n$env:PATH = 'C:\\jdk\\bin;C:\\Windows'\n",
+    );
+
+    const read = await readWindowsShellProfiles(home, {});
+    expect(read.values).toEqual({
+      EDITOR: "pwsh7",
+      BASH_ONLY: "1",
+      PATH: "C:\\jdk\\bin;C:\\Windows",
+    });
+    expect(read.unresolved).toEqual([]);
+    expect(read.files).toHaveLength(4);
+    expect(read.files[0]).toBe(join(home, ".bashrc"));
+    expect(read.files.at(-1)).toBe(join(pwsh7, "Microsoft.PowerShell_profile.ps1"));
+  });
+
+  it("keeps unresolved keys when a later profile still expands them", async () => {
+    const home = await tempDir();
+    const pwsh7 = join(home, "Documents", "PowerShell");
+    await mkdir(pwsh7, { recursive: true });
+    await writeFile(
+      join(pwsh7, "Microsoft.PowerShell_profile.ps1"),
+      '$env:PATH = "$env:JAVA_HOME\\bin;$env:PATH"\n',
+    );
+    const read = await readWindowsShellProfiles(home, {});
+    expect(read.unresolved).toEqual(["PATH"]);
   });
 });
 
@@ -175,9 +290,36 @@ describe("OS domain inventory", () => {
     expect(byId.get("volatile")?.available).toBe(false);
   });
 
-  it("reports shell as unavailable on Windows", async () => {
-    const domains = await readOsDomains(["shell"], { platform: "win32" });
-    expect(domains[0]).toMatchObject({ available: false, values: {} });
+  it("reads PowerShell and Git Bash profiles in the Windows shell domain", async () => {
+    const domains = await readOsDomains(["shell"], {
+      platform: "win32",
+      readShell: async () => ({
+        files: ["C:\\Users\\me\\Documents\\PowerShell\\Microsoft.PowerShell_profile.ps1"],
+        values: { EDITOR: "code" },
+        unresolved: ["PATH"],
+      }),
+    });
+    expect(domains[0]).toMatchObject({
+      id: "shell",
+      available: true,
+      writable: false,
+      values: { EDITOR: "code" },
+      unresolved: ["PATH"],
+      source: "C:\\Users\\me\\Documents\\PowerShell\\Microsoft.PowerShell_profile.ps1",
+    });
+  });
+
+  it("explains an empty Windows shell inventory without hiding the domain", async () => {
+    const domains = await readOsDomains(["shell"], {
+      platform: "win32",
+      readShell: async () => ({ files: [], values: {}, unresolved: [] }),
+    });
+    expect(domains[0]).toMatchObject({
+      available: true,
+      writable: false,
+      values: {},
+      source: "未找到 PowerShell 或 shell 配置文件",
+    });
   });
 
   it("isolates a failing profile read from the rest of the inventory", async () => {
@@ -226,6 +368,11 @@ describe("EnvSystemService.domains", () => {
     writeWindows: vi.fn(async () => undefined),
     readPosix: vi.fn(async () => ({ K: "profile" })),
     writePosix: vi.fn(async () => undefined),
+    readShell: vi.fn(async () => ({
+      files: ["~/.profile"],
+      values: { K: "shell" },
+      unresolved: [],
+    })),
     isElevated: vi.fn(async () => true),
   });
 

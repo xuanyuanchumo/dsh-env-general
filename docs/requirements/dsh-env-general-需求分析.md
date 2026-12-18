@@ -381,6 +381,8 @@ interface RuntimeOverrides {
 
 全界面组件与子系统评审收口（v0.9.68）：写工具完成后的读缓存失效必须先于订阅者唤醒，保证订阅者同步发起的刷新请求不会携带写前 ETag 而收到陈旧 304；项目绑定/项目激活、运行时探测、.env 导入等异步动作必须在渲染前同步防重入，并在忙碌时锁定输入；文件导入重选同一文件必须重新读取，来源弹窗关闭/切换时须取消在途请求且错误态不得同时显示加载中；诊断页筛选须可一键清空且无诊断项时禁用「一键修复」；审计页作用域切换与导出格式须暴露 `aria-pressed`，审计加载中禁用下载；运行时页显示计数须计入已隐藏卡片并展示探测忙碌态；运行时/项目等弹窗完成后统一走 `planDone`，同步刷新总览、OS 快照与已揭示明文。
 
+终端环境与 Shell 兼容（v0.9.69）：POSIX 写入 `~/.profile` 受管块时须同步更新已存在的 bash/zsh/fish 启动文件（不新建缺失文件，fish 使用 `set -gx` 方言并保留 PATH `$VAR` 展开）；Windows `shell` 域须可读（Git Bash rc 与 PowerShell 5.1/7 profile 静态解析，pwsh 7 覆盖 5.1，只读），`capabilities().reads` 与 `env_os` 默认域同步包含 `shell`；`sampleShell` 显式开启时支持 Windows PowerShell 最小环境采样，默认 `clean` 不读 profile；宿主模型 shell 与 PTY 为 profile-free 启动且子进程会清洗 `DSH_*`，写入仅对新终端或重启后的宿主生效，不承诺热更新当前宿主进程。
+
 全界面组件与子系统一致性评审（v0.9.67）：生效变量计数必须以服务端总数（`effectiveCount`）为准，超过单次 2000 条上限时支持继续分页加载并在总览/变量页显示“已加载/总数”，owned 列表达到载入上限时需提示未载入数量；快照页与总览快照计数必须按当前作用域从全部快照中筛选，不得由服务端按 scope 预过滤导致“全部作用域”失去意义。切换作用域时需清空旧作用域数据与旧错误并重置滚动位置；写操作完成或手动刷新后必须清除已揭示的明文并收集新错误，防止展示过期密钥。掩码密钥必须支持编辑轮换（不回显旧值、要求输入新值，允许 mask 策略），PATH 变量改名离开 PATH 时追加/前置策略自动回落为 replace。只读作用域的 PATH 面板必须禁用“设为当前”并说明原因，运行时命中全被遮蔽时显示状态；弹窗内的筛选输入按 Esc 清空时不得顺带关闭宿主弹窗（Modal 需尊重 `defaultPrevented`），错误 Toast 使用 `alert` 语义。运行时选择弹窗需防重入并提供搜索 Esc/全选/清空；运行时导入弹窗改为挂载时与显式 Enter/按钮触发扫描，不得每次按键请求，应用成功后通知刷新；锁文件写入/应用成功后同样刷新；版本源导入期间锁定所有写操作；安装进行中禁止删除其他版本；系统环境/运行时筛选后滚动复位；总览后台任务列表可展开全部/收起。宿主兼容性继续保持不限制上界，由挂载时能力探测兜底。
 
 ## 6.4 版本源与镜像
@@ -1078,11 +1080,11 @@ after: mask(b.get(k))
 
 ## 10.7 兼容性
 
-- Windows 10/11：注册表用户级 / 系统级；PowerShell 与 CMD 刷新策略。
+- Windows 10/11：注册表用户级 / 系统级；PowerShell 7 / Windows PowerShell 5.1 与 Git Bash 配置文件只读盘点；PowerShell 可选受控采样；CMD 继承注册表与父进程环境。
 
-- macOS：zsh 为主，兼容 bash；launchd 环境差异需说明。
+- macOS：zsh 为主，兼容 bash；同步已存在的 `.zprofile`/`.zshrc`/`.bash_profile`/`.bashrc`/`.profile` 受管块；launchd 环境差异需说明。
 
-- Linux：bash/zsh/fish 的 rc 文件。
+- Linux：bash/zsh/fish 的 `~/.profile` 与已存在 rc 受管块；fish 使用 `set -gx` 方言。
 
 - 版本管理器：nvm ≥ 0.39、sdkman ≥ 5、pyenv ≥ 2、rustup ≥ 1.26。
 

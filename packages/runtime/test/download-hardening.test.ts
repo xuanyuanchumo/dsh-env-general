@@ -212,6 +212,21 @@ describe("bounded retries", () => {
     expect(await readFile(partialPath(url, target), "utf8")).toBe(body.slice(0, 4));
   });
 
+  it("maps an external abort while waiting for headers to E_ABORTED", async () => {
+    const dir = await scratch("dsh-env-headers-abort-");
+    const url = await serve(() => {
+      // Never send headers: the request stays pending until the caller cancels.
+    });
+    const controller = new AbortController();
+    const pending = download(url, join(dir, "archive.tar.gz"), {
+      timeoutMs: 5_000,
+      retries: 0,
+      signal: controller.signal,
+    });
+    setTimeout(() => controller.abort(), 30);
+    await expect(pending).rejects.toMatchObject({ code: ErrorCode.aborted });
+  });
+
   it("maps an external abort during the response body to E_ABORTED", async () => {
     const dir = await scratch("dsh-env-body-abort-");
     const body = "0123456789";

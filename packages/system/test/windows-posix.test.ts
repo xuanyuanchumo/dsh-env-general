@@ -1,4 +1,5 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -11,7 +12,13 @@ import {
   registryValueType,
   writeWindows,
 } from "../src/windows.js";
-import { readPosix, writePosix } from "../src/posix.js";
+import {
+  posixProfileTargets,
+  readPosix,
+  readPosixProfiles,
+  writePosix,
+  writePosixProfiles,
+} from "../src/posix.js";
 
 const temporary: string[] = [];
 
@@ -257,6 +264,105 @@ describe("POSIX profile block", () => {
 
   it("returns an empty map when the profile does not exist", async () => {
     expect(await readPosix(join(tmpdir(), `missing-${Date.now()}`))).toEqual({});
+  });
+
+  it("rethrows non-ENOENT read errors instead of treating them as empty", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dsh-env-posix-dir-"));
+    temporary.push(dir);
+    await expect(readPosix(dir)).rejects.toThrow();
+  });
+
+  it("skips non-file rc candidates and quotes literal dollar values", async () => {
+    const home = await mkdtemp(join(tmpdir(), "dsh-env-posix-candidates-"));
+    temporary.push(home);
+    await mkdir(join(home, ".zshrc"));
+    await writePosix({ set: { LITERAL: "$HOME/bin" }, unset: [] }, join(home, ".profile"));
+    expect(await posixProfileTargets(home)).toEqual([
+      { file: join(home, ".profile"), dialect: "posix" },
+    ]);
+    expect(await readFile(join(home, ".profile"), "utf8")).toContain("export LITERAL='$HOME/bin'");
+  });
+
+  it("decodes fish escapes, unquoted words and unterminated stanzas", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dsh-env-fish-decode-"));
+    temporary.push(dir);
+    const file = join(dir, "config.fish");
+    await writeFile(
+      file,
+      [
+        "# >>> dsh-env-general >>>",
+        'set -gx A "a\\"b\\$c\\\\d"',
+        "set -gx B 'it\\'s \\\\ok'",
+        "set -gx C plain\\ value",
+        'set -gx D "unterminated',
+        "set -gx E 'unterminated",
+        "set -gx TRAIL tail\\",
+        "# <<< dsh-env-general <<<",
+      ].join("\n"),
+    );
+    expect(await readPosix(file)).toEqual({
+      A: 'a"b$c\\d',
+      B: "it's \\ok",
+      C: "plain value",
+      D: "unterminated",
+      E: "unterminated",
+      TRAIL: "tail\\",
+    });
+  });
+
+  it("updates existing bash/zsh profiles and never creates missing candidates", async () => {
+    const home = await mkdtemp(join(tmpdir(), "dsh-env-posix-multi-"));
+    temporary.push(home);
+    await writeFile(join(home, ".profile"), "# old profile\n");
+    await writeFile(join(home, ".bashrc"), "export KEEP=bashrc\n");
+    await writeFile(join(home, ".zshrc"), "export KEEP=zshrc\n");
+    const changes = {
+      set: { FOO: "a b", PATH: "$DSH_NODE_HOME/bin:/usr/bin" },
+      unset: [] as string[],
+    };
+
+    await writePosixProfiles(changes, home);
+
+    const targets = await posixProfileTargets(home);
+    expect(
+      targets.map((target) => target.file.slice(home.length + 1).replaceAll("\\", "/")),
+    ).toEqual([".profile", ".bashrc", ".zshrc"]);
+    for (const name of [".profile", ".bashrc", ".zshrc"]) {
+      const text = await readFile(join(home, name), "utf8");
+      expect(text).toContain("# >>> dsh-env-general >>>");
+      expect(text).toContain("export FOO='a b'");
+      expect(text).toContain("export PATH=$DSH_NODE_HOME'/bin:/usr/bin'");
+    }
+    expect(existsSync(join(home, ".bash_profile"))).toBe(false);
+    expect(existsSync(join(home, ".zprofile"))).toBe(false);
+    expect(await readPosixProfiles(home)).toEqual(changes.set);
+
+    await writePosixProfiles({ set: {}, unset: ["FOO", "PATH"] }, home);
+    expect(await readPosixProfiles(home)).toEqual({});
+    expect(await readFile(join(home, ".zshrc"), "utf8")).toContain("export KEEP=zshrc");
+  });
+
+  it("writes fish config with fish syntax and round-trips PATH references", async () => {
+    const home = await mkdtemp(join(tmpdir(), "dsh-env-posix-fish-"));
+    temporary.push(home);
+    await mkdir(join(home, ".config", "fish"), { recursive: true });
+    const fishFile = join(home, ".config", "fish", "config.fish");
+    await writeFile(fishFile, "set -gx KEEP old\n");
+    const set = {
+      FOO: "it's $HOME",
+      PATH: "$DSH_NODE_HOME/bin:${HOME}suffix",
+      QUOTE: 'say "hi" (x)',
+    };
+
+    await writePosixProfiles({ set, unset: [] }, home);
+
+    const text = await readFile(fishFile, "utf8");
+    expect(text).toContain("set -gx KEEP old");
+    expect(text).toContain("set -gx FOO 'it\\'s $HOME'");
+    expect(text).toContain("set -gx PATH \"$DSH_NODE_HOME\"'/bin:'{$HOME}'suffix'");
+    expect(text).toContain("set -gx QUOTE 'say \"hi\" (x)'");
+    expect(await readPosix(fishFile)).toEqual(set);
+    expect(await readPosixProfiles(home)).toEqual(set);
   });
 });
 

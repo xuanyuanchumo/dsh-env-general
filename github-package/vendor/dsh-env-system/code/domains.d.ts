@@ -5,6 +5,9 @@
  * @module dsh-env-system/domains
  */
 import { type WindowsScope } from "./windows.js";
+import { type ShellProfileRead } from "./shell-profiles.js";
+export { parsePowerShellProfile, parseShellProfile, powershellProfileFiles, readShellProfiles, readWindowsShellProfiles, shellProfileFiles, } from "./shell-profiles.js";
+export type { ShellProfileRead } from "./shell-profiles.js";
 /** Every domain a read may cover. */
 export declare const OS_DOMAINS: readonly ["process", "user", "sys", "volatile", "shell"];
 /** One readable environment domain. */
@@ -23,13 +26,6 @@ export interface OsDomainRead {
     /** Shell keys whose text still contains an expansion and is not a literal. */
     unresolved?: string[];
 }
-/** Shell rc inventory with provenance. */
-export interface ShellProfileRead {
-    files: string[];
-    values: Record<string, string>;
-    /** Keys whose value contains `$`, `${…}` or backticks rather than a literal. */
-    unresolved: string[];
-}
 /** Injectable readers, primarily for hermetic tests. */
 export interface OsDomainDeps {
     platform?: NodeJS.Platform;
@@ -43,20 +39,6 @@ export interface OsDomainDeps {
     machineWritable?: boolean;
     elevated?: boolean;
 }
-/** Candidate shell rc files, in the order a login shell would source them. */
-export declare function shellProfileFiles(home?: string): string[];
-/**
- * Parse `export KEY=VALUE`, bare `KEY=VALUE` and fish `set -gx KEY VALUE` lines
- * at column zero. Lines inside `if`/function bodies are indented and therefore
- * skipped: the reader reports what a shell would export, not what it might
- * conditionally export.
- */
-export declare function parseShellProfile(text: string): {
-    values: Record<string, string>;
-    unresolved: string[];
-};
-/** Read every existing rc file; later files win, matching shell sourcing order. */
-export declare function readShellProfiles(files?: string[]): Promise<ShellProfileRead>;
 /**
  * Read the requested domains. A domain that cannot be read reports why instead
  * of failing the whole inventory, so a panel can still show the others.

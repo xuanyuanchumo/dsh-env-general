@@ -74,7 +74,7 @@ function defaultOsDomains(ctx: Context): OsDomain[] {
     (OS_DOMAINS as readonly string[]).includes(id),
   );
   if (picked.length > 0) return picked;
-  return process.platform === "win32" ? ["user", "sys", "volatile"] : ["user", "shell"];
+  return process.platform === "win32" ? ["user", "sys", "volatile", "shell"] : ["user", "shell"];
 }
 
 /** Secret-classed keys whose clear text is visible in a revealed list row. */
@@ -592,8 +592,8 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
           type: "array",
           items: { type: "string" },
           description:
-            "Domains to read: process, user, sys, volatile, shell. Defaults per platform: " +
-            "user+sys+volatile on Windows, user+shell elsewhere.",
+            "Domains to read: process, user, sys, volatile, shell. Defaults follow the " +
+            "host capabilities: user+sys+volatile+shell on Windows, user+shell elsewhere.",
         },
         refresh: {
           type: "boolean",

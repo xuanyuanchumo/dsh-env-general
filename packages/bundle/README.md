@@ -7,7 +7,7 @@ Installing this package adds five profile layers through `cordis.patch.yml`:
 1. `dsh-env-core` — six-scope environment engine, plans, snapshots, diagnostics, project globs, `${VAR}` interpolation.
 2. `dsh-env-system` — Windows registry and POSIX shell providers, user/sys scope sync.
 3. `dsh-env-runtime` — runtime discovery, user-selected families, explicit installs only, background jobs, custom runtime families, activation.
-4. `dsh-env-tools` — 30 model-facing tools, vault refs and approval seam.
+4. `dsh-env-tools` — 43 model-facing tools, vault refs and approval seam.
 5. `dsh-env-client` — Web panel and loopback bridge.
 
 ```bash

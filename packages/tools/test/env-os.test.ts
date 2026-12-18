@@ -35,17 +35,14 @@ function defaultDomains(platform: NodeJS.Platform): OsDomainRead[] {
       source: "HKCU\\Volatile Environment",
       values: { LOGONSERVER: "\\\\dc01" },
     },
-    ...(platform === "linux"
-      ? [
-          {
-            id: "shell" as const,
-            available: true,
-            writable: false,
-            values: { FROM_RC: "$HOME/bin", LITERAL: "/opt/x" },
-            unresolved: ["FROM_RC"],
-          },
-        ]
-      : []),
+    {
+      id: "shell",
+      available: true,
+      writable: false,
+      source: platform === "win32" ? "PowerShell / Git Bash profiles" : "~/.profile",
+      values: { FROM_RC: "$HOME/bin", LITERAL: "/opt/x" },
+      unresolved: ["FROM_RC"],
+    },
   ];
 }
 
@@ -90,7 +87,7 @@ async function harness(input: HarnessOptions = {}) {
     write: async () => undefined,
     capabilities: () => ({
       platform,
-      reads: platform === "win32" ? ["user", "sys", "volatile"] : ["user", "shell"],
+      reads: platform === "win32" ? ["user", "sys", "volatile", "shell"] : ["user", "shell"],
       writes: ["user"],
     }),
     domains: async (ids?: readonly string[]) =>
@@ -119,7 +116,7 @@ describe("env_os read", () => {
     const { core, run } = await harness();
     const result = await run({ scope: "user", domains: ["user", "sys", "volatile"] });
     expect(result.platform).toBe(process.platform);
-    expect(result.scan).toMatchObject({ state: "ready", revision: 1, available: 3 });
+    expect(result.scan).toMatchObject({ state: "ready", revision: 1, available: 4 });
     expect(result.domains.map((row: { id: string }) => row.id)).toEqual([
       "user",
       "sys",
@@ -145,11 +142,9 @@ describe("env_os read", () => {
   it("defaults to the domains the host reports", async () => {
     const { core, run } = await harness();
     const result = await run({});
-    expect(result.domains.map((row: { id: string }) => row.id)).toEqual([
-      "user",
-      "sys",
-      "volatile",
-    ]);
+    expect(result.domains.map((row: { id: string }) => row.id)).toEqual(
+      process.platform === "win32" ? ["user", "sys", "volatile", "shell"] : ["user", "shell"],
+    );
     await core.dispose();
   });
 
@@ -264,15 +259,15 @@ describe("env_os import", () => {
   it("stages OS-only keys by default and imports through the plan path", async () => {
     const { core, run } = await harness();
     const staged = await run({ action: "import", scope: "user" });
-    expect(staged.keys).toEqual(["LOGONSERVER", "Shared", "SystemOnly"]);
+    expect(staged.keys).toEqual(["LITERAL", "LOGONSERVER", "Shared", "SystemOnly"]);
     expect(
       staged.diff
         .filter((row: { action: string }) => row.action !== "unchanged")
         .map((row: { action: string }) => row.action),
-    ).toEqual(["add", "add", "add"]);
+    ).toEqual(["add", "add", "add", "add"]);
 
     const applied = await run({ action: "import", scope: "user", dryRun: false });
-    expect(applied).toMatchObject({ applied: 3 });
+    expect(applied).toMatchObject({ applied: 4 });
     const listed = await core.list("user");
     expect(listed.entries.map((row) => row.key)).toContain("SystemOnly");
     await core.dispose();

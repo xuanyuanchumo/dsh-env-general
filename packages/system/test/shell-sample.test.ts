@@ -2,12 +2,15 @@ import { describe, expect, it, vi } from "vitest";
 
 import { ErrorCode } from "dsh-env-core";
 import {
+  POWERSHELL_SAMPLE_COMMAND,
   SHELL_SAMPLE_CANDIDATES,
   SHELL_SAMPLE_COMMAND,
   parseShellSample,
   runShellCommand,
   sampleShellEnvironment,
   shellSampleArgs,
+  shellSampleChildEnv,
+  windowsShellSampleCandidates,
 } from "../src/shell-sample.js";
 import { readOsDomains } from "../src/domains.js";
 
@@ -15,6 +18,12 @@ describe("shell sample parsing", () => {
   it("keeps well-formed NUL entries and skips malformed ones", () => {
     const parsed = parseShellSample("A=1\0B=two=2\0bad\0=empty\0not-ok=3\0\0C=\0");
     expect(parsed).toEqual({ values: { A: "1", B: "two=2", C: "" }, truncated: false });
+  });
+
+  it("drops a UTF-8 BOM emitted by Windows PowerShell", () => {
+    expect(parseShellSample("\uFEFFPath=C:\\Windows\\System32\0").values).toEqual({
+      Path: "C:\\Windows\\System32",
+    });
   });
 
   it("stops at the entry cap and reports truncation", () => {
@@ -57,12 +66,105 @@ describe("shell sampling", () => {
     expect(shellSampleArgs("/usr/bin/fish", "login")).toEqual(["-l", "-c", SHELL_SAMPLE_COMMAND]);
   });
 
-  it("rejects Windows before resolving a shell", async () => {
-    const resolveShell = vi.fn(async () => "/bin/bash");
-    await expect(sampleShellEnvironment({ platform: "win32", resolveShell })).rejects.toMatchObject(
-      { code: ErrorCode.providerFailed },
-    );
-    expect(resolveShell).not.toHaveBeenCalled();
+  it("uses fixed profile-free PowerShell arguments with a minimal child env", async () => {
+    const run = vi.fn(async () => ({ stdout: "Path=C:\\Windows\\System32\0CUSTOM=yes\0" }));
+    const pwsh = "C:\\Program Files\\PowerShell\\7\\pwsh.exe";
+    const sampled = await sampleShellEnvironment({
+      platform: "win32",
+      resolveShell: async () => pwsh,
+      run,
+    });
+    expect(sampled).toEqual({
+      shell: pwsh,
+      values: { Path: "C:\\Windows\\System32", CUSTOM: "yes" },
+      truncated: false,
+    });
+    const [file, args, options] = run.mock.calls[0]!;
+    expect(file).toBe(pwsh);
+    expect(args).toEqual(shellSampleArgs(pwsh));
+    expect(args).toEqual([
+      "-NoLogo",
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      POWERSHELL_SAMPLE_COMMAND,
+    ]);
+    expect(options.env).not.toHaveProperty("SECRET");
+    expect(options.env).not.toHaveProperty("TERM");
+    const root = process.env.SystemRoot ?? process.env.WINDIR ?? "C:\\Windows";
+    expect(options.env.PATH).toBe(`${root}\\System32;${root}`);
+  });
+
+  it("builds a minimal child environment with deterministic fallbacks", () => {
+    expect(shellSampleChildEnv("win32", "C:\\Program Files\\PowerShell\\7\\pwsh.exe", {})).toEqual({
+      SystemRoot: "C:\\Windows",
+      WINDIR: "C:\\Windows",
+      SystemDrive: "C:",
+      ComSpec: "C:\\Windows\\System32\\cmd.exe",
+      USERPROFILE: "C:\\",
+      HOME: "C:\\",
+      TEMP: "C:\\Windows\\Temp",
+      TMP: "C:\\Windows\\Temp",
+      PATH: "C:\\Windows\\System32;C:\\Windows",
+      PATHEXT: ".COM;.EXE;.BAT;.CMD",
+    });
+    expect(
+      shellSampleChildEnv(
+        "win32",
+        "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        {
+          WINDIR: "D:\\Windows",
+          HOME: "D:\\me",
+          TMP: "D:\\tmp",
+          ComSpec: "D:\\cmd.exe",
+          SystemDrive: "D:",
+        },
+      ),
+    ).toMatchObject({
+      SystemRoot: "D:\\Windows",
+      USERPROFILE: "D:\\me",
+      TEMP: "D:\\Windows\\Temp",
+      TMP: "D:\\tmp",
+      ComSpec: "D:\\cmd.exe",
+      SystemDrive: "D:",
+    });
+    expect(shellSampleChildEnv("linux", "/bin/bash", { HOME: "/home/me" })).toEqual({
+      HOME: "/home/me",
+      PATH: "/usr/local/bin:/usr/bin:/bin",
+      TERM: "dumb",
+      LANG: "C",
+    });
+    expect(shellSampleChildEnv("win32", "D:\\Git\\bin\\bash.exe", {})).toMatchObject({
+      HOME: "/",
+      TERM: "dumb",
+    });
+  });
+
+  it("keeps the Windows PowerShell login sample opt-in", () => {
+    expect(
+      shellSampleArgs("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "login"),
+    ).toEqual(["-NoLogo", "-NonInteractive", "-Command", POWERSHELL_SAMPLE_COMMAND]);
+  });
+
+  it("lists absolute Windows PowerShell candidates in resolution order", () => {
+    const candidates = windowsShellSampleCandidates({
+      ProgramFiles: "D:\\Program Files",
+      "ProgramFiles(x86)": "D:\\Program Files (x86)",
+      SystemRoot: "D:\\Windows",
+    });
+    expect(candidates).toEqual([
+      "D:\\Program Files\\PowerShell\\7\\pwsh.exe",
+      "D:\\Program Files\\PowerShell\\7-preview\\pwsh.exe",
+      "D:\\Program Files (x86)\\PowerShell\\7\\pwsh.exe",
+      "D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+    ]);
+    expect(windowsShellSampleCandidates({}).every((file) => file.startsWith("C:\\"))).toBe(true);
+  });
+
+  it("reports a missing allowlisted shell on Windows", async () => {
+    await expect(
+      sampleShellEnvironment({ platform: "win32", resolveShell: async () => undefined }),
+    ).rejects.toMatchObject({ code: ErrorCode.providerFailed });
   });
 
   it("reports a missing allowlisted shell", async () => {
@@ -73,11 +175,10 @@ describe("shell sampling", () => {
 
   it("samples the host shell when available, otherwise reports a provider error", async () => {
     if (process.platform === "win32") {
-      // On Windows none of the absolute POSIX candidates exist, so the default
-      // resolver returns undefined without invoking any process.
-      await expect(sampleShellEnvironment({ platform: "linux" })).rejects.toMatchObject({
-        code: ErrorCode.providerFailed,
-      });
+      const sampled = await sampleShellEnvironment({ platform: "win32" });
+      const pathKey = Object.keys(sampled.values).find((key) => key.toLowerCase() === "path");
+      expect(pathKey).toBeTruthy();
+      expect(sampled.values[pathKey!]).toBeTruthy();
       return;
     }
     const sampled = await sampleShellEnvironment({ platform: "linux" });

@@ -246,7 +246,8 @@ function defaultOsDomains(ctx) {
 	return process.platform === "win32" ? [
 		"user",
 		"sys",
-		"volatile"
+		"volatile",
+		"shell"
 	] : ["user", "shell"];
 }
 /** Secret-classed keys whose clear text is visible in a revealed list row. */
@@ -637,7 +638,7 @@ function envTools(ctx, options) {
 				domains: {
 					type: "array",
 					items: { type: "string" },
-					description: "Domains to read: process, user, sys, volatile, shell. Defaults per platform: user+sys+volatile on Windows, user+shell elsewhere."
+					description: "Domains to read: process, user, sys, volatile, shell. Defaults follow the host capabilities: user+sys+volatile+shell on Windows, user+shell elsewhere."
 				},
 				refresh: {
 					type: "boolean",

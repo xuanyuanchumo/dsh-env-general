@@ -1,7 +1,7 @@
 import { Service, type Context } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
 import { EnvError, ErrorCode, liveConfig } from "dsh-env-core";
-import { readPosix, writePosix } from "./posix.js";
+import { readPosixProfiles, writePosixProfiles } from "./posix.js";
 import { sanitizeEnv } from "./sanitize.js";
 import {
   readWindows,
@@ -10,7 +10,12 @@ import {
   type WindowsScope,
   type WindowsWriteScope,
 } from "./windows.js";
-import { readOsDomains, readShellProfiles, type OsDomain, type OsDomainRead } from "./domains.js";
+import { readOsDomains, type OsDomain, type OsDomainRead } from "./domains.js";
+import {
+  readShellProfiles,
+  readWindowsShellProfiles,
+  type ShellProfileRead as OsShellProfileRead,
+} from "./shell-profiles.js";
 import {
   OsInventoryCache,
   type OsInventory,
@@ -132,6 +137,8 @@ export interface EnvSystemDeps {
   writeWindows?: (scope: WindowsWriteScope, changes: SystemWrite) => Promise<void>;
   readPosix?: () => Promise<Record<string, string>>;
   writePosix?: (changes: SystemWrite) => Promise<void>;
+  /** Optional shell rc/profile reader; defaults by platform. */
+  readShell?: () => Promise<OsShellProfileRead>;
   isElevated?: () => Promise<boolean>;
 }
 
@@ -148,7 +155,9 @@ export interface ElevationDeps {
 /** System provider API exposed as `ctx.envSystem`. */
 export class EnvSystemService extends Service {
   readonly config: Config;
-  private readonly deps: Required<EnvSystemDeps>;
+  private readonly deps: Required<Omit<EnvSystemDeps, "readShell">> & {
+    readShell?: () => Promise<OsShellProfileRead>;
+  };
   private readonly elevationDeps: {
     env: NodeJS.ProcessEnv;
     execPath: string;
@@ -170,8 +179,9 @@ export class EnvSystemService extends Service {
       platform: deps.platform ?? process.platform,
       readWindows: deps.readWindows ?? readWindows,
       writeWindows: deps.writeWindows ?? writeWindows,
-      readPosix: deps.readPosix ?? readPosix,
-      writePosix: deps.writePosix ?? writePosix,
+      readPosix: deps.readPosix ?? readPosixProfiles,
+      writePosix: deps.writePosix ?? writePosixProfiles,
+      ...(deps.readShell ? { readShell: deps.readShell } : {}),
       isElevated: deps.isElevated ?? isElevatedWindows,
     };
     this.elevationDeps = {
@@ -260,9 +270,10 @@ export class EnvSystemService extends Service {
     const windows = this.deps.platform === "win32";
     return {
       platform: this.deps.platform,
-      // Windows exposes the machine store and the session's volatile store as
-      // read-only domains; POSIX keeps user values in shell rc files.
-      reads: windows ? ["user", "sys", "volatile"] : ["user", "shell"],
+      // Windows exposes the machine store, the session's volatile store and the
+      // PowerShell/Git Bash profile inventory as read-only domains; POSIX keeps
+      // user values in shell rc files.
+      reads: windows ? ["user", "sys", "volatile", "shell"] : ["user", "shell"],
       writes: windows ? (this.machineAllowed() ? ["user", "sys"] : ["user"]) : ["user"],
     };
   }
@@ -329,8 +340,13 @@ export class EnvSystemService extends Service {
       platform: this.deps.platform,
       readRegistry: (scope) => this.deps.readWindows(scope),
       readProfile: () => this.deps.readPosix(),
-      readShell: () => readShellProfiles(),
-      ...(this.config.sampleShell && this.deps.platform !== "win32"
+      readShell: () =>
+        this.deps.readShell
+          ? this.deps.readShell()
+          : this.deps.platform === "win32"
+            ? readWindowsShellProfiles()
+            : readShellProfiles(),
+      ...(this.config.sampleShell
         ? {
             sampleShell: async () => {
               const sampled = await sampleShellEnvironment({

@@ -11,6 +11,11 @@ function fakeDeps(platform: NodeJS.Platform): Required<EnvSystemDeps> {
     writeWindows: vi.fn(async () => undefined),
     readPosix: vi.fn(async () => ({ PATH: "/usr/bin" })),
     writePosix: vi.fn(async () => undefined),
+    readShell: vi.fn(async () => ({
+      files: ["profile.ps1"],
+      values: { SHELL_ONLY: "1" },
+      unresolved: [],
+    })),
     isElevated: vi.fn(async () => false),
   };
 }
@@ -77,7 +82,7 @@ describe("EnvSystemService", () => {
     const service = new EnvSystemService(ctx, config, fakeDeps("win32"));
     expect(service.capabilities()).toEqual({
       platform: "win32",
-      reads: ["user", "sys", "volatile"],
+      reads: ["user", "sys", "volatile", "shell"],
       writes: ["user"],
     });
     await expect(service.isElevated()).resolves.toBe(false);
@@ -227,11 +232,12 @@ describe("EnvSystemService", () => {
       const status = await service.scanStatus();
       expect(status).toMatchObject({
         state: "ready",
-        available: 3,
-        total: 3,
+        available: 4,
+        total: 4,
         stale: false,
       });
       expect(deps.readWindows).toHaveBeenCalledTimes(3);
+      expect(deps.readShell).toHaveBeenCalledTimes(1);
       dispose();
     } finally {
       vi.useRealTimers();

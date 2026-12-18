@@ -3,11 +3,11 @@
  * produce by running a fixed command, without taking any user-supplied input.
  *
  * Safety boundaries:
- * - POSIX only; Windows has no equivalent rc chain.
+ * - POSIX shells and Windows PowerShell 7 / Windows PowerShell 5.1 only.
  * - The binary is picked from a fixed allowlist, never from `PATH`.
- * - The command is the constant `env -0`; callers cannot pass arguments.
+ * - The command is a module constant; callers cannot pass arguments.
  * - The child gets a minimal environment (no plugin secrets) and a 2 s timeout.
- * - `clean` (default) skips rc files; `login` must be explicitly selected.
+ * - `clean` (default) skips rc/profile files; `login` must be explicitly selected.
  * - Output is capped at 256 KiB and parsed as NUL-separated `KEY=VALUE` pairs.
  * - Sampling is off by default and only runs when the host explicitly enables it.
  * @module dsh-env-system/shell-sample
@@ -16,13 +16,20 @@
 import { execFile } from "node:child_process";
 import { constants } from "node:fs";
 import { access } from "node:fs/promises";
+import { win32 } from "node:path";
 
 import { EnvError, ErrorCode } from "dsh-env-core";
 
-/** Constant command; no caller input reaches the shell. */
+/** Constant POSIX command; no caller input reaches the shell. */
 export const SHELL_SAMPLE_COMMAND = "env -0";
 
-/** Absolute candidates, tried in order; `PATH` is never consulted. */
+/** Constant PowerShell command emitting the same NUL-separated pair format. */
+export const POWERSHELL_SAMPLE_COMMAND =
+  "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; " +
+  "foreach ($e in [Environment]::GetEnvironmentVariables().GetEnumerator()) { " +
+  "[Console]::Out.Write([string]$e.Key + '=' + [string]$e.Value + [char]0) }";
+
+/** Absolute POSIX candidates, tried in order; `PATH` is never consulted. */
 export const SHELL_SAMPLE_CANDIDATES = [
   "/bin/bash",
   "/usr/bin/bash",
@@ -35,6 +42,19 @@ export const SHELL_SAMPLE_CANDIDATES = [
   "/bin/dash",
   "/usr/bin/dash",
 ] as const;
+
+/** Absolute Windows PowerShell candidates, tried in order; `PATH` is not read. */
+export function windowsShellSampleCandidates(env: NodeJS.ProcessEnv = process.env): string[] {
+  const programFiles = env.ProgramFiles || "C:\\Program Files";
+  const programFilesX86 = env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
+  const systemRoot = env.SystemRoot || env.WINDIR || "C:\\Windows";
+  return [
+    win32.join(programFiles, "PowerShell", "7", "pwsh.exe"),
+    win32.join(programFiles, "PowerShell", "7-preview", "pwsh.exe"),
+    win32.join(programFilesX86, "PowerShell", "7", "pwsh.exe"),
+    win32.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+  ];
+}
 
 /** How much of the user's shell configuration the child may read. */
 export type ShellSampleMode = "clean" | "login";
@@ -80,10 +100,17 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-async function defaultResolveShell(): Promise<string | undefined> {
-  for (const file of SHELL_SAMPLE_CANDIDATES) {
+function isPowerShell(shell: string): boolean {
+  const name = shell.split(/[\\/]/u).pop()?.toLowerCase() ?? "";
+  return name.includes("powershell") || name.startsWith("pwsh");
+}
+
+async function defaultResolveShell(platform: NodeJS.Platform): Promise<string | undefined> {
+  const windows = platform === "win32";
+  const candidates = windows ? windowsShellSampleCandidates() : SHELL_SAMPLE_CANDIDATES;
+  for (const file of candidates) {
     try {
-      await access(file, constants.X_OK);
+      await access(file, windows ? constants.F_OK : constants.X_OK);
       return file;
     } catch {
       // Try the next absolute candidate.
@@ -97,6 +124,11 @@ export function shellSampleArgs(
   shell: string,
   mode: ShellSampleMode = SHELL_SAMPLE_DEFAULTS.mode,
 ): string[] {
+  if (isPowerShell(shell)) {
+    return mode === "clean"
+      ? ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", POWERSHELL_SAMPLE_COMMAND]
+      : ["-NoLogo", "-NonInteractive", "-Command", POWERSHELL_SAMPLE_COMMAND];
+  }
   const name = shell.split(/[\\/]/u).pop()?.toLowerCase() ?? "";
   if (name.includes("fish")) {
     return mode === "clean"
@@ -144,7 +176,7 @@ export function parseShellSample(
 ): { values: Record<string, string>; truncated: boolean } {
   const values: Record<string, string> = {};
   let count = 0;
-  for (const entry of stdout.split("\0")) {
+  for (const entry of stdout.replace(/^\uFEFF/u, "").split("\0")) {
     if (!entry) continue;
     const separator = entry.indexOf("=");
     if (separator <= 0) continue;
@@ -157,26 +189,55 @@ export function parseShellSample(
   return { values, truncated: false };
 }
 
+/** Minimal child environment: no plugin secrets, reproducible output. */
+export function shellSampleChildEnv(
+  platform: NodeJS.Platform,
+  shell: string,
+  env: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  if (platform === "win32" && isPowerShell(shell)) {
+    const systemRoot = env.SystemRoot ?? env.WINDIR ?? "C:\\Windows";
+    const userProfile = env.USERPROFILE ?? env.HOME ?? "C:\\";
+    const temp = env.TEMP ?? `${systemRoot}\\Temp`;
+    return {
+      SystemRoot: systemRoot,
+      WINDIR: systemRoot,
+      SystemDrive: env.SystemDrive ?? "C:",
+      ComSpec: env.ComSpec ?? `${systemRoot}\\System32\\cmd.exe`,
+      USERPROFILE: userProfile,
+      HOME: userProfile,
+      TEMP: temp,
+      TMP: env.TMP ?? temp,
+      PATH: `${systemRoot}\\System32;${systemRoot}`,
+      PATHEXT: ".COM;.EXE;.BAT;.CMD",
+    };
+  }
+  return {
+    // A deliberately small environment: the rc file cannot read plugin
+    // secrets from the parent process and the result is reproducible.
+    HOME: env.HOME ?? "/",
+    PATH: "/usr/local/bin:/usr/bin:/bin",
+    TERM: "dumb",
+    LANG: "C",
+  };
+}
+
 /**
  * Run the fixed sampling command. Throws `E_PROVIDER_FAILED` when the platform
- * has no POSIX shell, no allowlisted binary exists, or the command fails.
+ * has no allowlisted shell, no candidate binary exists, or the command fails.
  */
 export async function sampleShellEnvironment(
   options: ShellSampleOptions = {},
 ): Promise<ShellSample> {
   const platform = options.platform ?? process.platform;
-  if (platform === "win32") {
-    throw new EnvError(
-      ErrorCode.providerFailed,
-      "shell sampling is not available on Windows; use the registry domains",
-    );
-  }
-  const resolveShell = options.resolveShell ?? defaultResolveShell;
+  const resolveShell = options.resolveShell ?? (() => defaultResolveShell(platform));
   const shell = await resolveShell();
   if (!shell) {
+    const candidates =
+      platform === "win32" ? windowsShellSampleCandidates() : SHELL_SAMPLE_CANDIDATES;
     throw new EnvError(
       ErrorCode.providerFailed,
-      `no allowlisted shell found (${SHELL_SAMPLE_CANDIDATES.join(", ")})`,
+      `no allowlisted shell found (${candidates.join(", ")})`,
     );
   }
   const run = options.run ?? runShellCommand;
@@ -186,14 +247,7 @@ export async function sampleShellEnvironment(
     ({ stdout } = await run(shell, shellSampleArgs(shell, mode), {
       timeout: options.timeoutMs ?? SHELL_SAMPLE_DEFAULTS.timeoutMs,
       maxBuffer: options.maxBytes ?? SHELL_SAMPLE_DEFAULTS.maxBytes,
-      env: {
-        // A deliberately small environment: the rc file cannot read plugin
-        // secrets from the parent process and the result is reproducible.
-        HOME: process.env.HOME ?? "/",
-        PATH: "/usr/local/bin:/usr/bin:/bin",
-        TERM: "dumb",
-        LANG: "C",
-      },
+      env: shellSampleChildEnv(platform, shell),
     }));
   } catch (error) {
     throw new EnvError(ErrorCode.providerFailed, `shell sampling failed: ${messageOf(error)}`);

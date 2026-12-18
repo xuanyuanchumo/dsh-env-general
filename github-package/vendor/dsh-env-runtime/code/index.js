@@ -782,6 +782,7 @@ async function downloadOnce(url, target, options) {
 				watchdog.reset();
 				return response;
 			} catch (error) {
+				if (options.signal?.aborted) throw new EnvError(ErrorCode.aborted, "download aborted");
 				if (watchdog.timedOut()) throw stalled();
 				throw new EnvError(ErrorCode.network, `download failed: ${error.message}`);
 			}
