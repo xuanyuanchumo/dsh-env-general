@@ -1,5 +1,10 @@
 import type { SettingsWriteResult } from "dsh-env-core";
-import type { SystemWrite, TerminalReportView, TerminalSampleSummary } from "./service.js";
+import type {
+  SystemWrite,
+  SystemWriteReport,
+  TerminalReportView,
+  TerminalSampleSummary,
+} from "./service.js";
 import type { SystemSafetyReport } from "./safety.js";
 
 /** Structural view of one OS environment domain. */
@@ -17,6 +22,8 @@ export interface SystemDomainRead {
 export interface SystemTarget {
   read(scope: "user" | "sys"): Promise<Record<string, string>>;
   write(scope: "user" | "sys", changes: SystemWrite): Promise<void>;
+  /** Optional richer write result: snapshot revision and guard warnings. */
+  writeReport?(scope: "user" | "sys", changes: SystemWrite): Promise<SystemWriteReport>;
   capabilities?(): { platform?: NodeJS.Platform; reads?: string[]; writes: string[] };
   /** Optional read-only inventory of the surrounding environment domains. */
   domains?(ids?: readonly string[]): Promise<SystemDomainRead[]>;
@@ -113,8 +120,20 @@ export async function syncSystemScope(
   if (keys.length === 0 && unset.size === 0) {
     return { scope: kind, written: false, set: [], unset: [] };
   }
-  await system.write(kind, { set, unset: [...unset] });
-  return { scope: kind, written: true, set: keys, unset: [...unset] };
+  const warnings: string[] = [];
+  if (system.writeReport) {
+    const report = await system.writeReport(kind, { set, unset: [...unset] });
+    warnings.push(...report.warnings);
+  } else {
+    await system.write(kind, { set, unset: [...unset] });
+  }
+  return {
+    scope: kind,
+    written: true,
+    set: keys,
+    unset: [...unset],
+    ...(warnings.length > 0 ? { warnings } : {}),
+  };
 }
 
 /** Push changed keys of a user scope into the OS user environment. */

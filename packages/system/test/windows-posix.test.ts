@@ -32,22 +32,30 @@ afterEach(async () => {
 
 function fakeRegistry(initial: Record<string, string>, ignoreWrites = false) {
   const state = { ...initial };
+  const types: Record<string, string> = {};
+  for (const name of Object.keys(state)) types[name] = "REG_SZ";
   const calls: string[][] = [];
   const run = async (args: readonly string[]): Promise<string> => {
     calls.push([...args]);
     if (args[0] === "query") {
       return [
         "HKEY_CURRENT_USER\\Environment",
-        ...Object.entries(state).map(([name, value]) => `    ${name}    REG_SZ    ${value}`),
+        ...Object.entries(state).map(
+          ([name, value]) => `    ${name}    ${types[name] ?? "REG_SZ"}    ${value}`,
+        ),
         "",
       ].join("\r\n");
     }
     if (args[0] === "add") {
       const key = args[3]!;
+      const type = args[5] ?? "REG_SZ";
       const value = args[7]!;
       const actual =
         Object.keys(state).find((name) => name.toLowerCase() === key.toLowerCase()) ?? key;
-      if (!ignoreWrites) state[actual] = value;
+      if (!ignoreWrites) {
+        state[actual] = value;
+        types[actual] = type;
+      }
       return "";
     }
     if (args[0] === "delete") {
@@ -57,11 +65,12 @@ function fakeRegistry(initial: Record<string, string>, ignoreWrites = false) {
         throw new EnvError(ErrorCode.providerFailed, "错误: 找不到指定的注册表项或值。");
       }
       delete state[actual];
+      delete types[actual];
       return "";
     }
     throw new Error(`unexpected reg args: ${args.join(" ")}`);
   };
-  return { run, state, calls };
+  return { run, state, types, calls };
 }
 
 describe("Windows registry parsing", () => {
@@ -85,9 +94,39 @@ describe("Windows registry parsing", () => {
     expect(parseRegQuery("HKEY_CURRENT_USER\\Environment\r\n    broken\r\n")).toEqual({});
   });
 
-  it("uses an expandable type only for values containing percent escapes", () => {
-    expect(registryValueType("%USERPROFILE%\\bin")).toBe("REG_EXPAND_SZ");
-    expect(registryValueType("D:\\tools")).toBe("REG_SZ");
+  it("uses an expandable type only for whitelisted keys that carry a variable reference", () => {
+    expect(registryValueType("PATH", "%USERPROFILE%\\bin")).toBe("REG_EXPAND_SZ");
+    expect(registryValueType("PSModulePath", "%ProgramFiles%\\Modules")).toBe("REG_EXPAND_SZ");
+    expect(registryValueType("PATH", "D:\\tools")).toBe("REG_SZ");
+    // R2: a literal percent sign in any other variable must stay literal.
+    expect(registryValueType("JAVA_HOME", "%USERPROFILE%\\jdk")).toBe("REG_SZ");
+    expect(registryValueType("REPORT_URL", "https://example.test/100%")).toBe("REG_SZ");
+  });
+
+  it("stores non-whitelisted percent values as REG_SZ and verifies the stored type", async () => {
+    const registry = fakeRegistry({ Path: "%SystemRoot%\\system32" });
+    await writeWindows(
+      "user",
+      { set: { PATH: "%SystemRoot%\\system32;D:\\tools", NOTE: "50% off" }, unset: [] },
+      registry.run,
+    );
+    expect(registry.types.Path).toBe("REG_EXPAND_SZ");
+    expect(registry.types.NOTE).toBe("REG_SZ");
+    expect(registry.state.NOTE).toBe("50% off");
+  });
+
+  it("rejects a write when the stored registry type differs from the requested type", async () => {
+    const downgrading = async (args: readonly string[]): Promise<string> =>
+      args[0] === "query"
+        ? "HKCU\\Environment\r\n    PSModulePath    REG_SZ    %ProgramFiles%\\Modules\r\n"
+        : "";
+    await expect(
+      writeWindows(
+        "user",
+        { set: { PSModulePath: "%ProgramFiles%\\Modules" }, unset: [] },
+        downgrading,
+      ),
+    ).rejects.toMatchObject({ code: ErrorCode.verifyFailed });
   });
 
   it("reads through an injected runner", async () => {

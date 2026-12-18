@@ -9557,6 +9557,8 @@
         "os.safety.risk.warn": "需留意",
         "os.safety.risk.high": "高风险",
         "os.safety.elevated": "已提权",
+        "os.safety.hardening": "纵深 {count}/5",
+        "os.safety.snapshots": "快照 {count}",
         "os.title": "系统环境域",
         "os.summary": "一致 {same} · 不同 {differs} · 仅系统 {osOnly} · 仅插件 {pluginOnly}",
         "os.filter": "筛选键或域",
@@ -9828,6 +9830,8 @@
         "os.safety.risk.warn": "review",
         "os.safety.risk.high": "high risk",
         "os.safety.elevated": "elevated",
+        "os.safety.hardening": "defence {count}/5",
+        "os.safety.snapshots": "snapshots {count}",
         "os.title": "Environment domains",
         "os.summary":
           "same {same} · differ {differs} · OS-only {osOnly} · plugin-only {pluginOnly}",
@@ -13053,6 +13057,18 @@
         const safety = data?.safety && typeof data.safety === "object" ? data.safety : null;
         const safetyRisk = String(safety?.risk ?? "ok");
         const safetyPaths = Array.isArray(safety?.paths) ? safety.paths : [];
+        const hardening =
+          safety?.hardening && typeof safety.hardening === "object" ? safety.hardening : null;
+        const layerCount = hardening
+          ? ["snapshots", "scopeLock", "linkDetection", "valueTypeWhitelist", "hijackOrder"].filter(
+              (name) => hardening[name] === true,
+            ).length
+          : 0;
+        const snapshotRows = Array.isArray(safety?.snapshots) ? safety.snapshots : [];
+        const snapshotCount = snapshotRows.reduce((sum, row) => sum + Number(row.count ?? 0), 0);
+        const snapshotTitle = snapshotRows
+          .map((row) => `${scopeLabelOf(String(row.scope))}: ${Number(row.count ?? 0)}`)
+          .join(" · ");
         const scanTime = scan?.finishedAt ? formatTime(scan.finishedAt) : "";
         const scanText = !scan
           ? data
@@ -13303,6 +13319,17 @@
                   ),
                 ),
                 safety.elevated ? badge(t("os.safety.elevated"), "path") : null,
+                hardening
+                  ? h(
+                      "span",
+                      {
+                        className: "dsh-env-muted",
+                        "data-testid": "os-safety-layers",
+                        title: snapshotTitle || void 0,
+                      },
+                      `${t("os.safety.hardening", { count: layerCount })} · ${t("os.safety.snapshots", { count: snapshotCount })}`,
+                    )
+                  : null,
               )
             : null,
           h(

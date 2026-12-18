@@ -43,11 +43,15 @@ import {
   guardSystemWrite,
   inspectPathValue,
   protectedKeys,
+  type HardeningLayers,
   type PathRisk,
   type ScopePathReport,
+  type SnapshotSummary,
   type StatPath,
   type SystemSafetyReport,
 } from "./safety.js";
+import { DEFAULT_SNAPSHOT_KEEP, listOsSnapshots, writeOsSnapshot } from "./snapshot.js";
+import { withScopeLock, type ScopeLockOptions } from "./scope-lock.js";
 
 /** Plugin configuration for system providers. */
 export interface Config {
@@ -80,6 +84,12 @@ export interface Config {
   inventoryWarmup?: boolean;
   /** Reuse a completed inventory for this long; 0 disables reuse. */
   inventoryCacheMs?: number;
+  /**
+   * R1: pre-write OS snapshots kept per scope under `<dataDir>/os-snapshots`.
+   * Older revisions are pruned after each write; set to 1 to keep only the
+   * latest snapshot. Credential-like values are stored as digests.
+   */
+  snapshotKeep?: number;
 }
 
 /** Schemastery schema of {@link Config}. */
@@ -106,6 +116,9 @@ export const Config: Schema<Config> = Schema.object({
     .default(30_000)
     .volatile()
     .description("Reuse a completed inventory for this many milliseconds"),
+  snapshotKeep: Schema.natural()
+    .default(DEFAULT_SNAPSHOT_KEEP)
+    .description("Pre-write OS snapshots kept per scope (1-50)"),
 }) as unknown as Schema<Config>;
 
 /** Write request accepted by the provider. */
@@ -167,7 +180,24 @@ export interface EnvSystemDeps {
   }) => Promise<{ shell: string; values: Record<string, string>; truncated: boolean }>;
   /** Injectable directory probe for the safety report. */
   statPath?: StatPath;
+  /**
+   * R1/R3 directory for pre-write snapshots and scope locks. Defaults to the
+   * core service's `dataDir`; when neither exists (bare embedders, hermetic
+   * tests) the guard still runs, but snapshots and the scope lock are skipped.
+   */
+  dataDir?: string;
+  /** Tuning for the per-scope cross-process write lock (R3). */
+  lockOptions?: ScopeLockOptions;
   isElevated?: () => Promise<boolean>;
+}
+
+/** Report returned by {@link EnvSystemService.writeReport}. */
+export interface SystemWriteReport {
+  scope: "user" | "sys";
+  /** Revision of the persisted pre-write snapshot, when one was written. */
+  snapshot?: { revision: number; createdAt: string };
+  /** Guard warnings and non-fatal hardening notes for the caller to surface. */
+  warnings: string[];
 }
 
 /** Read-only terminal management view returned by `envSystem.terminalInfo()`. */
@@ -214,11 +244,16 @@ export interface ElevationDeps {
 export class EnvSystemService extends Service {
   readonly config: Config;
   private readonly deps: Required<
-    Omit<EnvSystemDeps, "readShell" | "readTerminal" | "runShellSample" | "statPath">
+    Omit<
+      EnvSystemDeps,
+      "readShell" | "readTerminal" | "runShellSample" | "statPath" | "dataDir" | "lockOptions"
+    >
   > & {
     readShell?: () => Promise<OsShellProfileRead>;
   };
   private readonly statPath?: StatPath;
+  private readonly explicitDataDir?: string;
+  private readonly lockOptions?: ScopeLockOptions;
   private readonly elevationDeps: {
     env: NodeJS.ProcessEnv;
     execPath: string;
@@ -252,6 +287,8 @@ export class EnvSystemService extends Service {
     this.terminalReader = deps.readTerminal;
     this.sampleRunner = deps.runShellSample;
     this.statPath = deps.statPath;
+    this.explicitDataDir = deps.dataDir;
+    this.lockOptions = deps.lockOptions;
     this.deps = {
       platform: deps.platform ?? process.platform,
       readWindows: deps.readWindows ?? readWindows,
@@ -318,6 +355,22 @@ export class EnvSystemService extends Service {
       ipc: this.elevationDeps.ipc,
       exists: this.elevationDeps.exists,
     });
+  }
+
+  /**
+   * Directory that owns pre-write snapshots (R1) and scope locks (R3).
+   * Prefers an injected deps value (hermetic tests), then the core service's
+   * `dataDir`. Uses the owner context because Cordis rebinds `this.ctx` to
+   * the caller when the service is invoked through another plugin.
+   */
+  private dataDir(): string | undefined {
+    if (this.explicitDataDir !== undefined) return this.explicitDataDir;
+    const core = (
+      this.ownerContext as unknown as {
+        get?: (name: string) => { dataDir?: string } | undefined;
+      }
+    ).get?.("envCore");
+    return typeof core?.dataDir === "string" && core.dataDir.length > 0 ? core.dataDir : undefined;
   }
 
   /**
@@ -515,6 +568,19 @@ export class EnvSystemService extends Service {
 
   /** Apply changes to one OS scope and verify them. */
   async write(scope: "user" | "sys", changes: SystemWrite): Promise<void> {
+    await this.writeReport(scope, changes);
+  }
+
+  /**
+   * Apply changes to one OS scope with the full defence-in-depth chain and
+   * return non-fatal details (snapshot revision, guard warnings).
+   *
+   * Order: scope policy → first guard pass (fail fast before waiting) →
+   * scope lock (R3) → re-read inside the lock → second guard pass against the
+   * locked read → persisted pre-write snapshot (R1) → provider write with
+   * read-back → in-memory restore on failure.
+   */
+  async writeReport(scope: "user" | "sys", changes: SystemWrite): Promise<SystemWriteReport> {
     if (scope === "sys" && !this.machineAllowed()) {
       throw new EnvError(
         ErrorCode.scopeNotWritable,
@@ -527,38 +593,74 @@ export class EnvSystemService extends Service {
         "system scope is not supported on this platform",
       );
     }
+    const guardOptions = { protectCriticalKeys: this.config.protectCriticalKeys };
     const before = await this.read(scope);
     // One policy for every provider: critical variables, single-line values,
     // size limits, and PATH invariants. The guard reads `before` so an
     // idempotent rewrite of a protected key stays allowed.
-    guardSystemWrite(this.deps.platform, changes, before, {
-      protectCriticalKeys: this.config.protectCriticalKeys,
-    });
-    try {
-      await this.writeRaw(scope, changes);
-    } catch (error) {
-      const restore = restoreChanges(changes, before, this.deps.platform === "win32");
-      try {
-        await this.writeRaw(scope, restore);
-      } catch (rollbackError) {
-        const first = messageOf(error);
-        const second = messageOf(rollbackError);
-        throw new EnvError(
-          ErrorCode.providerFailed,
-          `OS write failed (${first}); automatic restore also failed (${second}). ` +
-            "Inspect the scope before retrying.",
-          { cause: error },
-        );
+    guardSystemWrite(this.deps.platform, changes, before, guardOptions);
+
+    const dataDir = this.dataDir();
+    const perform = async (): Promise<SystemWriteReport> => {
+      // Re-read once the lock is held: another process may have written
+      // between the first read and lock acquisition, and both the guard and
+      // the rollback restore must compare against the latest value.
+      const base = dataDir !== undefined ? await this.read(scope) : before;
+      const warnings =
+        dataDir !== undefined
+          ? guardSystemWrite(this.deps.platform, changes, base, guardOptions)
+          : [];
+      let snapshot: SystemWriteReport["snapshot"];
+      if (dataDir !== undefined) {
+        try {
+          const record = await writeOsSnapshot(
+            dataDir,
+            {
+              scope,
+              platform: this.deps.platform,
+              before: base,
+              changes: { set: Object.keys(changes.set), unset: [...changes.unset] },
+              reason: "write",
+            },
+            { keep: this.config.snapshotKeep ?? DEFAULT_SNAPSHOT_KEEP },
+          );
+          snapshot = { revision: record.revision, createdAt: record.createdAt };
+        } catch (error) {
+          // A snapshot is advisory: never block a guarded write because the
+          // snapshot directory is full or read-only. The in-memory restore
+          // still protects the current process.
+          warnings.push(`pre-write snapshot failed: ${messageOf(error)}`);
+        }
       }
-      const code = error instanceof EnvError ? error.code : ErrorCode.providerFailed;
-      throw new EnvError(code, `${messageOf(error)}; previous values were restored`, {
-        cause: error,
-      });
-    } finally {
-      // A write (including a rollback) can change the registry or profile even
-      // when it reports failure. Never let a pre-write snapshot survive it.
-      this.inventoryCache.invalidate();
-    }
+      try {
+        await this.writeRaw(scope, changes);
+      } catch (error) {
+        const restore = restoreChanges(changes, base, this.deps.platform === "win32");
+        try {
+          await this.writeRaw(scope, restore);
+        } catch (rollbackError) {
+          const first = messageOf(error);
+          const second = messageOf(rollbackError);
+          throw new EnvError(
+            ErrorCode.providerFailed,
+            `OS write failed (${first}); automatic restore also failed (${second}). ` +
+              "Inspect the scope before retrying.",
+            { cause: error },
+          );
+        }
+        const code = error instanceof EnvError ? error.code : ErrorCode.providerFailed;
+        throw new EnvError(code, `${messageOf(error)}; previous values were restored`, {
+          cause: error,
+        });
+      } finally {
+        // A write (including a rollback) can change the registry or profile
+        // even when it reports failure. Never let a pre-write snapshot survive it.
+        this.inventoryCache.invalidate();
+      }
+      return { scope, ...(snapshot !== undefined ? { snapshot } : {}), warnings };
+    };
+    if (dataDir === undefined) return perform();
+    return withScopeLock(dataDir, scope, perform, this.lockOptions ?? {});
   }
 
   private async writeRaw(scope: "user" | "sys", changes: SystemWrite): Promise<void> {
@@ -621,6 +723,32 @@ export class EnvSystemService extends Service {
       (worst, item) => (order[item.risk] > order[worst] ? item.risk : worst),
       "ok",
     );
+    const dataDir = this.dataDir();
+    const snapshots: SnapshotSummary[] = [];
+    if (dataDir !== undefined) {
+      for (const scope of scopes) {
+        try {
+          const metas = await listOsSnapshots(dataDir, scope);
+          const latest = metas[0];
+          snapshots.push({
+            scope,
+            count: metas.length,
+            ...(latest !== undefined
+              ? { latestAt: latest.createdAt, latestRevision: latest.revision }
+              : {}),
+          });
+        } catch {
+          snapshots.push({ scope, count: 0 });
+        }
+      }
+    }
+    const hardening: HardeningLayers = {
+      snapshots: dataDir !== undefined,
+      scopeLock: dataDir !== undefined,
+      linkDetection: true,
+      valueTypeWhitelist: true,
+      hijackOrder: true,
+    };
     return {
       platform,
       guard: "strict",
@@ -630,6 +758,8 @@ export class EnvSystemService extends Service {
       elevated,
       risk,
       paths,
+      hardening,
+      snapshots,
     };
   }
 }

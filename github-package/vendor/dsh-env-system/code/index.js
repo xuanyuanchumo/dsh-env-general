@@ -1,10 +1,10 @@
 import { EnvError, ErrorCode, configureSettings, isPathKey, keyId, liveConfig, normalizeSegment, splitPath, updateOwnVolatileSettings } from "dsh-env-core";
 import { Service } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
-import { access, chmod, mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { access, chmod, lstat, mkdir, open, readFile, readdir, realpath, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join, posix, win32 } from "node:path";
-import { randomUUID } from "node:crypto";
+import { dirname, join, posix, resolve, win32 } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { constants, existsSync } from "node:fs";
@@ -270,13 +270,7 @@ async function readPosix(file = posixProfilePath()) {
 		throw error;
 	}
 }
-async function writeOne(changes, file, dialect) {
-	let text = "";
-	try {
-		text = await readFile(file, "utf8");
-	} catch (error) {
-		if (error.code !== "ENOENT") throw error;
-	}
+function renderProfileText(text, changes, dialect) {
 	const block = splitBlock(text);
 	const values = {
 		...block.values,
@@ -290,18 +284,118 @@ async function writeOne(changes, file, dialect) {
 		if (lines[lines.length - 1]?.trim() !== "") lines.push("");
 		lines.push(...block.after);
 	}
-	await mkdir(dirname(file), { recursive: true });
-	const tmp = `${file}.tmp-${randomUUID().slice(0, 8)}`;
-	await writeFile(tmp, lines.join("\n"), { mode: 384 });
-	await chmod(tmp, 384);
-	await rename(tmp, file);
-	const after = await readPosix(file);
-	for (const [key, value] of Object.entries(changes.set)) if (after[key] !== value) throw new EnvError(ErrorCode.verifyFailed, `profile read-back mismatch for ${key}`);
-	for (const key of changes.unset) if (key in after) throw new EnvError(ErrorCode.verifyFailed, `profile still contains ${key} after removal`);
+	return lines.join("\n");
+}
+async function planProfile(changes, file, dialect, options) {
+	let before;
+	try {
+		before = await readFile(file, "utf8");
+	} catch (error) {
+		if (error.code !== "ENOENT") throw error;
+	}
+	let target = file;
+	if (before !== void 0) {
+		const resolveReal = options.realpath ?? realpath;
+		try {
+			target = await resolveReal(file);
+		} catch (error) {
+			if (error.code === "ENOENT") throw new EnvError(ErrorCode.providerFailed, `profile ${file} is a dangling symlink; refusing to replace the link`);
+			throw error;
+		}
+	}
+	return {
+		file,
+		target,
+		dialect,
+		...before !== void 0 ? { before } : {},
+		content: renderProfileText(before ?? "", changes, dialect)
+	};
+}
+async function verifyProfiles(plans, changes) {
+	for (const plan of plans) {
+		const after = await readPosix(plan.target);
+		for (const [key, value] of Object.entries(changes.set)) if (after[key] !== value) throw new EnvError(ErrorCode.verifyFailed, `profile read-back mismatch for ${key} in ${plan.file}`);
+		for (const key of changes.unset) if (key in after) throw new EnvError(ErrorCode.verifyFailed, `profile ${plan.file} still contains ${key} after removal`);
+	}
+}
+async function restorePlan(plan, renameFile) {
+	if (plan.before === void 0) {
+		await rm(plan.target, { force: true });
+		return;
+	}
+	const tmp = `${plan.target}.dsh-env-restore-${randomUUID().slice(0, 8)}.tmp`;
+	try {
+		await writeFile(tmp, plan.before, { mode: 384 });
+		await chmod(tmp, 384);
+		await renameFile(tmp, plan.target);
+	} finally {
+		try {
+			await rm(tmp, { force: true });
+		} catch {}
+	}
+}
+async function restoreCommitted(committed, renameFile) {
+	const failures = [];
+	for (const plan of [...committed].reverse()) try {
+		await restorePlan(plan, renameFile);
+	} catch (error) {
+		failures.push(`${plan.file}: ${error instanceof Error ? error.message : String(error)}`);
+	}
+	return failures;
+}
+/**
+* Two-phase commit for one or more profiles (R4).
+*
+* Phase 1 writes every new content to a private temp file next to its target;
+* nothing visible changes until all temp files exist. Phase 2 renames each
+* temp file over its target. A failure in phase 2 or in the read-back check
+* restores every already-committed file from the captured original content, so
+* a multi-file write never leaves half of the startup files updated.
+*/
+async function commitProfiles(plans, changes, options) {
+	const renameFile = options.rename ?? rename;
+	try {
+		for (const plan of plans) {
+			await mkdir(dirname(plan.target), { recursive: true });
+			const tmp = `${plan.target}.dsh-env-${randomUUID().slice(0, 8)}.tmp`;
+			await writeFile(tmp, plan.content, { mode: 384 });
+			await chmod(tmp, 384);
+			plan.tmp = tmp;
+		}
+	} catch (error) {
+		for (const plan of plans) if (plan.tmp) try {
+			await rm(plan.tmp, { force: true });
+		} catch {}
+		throw error;
+	}
+	const committed = [];
+	try {
+		for (const plan of plans) {
+			await renameFile(plan.tmp, plan.target);
+			plan.tmp = void 0;
+			committed.push(plan);
+		}
+	} catch (error) {
+		for (const plan of plans) if (plan.tmp) try {
+			await rm(plan.tmp, { force: true });
+		} catch {}
+		const failures = await restoreCommitted(committed, renameFile);
+		const detail = error instanceof Error ? error.message : String(error);
+		if (failures.length > 0) throw new EnvError(ErrorCode.providerFailed, `profile write failed (${detail}); restore also failed for ${failures.join("; ")}`, { cause: error });
+		throw error;
+	}
+	try {
+		await verifyProfiles(plans, changes);
+	} catch (error) {
+		const failures = await restoreCommitted(committed, renameFile);
+		const detail = error instanceof Error ? error.message : String(error);
+		if (failures.length > 0) throw new EnvError(ErrorCode.providerFailed, `${detail}; restore also failed for ${failures.join("; ")}`, { cause: error });
+		throw error;
+	}
 }
 /** Merge set/unset operations into the managed block and rewrite the profile. */
-async function writePosix(changes, file = posixProfilePath()) {
-	await writeOne(changes, file, dialectOf(file));
+async function writePosix(changes, file = posixProfilePath(), options = {}) {
+	await commitProfiles([await planProfile(changes, file, dialectOf(file), options)], changes, options);
 }
 /** Read the managed blocks of every profile that exists for this home. */
 async function readPosixProfiles(home = homedir()) {
@@ -311,11 +405,14 @@ async function readPosixProfiles(home = homedir()) {
 }
 /**
 * Write one consistent managed block to every existing startup file: `.profile`
-* plus the bash/zsh/fish files the user already has. A failed read-back throws
-* so the system service can restore every scope from its pre-write snapshot.
+* plus the bash/zsh/fish files the user already has. The commit is two-phase
+* (all temp files, then all renames, restore on failure), and a failed
+* read-back throws so the system service can restore the scope as well.
 */
-async function writePosixProfiles(changes, home = homedir()) {
-	for (const target of await posixProfileTargets(home)) await writeOne(changes, target.file, target.dialect);
+async function writePosixProfiles(changes, home = homedir(), options = {}) {
+	const plans = [];
+	for (const target of await posixProfileTargets(home)) plans.push(await planProfile(changes, target.file, target.dialect, options));
+	await commitProfiles(plans, changes, options);
 }
 // src/sanitize.ts
 /** Environment variables removed before spawning child processes. */
@@ -335,6 +432,422 @@ function sanitizeEnv(env = process.env) {
 /** True when a variable name looks like a credential. */
 function isSecretName(key) {
 	return SECRET_NAME.test(key) && !ALLOW.has(key);
+}
+// src/safety.ts
+/**
+* Safety guards for operating-system environment writes.
+*
+* Every OS write passes two independent layers:
+*
+* 1. Pre-write guard: rejects writes that would damage the machine or turn an
+*    environment value into an injection vector. It never inspects the whole
+*    scope; it only judges the keys this write touches, plus the invariants a
+*    PATH transition must keep.
+* 2. Read-back verification: the caller re-reads the scope and compares every
+*    written key, so a provider that silently truncates or rewrites a value is
+*    detected and rolled back.
+*
+* The guard is deliberately conservative: it can only block, never repair.
+* Repairs belong to the reconciliation layer, which is auditable and planned.
+*/
+/** Windows keys that may legitimately store a REG_EXPAND_SZ reference. */
+const WINDOWS_EXPANDABLE_KEYS = ["PATH", "PSModulePath"];
+/** True when a Windows variable is allowed to expand `%NAME%` references. */
+function isExpandableWindowsKey(key) {
+	const upper = key.toUpperCase();
+	return WINDOWS_EXPANDABLE_KEYS.some((name) => name.toUpperCase() === upper);
+}
+/** Largest single environment value the Windows environment block accepts. */
+const MAX_OS_VALUE_BYTES = 32767;
+/** PATH shares the environment-block limit; the warning line protects legacy tools. */
+const MAX_PATH_BYTES = 32767;
+/** Legacy tooling truncates PATH near 8 KiB; crossing it is worth a warning. */
+const WARN_PATH_BYTES = 8191;
+/** Default limits shared by the guard and the report. */
+const DEFAULT_SAFETY_LIMITS = {
+	maxValueBytes: MAX_OS_VALUE_BYTES,
+	maxPathBytes: MAX_PATH_BYTES,
+	warnPathBytes: WARN_PATH_BYTES
+};
+/** Variable names this plugin must never modify or remove. */
+const WINDOWS_PROTECTED = [
+	"SystemRoot",
+	"windir",
+	"SystemDrive",
+	"ComSpec",
+	"PATHEXT",
+	"OS",
+	"NUMBER_OF_PROCESSORS",
+	"PROCESSOR_ARCHITECTURE",
+	"ProgramFiles",
+	"ProgramFiles(x86)",
+	"ProgramData",
+	"ALLUSERSPROFILE"
+];
+const POSIX_PROTECTED = [
+	"HOME",
+	"USER",
+	"LOGNAME",
+	"SHELL",
+	"PWD",
+	"OLDPWD"
+];
+/** Directory segments that must survive any PATH rewrite when already present. */
+const WINDOWS_CRITICAL_SEGMENTS = [
+	"%SystemRoot%",
+	"%SystemRoot%\\system32",
+	"%SystemRoot%\\System32\\Wbem",
+	"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0",
+	"C:\\Windows\\System32",
+	"C:\\Windows"
+];
+const POSIX_CRITICAL_SEGMENTS = [
+	"/usr/bin",
+	"/bin",
+	"/usr/sbin",
+	"/sbin",
+	"/usr/local/bin"
+];
+/** Directories that accept files from other users; putting them on PATH is risky. */
+const STAGING_SEGMENTS = [
+	"%TEMP%",
+	"%TMP%",
+	"C:\\Windows\\Temp",
+	"C:\\Temp",
+	"/tmp",
+	"/var/tmp",
+	"/dev/shm"
+];
+const WINDOWS = "win32";
+function windowsOf(platform) {
+	return platform === WINDOWS;
+}
+/** Keys protected on this platform, in declaration order. */
+function protectedKeys(platform) {
+	return windowsOf(platform) ? WINDOWS_PROTECTED : POSIX_PROTECTED;
+}
+/** True when this plugin refuses to change `key`. */
+function isProtectedKey(platform, key) {
+	const id = keyId(key, windowsOf(platform));
+	return protectedKeys(platform).some((name) => keyId(name, windowsOf(platform)) === id);
+}
+/** Portable name pattern accepted by the environment model. */
+const SAFE_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
+function assertSafeKey(key) {
+	if (!SAFE_KEY.test(key)) throw new EnvError(ErrorCode.valueInvalid, `refusing to write ${JSON.stringify(key)}: names must match [A-Za-z_][A-Za-z0-9_]*`, { details: {
+		key,
+		reason: "invalid-name"
+	} });
+}
+function hasControlChars(value) {
+	for (const char of value) {
+		const code = char.codePointAt(0);
+		if (code < 32 || code === 127) return true;
+	}
+	return false;
+}
+/** Byte length in the encoding the OS stores. */
+function byteLength(value) {
+	return Buffer.byteLength(value, "utf8");
+}
+/**
+* Validate one OS write against the safety policy.
+*
+* Returns human-readable warnings for conditions that should be surfaced but
+* must not block a legitimate write. Throws `E_UNSAFE_WRITE` for conditions
+* that can break the machine or inject code.
+*/
+function guardSystemWrite(platform, changes, before = {}, options = {}) {
+	const limits = options.limits ?? DEFAULT_SAFETY_LIMITS;
+	const protect = options.protectCriticalKeys !== false;
+	const windows = windowsOf(platform);
+	const warnings = [];
+	for (const key of Object.keys(changes.set)) {
+		assertSafeKey(key);
+		const value = changes.set[key];
+		if (hasControlChars(value)) throw new EnvError(ErrorCode.valueInvalid, `refusing to write ${key}: OS values must be single-line`, { details: {
+			key,
+			reason: "control-character"
+		} });
+		const size = byteLength(value);
+		if (!isPathKey(key, windows) && size > limits.maxValueBytes) throw new EnvError(ErrorCode.valueInvalid, `refusing to write ${key}: ${size} bytes exceeds ${limits.maxValueBytes}`, { details: {
+			key,
+			reason: "too-long",
+			bytes: size
+		} });
+		if (protect && isProtectedKey(platform, key)) {
+			if (lookup(before, key, windows) !== value) throw new EnvError(ErrorCode.unsafeWrite, `refusing to change protected variable ${key}`, { details: {
+				key,
+				reason: "protected-key"
+			} });
+		}
+		if (windows && !isPathKey(key, windows) && !isExpandableWindowsKey(key) && /%[^%]+%/.test(value)) warnings.push(`${key} contains %...% text but is stored as a literal REG_SZ value; it will not expand`);
+	}
+	for (const key of changes.unset) {
+		assertSafeKey(key);
+		if (isPathKey(key, windows)) throw new EnvError(ErrorCode.unsafeWrite, "refusing to remove PATH; write an explicit value instead", { details: {
+			key,
+			reason: "path-removal"
+		} });
+		if (protect && isProtectedKey(platform, key)) throw new EnvError(ErrorCode.unsafeWrite, `refusing to remove protected variable ${key}`, { details: {
+			key,
+			reason: "protected-key"
+		} });
+	}
+	const pathKey = Object.keys(changes.set).find((key) => isPathKey(key, windows));
+	if (pathKey !== void 0) warnings.push(...guardPathTransition(platform, before, changes.set[pathKey], limits));
+	return warnings;
+}
+function lookup(values, key, windows) {
+	if (key in values) return values[key];
+	if (!windows) return void 0;
+	const id = keyId(key, true);
+	const found = Object.keys(values).find((name) => keyId(name, true) === id);
+	return found === void 0 ? void 0 : values[found];
+}
+function findPathValue(values, windows) {
+	const key = Object.keys(values).find((name) => isPathKey(name, windows));
+	return key === void 0 ? void 0 : values[key];
+}
+function segmentSet(value, windows) {
+	return new Set(splitPath(value, windows).map((segment) => normalizeSegment(segment, windows)));
+}
+function duplicateCount(value, windows) {
+	const seen = /* @__PURE__ */ new Set();
+	let duplicates = 0;
+	for (const segment of splitPath(value, windows)) {
+		const id = normalizeSegment(segment, windows);
+		if (seen.has(id)) duplicates += 1;
+		else seen.add(id);
+	}
+	return duplicates;
+}
+function emptySegmentCount(value, windows) {
+	const separator = windows ? ";" : ":";
+	const parts = value.split(separator);
+	if (parts.length <= 1) return 0;
+	return parts.filter((part) => part.trim().length === 0).length;
+}
+/** True when a new Windows segment is an absolute drive or UNC path. */
+function isAbsoluteWindows(segment) {
+	if (/^[A-Za-z]:[\\/]/.test(segment)) return true;
+	if (/^%[^%]+%(?:[\\/]|$)/.test(segment)) return true;
+	return /^\\\\[^\\]+\\[^\\]+/.test(segment);
+}
+/** POSIX segment is absolute, or starts with a home/managed expansion. */
+function isAbsolutePosix(segment) {
+	if (segment.startsWith("/")) return true;
+	return /^\$(?:\{HOME\}|HOME|DSH_[A-Z0-9_]+)[/\\]/.test(segment);
+}
+function guardPathTransition(platform, before, nextValue, limits) {
+	const windows = windowsOf(platform);
+	const warnings = [];
+	if (nextValue.trim().length === 0) throw new EnvError(ErrorCode.unsafeWrite, "refusing to write an empty PATH", { details: { reason: "path-empty" } });
+	const size = byteLength(nextValue);
+	if (size > limits.maxPathBytes) throw new EnvError(ErrorCode.unsafeWrite, `refusing to write PATH: ${size} bytes exceeds ${limits.maxPathBytes}`, { details: {
+		reason: "path-too-long",
+		bytes: size
+	} });
+	if (size > limits.warnPathBytes) warnings.push(`PATH is ${size} bytes; tools that truncate near 8 KiB may lose entries`);
+	const beforeValue = findPathValue(before, windows) ?? "";
+	const beforeSegments = segmentSet(beforeValue, windows);
+	const nextSegments = splitPath(nextValue, windows);
+	if (nextSegments.length === 0) throw new EnvError(ErrorCode.unsafeWrite, "refusing to write a PATH without segments", { details: { reason: "path-empty" } });
+	const added = nextSegments.filter((segment) => !beforeSegments.has(normalizeSegment(segment, windows)));
+	for (const segment of added) {
+		const details = {
+			reason: "path-segment",
+			segment
+		};
+		if (segment.includes("\"") || segment.includes("'")) throw new EnvError(ErrorCode.unsafeWrite, "refusing to add a PATH segment that contains quotes", { details });
+		if (windows && segment.includes("%")) throw new EnvError(ErrorCode.unsafeWrite, "refusing to add a PATH segment that relies on %VAR% expansion", { details });
+		if (segment.startsWith("\\\\?\\") || segment.startsWith("\\\\.\\")) throw new EnvError(ErrorCode.unsafeWrite, "refusing to add a device-namespace PATH segment", { details });
+		if (segment.includes("..")) throw new EnvError(ErrorCode.unsafeWrite, "refusing to add a PATH segment containing ..", { details });
+		if (windows ? !isAbsoluteWindows(segment) : !isAbsolutePosix(segment)) throw new EnvError(ErrorCode.unsafeWrite, "refusing to add a relative PATH segment", { details });
+		if (!windows && (segment.includes("$(") || segment.includes("`"))) throw new EnvError(ErrorCode.unsafeWrite, "refusing to add a PATH segment with command substitution", { details });
+	}
+	const critical = windows ? WINDOWS_CRITICAL_SEGMENTS : POSIX_CRITICAL_SEGMENTS;
+	const nextIds = new Set(nextSegments.map((segment) => normalizeSegment(segment, windows)));
+	for (const segment of critical) {
+		const id = normalizeSegment(segment, windows);
+		if (beforeSegments.has(id) && !nextIds.has(id)) throw new EnvError(ErrorCode.unsafeWrite, "refusing to remove a system directory from PATH", { details: {
+			reason: "path-critical-segment",
+			segment
+		} });
+	}
+	const beforeDuplicates = duplicateCount(beforeValue, windows);
+	const nextDuplicates = duplicateCount(nextValue, windows);
+	if (nextDuplicates > beforeDuplicates) throw new EnvError(ErrorCode.unsafeWrite, "refusing to write a PATH with new duplicates", { details: { reason: "path-duplicate" } });
+	if (nextDuplicates > 0) warnings.push(`PATH still holds ${nextDuplicates} duplicate segment(s)`);
+	const beforeEmpty = emptySegmentCount(beforeValue, windows);
+	if (emptySegmentCount(nextValue, windows) > beforeEmpty) throw new EnvError(ErrorCode.unsafeWrite, "refusing to add empty PATH segments", { details: { reason: "path-empty-segment" } });
+	return warnings;
+}
+function isStaging(segment, windows) {
+	const id = normalizeSegment(segment, windows);
+	return STAGING_SEGMENTS.some((item) => normalizeSegment(item, windows) === id);
+}
+function hasExpansion(segment, windows) {
+	return windows ? segment.includes("%") : segment.includes("$");
+}
+function relativeKind(segment, windows) {
+	if (windows) return !isAbsoluteWindows(segment);
+	return !isAbsolutePosix(segment);
+}
+/** Default probe: detects links with lstat, then follows them with stat. */
+async function defaultStatPath(path) {
+	const link = await lstat(path);
+	if (link.isSymbolicLink()) {
+		const target = await stat(path);
+		return {
+			isDirectory: () => target.isDirectory(),
+			mode: target.mode,
+			isSymbolicLink: () => true
+		};
+	}
+	return {
+		isDirectory: () => link.isDirectory(),
+		mode: link.mode,
+		isSymbolicLink: () => false
+	};
+}
+function criticalSegmentIds(windows) {
+	return new Set((windows ? WINDOWS_CRITICAL_SEGMENTS : POSIX_CRITICAL_SEGMENTS).map((segment) => normalizeSegment(segment, windows)));
+}
+/**
+* Inspect one PATH value without returning secrets or the full value.
+*
+* Findings are ordered by severity so a UI can show the first item. The
+* function reads directory metadata best effort; an unreadable directory is
+* reported as missing instead of failing the whole report.
+*
+* Two findings go beyond the single-segment checks:
+*
+* - `linked-directory`: the directory is a symlink/junction, so its target can
+*   be swapped outside the plugin's control;
+* - `hijack-order`: a risky segment (relative, staging, world-writable or
+*   linked) appears before the first system directory, so a hostile binary
+*   there would win name resolution. The report only flags it; it never
+*   reorders user segments by itself.
+*/
+async function inspectPathValue(platform, value, options = {}) {
+	const limits = options.limits ?? DEFAULT_SAFETY_LIMITS;
+	const windows = windowsOf(platform);
+	const statPath = options.statPath ?? defaultStatPath;
+	const segments = splitPath(value, windows);
+	const findings = [];
+	const risky = [];
+	const seen = /* @__PURE__ */ new Set();
+	const duplicates = /* @__PURE__ */ new Set();
+	const critical = criticalSegmentIds(windows);
+	for (const [index, segment] of segments.entries()) {
+		const id = normalizeSegment(segment, windows);
+		if (seen.has(id)) duplicates.add(segment);
+		else seen.add(id);
+		const quoted = segment.length > 1 && (segment.startsWith("\"") && segment.endsWith("\"") || segment.startsWith("'") && segment.endsWith("'"));
+		const bare = quoted ? segment.slice(1, -1) : segment;
+		if (relativeKind(bare, windows)) {
+			findings.push({
+				code: "relative-segment",
+				detail: segment
+			});
+			risky.push({
+				index,
+				detail: segment,
+				code: "relative-segment"
+			});
+			continue;
+		}
+		if (quoted) findings.push({
+			code: "quoted-segment",
+			detail: segment
+		});
+		if (hasExpansion(bare, windows)) findings.push({
+			code: "expandable-segment",
+			detail: segment
+		});
+		if (isStaging(bare, windows)) {
+			findings.push({
+				code: "staging-directory",
+				detail: segment
+			});
+			risky.push({
+				index,
+				detail: segment,
+				code: "staging-directory"
+			});
+		}
+		if (windows ? bare.includes("%") : bare.includes("$")) continue;
+		try {
+			const info = await statPath(bare);
+			if (!info.isDirectory()) findings.push({
+				code: "missing-directory",
+				detail: segment
+			});
+			else {
+				if (!windows && (info.mode & 2) !== 0) {
+					findings.push({
+						code: "world-writable-directory",
+						detail: segment
+					});
+					risky.push({
+						index,
+						detail: segment,
+						code: "world-writable-directory"
+					});
+				}
+				if (info.isSymbolicLink?.() === true) {
+					findings.push({
+						code: "linked-directory",
+						detail: segment
+					});
+					risky.push({
+						index,
+						detail: segment,
+						code: "linked-directory"
+					});
+				}
+			}
+		} catch {
+			findings.push({
+				code: "missing-directory",
+				detail: segment
+			});
+		}
+	}
+	const systemIndex = segments.findIndex((segment) => critical.has(normalizeSegment(segment, windows)));
+	if (systemIndex >= 0) {
+		const systemSegment = segments[systemIndex];
+		const flagged = /* @__PURE__ */ new Set();
+		for (const item of risky) {
+			if (item.index >= systemIndex || flagged.has(item.index)) continue;
+			flagged.add(item.index);
+			findings.push({
+				code: "hijack-order",
+				detail: `${item.detail} precedes ${systemSegment}`
+			});
+		}
+	}
+	for (const segment of duplicates) findings.push({
+		code: "duplicate-segment",
+		detail: segment
+	});
+	if (emptySegmentCount(value, windows) > 0) findings.push({
+		code: "empty-segment",
+		detail: `${emptySegmentCount(value, windows)} empty`
+	});
+	const bytes = byteLength(value);
+	if (bytes > limits.warnPathBytes) findings.push({
+		code: "too-long",
+		detail: `${bytes} bytes`
+	});
+	const risk = findings.some((item) => item.code === "relative-segment" || item.code === "hijack-order") || bytes > limits.maxPathBytes ? "high" : findings.length > 0 ? "warn" : "ok";
+	return {
+		segments: segments.length,
+		bytes,
+		risk,
+		findings
+	};
 }
 // src/windows.ts
 const execFileAsync = promisify(execFile);
@@ -427,20 +940,37 @@ async function isElevatedWindows(probe = probeWindowsElevation) {
 		return false;
 	}
 }
-/** Registry value type used when writing one environment value. */
-function registryValueType(value) {
-	return value.includes("%") ? "REG_EXPAND_SZ" : "REG_SZ";
+/**
+* Decide the registry type by variable name, not by value shape.
+*
+* R2: inferring `REG_EXPAND_SZ` from any `%` made a literal percent sign in an
+* arbitrary variable expand. Only the two variables Windows itself treats as
+* expandable (`PATH`, `PSModulePath`) get `REG_EXPAND_SZ`, and only when the
+* value actually carries a `%NAME%` reference. Everything else is `REG_SZ`.
+*/
+function registryValueType(key, value) {
+	return isExpandableWindowsKey(key) && /%[^%]+%/.test(value) ? "REG_EXPAND_SZ" : "REG_SZ";
+}
+/** Parse `reg query` output into typed rows; malformed rows are ignored. */
+function parseRegQueryEntries(stdout) {
+	const entries = [];
+	for (const line of stdout.split(/\r?\n/)) {
+		const match = line.match(/^\s{4}(.+?)\s{4}(REG_[A-Z_]+)\s{4}([\s\S]*)$/);
+		if (!match) continue;
+		const [, name, type, value] = match;
+		if (!name || type === void 0 || value === void 0) continue;
+		entries.push({
+			name,
+			type,
+			value
+		});
+	}
+	return entries;
 }
 /** Parse the output of `reg query` for one environment key. */
 function parseRegQuery(stdout) {
 	const values = {};
-	for (const line of stdout.split(/\r?\n/)) {
-		const match = line.match(/^\s{4}(.+?)\s{4}(REG_[A-Z_]+)\s{4}([\s\S]*)$/);
-		if (!match) continue;
-		const [, name, , value] = match;
-		if (!name || value === void 0) continue;
-		values[name] = value;
-	}
+	for (const entry of parseRegQueryEntries(stdout)) values[entry.name] = entry.value;
 	return values;
 }
 /** Read one registry scope as a plain map. */
@@ -450,17 +980,22 @@ async function readWindows(scope, run = reg) {
 /** Apply set/unset operations to one registry scope and verify the result. */
 async function writeWindows(scope, changes, run = reg, broadcast) {
 	const root = REGISTRY_PATHS[scope];
-	for (const [key, value] of Object.entries(changes.set)) await run([
-		"add",
-		root,
-		"/v",
-		key,
-		"/t",
-		registryValueType(value),
-		"/d",
-		value,
-		"/f"
-	]);
+	const expectedTypes = /* @__PURE__ */ new Map();
+	for (const [key, value] of Object.entries(changes.set)) {
+		const type = registryValueType(key, value);
+		expectedTypes.set(key.toLowerCase(), type);
+		await run([
+			"add",
+			root,
+			"/v",
+			key,
+			"/t",
+			type,
+			"/d",
+			value,
+			"/f"
+		]);
+	}
 	for (const key of changes.unset) try {
 		await run([
 			"delete",
@@ -473,9 +1008,14 @@ async function writeWindows(scope, changes, run = reg, broadcast) {
 		if (error instanceof EnvError && error.code === ErrorCode.providerFailed && /找不到|unable to find|not find/i.test(error.message)) continue;
 		throw error;
 	}
-	const after = await readWindows(scope, run);
-	const afterNames = new Map(Object.keys(after).map((name) => [name.toLowerCase(), name]));
-	for (const [key, value] of Object.entries(changes.set)) if ((after[afterNames.get(key.toLowerCase()) ?? key] ?? "") !== value) throw new EnvError(ErrorCode.verifyFailed, `registry read-back mismatch for ${key}`);
+	const afterEntries = parseRegQueryEntries(await run(["query", root]));
+	const afterNames = new Map(afterEntries.map((entry) => [entry.name.toLowerCase(), entry]));
+	for (const [key, value] of Object.entries(changes.set)) {
+		const entry = afterNames.get(key.toLowerCase());
+		if (!entry || entry.value !== value) throw new EnvError(ErrorCode.verifyFailed, `registry read-back mismatch for ${key}`);
+		const expected = expectedTypes.get(key.toLowerCase());
+		if (entry.type !== expected) throw new EnvError(ErrorCode.verifyFailed, `registry value type mismatch for ${key}: stored ${entry.type}, expected ${expected}`);
+	}
 	for (const key of changes.unset) if (afterNames.has(key.toLowerCase())) throw new EnvError(ErrorCode.verifyFailed, `registry still contains ${key} after removal`);
 	if (broadcast && (Object.keys(changes.set).length > 0 || changes.unset.length > 0)) try {
 		await broadcast(ENVIRONMENT_BROADCAST_CHANNEL);
@@ -1838,337 +2378,379 @@ function describeElevation(input) {
 	base.command = `Start-Process -FilePath ${psQuote(appPath)} -Verb RunAs`;
 	return base;
 }
-// src/safety.ts
+// src/snapshot.ts
 /**
-* Safety guards for operating-system environment writes.
+* R1: durable pre-write snapshots of operating-system environment scopes.
 *
-* Every OS write passes two independent layers:
+* The in-memory rollback path in `EnvSystemService.write` is enough while the
+* process stays alive. A crash between two registry keys or between two POSIX
+* profile rewrites leaves no record of what the scope looked like before. This
+* module writes one compact snapshot per write to
+* `<dataDir>/os-snapshots/<scope>-<revision>.json` before the provider runs:
 *
-* 1. Pre-write guard: rejects writes that would damage the machine or turn an
-*    environment value into an injection vector. It never inspects the whole
-*    scope; it only judges the keys this write touches, plus the invariants a
-*    PATH transition must keep.
-* 2. Read-back verification: the caller re-reads the scope and compares every
-*    written key, so a provider that silently truncates or rewrites a value is
-*    detected and rolled back.
-*
-* The guard is deliberately conservative: it can only block, never repair.
-* Repairs belong to the reconciliation layer, which is auditable and planned.
+* - **Bounded**: only the newest `keep` revisions per scope are retained.
+* - **Private**: the directory is created `0700`, files are created `0600` with
+*   exclusive create, and are never world-readable.
+* - **Non-secret**: variables whose names look like credentials are stored as
+*   `sha256:<hex>` digests, so equality can still be verified without writing
+*   the secret to disk.
+* - **Advisory**: a snapshot failure must never block a guarded write; the
+*   caller surfaces it as a warning instead.
+* @module dsh-env-system/snapshot
 */
-/** Largest single environment value the Windows environment block accepts. */
-const MAX_OS_VALUE_BYTES = 32767;
-/** PATH shares the environment-block limit; the warning line protects legacy tools. */
-const MAX_PATH_BYTES = 32767;
-/** Legacy tooling truncates PATH near 8 KiB; crossing it is worth a warning. */
-const WARN_PATH_BYTES = 8191;
-/** Default limits shared by the guard and the report. */
-const DEFAULT_SAFETY_LIMITS = {
-	maxValueBytes: MAX_OS_VALUE_BYTES,
-	maxPathBytes: MAX_PATH_BYTES,
-	warnPathBytes: WARN_PATH_BYTES
-};
-/** Variable names this plugin must never modify or remove. */
-const WINDOWS_PROTECTED = [
-	"SystemRoot",
-	"windir",
-	"SystemDrive",
-	"ComSpec",
-	"PATHEXT",
-	"OS",
-	"NUMBER_OF_PROCESSORS",
-	"PROCESSOR_ARCHITECTURE",
-	"ProgramFiles",
-	"ProgramFiles(x86)",
-	"ProgramData",
-	"ALLUSERSPROFILE"
-];
-const POSIX_PROTECTED = [
-	"HOME",
-	"USER",
-	"LOGNAME",
-	"SHELL",
-	"PWD",
-	"OLDPWD"
-];
-/** Directory segments that must survive any PATH rewrite when already present. */
-const WINDOWS_CRITICAL_SEGMENTS = [
-	"%SystemRoot%",
-	"%SystemRoot%\\system32",
-	"%SystemRoot%\\System32\\Wbem",
-	"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0",
-	"C:\\Windows\\System32",
-	"C:\\Windows"
-];
-const POSIX_CRITICAL_SEGMENTS = [
-	"/usr/bin",
-	"/bin",
-	"/usr/sbin",
-	"/sbin",
-	"/usr/local/bin"
-];
-/** Directories that accept files from other users; putting them on PATH is risky. */
-const STAGING_SEGMENTS = [
-	"%TEMP%",
-	"%TMP%",
-	"C:\\Windows\\Temp",
-	"C:\\Temp",
-	"/tmp",
-	"/var/tmp",
-	"/dev/shm"
-];
-const WINDOWS = "win32";
-function windowsOf(platform) {
-	return platform === WINDOWS;
+/** Directory under the plugin data directory that holds OS snapshots. */
+const OS_SNAPSHOT_DIR = "os-snapshots";
+/** Current snapshot record version. */
+const OS_SNAPSHOT_VERSION = 1;
+/** Revisions kept per scope by default and the hard upper bound. */
+const DEFAULT_SNAPSHOT_KEEP = 5;
+const MAX_SNAPSHOT_KEEP = 50;
+function scopeOf(scope) {
+	if (scope === "user" || scope === "sys") return scope;
+	throw new Error(`unsupported snapshot scope: ${String(scope)}`);
 }
-/** Keys protected on this platform, in declaration order. */
-function protectedKeys(platform) {
-	return windowsOf(platform) ? WINDOWS_PROTECTED : POSIX_PROTECTED;
+function clampKeep(keep) {
+	if (keep === void 0 || !Number.isFinite(keep)) return 5;
+	return Math.min(50, Math.max(1, Math.trunc(keep)));
 }
-/** True when this plugin refuses to change `key`. */
-function isProtectedKey(platform, key) {
-	const id = keyId(key, windowsOf(platform));
-	return protectedKeys(platform).some((name) => keyId(name, windowsOf(platform)) === id);
+/** Directory that holds every scope's snapshots. */
+function snapshotDir(dataDir) {
+	return join(resolve(dataDir), OS_SNAPSHOT_DIR);
 }
-/** Portable name pattern accepted by the environment model. */
-const SAFE_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
-function assertSafeKey(key) {
-	if (!SAFE_KEY.test(key)) throw new EnvError(ErrorCode.valueInvalid, `refusing to write ${JSON.stringify(key)}: names must match [A-Za-z_][A-Za-z0-9_]*`, { details: {
-		key,
-		reason: "invalid-name"
-	} });
+/** File name of one snapshot; padding keeps lexical and numeric order aligned. */
+function snapshotFileName(scope, revision) {
+	return `${scope}-${String(revision).padStart(6, "0")}.json`;
 }
-function hasControlChars(value) {
-	for (const char of value) {
-		const code = char.codePointAt(0);
-		if (code < 32 || code === 127) return true;
+function digest(value) {
+	return `sha256:${createHash("sha256").update(value, "utf8").digest("hex")}`;
+}
+/** Replace credential-like values with a stable digest. */
+function redactSnapshotBefore(before) {
+	const values = {};
+	const redacted = [];
+	for (const key of Object.keys(before).sort()) {
+		const value = before[key];
+		if (isSecretName(key)) {
+			values[key] = digest(value);
+			redacted.push(key);
+		} else values[key] = value;
 	}
-	return false;
-}
-/** Byte length in the encoding the OS stores. */
-function byteLength(value) {
-	return Buffer.byteLength(value, "utf8");
-}
-/**
-* Validate one OS write against the safety policy.
-*
-* Returns human-readable warnings for conditions that should be surfaced but
-* must not block a legitimate write. Throws `E_UNSAFE_WRITE` for conditions
-* that can break the machine or inject code.
-*/
-function guardSystemWrite(platform, changes, before = {}, options = {}) {
-	const limits = options.limits ?? DEFAULT_SAFETY_LIMITS;
-	const protect = options.protectCriticalKeys !== false;
-	const windows = windowsOf(platform);
-	const warnings = [];
-	for (const key of Object.keys(changes.set)) {
-		assertSafeKey(key);
-		const value = changes.set[key];
-		if (hasControlChars(value)) throw new EnvError(ErrorCode.valueInvalid, `refusing to write ${key}: OS values must be single-line`, { details: {
-			key,
-			reason: "control-character"
-		} });
-		const size = byteLength(value);
-		if (!isPathKey(key, windows) && size > limits.maxValueBytes) throw new EnvError(ErrorCode.valueInvalid, `refusing to write ${key}: ${size} bytes exceeds ${limits.maxValueBytes}`, { details: {
-			key,
-			reason: "too-long",
-			bytes: size
-		} });
-		if (protect && isProtectedKey(platform, key)) {
-			if (lookup(before, key, windows) !== value) throw new EnvError(ErrorCode.unsafeWrite, `refusing to change protected variable ${key}`, { details: {
-				key,
-				reason: "protected-key"
-			} });
-		}
-	}
-	for (const key of changes.unset) {
-		assertSafeKey(key);
-		if (isPathKey(key, windows)) throw new EnvError(ErrorCode.unsafeWrite, "refusing to remove PATH; write an explicit value instead", { details: {
-			key,
-			reason: "path-removal"
-		} });
-		if (protect && isProtectedKey(platform, key)) throw new EnvError(ErrorCode.unsafeWrite, `refusing to remove protected variable ${key}`, { details: {
-			key,
-			reason: "protected-key"
-		} });
-	}
-	const pathKey = Object.keys(changes.set).find((key) => isPathKey(key, windows));
-	if (pathKey !== void 0) warnings.push(...guardPathTransition(platform, before, changes.set[pathKey], limits));
-	return warnings;
-}
-function lookup(values, key, windows) {
-	if (key in values) return values[key];
-	if (!windows) return void 0;
-	const id = keyId(key, true);
-	const found = Object.keys(values).find((name) => keyId(name, true) === id);
-	return found === void 0 ? void 0 : values[found];
-}
-function findPathValue(values, windows) {
-	const key = Object.keys(values).find((name) => isPathKey(name, windows));
-	return key === void 0 ? void 0 : values[key];
-}
-function segmentSet(value, windows) {
-	return new Set(splitPath(value, windows).map((segment) => normalizeSegment(segment, windows)));
-}
-function duplicateCount(value, windows) {
-	const seen = /* @__PURE__ */ new Set();
-	let duplicates = 0;
-	for (const segment of splitPath(value, windows)) {
-		const id = normalizeSegment(segment, windows);
-		if (seen.has(id)) duplicates += 1;
-		else seen.add(id);
-	}
-	return duplicates;
-}
-function emptySegmentCount(value, windows) {
-	const separator = windows ? ";" : ":";
-	const parts = value.split(separator);
-	if (parts.length <= 1) return 0;
-	return parts.filter((part) => part.trim().length === 0).length;
-}
-/** True when a new Windows segment is an absolute drive or UNC path. */
-function isAbsoluteWindows(segment) {
-	if (/^[A-Za-z]:[\\/]/.test(segment)) return true;
-	if (/^%[^%]+%(?:[\\/]|$)/.test(segment)) return true;
-	return /^\\\\[^\\]+\\[^\\]+/.test(segment);
-}
-/** POSIX segment is absolute, or starts with a home/managed expansion. */
-function isAbsolutePosix(segment) {
-	if (segment.startsWith("/")) return true;
-	return /^\$(?:\{HOME\}|HOME|DSH_[A-Z0-9_]+)[/\\]/.test(segment);
-}
-function guardPathTransition(platform, before, nextValue, limits) {
-	const windows = windowsOf(platform);
-	const warnings = [];
-	if (nextValue.trim().length === 0) throw new EnvError(ErrorCode.unsafeWrite, "refusing to write an empty PATH", { details: { reason: "path-empty" } });
-	const size = byteLength(nextValue);
-	if (size > limits.maxPathBytes) throw new EnvError(ErrorCode.unsafeWrite, `refusing to write PATH: ${size} bytes exceeds ${limits.maxPathBytes}`, { details: {
-		reason: "path-too-long",
-		bytes: size
-	} });
-	if (size > limits.warnPathBytes) warnings.push(`PATH is ${size} bytes; tools that truncate near 8 KiB may lose entries`);
-	const beforeValue = findPathValue(before, windows) ?? "";
-	const beforeSegments = segmentSet(beforeValue, windows);
-	const nextSegments = splitPath(nextValue, windows);
-	if (nextSegments.length === 0) throw new EnvError(ErrorCode.unsafeWrite, "refusing to write a PATH without segments", { details: { reason: "path-empty" } });
-	const added = nextSegments.filter((segment) => !beforeSegments.has(normalizeSegment(segment, windows)));
-	for (const segment of added) {
-		const details = {
-			reason: "path-segment",
-			segment
-		};
-		if (segment.includes("\"") || segment.includes("'")) throw new EnvError(ErrorCode.unsafeWrite, "refusing to add a PATH segment that contains quotes", { details });
-		if (windows && segment.includes("%")) throw new EnvError(ErrorCode.unsafeWrite, "refusing to add a PATH segment that relies on %VAR% expansion", { details });
-		if (segment.startsWith("\\\\?\\") || segment.startsWith("\\\\.\\")) throw new EnvError(ErrorCode.unsafeWrite, "refusing to add a device-namespace PATH segment", { details });
-		if (segment.includes("..")) throw new EnvError(ErrorCode.unsafeWrite, "refusing to add a PATH segment containing ..", { details });
-		if (windows ? !isAbsoluteWindows(segment) : !isAbsolutePosix(segment)) throw new EnvError(ErrorCode.unsafeWrite, "refusing to add a relative PATH segment", { details });
-		if (!windows && (segment.includes("$(") || segment.includes("`"))) throw new EnvError(ErrorCode.unsafeWrite, "refusing to add a PATH segment with command substitution", { details });
-	}
-	const critical = windows ? WINDOWS_CRITICAL_SEGMENTS : POSIX_CRITICAL_SEGMENTS;
-	const nextIds = new Set(nextSegments.map((segment) => normalizeSegment(segment, windows)));
-	for (const segment of critical) {
-		const id = normalizeSegment(segment, windows);
-		if (beforeSegments.has(id) && !nextIds.has(id)) throw new EnvError(ErrorCode.unsafeWrite, "refusing to remove a system directory from PATH", { details: {
-			reason: "path-critical-segment",
-			segment
-		} });
-	}
-	const beforeDuplicates = duplicateCount(beforeValue, windows);
-	const nextDuplicates = duplicateCount(nextValue, windows);
-	if (nextDuplicates > beforeDuplicates) throw new EnvError(ErrorCode.unsafeWrite, "refusing to write a PATH with new duplicates", { details: { reason: "path-duplicate" } });
-	if (nextDuplicates > 0) warnings.push(`PATH still holds ${nextDuplicates} duplicate segment(s)`);
-	const beforeEmpty = emptySegmentCount(beforeValue, windows);
-	if (emptySegmentCount(nextValue, windows) > beforeEmpty) throw new EnvError(ErrorCode.unsafeWrite, "refusing to add empty PATH segments", { details: { reason: "path-empty-segment" } });
-	return warnings;
-}
-function isStaging(segment, windows) {
-	const id = normalizeSegment(segment, windows);
-	return STAGING_SEGMENTS.some((item) => normalizeSegment(item, windows) === id);
-}
-function hasExpansion(segment, windows) {
-	return windows ? segment.includes("%") : segment.includes("$");
-}
-function relativeKind(segment, windows) {
-	if (windows) return !isAbsoluteWindows(segment);
-	return !isAbsolutePosix(segment);
-}
-/**
-* Inspect one PATH value without returning secrets or the full value.
-*
-* Findings are ordered by severity so a UI can show the first item. The
-* function reads directory metadata best effort; an unreadable directory is
-* reported as missing instead of failing the whole report.
-*/
-async function inspectPathValue(platform, value, options = {}) {
-	const limits = options.limits ?? DEFAULT_SAFETY_LIMITS;
-	const windows = windowsOf(platform);
-	const statPath = options.statPath ?? ((path) => stat(path));
-	const segments = splitPath(value, windows);
-	const findings = [];
-	const seen = /* @__PURE__ */ new Set();
-	const duplicates = /* @__PURE__ */ new Set();
-	for (const segment of segments) {
-		const id = normalizeSegment(segment, windows);
-		if (seen.has(id)) duplicates.add(segment);
-		else seen.add(id);
-		const quoted = segment.length > 1 && (segment.startsWith("\"") && segment.endsWith("\"") || segment.startsWith("'") && segment.endsWith("'"));
-		const bare = quoted ? segment.slice(1, -1) : segment;
-		if (relativeKind(bare, windows)) {
-			findings.push({
-				code: "relative-segment",
-				detail: segment
-			});
-			continue;
-		}
-		if (quoted) findings.push({
-			code: "quoted-segment",
-			detail: segment
-		});
-		if (hasExpansion(bare, windows)) findings.push({
-			code: "expandable-segment",
-			detail: segment
-		});
-		if (isStaging(bare, windows)) findings.push({
-			code: "staging-directory",
-			detail: segment
-		});
-		if (windows ? bare.includes("%") : bare.includes("$")) continue;
-		try {
-			const info = await statPath(bare);
-			if (!info.isDirectory()) findings.push({
-				code: "missing-directory",
-				detail: segment
-			});
-			else if (!windows && (info.mode & 2) !== 0) findings.push({
-				code: "world-writable-directory",
-				detail: segment
-			});
-		} catch {
-			findings.push({
-				code: "missing-directory",
-				detail: segment
-			});
-		}
-	}
-	for (const segment of duplicates) findings.push({
-		code: "duplicate-segment",
-		detail: segment
-	});
-	if (emptySegmentCount(value, windows) > 0) findings.push({
-		code: "empty-segment",
-		detail: `${emptySegmentCount(value, windows)} empty`
-	});
-	const bytes = byteLength(value);
-	if (bytes > limits.warnPathBytes) findings.push({
-		code: "too-long",
-		detail: `${bytes} bytes`
-	});
-	const risk = findings.some((item) => item.code === "relative-segment") || bytes > limits.maxPathBytes ? "high" : findings.length > 0 ? "warn" : "ok";
 	return {
-		segments: segments.length,
-		bytes,
-		risk,
-		findings
+		values,
+		redacted
 	};
+}
+function isRecord(value) {
+	if (!value || typeof value !== "object") return false;
+	const record = value;
+	return record.version === 1 && (record.scope === "user" || record.scope === "sys") && typeof record.revision === "number" && Number.isInteger(record.revision) && record.revision > 0 && typeof record.createdAt === "string" && typeof record.pid === "number" && typeof record.reason === "string" && !!record.before && typeof record.before === "object" && Array.isArray(record.redacted) && !!record.changes && Array.isArray(record.changes.set) && Array.isArray(record.changes.unset);
+}
+/** Parse and validate one snapshot payload; returns undefined when malformed. */
+function parseOsSnapshot(text) {
+	try {
+		const parsed = JSON.parse(text);
+		return isRecord(parsed) ? parsed : void 0;
+	} catch {
+		return;
+	}
+}
+async function existingRevisions(dir, scope) {
+	let names;
+	try {
+		names = await readdir(dir);
+	} catch (error) {
+		if (error.code === "ENOENT") return [];
+		throw error;
+	}
+	const prefix = `${scope}-`;
+	const revisions = [];
+	for (const name of names) {
+		if (!name.startsWith(prefix) || !name.endsWith(".json")) continue;
+		const revision = Number.parseInt(name.slice(prefix.length, -5), 10);
+		if (Number.isInteger(revision) && revision > 0) revisions.push(revision);
+	}
+	return revisions.sort((a, b) => b - a);
+}
+/**
+* Persist the pre-write values of one scope and prune older revisions.
+*
+* Exclusive create (`wx`) makes two concurrent writers pick different
+* revisions instead of silently overwriting each other; callers normally hold
+* the scope lock, so a retry loop is only a second line of defence.
+*/
+async function writeOsSnapshot(dataDir, input, options = {}) {
+	const scope = scopeOf(input.scope);
+	const keep = clampKeep(options.keep);
+	const dir = snapshotDir(dataDir);
+	await mkdir(dir, {
+		recursive: true,
+		mode: 448
+	});
+	const { values, redacted } = redactSnapshotBefore(input.before);
+	let revision = ((await existingRevisions(dir, scope))[0] ?? 0) + 1;
+	let record;
+	for (let attempt = 0; attempt < 8; attempt += 1) {
+		const candidate = {
+			version: 1,
+			scope,
+			platform: input.platform,
+			revision,
+			createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+			pid: process.pid,
+			reason: input.reason ?? "write",
+			before: values,
+			redacted,
+			changes: {
+				set: [...input.changes.set],
+				unset: [...input.changes.unset]
+			}
+		};
+		const file = join(dir, snapshotFileName(scope, revision));
+		try {
+			const handle = await open(file, "wx", 384);
+			try {
+				await handle.writeFile(`${JSON.stringify(candidate)}\n`, "utf8");
+				await handle.sync();
+			} catch (error) {
+				try {
+					await handle.close();
+				} catch {}
+				try {
+					await unlink(file);
+				} catch {}
+				throw error;
+			}
+			await handle.close();
+			record = candidate;
+			break;
+		} catch (error) {
+			if (error.code !== "EEXIST") throw error;
+			revision += 1;
+		}
+	}
+	if (!record) throw new Error(`could not allocate a snapshot revision for ${scope}`);
+	await pruneOsSnapshots(dataDir, scope, keep);
+	return record;
+}
+/** Delete all but the newest `keep` snapshots of one scope. */
+async function pruneOsSnapshots(dataDir, scopeInput, keep = 5) {
+	const scope = scopeOf(scopeInput);
+	const limit = clampKeep(keep);
+	const dir = snapshotDir(dataDir);
+	const revisions = await existingRevisions(dir, scope);
+	let removed = 0;
+	for (const revision of revisions.slice(limit)) try {
+		await rm(join(dir, snapshotFileName(scope, revision)), { force: true });
+		removed += 1;
+	} catch {}
+	return removed;
+}
+/** Values-free summaries of retained snapshots, newest first. */
+async function listOsSnapshots(dataDir, scope) {
+	const dir = snapshotDir(dataDir);
+	const scopes = scope ? [scope] : ["user", "sys"];
+	const metas = [];
+	for (const item of scopes) for (const revision of await existingRevisions(dir, item)) try {
+		const text = await readFile(join(dir, snapshotFileName(item, revision)), "utf8");
+		const record = parseOsSnapshot(text);
+		if (!record || record.scope !== item) continue;
+		metas.push({
+			scope: item,
+			revision: record.revision,
+			createdAt: record.createdAt,
+			reason: record.reason,
+			bytes: Buffer.byteLength(text, "utf8"),
+			keys: Object.keys(record.before).length,
+			redacted: record.redacted.length
+		});
+	} catch {}
+	return metas.sort((a, b) => {
+		if (a.scope !== b.scope) return a.scope === "user" ? -1 : 1;
+		return b.revision - a.revision;
+	});
+}
+/** Load one snapshot record; returns undefined when missing or malformed. */
+async function readOsSnapshot(dataDir, scopeInput, revision) {
+	const scope = scopeOf(scopeInput);
+	if (!Number.isInteger(revision) || revision <= 0) return void 0;
+	try {
+		return parseOsSnapshot(await readFile(join(snapshotDir(dataDir), snapshotFileName(scope, revision)), "utf8"));
+	} catch {
+		return;
+	}
+}
+/** Load the newest valid snapshot of one scope. */
+async function readLatestOsSnapshot(dataDir, scope) {
+	const dir = snapshotDir(dataDir);
+	for (const revision of await existingRevisions(dir, scope)) {
+		const record = await readOsSnapshot(dataDir, scope, revision);
+		if (record) return record;
+	}
+}
+// src/scope-lock.ts
+/**
+* R3: scope-level cross-process lock for operating-system environment writes.
+*
+* The data-directory owner marker (`dsh-env-core/owner`) allows a single
+* writer per data directory, but two hosts can still be configured with
+* different data directories while writing the same OS scope (the user's
+* registry or shell profiles). Without a scope lock, a read-modify-write in
+* one process can overwrite a value the other just wrote.
+*
+* This lock lives next to the snapshots under `<dataDir>/os-locks/<scope>.lock`:
+*
+* - atomic `open("wx")` create, `0600` payload with pid and nonce;
+* - in-process callers queue behind each other, so one process never trips
+*   over its own lock file;
+* - a lock is stale when its pid is gone (same machine) or when it is older
+*   than `staleMs`, so a crashed writer cannot wedge the scope forever;
+* - release removes the file only when the nonce still matches.
+* @module dsh-env-system/scope-lock
+*/
+/** Directory under the plugin data directory that holds scope locks. */
+const OS_LOCK_DIR = "os-locks";
+const DEFAULT_SCOPE_LOCK_OPTIONS = {
+	timeoutMs: 1e4,
+	staleMs: 12e4,
+	retryMs: 40
+};
+/** A malformed lock payload is not stolen until it is clearly not mid-write. */
+const INVALID_LOCK_GRACE_MS = 5e3;
+/** Path of the lock file for one scope. */
+function scopeLockPath(dataDir, scope) {
+	return join(resolve(dataDir), OS_LOCK_DIR, `${scope}.lock`);
+}
+function isAlive(pid) {
+	if (!Number.isInteger(pid) || pid <= 0) return false;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return error.code === "EPERM";
+	}
+}
+async function observe(path) {
+	let text;
+	try {
+		text = await readFile(path, "utf8");
+	} catch (error) {
+		if (error.code === "ENOENT") return { kind: "missing" };
+		return {
+			kind: "invalid",
+			ageMs: Number.POSITIVE_INFINITY
+		};
+	}
+	try {
+		const parsed = JSON.parse(text);
+		if (typeof parsed.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0 && typeof parsed.at === "number" && typeof parsed.nonce === "string" && parsed.nonce.length > 0) return {
+			kind: "payload",
+			payload: parsed
+		};
+	} catch {}
+	try {
+		const info = await stat(path);
+		return {
+			kind: "invalid",
+			ageMs: Math.max(0, Date.now() - info.mtimeMs)
+		};
+	} catch {
+		return { kind: "missing" };
+	}
+}
+async function isStale(path, staleMs) {
+	const observation = await observe(path);
+	if (observation.kind === "missing") return true;
+	if (observation.kind === "invalid") return observation.ageMs > Math.min(staleMs, INVALID_LOCK_GRACE_MS);
+	if (observation.payload.pid !== process.pid && !isAlive(observation.payload.pid)) return true;
+	return Date.now() - observation.payload.at > staleMs;
+}
+function delay(ms) {
+	return new Promise((resolveDelay) => {
+		setTimeout(resolveDelay, ms).unref?.();
+	});
+}
+async function acquireFileLock(path, options) {
+	await mkdir(dirname(path), {
+		recursive: true,
+		mode: 448
+	});
+	const deadline = Date.now() + options.timeoutMs;
+	for (;;) {
+		const nonce = randomUUID();
+		try {
+			const handle = await open(path, "wx", 384);
+			try {
+				const payload = {
+					pid: process.pid,
+					at: Date.now(),
+					nonce
+				};
+				await handle.writeFile(`${JSON.stringify(payload)}\n`, "utf8");
+				await handle.sync();
+			} finally {
+				await handle.close();
+			}
+			return nonce;
+		} catch (error) {
+			if (error.code !== "EEXIST") throw error;
+		}
+		if (await isStale(path, options.staleMs)) {
+			const current = await observe(path);
+			if (current.kind === "missing") continue;
+			if (current.kind === "invalid" ? current.ageMs > Math.min(options.staleMs, INVALID_LOCK_GRACE_MS) : current.payload.pid !== process.pid && !isAlive(current.payload.pid) || Date.now() - current.payload.at > options.staleMs) try {
+				await rm(path, { force: true });
+				continue;
+			} catch {}
+		}
+		if (Date.now() >= deadline) {
+			const observation = await observe(path);
+			const owner = observation.kind === "payload" ? ` (pid ${observation.payload.pid})` : "";
+			throw new EnvError(ErrorCode.stateLocked, `OS scope is busy: another process holds ${path}${owner}. Wait for it to finish or stop the other DSH window.`);
+		}
+		await delay(options.retryMs);
+	}
+}
+async function releaseFileLock(path, nonce) {
+	const observation = await observe(path);
+	if (observation.kind === "payload" && observation.payload.nonce !== nonce) return;
+	try {
+		await unlink(path);
+	} catch (error) {
+		if (error.code !== "ENOENT") throw error;
+	}
+}
+const queues = /* @__PURE__ */ new Map();
+/**
+* Run `task` while holding the per-scope lock for this process and any other
+* host that shares `dataDir`. Same-process callers are serialized by a promise
+* chain, so a slow registry write never races a second write in this process.
+*/
+async function withScopeLock(dataDir, scope, task, options = {}) {
+	const tuning = {
+		timeoutMs: options.timeoutMs ?? DEFAULT_SCOPE_LOCK_OPTIONS.timeoutMs,
+		staleMs: options.staleMs ?? DEFAULT_SCOPE_LOCK_OPTIONS.staleMs,
+		retryMs: options.retryMs ?? DEFAULT_SCOPE_LOCK_OPTIONS.retryMs
+	};
+	const path = scopeLockPath(dataDir, scope);
+	const previous = queues.get(path) ?? Promise.resolve();
+	let releaseQueue;
+	const gate = new Promise((resolveGate) => {
+		releaseQueue = resolveGate;
+	});
+	const tail = previous.then(() => gate);
+	queues.set(path, tail);
+	await previous.catch(() => void 0);
+	try {
+		const nonce = await acquireFileLock(path, tuning);
+		try {
+			return await task();
+		} finally {
+			await releaseFileLock(path, nonce).catch(() => void 0);
+		}
+	} finally {
+		releaseQueue();
+		if (queues.get(path) === tail) queues.delete(path);
+	}
 }
 // src/service.ts
 /** Schemastery schema of {@link Config}. */
@@ -2180,7 +2762,8 @@ const Config = Schema.object({
 	sampleShell: Schema.boolean().default(false).volatile().description("Resolve profile expansions through a fixed shell sample"),
 	shellSampleMode: Schema.union(["clean", "login"]).default("clean").volatile().description("clean skips user rc files; login runs the shell's login startup files"),
 	inventoryWarmup: Schema.boolean().default(true),
-	inventoryCacheMs: Schema.natural().default(3e4).volatile().description("Reuse a completed inventory for this many milliseconds")
+	inventoryCacheMs: Schema.natural().default(3e4).volatile().description("Reuse a completed inventory for this many milliseconds"),
+	snapshotKeep: Schema.natural().default(5).description("Pre-write OS snapshots kept per scope (1-50)")
 });
 /**
 * Invert a failed write against the pre-write snapshot. Keys that existed
@@ -2216,6 +2799,8 @@ var EnvSystemService = class extends Service {
 	config;
 	deps;
 	statPath;
+	explicitDataDir;
+	lockOptions;
 	elevationDeps;
 	ownerContext;
 	inventoryCache;
@@ -2228,6 +2813,8 @@ var EnvSystemService = class extends Service {
 		this.terminalReader = deps.readTerminal;
 		this.sampleRunner = deps.runShellSample;
 		this.statPath = deps.statPath;
+		this.explicitDataDir = deps.dataDir;
+		this.lockOptions = deps.lockOptions;
 		this.deps = {
 			platform: deps.platform ?? process.platform,
 			readWindows: deps.readWindows ?? readWindows,
@@ -2289,6 +2876,17 @@ var EnvSystemService = class extends Service {
 			ipc: this.elevationDeps.ipc,
 			exists: this.elevationDeps.exists
 		});
+	}
+	/**
+	* Directory that owns pre-write snapshots (R1) and scope locks (R3).
+	* Prefers an injected deps value (hermetic tests), then the core service's
+	* `dataDir`. Uses the owner context because Cordis rebinds `this.ctx` to
+	* the caller when the service is invoked through another plugin.
+	*/
+	dataDir() {
+		if (this.explicitDataDir !== void 0) return this.explicitDataDir;
+		const core = this.ownerContext.get?.("envCore");
+		return typeof core?.dataDir === "string" && core.dataDir.length > 0 ? core.dataDir : void 0;
 	}
 	/**
 	* The registry is writable only when a human enabled the session-only panel
@@ -2450,26 +3048,70 @@ var EnvSystemService = class extends Service {
 	}
 	/** Apply changes to one OS scope and verify them. */
 	async write(scope, changes) {
+		await this.writeReport(scope, changes);
+	}
+	/**
+	* Apply changes to one OS scope with the full defence-in-depth chain and
+	* return non-fatal details (snapshot revision, guard warnings).
+	*
+	* Order: scope policy → first guard pass (fail fast before waiting) →
+	* scope lock (R3) → re-read inside the lock → second guard pass against the
+	* locked read → persisted pre-write snapshot (R1) → provider write with
+	* read-back → in-memory restore on failure.
+	*/
+	async writeReport(scope, changes) {
 		if (scope === "sys" && !this.machineAllowed()) throw new EnvError(ErrorCode.scopeNotWritable, "system scope is disabled; enable machine writes from the panel in an elevated DSH process");
 		if (this.deps.platform !== "win32" && scope === "sys") throw new EnvError(ErrorCode.scopeNotWritable, "system scope is not supported on this platform");
+		const guardOptions = { protectCriticalKeys: this.config.protectCriticalKeys };
 		const before = await this.read(scope);
-		guardSystemWrite(this.deps.platform, changes, before, { protectCriticalKeys: this.config.protectCriticalKeys });
-		try {
-			await this.writeRaw(scope, changes);
-		} catch (error) {
-			const restore = restoreChanges(changes, before, this.deps.platform === "win32");
-			try {
-				await this.writeRaw(scope, restore);
-			} catch (rollbackError) {
-				const first = messageOf(error);
-				const second = messageOf(rollbackError);
-				throw new EnvError(ErrorCode.providerFailed, `OS write failed (${first}); automatic restore also failed (${second}). Inspect the scope before retrying.`, { cause: error });
+		guardSystemWrite(this.deps.platform, changes, before, guardOptions);
+		const dataDir = this.dataDir();
+		const perform = async () => {
+			const base = dataDir !== void 0 ? await this.read(scope) : before;
+			const warnings = dataDir !== void 0 ? guardSystemWrite(this.deps.platform, changes, base, guardOptions) : [];
+			let snapshot;
+			if (dataDir !== void 0) try {
+				const record = await writeOsSnapshot(dataDir, {
+					scope,
+					platform: this.deps.platform,
+					before: base,
+					changes: {
+						set: Object.keys(changes.set),
+						unset: [...changes.unset]
+					},
+					reason: "write"
+				}, { keep: this.config.snapshotKeep ?? 5 });
+				snapshot = {
+					revision: record.revision,
+					createdAt: record.createdAt
+				};
+			} catch (error) {
+				warnings.push(`pre-write snapshot failed: ${messageOf(error)}`);
 			}
-			const code = error instanceof EnvError ? error.code : ErrorCode.providerFailed;
-			throw new EnvError(code, `${messageOf(error)}; previous values were restored`, { cause: error });
-		} finally {
-			this.inventoryCache.invalidate();
-		}
+			try {
+				await this.writeRaw(scope, changes);
+			} catch (error) {
+				const restore = restoreChanges(changes, base, this.deps.platform === "win32");
+				try {
+					await this.writeRaw(scope, restore);
+				} catch (rollbackError) {
+					const first = messageOf(error);
+					const second = messageOf(rollbackError);
+					throw new EnvError(ErrorCode.providerFailed, `OS write failed (${first}); automatic restore also failed (${second}). Inspect the scope before retrying.`, { cause: error });
+				}
+				const code = error instanceof EnvError ? error.code : ErrorCode.providerFailed;
+				throw new EnvError(code, `${messageOf(error)}; previous values were restored`, { cause: error });
+			} finally {
+				this.inventoryCache.invalidate();
+			}
+			return {
+				scope,
+				...snapshot !== void 0 ? { snapshot } : {},
+				warnings
+			};
+		};
+		if (dataDir === void 0) return perform();
+		return withScopeLock(dataDir, scope, perform, this.lockOptions ?? {});
 	}
 	async writeRaw(scope, changes) {
 		if (this.deps.platform === "win32") {
@@ -2539,6 +3181,32 @@ var EnvSystemService = class extends Service {
 			high: 2
 		};
 		const risk = paths.reduce((worst, item) => order[item.risk] > order[worst] ? item.risk : worst, "ok");
+		const dataDir = this.dataDir();
+		const snapshots = [];
+		if (dataDir !== void 0) for (const scope of scopes) try {
+			const metas = await listOsSnapshots(dataDir, scope);
+			const latest = metas[0];
+			snapshots.push({
+				scope,
+				count: metas.length,
+				...latest !== void 0 ? {
+					latestAt: latest.createdAt,
+					latestRevision: latest.revision
+				} : {}
+			});
+		} catch {
+			snapshots.push({
+				scope,
+				count: 0
+			});
+		}
+		const hardening = {
+			snapshots: dataDir !== void 0,
+			scopeLock: dataDir !== void 0,
+			linkDetection: true,
+			valueTypeWhitelist: true,
+			hijackOrder: true
+		};
 		return {
 			platform,
 			guard: "strict",
@@ -2547,7 +3215,9 @@ var EnvSystemService = class extends Service {
 			machineWritable: this.machineAllowed(),
 			elevated,
 			risk,
-			paths
+			paths,
+			hardening,
+			snapshots
 		};
 	}
 };
@@ -2596,7 +3266,14 @@ async function syncSystemScope(system, scope, changes) {
 		set: [],
 		unset: []
 	};
-	await system.write(kind, {
+	const warnings = [];
+	if (system.writeReport) {
+		const report = await system.writeReport(kind, {
+			set,
+			unset: [...unset]
+		});
+		warnings.push(...report.warnings);
+	} else await system.write(kind, {
 		set,
 		unset: [...unset]
 	});
@@ -2604,7 +3281,8 @@ async function syncSystemScope(system, scope, changes) {
 		scope: kind,
 		written: true,
 		set: keys,
-		unset: [...unset]
+		unset: [...unset],
+		...warnings.length > 0 ? { warnings } : {}
 	};
 }
 /** Push changed keys of a user scope into the OS user environment. */
@@ -2629,4 +3307,4 @@ function apply(ctx, config) {
 	const service = new EnvSystemService(ctx, config, { writeWindows: writeWindowsWithBroadcast });
 	ctx.effect(() => service.start(), "dsh-env-system: inventory warmup");
 }
-export { Config, DEFAULT_SAFETY_LIMITS, ENVIRONMENT_BROADCAST_CHANNEL, EnvSystemService, MAX_OS_VALUE_BYTES, MAX_PATH_BYTES, OS_DOMAINS, OS_MERGE_ORDER, OsInventoryCache, POSIX_PROFILE_CANDIDATES, POWERSHELL_SAMPLE_COMMAND, REGISTRY_PATHS, SHELL_SAMPLE_CANDIDATES, SHELL_SAMPLE_COMMAND, SHELL_SAMPLE_DEFAULTS, WARN_PATH_BYTES, apply, broadcastWindowsEnvironment, classifyRegistryError, countPathSegments, describeElevation, detectTerminalShells, guardSystemWrite, inspectManagedBlock, inspectPathValue, inspectTerminalProfiles, isElevatedWindows, isProtectedKey, isSecretName, mergeDomains, name, parsePowerShellProfile, parseRegQuery, parseShellProfile, parseShellSample, posixProfilePath, posixProfileTargets, powershellProfileFiles, protectedKeys, readOsDomains, readPosix, readPosixProfiles, readShellProfiles, readWindows, readWindowsShellProfiles, registryValueType, runShellCommand, sampleShellCandidates, sampleShellEnvironment, sanitizeEnv, shellProfileFiles, shellSampleArgs, shellSampleChildEnv, syncSystemScope, syncUserScope, terminalInventory, windowsShellSampleCandidates, writePosix, writePosixProfiles, writeWindows, writeWindowsWithBroadcast };
+export { Config, DEFAULT_SAFETY_LIMITS, DEFAULT_SCOPE_LOCK_OPTIONS, DEFAULT_SNAPSHOT_KEEP, ENVIRONMENT_BROADCAST_CHANNEL, EnvSystemService, MAX_OS_VALUE_BYTES, MAX_PATH_BYTES, MAX_SNAPSHOT_KEEP, OS_DOMAINS, OS_LOCK_DIR, OS_MERGE_ORDER, OS_SNAPSHOT_DIR, OS_SNAPSHOT_VERSION, OsInventoryCache, POSIX_PROFILE_CANDIDATES, POWERSHELL_SAMPLE_COMMAND, REGISTRY_PATHS, SHELL_SAMPLE_CANDIDATES, SHELL_SAMPLE_COMMAND, SHELL_SAMPLE_DEFAULTS, WARN_PATH_BYTES, WINDOWS_EXPANDABLE_KEYS, apply, broadcastWindowsEnvironment, classifyRegistryError, countPathSegments, describeElevation, detectTerminalShells, guardSystemWrite, inspectManagedBlock, inspectPathValue, inspectTerminalProfiles, isElevatedWindows, isExpandableWindowsKey, isProtectedKey, isSecretName, listOsSnapshots, mergeDomains, name, parseOsSnapshot, parsePowerShellProfile, parseRegQuery, parseRegQueryEntries, parseShellProfile, parseShellSample, posixProfilePath, posixProfileTargets, powershellProfileFiles, protectedKeys, pruneOsSnapshots, readLatestOsSnapshot, readOsDomains, readOsSnapshot, readPosix, readPosixProfiles, readShellProfiles, readWindows, readWindowsShellProfiles, redactSnapshotBefore, registryValueType, runShellCommand, sampleShellCandidates, sampleShellEnvironment, sanitizeEnv, scopeLockPath, shellProfileFiles, shellSampleArgs, shellSampleChildEnv, snapshotDir, snapshotFileName, syncSystemScope, syncUserScope, terminalInventory, windowsShellSampleCandidates, withScopeLock, writeOsSnapshot, writePosix, writePosixProfiles, writeWindows, writeWindowsWithBroadcast };

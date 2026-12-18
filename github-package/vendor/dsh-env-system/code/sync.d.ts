@@ -1,5 +1,5 @@
 import type { SettingsWriteResult } from "dsh-env-core";
-import type { SystemWrite, TerminalReportView, TerminalSampleSummary } from "./service.js";
+import type { SystemWrite, SystemWriteReport, TerminalReportView, TerminalSampleSummary } from "./service.js";
 import type { SystemSafetyReport } from "./safety.js";
 /** Structural view of one OS environment domain. */
 export interface SystemDomainRead {
@@ -15,6 +15,8 @@ export interface SystemDomainRead {
 export interface SystemTarget {
     read(scope: "user" | "sys"): Promise<Record<string, string>>;
     write(scope: "user" | "sys", changes: SystemWrite): Promise<void>;
+    /** Optional richer write result: snapshot revision and guard warnings. */
+    writeReport?(scope: "user" | "sys", changes: SystemWrite): Promise<SystemWriteReport>;
     capabilities?(): {
         platform?: NodeJS.Platform;
         reads?: string[];

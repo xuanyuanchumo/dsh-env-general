@@ -8,6 +8,7 @@ export type {
   ElevationDeps,
   EnvSystemDeps,
   SystemWrite,
+  SystemWriteReport,
   TerminalReportView,
   TerminalSampleSummary,
   TerminalSamplingView,
@@ -23,7 +24,37 @@ export {
   writePosix,
   writePosixProfiles,
 } from "./posix.js";
-export type { PosixProfileDialect, PosixProfileTarget } from "./posix.js";
+export type { PosixProfileDialect, PosixProfileTarget, PosixWriteOptions } from "./posix.js";
+export {
+  OS_SNAPSHOT_DIR,
+  OS_SNAPSHOT_VERSION,
+  DEFAULT_SNAPSHOT_KEEP,
+  MAX_SNAPSHOT_KEEP,
+  snapshotDir,
+  snapshotFileName,
+  redactSnapshotBefore,
+  parseOsSnapshot,
+  writeOsSnapshot,
+  pruneOsSnapshots,
+  listOsSnapshots,
+  readOsSnapshot,
+  readLatestOsSnapshot,
+} from "./snapshot.js";
+export type {
+  OsSnapshotChanges,
+  OsSnapshotInput,
+  OsSnapshotMeta,
+  OsSnapshotOptions,
+  OsSnapshotRecord,
+  OsSnapshotScope,
+} from "./snapshot.js";
+export {
+  OS_LOCK_DIR,
+  DEFAULT_SCOPE_LOCK_OPTIONS,
+  scopeLockPath,
+  withScopeLock,
+} from "./scope-lock.js";
+export type { ScopeLockOptions } from "./scope-lock.js";
 export {
   countPathSegments,
   detectTerminalShells,
@@ -61,30 +92,42 @@ export {
   classifyRegistryError,
   isElevatedWindows,
   parseRegQuery,
+  parseRegQueryEntries,
   readWindows,
   registryValueType,
   writeWindows,
 } from "./windows.js";
-export type { BroadcastRunner, RegistryRunner, WindowsScope } from "./windows.js";
+export type {
+  BroadcastRunner,
+  RegistryEntry,
+  RegistryRunner,
+  RegistryValueType,
+  WindowsScope,
+} from "./windows.js";
 export { isSecretName, sanitizeEnv } from "./sanitize.js";
 export {
   DEFAULT_SAFETY_LIMITS,
   MAX_OS_VALUE_BYTES,
   MAX_PATH_BYTES,
   WARN_PATH_BYTES,
+  WINDOWS_EXPANDABLE_KEYS,
   guardSystemWrite,
   inspectPathValue,
+  isExpandableWindowsKey,
   isProtectedKey,
   protectedKeys,
 } from "./safety.js";
 export type {
   GuardOptions,
   GuardedWrite,
+  HardeningLayers,
   PathFinding,
+  PathFindingCode,
   PathInspection,
   PathRisk,
   SafetyLimits,
   ScopePathReport,
+  SnapshotSummary,
   StatPath,
   SystemSafetyReport,
 } from "./safety.js";

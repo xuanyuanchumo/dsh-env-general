@@ -1428,3 +1428,12 @@ available → installing → installed → (mismatch | corrupted)
 - **FR-SAFE-06**：写前已存在的系统关键目录（`%SystemRoot%\system32`、`/usr/bin` 等）不得在写后消失；不得新增重复段或空段。
 - **FR-SAFE-07**：须提供只读安全报告，返回平台、守卫模式、受保护键、限额、各 scope PATH 的段数/字节数/风险级别/发现列表；报告不得返回完整 PATH 或秘密值。
 - **FR-SAFE-08**：`env_os` 须支持 `safety` 动作且不触发 domain 读取；系统环境页须展示风险条（级别、保护键数、各 scope 段数与风险），并在宿主不提供守卫时给出稳定降级。
+
+## 附录 E：v0.9.72 安全冗余加固需求增补（R1–R7 收敛）
+
+- **FR-SAFE-09（R1 持久快照）**：每次通过门禁的 OS 写入在调用 provider 前，须把写前值落盘为按 scope 限量（`snapshotKeep`，默认 5，夹取 1–50）的 revision 快照；目录 `0700`、文件 `0600`、独占创建防并发覆盖；键名疑似凭据的值只落 `sha256` 摘要且元数据不改写明文；快照失败只产生告警、不阻断写入。
+- **FR-SAFE-10（R2 类型白名单）**：Windows 写入类型由变量名白名单决定（`PATH`、`PSModulePath` 且含 `%NAME%` 才用 `REG_EXPAND_SZ`，其余 `REG_SZ`）；回读须同时校验值与类型；非白名单变量值含 `%` 时门禁给出告警。
+- **FR-SAFE-11（R3 跨进程写锁）**：`dataDir` 可用时，同一 scope 的改写须持有 scope 级锁（同进程排队、跨进程 `wx` 锁文件、陈旧持有者回收、超时 `E_STATE_LOCKED`、释放校验 nonce）；持锁后重读 scope 并再次过门禁，回滚基于持锁读到的值；`dataDir` 缺失时降级且报告中可见。
+- **FR-SAFE-12（R4 原子提交）**：POSIX 多文件写入须两阶段提交（先全部临时文件，再全部 rename）；任一 rename 或回读校验失败须恢复已提交文件并清理临时文件；恢复失败单独报错；写 profile 前解析真实路径、不替换已有符号链接、拒绝悬空链接。
+- **FR-SAFE-13（R6 链接检测）**：PATH 报告默认用 `lstat` 探测链接目录（含 Windows junction）并给出 `linked-directory` 发现；位于系统关键目录之前的链接段同时命中顺序劫持并升为高风险。
+- **FR-SAFE-14（R7 顺序劫持与姿态）**：相对、staging、world-writable、linked 段位于首个系统关键目录之前须报告 `hijack-order` 并升为高风险，只报告不自动重排；`env_os safety` 返回 `hardening`（5 层姿态）与 `snapshots`（各 scope 数量/最新 revision），系统环境页展示“纵深 N/5 · 快照 M”。

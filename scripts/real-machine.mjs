@@ -179,8 +179,12 @@ try {
     safety.guard === "strict" &&
       safety.protectedKeys.length > 0 &&
       Array.isArray(safety.paths) &&
-      ["ok", "warn", "high"].includes(safety.risk),
-    `risk=${safety.risk} paths=${safety.paths.length}`,
+      ["ok", "warn", "high"].includes(safety.risk) &&
+      safety.hardening?.linkDetection === true &&
+      safety.hardening?.hijackOrder === true &&
+      safety.hardening?.valueTypeWhitelist === true &&
+      Array.isArray(safety.snapshots),
+    `risk=${safety.risk} paths=${safety.paths.length} layers=${JSON.stringify(safety.hardening)}`,
   );
   if (platform === "win32") {
     check("safety report left HKCU unchanged", digest(await readWindows("user")) === safetyBefore);

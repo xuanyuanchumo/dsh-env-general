@@ -9,6 +9,7 @@ import { type ShellSampleMode } from "./shell-sample.js";
 import { type TerminalInventory, type TerminalProfileInfo, type TerminalShellInfo } from "./terminal.js";
 import { type ElevationStatus } from "./elevation.js";
 import { type StatPath, type SystemSafetyReport } from "./safety.js";
+import { type ScopeLockOptions } from "./scope-lock.js";
 /** Plugin configuration for system providers. */
 export interface Config {
     /**
@@ -40,6 +41,12 @@ export interface Config {
     inventoryWarmup?: boolean;
     /** Reuse a completed inventory for this long; 0 disables reuse. */
     inventoryCacheMs?: number;
+    /**
+     * R1: pre-write OS snapshots kept per scope under `<dataDir>/os-snapshots`.
+     * Older revisions are pruned after each write; set to 1 to keep only the
+     * latest snapshot. Credential-like values are stored as digests.
+     */
+    snapshotKeep?: number;
 }
 /** Schemastery schema of {@link Config}. */
 export declare const Config: Schema<Config>;
@@ -73,7 +80,26 @@ export interface EnvSystemDeps {
     }>;
     /** Injectable directory probe for the safety report. */
     statPath?: StatPath;
+    /**
+     * R1/R3 directory for pre-write snapshots and scope locks. Defaults to the
+     * core service's `dataDir`; when neither exists (bare embedders, hermetic
+     * tests) the guard still runs, but snapshots and the scope lock are skipped.
+     */
+    dataDir?: string;
+    /** Tuning for the per-scope cross-process write lock (R3). */
+    lockOptions?: ScopeLockOptions;
     isElevated?: () => Promise<boolean>;
+}
+/** Report returned by {@link EnvSystemService.writeReport}. */
+export interface SystemWriteReport {
+    scope: "user" | "sys";
+    /** Revision of the persisted pre-write snapshot, when one was written. */
+    snapshot?: {
+        revision: number;
+        createdAt: string;
+    };
+    /** Guard warnings and non-fatal hardening notes for the caller to surface. */
+    warnings: string[];
 }
 /** Read-only terminal management view returned by `envSystem.terminalInfo()`. */
 export interface TerminalSamplingView {
@@ -120,6 +146,8 @@ export declare class EnvSystemService extends Service {
     readonly config: Config;
     private readonly deps;
     private readonly statPath?;
+    private readonly explicitDataDir?;
+    private readonly lockOptions?;
     private readonly elevationDeps;
     private readonly ownerContext;
     private readonly inventoryCache;
@@ -139,6 +167,13 @@ export declare class EnvSystemService extends Service {
      * and non-Windows hosts keep the generic manual guidance.
      */
     elevation(): Promise<ElevationStatus>;
+    /**
+     * Directory that owns pre-write snapshots (R1) and scope locks (R3).
+     * Prefers an injected deps value (hermetic tests), then the core service's
+     * `dataDir`. Uses the owner context because Cordis rebinds `this.ctx` to
+     * the caller when the service is invoked through another plugin.
+     */
+    private dataDir;
     /**
      * The registry is writable only when a human enabled the session-only panel
      * opt-in on the core service. The provider never turns this on by itself;
@@ -189,6 +224,16 @@ export declare class EnvSystemService extends Service {
     private readDomains;
     /** Apply changes to one OS scope and verify them. */
     write(scope: "user" | "sys", changes: SystemWrite): Promise<void>;
+    /**
+     * Apply changes to one OS scope with the full defence-in-depth chain and
+     * return non-fatal details (snapshot revision, guard warnings).
+     *
+     * Order: scope policy → first guard pass (fail fast before waiting) →
+     * scope lock (R3) → re-read inside the lock → second guard pass against the
+     * locked read → persisted pre-write snapshot (R1) → provider write with
+     * read-back → in-memory restore on failure.
+     */
+    writeReport(scope: "user" | "sys", changes: SystemWrite): Promise<SystemWriteReport>;
     private writeRaw;
     /** Sanitized copy of the current process environment. */
     childEnv(): NodeJS.ProcessEnv;

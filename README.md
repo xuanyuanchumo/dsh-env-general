@@ -6,7 +6,7 @@
 
 DeepSeek Harness（DSH）的统一环境与运行时管理器。用一个插件管理六层作用域的环境变量，以及 Node、npm、pnpm、Python、Java、Maven、Go、Rust 等运行时的版本安装与切换。
 
-> 当前状态：**v0.9.71 系统环境写入安全门禁与 PATH 风险报告**。在 v0.9.70 确认“模型 Shell 的 PATH 不可注入、只能经官方 `DSH_*` 贡献者注入运行时根”之后，本轮把 OS 环境写入收敛为一条可测试的门禁：`guardSystemWrite` 在 provider 调用前检查关键变量保护、单值/ PATH 长度、PATH 不可删除、新增段绝对性与注入字符（引号、`%VAR%`、`..`、设备命名空间、命令替换）、系统关键目录保留、重复段与空段；`inspectPathValue`/`safetyReport()` 提供只读风险报告，`env_os safety` 与系统环境页风险条同步展示。新增 `E_UNSAFE_WRITE`，宿主版本仍只声明下限 `>=0.2.3-alpha.2`、不限制上界并由能力探测兜底；本地 1118 个测试 / 86 文件通过（沙箱 87/87、工具卡片 17/17、真机 24/24、真实配置 11/11、单包装配 4/4、首屏 `errors=0`），详见测试报告 §2.88；安全模型与残余风险见 [系统环境变量与PATH注入安全研究](./docs/research/10-系统环境变量与PATH注入安全研究.md)，修复回执见 [审计报告 §126](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
+> 当前状态：**v0.9.72 系统级安全冗余加固（R1–R7 收敛）**。在 v0.9.71 写入门禁与只读报告之上，本轮把登记的残余风险落地为多层冗余：写前持久化快照（`os-snapshots/`，0700/0600、`wx` 独占、凭据键 `sha256` 脱敏、`snapshotKeep` 默认 5）、scope 级跨进程写锁（`os-locks/`，同进程队列 + 陈旧回收 + 持锁重读二次门禁）、注册表类型白名单与带类型回读、POSIX 两阶段提交/恢复/悬空链接拒绝、`lstat` 链接探测（`linked-directory`）与 PATH 顺序劫持报告（`hijack-order`）；`SystemSafetyReport` 新增 `hardening`/`snapshots`，系统环境页安全条显示“纵深 N/5 · 快照 M”，`syncSystemScope` 透传 warnings。R5（管理员可绕过）保留为 OS 权限模型接受项；宿主版本仍只声明下限 `>=0.2.3-alpha.2`、不限制上界并由能力探测兜底；本地 1159 个测试 / 87 文件通过（沙箱 88/88、工具卡片 17/17、真机只读 24/24、真实配置 11/11、单包装配 4/4、首屏 `errors=0`），详见测试报告 §2.89；安全模型与残余风险见 [系统环境变量与PATH注入安全研究](./docs/research/10-系统环境变量与PATH注入安全研究.md)，修复回执见 [审计报告 §127](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
 >
 > 历史 npm 包说明：`dsh-env-core/system/runtime/tools/client` 五个 0.9.4 实现层包与 `dsh-env-general@0.9.4` 已 `deprecate` 并指向 `dsh-env-general@latest`。npm 自服务 `unpublish` 对超过 72 小时且存在 dependents/周下载 >300 的包返回 422 `{"success":false}`；本轮已通过网页登录 + WebAuthn 2FA 实测确认该策略阻塞；2026-12-16 已由账号所有者通过 npm support 表单提交删除请求并收到受理提示，等待 npm 邮件回复（见审计报告 §117.3），不会绕过 registry 策略。
 
@@ -32,7 +32,7 @@ DSH 的 profile、项目与会话各自有环境需求，但环境变量和运�
 | 运行时   | 适配器模式：native / nvm / sdkman / pyenv / gvm / rustup，统一 `list / install / remove / use / detect`；一个主安装根加多个只读附加根、每版本安装路径可见，切换写 home + 辅助变量 + PATH，PATH 分段探测、版本识别与冲突标记、读回校验与自动回滚 |
 | 密钥     | `ref` 值只存 vault refId，明文由 `ctx.credentials` 在写入/导出/显示时短暂解析                                                                                                                                                                   |
 | 前端     | 左侧边栏「环境与运行时」入口；同源回环 API，只转发已注册工具；PATH 页签可勾选探测来源                                                                                                                                                           |
-| 测试     | 1118 个单元/集成测试 + 五包覆盖率阈值；真实 Chrome 首屏基准 + 沙箱 E2E + 真实 Web 工具卡片 E2E + 真机只读校验 + 打包产物装配                                                                                                                      |
+| 测试     | 1159 个单元/集成测试 + 五包覆盖率阈值；真实 Chrome 首屏基准 + 沙箱 E2E + 真实 Web 工具卡片 E2E + 真机只读校验 + 打包产物装配                                                                                                                      |
 | 版本     | 根目录 `VERSION` 单一来源，`pnpm version:check` 校验全部包                                                                                                                                                                                      |
 | 技术栈   | Vite+ 单链 + Node 24 + TypeScript 7 + Vitest 5                                                                                                                                                                                                  |
 
@@ -82,8 +82,8 @@ packages/
 pnpm install
 pnpm engine:check     # Node >=24.11.0；gate 首步也会执行
 pnpm -r run check     # 每个包格式 + Lint + 类型
-pnpm -r run test      # 1118 个测试
-pnpm test:coverage    # 1118 个测试 + 分包含覆盖率阈值
+pnpm -r run test      # 1159 个测试
+pnpm test:coverage    # 1159 个测试 + 分包含覆盖率阈值
 pnpm eol:check        # 校验 LF；.bat/.cmd 允许 CRLF
 pnpm docs:check       # 对照覆盖率和测试数，校验文档硬数字
 pnpm -r run build     # vp pack + tsc 声明

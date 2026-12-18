@@ -14,6 +14,10 @@
  * The guard is deliberately conservative: it can only block, never repair.
  * Repairs belong to the reconciliation layer, which is auditable and planned.
  */
+/** Windows keys that may legitimately store a REG_EXPAND_SZ reference. */
+export declare const WINDOWS_EXPANDABLE_KEYS: readonly ["PATH", "PSModulePath"];
+/** True when a Windows variable is allowed to expand `%NAME%` references. */
+export declare function isExpandableWindowsKey(key: string): boolean;
 /** Largest single environment value the Windows environment block accepts. */
 export declare const MAX_OS_VALUE_BYTES = 32767;
 /** PATH shares the environment-block limit; the warning line protects legacy tools. */
@@ -53,8 +57,10 @@ export declare function guardSystemWrite(platform: NodeJS.Platform, changes: Gua
 /** Severity of one PATH finding. */
 export type PathRisk = "ok" | "warn" | "high";
 /** One reason a PATH value is not fully safe. */
+export type PathFindingCode = "relative-segment" | "quoted-segment" | "expandable-segment" | "staging-directory" | "duplicate-segment" | "empty-segment" | "missing-directory" | "world-writable-directory" | "linked-directory" | "hijack-order" | "too-long";
+/** One reason a PATH value is not fully safe. */
 export interface PathFinding {
-    code: "relative-segment" | "quoted-segment" | "expandable-segment" | "staging-directory" | "duplicate-segment" | "empty-segment" | "missing-directory" | "world-writable-directory" | "too-long";
+    code: PathFindingCode;
     detail: string;
 }
 /** Values-free PATH inspection used by the safety report. */
@@ -64,10 +70,14 @@ export interface PathInspection {
     risk: PathRisk;
     findings: PathFinding[];
 }
-/** Injectable stat for hermetic tests. */
+/**
+ * Injectable `lstat`/`stat` probe for hermetic tests. `isSymbolicLink` is
+ * optional so older probes keep working; the default probe reports it.
+ */
 export type StatPath = (path: string) => Promise<{
     isDirectory(): boolean;
     mode: number;
+    isSymbolicLink?(): boolean;
 }>;
 /**
  * Inspect one PATH value without returning secrets or the full value.
@@ -75,6 +85,15 @@ export type StatPath = (path: string) => Promise<{
  * Findings are ordered by severity so a UI can show the first item. The
  * function reads directory metadata best effort; an unreadable directory is
  * reported as missing instead of failing the whole report.
+ *
+ * Two findings go beyond the single-segment checks:
+ *
+ * - `linked-directory`: the directory is a symlink/junction, so its target can
+ *   be swapped outside the plugin's control;
+ * - `hijack-order`: a risky segment (relative, staging, world-writable or
+ *   linked) appears before the first system directory, so a hostile binary
+ *   there would win name resolution. The report only flags it; it never
+ *   reorders user segments by itself.
  */
 export declare function inspectPathValue(platform: NodeJS.Platform, value: string, options?: {
     statPath?: StatPath;
@@ -84,6 +103,26 @@ export declare function inspectPathValue(platform: NodeJS.Platform, value: strin
 export interface ScopePathReport extends PathInspection {
     scope: "user" | "sys";
     present: boolean;
+}
+/** Which defence-in-depth layers are active for this provider. */
+export interface HardeningLayers {
+    /** Pre-write snapshots persisted to the data directory (R1). */
+    snapshots: boolean;
+    /** Scope-level cross-process lock around every write (R3). */
+    scopeLock: boolean;
+    /** Symlink/junction detection in the PATH report (R6). */
+    linkDetection: boolean;
+    /** Registry value-type whitelist instead of `%` inference (R2). */
+    valueTypeWhitelist: boolean;
+    /** Risky-before-system ordering findings (R7). */
+    hijackOrder: boolean;
+}
+/** Counts of retained snapshots for one scope; values are never included. */
+export interface SnapshotSummary {
+    scope: "user" | "sys";
+    count: number;
+    latestAt?: string;
+    latestRevision?: number;
 }
 /** Read-only safety posture returned by `env_os safety`. */
 export interface SystemSafetyReport {
@@ -95,4 +134,8 @@ export interface SystemSafetyReport {
     elevated: boolean;
     risk: PathRisk;
     paths: ScopePathReport[];
+    /** Defence-in-depth layers currently active. */
+    hardening: HardeningLayers;
+    /** Retained snapshot summaries per scope; empty when no data dir exists. */
+    snapshots: SnapshotSummary[];
 }

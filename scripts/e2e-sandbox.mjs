@@ -380,7 +380,11 @@ async function main() {
       Array.isArray(osSafety.body.data?.protectedKeys) &&
       osSafety.body.data.protectedKeys.length > 0 &&
       Array.isArray(osSafety.body.data?.paths) &&
-      ["ok", "warn", "high"].includes(osSafety.body.data?.risk),
+      ["ok", "warn", "high"].includes(osSafety.body.data?.risk) &&
+      osSafety.body.data?.hardening?.valueTypeWhitelist === true &&
+      osSafety.body.data?.hardening?.hijackOrder === true &&
+      osSafety.body.data?.hardening?.linkDetection === true &&
+      Array.isArray(osSafety.body.data?.snapshots),
     JSON.stringify(osSafety.body.data ?? osSafety.body.error),
   );  const importable = (osRead.body.data?.rows ?? []).find(
     (row) =>
@@ -499,6 +503,13 @@ async function main() {
       "system values safety bar renders",
       safetyText.includes("写入安全策略") && /正常|需留意|高风险/.test(safetyText),
       safetyText.slice(0, 160),
+    );
+    const layers = page.locator('[data-testid="os-safety-layers"]');
+    const layersText = (await layers.count()) ? await layers.first().innerText() : "";
+    check(
+      "system values safety bar shows hardening layers and snapshots",
+      /纵深|defence/.test(layersText) && /快照|snapshots/.test(layersText),
+      layersText.slice(0, 160),
     );
   } else {
     check("system values safety bar renders", false, "system values tab not found");

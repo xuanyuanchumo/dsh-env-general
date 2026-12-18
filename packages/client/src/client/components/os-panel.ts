@@ -108,6 +108,25 @@ export function createOsPanel(ui: Ui) {
     const safetyPaths: AnyRecord[] = Array.isArray(safety?.paths)
       ? (safety.paths as AnyRecord[])
       : [];
+    const hardening =
+      safety?.hardening && typeof safety.hardening === "object"
+        ? (safety.hardening as AnyRecord)
+        : null;
+    const layerNames = [
+      "snapshots",
+      "scopeLock",
+      "linkDetection",
+      "valueTypeWhitelist",
+      "hijackOrder",
+    ];
+    const layerCount = hardening ? layerNames.filter((name) => hardening[name] === true).length : 0;
+    const snapshotRows: AnyRecord[] = Array.isArray(safety?.snapshots)
+      ? (safety.snapshots as AnyRecord[])
+      : [];
+    const snapshotCount = snapshotRows.reduce((sum, row) => sum + Number(row.count ?? 0), 0);
+    const snapshotTitle = snapshotRows
+      .map((row) => `${scopeLabelOf(String(row.scope))}: ${Number(row.count ?? 0)}`)
+      .join(" · ");
     const scanTime = scan?.finishedAt ? formatTime(scan.finishedAt) : "";
     const scanText = !scan
       ? data
@@ -331,6 +350,17 @@ export function createOsPanel(ui: Ui) {
               ),
             ),
             safety.elevated ? badge(t("os.safety.elevated"), "path") : null,
+            hardening
+              ? h(
+                  "span",
+                  {
+                    className: "dsh-env-muted",
+                    "data-testid": "os-safety-layers",
+                    title: snapshotTitle || undefined,
+                  },
+                  `${t("os.safety.hardening", { count: layerCount })} · ${t("os.safety.snapshots", { count: snapshotCount })}`,
+                )
+              : null,
           )
         : null,
       h(

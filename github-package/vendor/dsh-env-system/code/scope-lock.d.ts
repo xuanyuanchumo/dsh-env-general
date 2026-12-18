@@ -1,0 +1,39 @@
+/**
+ * R3: scope-level cross-process lock for operating-system environment writes.
+ *
+ * The data-directory owner marker (`dsh-env-core/owner`) allows a single
+ * writer per data directory, but two hosts can still be configured with
+ * different data directories while writing the same OS scope (the user's
+ * registry or shell profiles). Without a scope lock, a read-modify-write in
+ * one process can overwrite a value the other just wrote.
+ *
+ * This lock lives next to the snapshots under `<dataDir>/os-locks/<scope>.lock`:
+ *
+ * - atomic `open("wx")` create, `0600` payload with pid and nonce;
+ * - in-process callers queue behind each other, so one process never trips
+ *   over its own lock file;
+ * - a lock is stale when its pid is gone (same machine) or when it is older
+ *   than `staleMs`, so a crashed writer cannot wedge the scope forever;
+ * - release removes the file only when the nonce still matches.
+ * @module dsh-env-system/scope-lock
+ */
+/** Directory under the plugin data directory that holds scope locks. */
+export declare const OS_LOCK_DIR = "os-locks";
+/** Tuning for {@link withScopeLock}. */
+export interface ScopeLockOptions {
+    /** Total wait before giving up with `E_STATE_LOCKED`. */
+    timeoutMs?: number;
+    /** A lock older than this is treated as abandoned. */
+    staleMs?: number;
+    /** Poll interval while another process holds the lock. */
+    retryMs?: number;
+}
+export declare const DEFAULT_SCOPE_LOCK_OPTIONS: Required<ScopeLockOptions>;
+/** Path of the lock file for one scope. */
+export declare function scopeLockPath(dataDir: string, scope: "user" | "sys"): string;
+/**
+ * Run `task` while holding the per-scope lock for this process and any other
+ * host that shares `dataDir`. Same-process callers are serialized by a promise
+ * chain, so a slow registry write never races a second write in this process.
+ */
+export declare function withScopeLock<T>(dataDir: string, scope: "user" | "sys", task: () => Promise<T>, options?: ScopeLockOptions): Promise<T>;

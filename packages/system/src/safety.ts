@@ -15,8 +15,17 @@
  * Repairs belong to the reconciliation layer, which is auditable and planned.
  */
 
-import { stat } from "node:fs/promises";
+import { lstat, stat } from "node:fs/promises";
 import { EnvError, ErrorCode, isPathKey, keyId, normalizeSegment, splitPath } from "dsh-env-core";
+
+/** Windows keys that may legitimately store a REG_EXPAND_SZ reference. */
+export const WINDOWS_EXPANDABLE_KEYS = ["PATH", "PSModulePath"] as const;
+
+/** True when a Windows variable is allowed to expand `%NAME%` references. */
+export function isExpandableWindowsKey(key: string): boolean {
+  const upper = key.toUpperCase();
+  return WINDOWS_EXPANDABLE_KEYS.some((name) => name.toUpperCase() === upper);
+}
 
 /** Largest single environment value the Windows environment block accepts. */
 export const MAX_OS_VALUE_BYTES = 32_767;
@@ -187,6 +196,18 @@ export function guardSystemWrite(
           details: { key, reason: "protected-key" },
         });
       }
+    }
+    // R2: only PATH and PSModulePath are stored as REG_EXPAND_SZ; every other
+    // key keeps a literal value even when it contains percent signs.
+    if (
+      windows &&
+      !isPathKey(key, windows) &&
+      !isExpandableWindowsKey(key) &&
+      /%[^%]+%/.test(value)
+    ) {
+      warnings.push(
+        `${key} contains %...% text but is stored as a literal REG_SZ value; it will not expand`,
+      );
     }
   }
 
@@ -386,17 +407,22 @@ function guardPathTransition(
 export type PathRisk = "ok" | "warn" | "high";
 
 /** One reason a PATH value is not fully safe. */
+export type PathFindingCode =
+  | "relative-segment"
+  | "quoted-segment"
+  | "expandable-segment"
+  | "staging-directory"
+  | "duplicate-segment"
+  | "empty-segment"
+  | "missing-directory"
+  | "world-writable-directory"
+  | "linked-directory"
+  | "hijack-order"
+  | "too-long";
+
+/** One reason a PATH value is not fully safe. */
 export interface PathFinding {
-  code:
-    | "relative-segment"
-    | "quoted-segment"
-    | "expandable-segment"
-    | "staging-directory"
-    | "duplicate-segment"
-    | "empty-segment"
-    | "missing-directory"
-    | "world-writable-directory"
-    | "too-long";
+  code: PathFindingCode;
   detail: string;
 }
 
@@ -408,8 +434,15 @@ export interface PathInspection {
   findings: PathFinding[];
 }
 
-/** Injectable stat for hermetic tests. */
-export type StatPath = (path: string) => Promise<{ isDirectory(): boolean; mode: number }>;
+/**
+ * Injectable `lstat`/`stat` probe for hermetic tests. `isSymbolicLink` is
+ * optional so older probes keep working; the default probe reports it.
+ */
+export type StatPath = (path: string) => Promise<{
+  isDirectory(): boolean;
+  mode: number;
+  isSymbolicLink?(): boolean;
+}>;
 
 function isStaging(segment: string, windows: boolean): boolean {
   const id = normalizeSegment(segment, windows);
@@ -425,12 +458,44 @@ function relativeKind(segment: string, windows: boolean): boolean {
   return !isAbsolutePosix(segment);
 }
 
+/** Default probe: detects links with lstat, then follows them with stat. */
+async function defaultStatPath(path: string): Promise<{
+  isDirectory(): boolean;
+  mode: number;
+  isSymbolicLink(): boolean;
+}> {
+  const link = await lstat(path);
+  if (link.isSymbolicLink()) {
+    const target = await stat(path);
+    return {
+      isDirectory: () => target.isDirectory(),
+      mode: target.mode,
+      isSymbolicLink: () => true,
+    };
+  }
+  return { isDirectory: () => link.isDirectory(), mode: link.mode, isSymbolicLink: () => false };
+}
+
+function criticalSegmentIds(windows: boolean): Set<string> {
+  const list = windows ? WINDOWS_CRITICAL_SEGMENTS : POSIX_CRITICAL_SEGMENTS;
+  return new Set(list.map((segment) => normalizeSegment(segment, windows)));
+}
+
 /**
  * Inspect one PATH value without returning secrets or the full value.
  *
  * Findings are ordered by severity so a UI can show the first item. The
  * function reads directory metadata best effort; an unreadable directory is
  * reported as missing instead of failing the whole report.
+ *
+ * Two findings go beyond the single-segment checks:
+ *
+ * - `linked-directory`: the directory is a symlink/junction, so its target can
+ *   be swapped outside the plugin's control;
+ * - `hijack-order`: a risky segment (relative, staging, world-writable or
+ *   linked) appears before the first system directory, so a hostile binary
+ *   there would win name resolution. The report only flags it; it never
+ *   reorders user segments by itself.
  */
 export async function inspectPathValue(
   platform: NodeJS.Platform,
@@ -439,13 +504,15 @@ export async function inspectPathValue(
 ): Promise<PathInspection> {
   const limits = options.limits ?? DEFAULT_SAFETY_LIMITS;
   const windows = windowsOf(platform);
-  const statPath = options.statPath ?? ((path: string) => stat(path));
+  const statPath = options.statPath ?? defaultStatPath;
   const segments = splitPath(value, windows);
   const findings: PathFinding[] = [];
+  const risky: { index: number; detail: string; code: PathFindingCode }[] = [];
   const seen = new Set<string>();
   const duplicates = new Set<string>();
+  const critical = criticalSegmentIds(windows);
 
-  for (const segment of segments) {
+  for (const [index, segment] of segments.entries()) {
     const id = normalizeSegment(segment, windows);
     if (seen.has(id)) duplicates.add(segment);
     else seen.add(id);
@@ -458,6 +525,7 @@ export async function inspectPathValue(
     const bare = quoted ? segment.slice(1, -1) : segment;
     if (relativeKind(bare, windows)) {
       findings.push({ code: "relative-segment", detail: segment });
+      risky.push({ index, detail: segment, code: "relative-segment" });
       continue;
     }
     if (quoted) {
@@ -468,6 +536,7 @@ export async function inspectPathValue(
     }
     if (isStaging(bare, windows)) {
       findings.push({ code: "staging-directory", detail: segment });
+      risky.push({ index, detail: segment, code: "staging-directory" });
     }
     if (windows ? bare.includes("%") : bare.includes("$")) {
       // The literal directory cannot be stat'ed before expansion.
@@ -477,11 +546,36 @@ export async function inspectPathValue(
       const info = await statPath(bare);
       if (!info.isDirectory()) {
         findings.push({ code: "missing-directory", detail: segment });
-      } else if (!windows && (info.mode & 0o002) !== 0) {
-        findings.push({ code: "world-writable-directory", detail: segment });
+      } else {
+        if (!windows && (info.mode & 0o002) !== 0) {
+          findings.push({ code: "world-writable-directory", detail: segment });
+          risky.push({ index, detail: segment, code: "world-writable-directory" });
+        }
+        if (info.isSymbolicLink?.() === true) {
+          findings.push({ code: "linked-directory", detail: segment });
+          risky.push({ index, detail: segment, code: "linked-directory" });
+        }
       }
     } catch {
       findings.push({ code: "missing-directory", detail: segment });
+    }
+  }
+
+  // R7: a risky segment ahead of the first system directory can shadow
+  // system tools. Only flag when a system directory is actually present.
+  const systemIndex = segments.findIndex((segment) =>
+    critical.has(normalizeSegment(segment, windows)),
+  );
+  if (systemIndex >= 0) {
+    const systemSegment = segments[systemIndex]!;
+    const flagged = new Set<number>();
+    for (const item of risky) {
+      if (item.index >= systemIndex || flagged.has(item.index)) continue;
+      flagged.add(item.index);
+      findings.push({
+        code: "hijack-order",
+        detail: `${item.detail} precedes ${systemSegment}`,
+      });
     }
   }
 
@@ -497,7 +591,8 @@ export async function inspectPathValue(
   }
 
   const high =
-    findings.some((item) => item.code === "relative-segment") || bytes > limits.maxPathBytes;
+    findings.some((item) => item.code === "relative-segment" || item.code === "hijack-order") ||
+    bytes > limits.maxPathBytes;
   const risk: PathRisk = high ? "high" : findings.length > 0 ? "warn" : "ok";
   return { segments: segments.length, bytes, risk, findings };
 }
@@ -506,6 +601,28 @@ export async function inspectPathValue(
 export interface ScopePathReport extends PathInspection {
   scope: "user" | "sys";
   present: boolean;
+}
+
+/** Which defence-in-depth layers are active for this provider. */
+export interface HardeningLayers {
+  /** Pre-write snapshots persisted to the data directory (R1). */
+  snapshots: boolean;
+  /** Scope-level cross-process lock around every write (R3). */
+  scopeLock: boolean;
+  /** Symlink/junction detection in the PATH report (R6). */
+  linkDetection: boolean;
+  /** Registry value-type whitelist instead of `%` inference (R2). */
+  valueTypeWhitelist: boolean;
+  /** Risky-before-system ordering findings (R7). */
+  hijackOrder: boolean;
+}
+
+/** Counts of retained snapshots for one scope; values are never included. */
+export interface SnapshotSummary {
+  scope: "user" | "sys";
+  count: number;
+  latestAt?: string;
+  latestRevision?: number;
 }
 
 /** Read-only safety posture returned by `env_os safety`. */
@@ -518,4 +635,8 @@ export interface SystemSafetyReport {
   elevated: boolean;
   risk: PathRisk;
   paths: ScopePathReport[];
+  /** Defence-in-depth layers currently active. */
+  hardening: HardeningLayers;
+  /** Retained snapshot summaries per scope; empty when no data dir exists. */
+  snapshots: SnapshotSummary[];
 }

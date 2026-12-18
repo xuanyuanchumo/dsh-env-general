@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { EnvError, ErrorCode } from "dsh-env-core";
+import { isExpandableWindowsKey } from "./safety.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -123,19 +124,45 @@ export async function isElevatedWindows(
 }
 
 /** Registry value type used when writing one environment value. */
-export function registryValueType(value: string): "REG_EXPAND_SZ" | "REG_SZ" {
-  return value.includes("%") ? "REG_EXPAND_SZ" : "REG_SZ";
+export type RegistryValueType = "REG_EXPAND_SZ" | "REG_SZ";
+
+/**
+ * Decide the registry type by variable name, not by value shape.
+ *
+ * R2: inferring `REG_EXPAND_SZ` from any `%` made a literal percent sign in an
+ * arbitrary variable expand. Only the two variables Windows itself treats as
+ * expandable (`PATH`, `PSModulePath`) get `REG_EXPAND_SZ`, and only when the
+ * value actually carries a `%NAME%` reference. Everything else is `REG_SZ`.
+ */
+export function registryValueType(key: string, value: string): RegistryValueType {
+  return isExpandableWindowsKey(key) && /%[^%]+%/.test(value) ? "REG_EXPAND_SZ" : "REG_SZ";
+}
+
+/** One parsed `reg query` row: name, registry type and stored value. */
+export interface RegistryEntry {
+  name: string;
+  type: string;
+  value: string;
+}
+
+/** Parse `reg query` output into typed rows; malformed rows are ignored. */
+export function parseRegQueryEntries(stdout: string): RegistryEntry[] {
+  const entries: RegistryEntry[] = [];
+  for (const line of stdout.split(/\r?\n/)) {
+    const match = line.match(/^\s{4}(.+?)\s{4}(REG_[A-Z_]+)\s{4}([\s\S]*)$/);
+    if (!match) continue;
+    const [, name, type, value] = match;
+    if (!name || type === undefined || value === undefined) continue;
+    entries.push({ name, type, value });
+  }
+  return entries;
 }
 
 /** Parse the output of `reg query` for one environment key. */
 export function parseRegQuery(stdout: string): Record<string, string> {
   const values: Record<string, string> = {};
-  for (const line of stdout.split(/\r?\n/)) {
-    const match = line.match(/^\s{4}(.+?)\s{4}(REG_[A-Z_]+)\s{4}([\s\S]*)$/);
-    if (!match) continue;
-    const [, name, , value] = match;
-    if (!name || value === undefined) continue;
-    values[name] = value;
+  for (const entry of parseRegQueryEntries(stdout)) {
+    values[entry.name] = entry.value;
   }
   return values;
 }
@@ -156,8 +183,10 @@ export async function writeWindows(
   broadcast?: BroadcastRunner,
 ): Promise<void> {
   const root = REGISTRY_PATHS[scope];
+  const expectedTypes = new Map<string, RegistryValueType>();
   for (const [key, value] of Object.entries(changes.set)) {
-    const type = registryValueType(value);
+    const type = registryValueType(key, value);
+    expectedTypes.set(key.toLowerCase(), type);
     await run(["add", root, "/v", key, "/t", type, "/d", value, "/f"]);
   }
   for (const key of changes.unset) {
@@ -174,14 +203,22 @@ export async function writeWindows(
       throw error;
     }
   }
-  const after = await readWindows(scope, run);
   // Registry value names are case-insensitive; `reg add /v PATH` updates an
-  // existing `Path` value and the read-back keeps its original spelling.
-  const afterNames = new Map(Object.keys(after).map((name) => [name.toLowerCase(), name]));
+  // existing `Path` value and the read-back keeps its original spelling. The
+  // typed read also verifies the stored value type, not only the text.
+  const afterEntries = parseRegQueryEntries(await run(["query", root]));
+  const afterNames = new Map(afterEntries.map((entry) => [entry.name.toLowerCase(), entry]));
   for (const [key, value] of Object.entries(changes.set)) {
-    const actual = afterNames.get(key.toLowerCase()) ?? key;
-    if ((after[actual] ?? "") !== value) {
+    const entry = afterNames.get(key.toLowerCase());
+    if (!entry || entry.value !== value) {
       throw new EnvError(ErrorCode.verifyFailed, `registry read-back mismatch for ${key}`);
+    }
+    const expected = expectedTypes.get(key.toLowerCase())!;
+    if (entry.type !== expected) {
+      throw new EnvError(
+        ErrorCode.verifyFailed,
+        `registry value type mismatch for ${key}: stored ${entry.type}, expected ${expected}`,
+      );
     }
   }
   for (const key of changes.unset) {

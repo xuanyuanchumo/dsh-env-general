@@ -35,7 +35,24 @@ export type ElevationProbe = () => Promise<{
 /** Detect whether the current Windows token is elevated (UAC high integrity). */
 export declare function isElevatedWindows(probe?: ElevationProbe): Promise<boolean>;
 /** Registry value type used when writing one environment value. */
-export declare function registryValueType(value: string): "REG_EXPAND_SZ" | "REG_SZ";
+export type RegistryValueType = "REG_EXPAND_SZ" | "REG_SZ";
+/**
+ * Decide the registry type by variable name, not by value shape.
+ *
+ * R2: inferring `REG_EXPAND_SZ` from any `%` made a literal percent sign in an
+ * arbitrary variable expand. Only the two variables Windows itself treats as
+ * expandable (`PATH`, `PSModulePath`) get `REG_EXPAND_SZ`, and only when the
+ * value actually carries a `%NAME%` reference. Everything else is `REG_SZ`.
+ */
+export declare function registryValueType(key: string, value: string): RegistryValueType;
+/** One parsed `reg query` row: name, registry type and stored value. */
+export interface RegistryEntry {
+    name: string;
+    type: string;
+    value: string;
+}
+/** Parse `reg query` output into typed rows; malformed rows are ignored. */
+export declare function parseRegQueryEntries(stdout: string): RegistryEntry[];
 /** Parse the output of `reg query` for one environment key. */
 export declare function parseRegQuery(stdout: string): Record<string, string>;
 /** Read one registry scope as a plain map. */

@@ -234,6 +234,14 @@ export interface SystemSafetyView {
   machineWritable?: boolean;
   elevated?: boolean;
   risk?: "ok" | "warn" | "high";
+  hardening?: {
+    snapshots?: boolean;
+    scopeLock?: boolean;
+    linkDetection?: boolean;
+    valueTypeWhitelist?: boolean;
+    hijackOrder?: boolean;
+  };
+  snapshots?: { scope?: string; count?: number; latestAt?: string; latestRevision?: number }[];
   paths?: {
     scope?: string;
     present?: boolean;
