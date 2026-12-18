@@ -46,10 +46,11 @@ export function createRuntimeActions(ui: Ui) {
     );
     useEffect(() => {
       let alive = true;
+      const controller = new AbortController();
       setLoading(true);
       setLoadError("");
       setWarning("");
-      callTool("runtime_versions", { runtimeId })
+      callTool("runtime_versions", { runtimeId }, { signal: controller.signal })
         .then((data) => {
           if (!alive) return;
           setOptions((data?.versions || []).filter((row: AnyRecord) => !row.installed));
@@ -63,13 +64,14 @@ export function createRuntimeActions(ui: Ui) {
           });
         })
         .catch((reason) => {
-          if (alive) setLoadError(errorText(reason));
+          if (alive && !controller.signal.aborted) setLoadError(errorText(reason));
         })
         .finally(() => {
           if (alive) setLoading(false);
         });
       return () => {
         alive = false;
+        controller.abort();
       };
     }, [runtimeId, reloadKey]);
     const cancelJob = async () => {
@@ -161,6 +163,7 @@ export function createRuntimeActions(ui: Ui) {
           value: version,
           placeholder: "例如 24.11.0，可从下拉候选选择",
           list: listId,
+          disabled: busy,
           onChange: (event: any) => setVersion(event.target.value),
           autoFocus: true,
         }),
@@ -245,7 +248,11 @@ export function createRuntimeActions(ui: Ui) {
               { className: "dsh-env-banner-actions" },
               h(
                 "button",
-                { className: "dsh-env-link", onClick: () => setReloadKey((value) => value + 1) },
+                {
+                  className: "dsh-env-link",
+                  disabled: busy,
+                  onClick: () => setReloadKey((value) => value + 1),
+                },
                 "重试",
               ),
             ),
@@ -293,6 +300,7 @@ export function createRuntimeActions(ui: Ui) {
                   {
                     className: "dsh-env-link",
                     style: { marginLeft: "6px" },
+                    disabled: busy,
                     onClick: () => setVersion(options[0].version),
                   },
                   "使用最新可用版本",

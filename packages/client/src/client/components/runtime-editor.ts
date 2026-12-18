@@ -18,6 +18,7 @@ export function createRuntimeEditor(ui: Ui) {
     const [query, setQuery] = useState("");
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState("");
+    const busyRef = React.useRef(false);
     const needle = query.trim().toLowerCase();
     const visibleRows = (runtimes || []).filter(
       (row: AnyRecord) =>
@@ -49,6 +50,8 @@ export function createRuntimeEditor(ui: Ui) {
       });
     };
     const submit = async () => {
+      if (busyRef.current) return;
+      busyRef.current = true;
       setBusy(true);
       setError("");
       try {
@@ -61,6 +64,7 @@ export function createRuntimeEditor(ui: Ui) {
       } catch (reason) {
         setError(errorText(reason));
       } finally {
+        busyRef.current = false;
         setBusy(false);
       }
     };
@@ -96,9 +100,33 @@ export function createRuntimeEditor(ui: Ui) {
           placeholder: "搜索运行时",
           "aria-label": "搜索运行时",
           onChange: (event: any) => setQuery(event.target.value),
+          onKeyDown: (event: any) => {
+            if (event.key === "Escape" && query) {
+              event.preventDefault();
+              setQuery("");
+            }
+          },
         }),
-        h("button", { className: "dsh-env-link", type: "button", onClick: selectVisible }, "全选"),
-        h("button", { className: "dsh-env-link", type: "button", onClick: clearVisible }, "清空"),
+        h(
+          "button",
+          {
+            className: "dsh-env-link",
+            type: "button",
+            disabled: busy,
+            onClick: selectVisible,
+          },
+          "全选",
+        ),
+        h(
+          "button",
+          {
+            className: "dsh-env-link",
+            type: "button",
+            disabled: busy,
+            onClick: clearVisible,
+          },
+          "清空",
+        ),
       ),
       h(
         "div",
@@ -143,7 +171,7 @@ export function createRuntimeEditor(ui: Ui) {
       exe: initial?.exe || "",
       binSubdir: initial?.binSubdir ?? "bin",
       adapter: initial?.adapter || "",
-      versionArgs: (initial?.versionArgs || ["--version"]).join("\n"),
+      versionArgs: (initial?.versionArgs || ["--version"]).join(", "),
       env: (initial?.env || []).map((row: AnyRecord) => `${row.key}=${row.value}`).join("\n"),
       pathTemplate: initial?.pathTemplate || "",
       pathSegments: (initial?.pathSegments || []).join("\n"),

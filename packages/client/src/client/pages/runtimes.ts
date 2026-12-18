@@ -249,6 +249,12 @@ export function createRuntimePage(ui: Ui) {
             placeholder: "搜索 id / 名称 / 适配器",
             "aria-label": "搜索运行时",
             onChange: (event: any) => setRuntimeFilter(event.target.value),
+            onKeyDown: (event: any) => {
+              if (event.key === "Escape" && runtimeFilter) {
+                event.preventDefault();
+                setRuntimeFilter("");
+              }
+            },
           }),
           runtimeQuery
             ? h(
@@ -549,8 +555,12 @@ export function createRuntimePage(ui: Ui) {
                       },
                       "使用版本",
                     ),
-                    row.active
-                      ? h("span", { className: "dsh-env-muted" }, `当前生效 ${row.active}`)
+                    row.scopeVersion || row.active
+                      ? h(
+                          "span",
+                          { className: "dsh-env-muted" },
+                          `当前生效 ${row.scopeVersion || row.active}`,
+                        )
                       : h("span", { className: "dsh-env-muted" }, "尚未激活"),
                     h(
                       "details",

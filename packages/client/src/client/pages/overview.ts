@@ -43,6 +43,7 @@ export function createOverviewPage(ui: Ui) {
     const [pendingDelete, setPendingDelete] = useState("");
     const [customizeOpen, setCustomizeOpen] = useState(false);
     const [jobBusy, setJobBusy] = useState("");
+    const [jobsExpanded, setJobsExpanded] = useState(false);
     const navigateMetric = (id: OverviewMetricId) => {
       if (id === "effective") {
         setVariableMode("effective");
@@ -199,27 +200,29 @@ export function createOverviewPage(ui: Ui) {
                   ? `缓存于 ${osScan.finishedAt ? formatTime(osScan.finishedAt) : "较早时间"}，正在刷新…`
                   : `${osScan.entries} 项 · ${osScan.finishedAt ? formatTime(osScan.finishedAt) : "已扫描"}`;
 
+    const effectiveLoaded = Array.isArray(data?.effective);
+    const hasEffectiveCount = typeof data?.effectiveCount === "number";
+    const effectiveTotal = hasEffectiveCount
+      ? (data?.effectiveCount as number)
+      : effectiveLoaded
+        ? effectiveEntries.length
+        : scopes.reduce((n: number, s) => n + (s.count || 0), 0);
     const metricCards: Record<OverviewMetricId, any> = {
       effective: h(
         "div",
         cardProps("effective"),
         metricHeader("effective", "layers", "生效变量"),
-        h(
-          "div",
-          { className: "dsh-env-metric-value" },
-          String(
-            Array.isArray(data?.effective)
-              ? effectiveEntries.length
-              : typeof data?.effectiveCount === "number"
-                ? data.effectiveCount
-                : scopes.reduce((n: number, s) => n + (s.count || 0), 0),
-          ),
-        ),
+        h("div", { className: "dsh-env-metric-value" }, String(effectiveTotal)),
         h(
           "div",
           { className: "dsh-env-metric-hint" },
-          Array.isArray(data?.effective) || typeof data?.effectiveCount === "number"
-            ? "当前作用域跨层合并"
+          hasEffectiveCount || effectiveLoaded
+            ? hasEffectiveCount && effectiveLoaded && effectiveEntries.length < effectiveTotal
+              ? t("overview.effectivePartial", {
+                  shown: effectiveEntries.length,
+                  total: effectiveTotal,
+                })
+              : "当前作用域跨层合并"
             : "六个作用域合计",
         ),
       ),
@@ -293,7 +296,13 @@ export function createOverviewPage(ui: Ui) {
         h(
           "div",
           { className: "dsh-env-metric-value" },
-          pending ? pendingValue : String((data?.snapshots || []).length),
+          pending
+            ? pendingValue
+            : String(
+                (data?.snapshots || []).filter(
+                  (row: any) => row.scope === (data?.selectedScope || ""),
+                ).length,
+              ),
         ),
         pending
           ? pendingHint("正在加载快照…")
@@ -689,52 +698,76 @@ export function createOverviewPage(ui: Ui) {
           ),
     );
 
-    const jobsSectionBody = (data?.jobs || []).length
-      ? (data?.jobs || []).slice(0, 4).map((row, index: number) =>
-          h(
-            "div",
-            { className: "dsh-env-diag", key: row.id || index },
-            h("span", {
-              className:
-                "dsh-env-diag-dot " +
-                (row.status === "failed" || row.status === "interrupted" ? "error" : "info"),
-            }),
+    const allJobs = data?.jobs || [];
+    const visibleJobs = jobsExpanded ? allJobs : allJobs.slice(0, 4);
+    const jobsSectionBody = allJobs.length
+      ? h(
+          React.Fragment,
+          null,
+          visibleJobs.map((row, index: number) =>
             h(
               "div",
-              { className: "dsh-env-diag-body" },
-              h("div", { className: "dsh-env-diag-msg" }, row.label || row.id),
+              { className: "dsh-env-diag", key: row.id || index },
+              h("span", {
+                className:
+                  "dsh-env-diag-dot " +
+                  (row.status === "failed" || row.status === "interrupted" ? "error" : "info"),
+              }),
               h(
                 "div",
-                { className: "dsh-env-diag-meta" },
-                `${row.status}${row.progress ? ` · ${row.progress}` : ""}${
-                  row.error?.message ? ` · ${row.error.message}` : ""
-                }`,
+                { className: "dsh-env-diag-body" },
+                h("div", { className: "dsh-env-diag-msg" }, row.label || row.id),
+                h(
+                  "div",
+                  { className: "dsh-env-diag-meta" },
+                  `${row.status}${row.progress ? ` · ${row.progress}` : ""}${
+                    row.error?.message ? ` · ${row.error.message}` : ""
+                  }`,
+                ),
               ),
-            ),
-            row.id && row.status === "running"
-              ? h(
-                  "button",
-                  {
-                    className: "dsh-env-link",
-                    style: { marginLeft: "auto" },
-                    disabled: jobBusy === row.id + ":cancel",
-                    onClick: () => runJob(row.id, "cancel"),
-                  },
-                  "取消",
-                )
-              : row.id && (row.status === "failed" || row.status === "interrupted")
+              row.id && row.status === "running"
                 ? h(
                     "button",
                     {
                       className: "dsh-env-link",
                       style: { marginLeft: "auto" },
-                      disabled: jobBusy === row.id + ":retry",
-                      onClick: () => runJob(row.id, "retry"),
+                      disabled: jobBusy === row.id + ":cancel",
+                      onClick: () => runJob(row.id, "cancel"),
                     },
-                    "重试",
+                    "取消",
                   )
-                : null,
+                : row.id && (row.status === "failed" || row.status === "interrupted")
+                  ? h(
+                      "button",
+                      {
+                        className: "dsh-env-link",
+                        style: { marginLeft: "auto" },
+                        disabled: jobBusy === row.id + ":retry",
+                        onClick: () => runJob(row.id, "retry"),
+                      },
+                      "重试",
+                    )
+                  : null,
+            ),
           ),
+          allJobs.length > 4
+            ? h(
+                "div",
+                { style: { marginTop: "6px" } },
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "dsh-env-link",
+                    "aria-expanded": jobsExpanded,
+                    onClick: () => setJobsExpanded(!jobsExpanded),
+                  },
+                  jobsExpanded
+                    ? t("overview.jobsCollapse")
+                    : t("overview.jobsExpand", { count: allJobs.length }),
+                ),
+              )
+            : null,
         )
       : h(
           "div",

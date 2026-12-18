@@ -23,6 +23,7 @@ export function createPathPanel(ui: Ui) {
     scopeLabelOf,
     ConfirmModal,
     ACCENT,
+    t,
   } = ui;
   const PATH_SOURCE_LABELS: Record<string, string> = {
     process: "进程",
@@ -32,7 +33,7 @@ export function createPathPanel(ui: Ui) {
   };
 
   function PathPanel(props: AnyProps) {
-    const { scope, notify, onChanged, refreshToken } = props;
+    const { scope, scopeReadOnly, notify, onChanged, refreshToken } = props;
     const [data, setData] = useState<PathData | null>(null);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState("");
@@ -45,6 +46,7 @@ export function createPathPanel(ui: Ui) {
     } | null>(null);
     const sequence = React.useRef(0);
     const active = React.useRef<AbortController | null>(null);
+    const loadedScope = React.useRef(scope);
     const load = useCallback(async () => {
       const id = ++sequence.current;
       active.current?.abort();
@@ -66,6 +68,14 @@ export function createPathPanel(ui: Ui) {
       }
     }, [scope]);
     useEffect(() => {
+      if (loadedScope.current !== scope) {
+        loadedScope.current = scope;
+        setData(null);
+        setError("");
+        setNotice("");
+        setRoot("");
+        setPending(null);
+      }
       load();
       return () => {
         sequence.current += 1;
@@ -73,7 +83,7 @@ export function createPathPanel(ui: Ui) {
       };
       // A plan apply or top-bar refresh bumps the token; reload so PATH does
       // not keep a pre-apply snapshot.
-    }, [load, refreshToken]);
+    }, [load, refreshToken, scope]);
     const settings = data?.settings || { sources: ["process", "user"], roots: [], verify: true };
     const segments = data?.segments || [];
     const conflicts = data?.conflicts || [];
@@ -132,7 +142,7 @@ export function createPathPanel(ui: Ui) {
       }
     };
     const switchTo = async () => {
-      if (!pending) return;
+      if (!pending || scopeReadOnly) return;
       setBusy(true);
       setError("");
       try {
@@ -415,8 +425,10 @@ export function createPathPanel(ui: Ui) {
                             {
                               key: hit.runtimeId,
                               className: "dsh-env-btn ghost",
-                              disabled: busy || !row.exists,
-                              title: `把 ${hit.runtimeId} 切到此目录`,
+                              disabled: busy || scopeReadOnly || !row.exists,
+                              title: scopeReadOnly
+                                ? t("path.readOnly")
+                                : `把 ${hit.runtimeId} 切到此目录`,
                               onClick: () =>
                                 setPending({
                                   runtimeId: hit.runtimeId,
@@ -429,7 +441,9 @@ export function createPathPanel(ui: Ui) {
                         ),
                       row.hits.length === 0
                         ? h("span", { className: "dsh-env-muted" }, "无")
-                        : null,
+                        : row.hits.every((hit) => hit.shadowed)
+                          ? h("span", { className: "dsh-env-muted" }, t("path.shadowedOnly"))
+                          : null,
                     ),
                   ),
                 ),

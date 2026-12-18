@@ -843,6 +843,36 @@ async function main() {
     const body = await page.locator("body").innerText();
     const boxes = await page.locator('input[type="checkbox"]').count();
     check("runtime select modal", body.includes("自选运行环境") && boxes >= ids.length);
+    const selectSearch = page.getByPlaceholder("搜索运行时").first();
+    if (await selectSearch.count()) {
+      await selectSearch.fill("zzzz-no-runtime");
+      await page.waitForTimeout(120);
+      const emptyShown = (await page.locator("body").innerText()).includes("没有匹配的运行时");
+      await selectSearch.press("Escape");
+      await page.waitForTimeout(120);
+      check(
+        "runtime select search escape",
+        emptyShown && (await selectSearch.inputValue()) === "",
+      );
+      await page.getByText("清空", { exact: true }).first().click({ force: true });
+      await page.waitForTimeout(120);
+      const afterClear = await page
+        .locator('.dsh-env-select-row input[type="checkbox"]:checked')
+        .count();
+      await page.getByText("全选", { exact: true }).first().click({ force: true });
+      await page.waitForTimeout(120);
+      const totalRows = await page.locator('.dsh-env-select-row input[type="checkbox"]').count();
+      const checkedRows = await page
+        .locator('.dsh-env-select-row input[type="checkbox"]:checked')
+        .count();
+      check(
+        "runtime select all clear",
+        afterClear === 0 && totalRows > 0 && checkedRows === totalRows,
+      );
+    } else {
+      check("runtime select search escape", false, "search input missing");
+      check("runtime select all clear", false, "search input missing");
+    }
     await page.getByText("取消", { exact: true }).first().click({ force: true });
   }
   const addRuntime = page.getByText("新增自定义", { exact: true }).first();

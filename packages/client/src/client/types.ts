@@ -64,6 +64,7 @@ export interface PanelModel {
   pageBusy: boolean;
   loadMoreEntries: Handler;
   loadEffective: Handler;
+  loadMoreEffective: Handler;
   /** Increments after a write settles; lazy tabs use it to re-read their own data. */
   refreshToken: number;
   scopes: ScopeView[];
@@ -134,6 +135,7 @@ export interface PanelModel {
   openPlan: Handler;
   planDone: Handler;
   reveal: Handler;
+  hideRevealed: Handler;
   copyValue: Handler;
   updateBadge: Handler;
   downloadAudit: Handler;
@@ -187,6 +189,7 @@ export type VariablesPageProps = Pick<
   | "pageBusy"
   | "loadMoreEntries"
   | "loadEffective"
+  | "loadMoreEffective"
   | "refreshToken"
   | "scope"
   | "scopeLabel"
@@ -206,6 +209,7 @@ export type VariablesPageProps = Pick<
   | "revealed"
   | "openSources"
   | "reveal"
+  | "hideRevealed"
   | "copyValue"
   | "openEdit"
   | "openVault"

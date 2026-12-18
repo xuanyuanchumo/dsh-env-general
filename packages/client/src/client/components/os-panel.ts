@@ -84,6 +84,9 @@ export function createOsPanel(ui: Ui) {
       },
       [],
     );
+    useEffect(() => {
+      setScroll(0);
+    }, [filter]);
 
     const rows: AnyRecord[] = Array.isArray(data?.rows) ? data.rows : [];
     const query = filter.trim().toLowerCase();

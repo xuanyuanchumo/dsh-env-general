@@ -110,6 +110,7 @@ export function createApp(ui: Ui, parts: ClientParts) {
       reload,
       loadMoreEntries,
       loadEffective,
+      loadMoreEffective,
     } = useOverview(ui, scope);
     const {
       data: osStatus,
@@ -133,6 +134,11 @@ export function createApp(ui: Ui, parts: ClientParts) {
     const [conflict, setConflict] = useState<ConfigConflictFieldView[] | null>(null);
     const [conflictChoices, setConflictChoices] = useState<Record<string, "mine" | "disk">>({});
     const [conflictBusy, setConflictBusy] = useState(false);
+    const scrollRef = React.useRef<HTMLDivElement | null>(null);
+
+    useEffect(() => {
+      if (scrollRef.current) scrollRef.current.scrollTop = 0;
+    }, [tab, scope]);
 
     useEffect(() => {
       if (!ui.subscribeConfigConflict) return;
@@ -183,6 +189,9 @@ export function createApp(ui: Ui, parts: ClientParts) {
     const planDone = (message: string) => {
       setModal(null);
       setUpdateReport(null);
+      setError("");
+      // Writes can rotate or remove secrets; revealed plaintext is now stale.
+      setRevealed({});
       notify(message);
       reload();
       // The OS tab keeps its own snapshot; bump the token so an applied import
@@ -192,6 +201,8 @@ export function createApp(ui: Ui, parts: ClientParts) {
     };
 
     const refreshAll = () => {
+      setError("");
+      setRevealed({});
       void reload();
       setRefreshToken((value) => value + 1);
     };
@@ -254,6 +265,7 @@ export function createApp(ui: Ui, parts: ClientParts) {
       // whichever sub-view (effective/system) was open before.
       setVariableMode("owned");
       setFilter("");
+      setError("");
       setRevealed({});
       setKindFilter("all");
     };
@@ -270,6 +282,7 @@ export function createApp(ui: Ui, parts: ClientParts) {
           key: entry.key,
           value: entry.masked ? "" : entry.value,
           kind: entry.kind,
+          masked: entry.masked === true,
           inherited: true,
         },
       });
@@ -459,6 +472,12 @@ export function createApp(ui: Ui, parts: ClientParts) {
           setModal(null);
         },
       });
+    const hideRevealed = (key: string) =>
+      setRevealed((previous: Record<string, string>) => {
+        const next = { ...previous };
+        delete next[key];
+        return next;
+      });
 
     const scopeChips = h(
       "div",
@@ -472,6 +491,7 @@ export function createApp(ui: Ui, parts: ClientParts) {
             "aria-pressed": row.id === scope,
             onClick: () => {
               setScope(row.id);
+              setError("");
               setRevealed({});
               setFilter("");
               setKindFilter("all");
@@ -587,6 +607,7 @@ export function createApp(ui: Ui, parts: ClientParts) {
       pageBusy,
       loadMoreEntries,
       loadEffective,
+      loadMoreEffective,
       scopes,
       entries,
       effectiveEntries,
@@ -655,6 +676,7 @@ export function createApp(ui: Ui, parts: ClientParts) {
       openPlan,
       planDone,
       reveal,
+      hideRevealed,
       copyValue,
       updateBadge,
       downloadAudit,
@@ -675,6 +697,7 @@ export function createApp(ui: Ui, parts: ClientParts) {
         case "paths":
           return h(PathPanel, {
             scope,
+            scopeReadOnly,
             notify,
             refreshToken,
             onChanged: () => {
@@ -803,6 +826,7 @@ export function createApp(ui: Ui, parts: ClientParts) {
               role: "tab",
               tabIndex: tab === id ? 0 : -1,
               "aria-selected": tab === id,
+              "aria-controls": "dsh-env-tabpanel",
               className: "dsh-env-tab" + (tab === id ? " active" : ""),
               onClick: () => setTab(id),
             },
@@ -812,7 +836,13 @@ export function createApp(ui: Ui, parts: ClientParts) {
       ),
       h(
         "div",
-        { className: "dsh-env-scroll" },
+        {
+          id: "dsh-env-tabpanel",
+          className: "dsh-env-scroll",
+          role: "tabpanel",
+          "aria-labelledby": `dsh-env-tab-${tab}`,
+          ref: scrollRef,
+        },
         error
           ? h(
               "div",
@@ -1046,12 +1076,16 @@ export function createApp(ui: Ui, parts: ClientParts) {
       modal?.kind === "version-sources"
         ? h(RuntimeSourcesModal, {
             runtimeId: modal.runtimeId,
-            onClose: () => setModal(null),
+            onClose: () => {
+              setModal(null);
+              reload();
+            },
           })
         : null,
       modal?.kind === "runtime-import"
         ? h(RuntimeImportModal, {
             cwd: modal.cwd,
+            onChanged: () => reload(),
             onClose: () => {
               setModal(null);
               reload();
@@ -1061,6 +1095,7 @@ export function createApp(ui: Ui, parts: ClientParts) {
       modal?.kind === "runtime-lockfile"
         ? h(RuntimeLockfileModal, {
             cwd: modal.cwd,
+            onChanged: () => reload(),
             onClose: () => {
               setModal(null);
               reload();

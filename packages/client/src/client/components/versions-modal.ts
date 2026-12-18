@@ -226,6 +226,12 @@ export function createVersionsModal(ui: Ui) {
             placeholder: "筛选版本号",
             "aria-label": "筛选版本号",
             onChange: (event: any) => setVersionFilter(event.target.value),
+            onKeyDown: (event: any) => {
+              if (event.key === "Escape" && versionFilter) {
+                event.preventDefault();
+                setVersionFilter("");
+              }
+            },
           }),
           h(
             "label",
@@ -501,7 +507,7 @@ export function createVersionsModal(ui: Ui) {
                                   "button",
                                   {
                                     className: "dsh-env-btn ghost danger",
-                                    disabled: busy || locked === row.version,
+                                    disabled: busy || Boolean(installing) || locked === row.version,
                                     title: row.external
                                       ? "外部安装：确认后会删除该目录，请先确认没有其他工具在使用"
                                       : locked === row.version

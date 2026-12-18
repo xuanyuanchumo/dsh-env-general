@@ -3,44 +3,64 @@ import { errorText } from "../types.js";
 
 /** Preview and apply ecosystem version pins without editing the source files. */
 export function createRuntimeImport(ui: Ui) {
-  const { h, Modal, callTool, badge, useState, useCallback, useEffect } = ui;
+  const { React, h, Modal, callTool, badge, useState, useCallback, useEffect, t } = ui;
 
   function RuntimeImportModal(props: AnyProps) {
-    const { cwd: initialCwd, onClose } = props;
+    const { cwd: initialCwd, onClose, onChanged } = props;
     const [cwd, setCwd] = useState(String(initialCwd || ""));
     const [data, setData] = useState<any>(null);
     const [selected, setSelected] = useState<string[]>([]);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState("");
     const [notice, setNotice] = useState("");
+    const busyRef = React.useRef(false);
+    const initialScanned = React.useRef(false);
 
-    const load = useCallback(async () => {
-      setBusy(true);
-      setError("");
-      try {
-        const result = await callTool("runtime_import", { cwd: cwd.trim() || undefined });
-        setData(result);
-        setSelected(
-          (result?.pins || [])
-            .filter((row: AnyRecord) => row.action === "use")
-            .map((row: AnyRecord) => row.runtimeId),
-        );
-      } catch (reason) {
-        setError(errorText(reason));
-      } finally {
-        setBusy(false);
-      }
-    }, [cwd]);
+    const scan = useCallback(
+      async (rawCwd: string) => {
+        if (busyRef.current) return;
+        busyRef.current = true;
+        setBusy(true);
+        setError("");
+        setNotice("");
+        // Never show a previous directory's pins while a new scan is running.
+        setData(null);
+        setSelected([]);
+        try {
+          const result = await callTool("runtime_import", {
+            cwd: String(rawCwd || "").trim() || undefined,
+          });
+          setData(result);
+          setSelected(
+            (result?.pins || [])
+              .filter((row: AnyRecord) => row.action === "use")
+              .map((row: AnyRecord) => row.runtimeId),
+          );
+        } catch (reason) {
+          setError(errorText(reason));
+        } finally {
+          busyRef.current = false;
+          setBusy(false);
+        }
+      },
+      [callTool],
+    );
 
     useEffect(() => {
-      if (cwd.trim()) load();
-    }, [load]);
+      // Scan the initial host directory once; typing a path does not fire a
+      // preview request on every keystroke.
+      if (initialScanned.current) return;
+      initialScanned.current = true;
+      void scan(String(initialCwd || ""));
+    }, [scan, initialCwd]);
 
     const apply = async () => {
+      if (busyRef.current) return;
       if (selected.length === 0) {
         setError("没有可应用的已安装版本。");
         return;
       }
+      busyRef.current = true;
       setBusy(true);
       setError("");
       try {
@@ -54,9 +74,11 @@ export function createRuntimeImport(ui: Ui) {
         const skipped = (result?.skipped || []).length;
         setNotice(`已应用 ${applied} 个，跳过 ${skipped} 个。`);
         setSelected([]);
+        onChanged?.();
       } catch (reason) {
         setError(errorText(reason));
       } finally {
+        busyRef.current = false;
         setBusy(false);
       }
     };
@@ -102,10 +124,16 @@ export function createRuntimeImport(ui: Ui) {
           value: cwd,
           placeholder: "项目目录；留空使用宿主当前目录",
           onChange: (event: any) => setCwd(event.target.value),
+          onKeyDown: (event: any) => {
+            if (event.key === "Enter" && !busy) {
+              event.preventDefault();
+              void scan(cwd);
+            }
+          },
         }),
         h(
           "button",
-          { className: "dsh-env-btn", onClick: load, disabled: busy },
+          { className: "dsh-env-btn", onClick: () => void scan(cwd), disabled: busy },
           busy ? h("span", { className: "dsh-env-spin" }) : null,
           "扫描",
         ),
@@ -140,8 +168,8 @@ export function createRuntimeImport(ui: Ui) {
                     null,
                     h("input", {
                       type: "checkbox",
-                      checked: selected.includes(row.runtimeId),
-                      disabled: row.action !== "use",
+                      checked: row.action === "use" && selected.includes(row.runtimeId),
+                      disabled: busy || row.action !== "use",
                       onChange: () => toggle(row.runtimeId),
                       "aria-label": `选择 ${row.runtimeId}`,
                     }),
@@ -178,7 +206,11 @@ export function createRuntimeImport(ui: Ui) {
               ),
             ),
           )
-        : h("div", { className: "dsh-env-empty" }, busy ? "扫描中…" : "未发现可导入的版本文件。"),
+        : h(
+            "div",
+            { className: "dsh-env-empty" },
+            busy ? "扫描中…" : error ? t("runtime.import.scanFailed") : "未发现可导入的版本文件。",
+          ),
       data?.warnings?.length
         ? h("div", { className: "dsh-env-banner" }, data.warnings.join("；"))
         : null,

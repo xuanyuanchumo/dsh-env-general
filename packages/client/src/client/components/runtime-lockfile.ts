@@ -7,19 +7,22 @@ import { errorText } from "../types.js";
  * only switches or installs the exact rows named in the file.
  */
 export function createRuntimeLockfile(ui: Ui) {
-  const { h, Modal, callTool, badge, useState, useCallback } = ui;
+  const { React, h, Modal, callTool, badge, useState, useCallback, t } = ui;
 
   function RuntimeLockfileModal(props: AnyProps) {
-    const { cwd: initialCwd, onClose } = props;
+    const { cwd: initialCwd, onClose, onChanged } = props;
     const [cwd, setCwd] = useState(String(initialCwd || ""));
     const [data, setData] = useState<any>(null);
     const [strict, setStrict] = useState(false);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState("");
     const [notice, setNotice] = useState("");
+    const busyRef = React.useRef(false);
 
     const run = useCallback(
       async (action: string, extra: AnyRecord = {}) => {
+        if (busyRef.current) return;
+        busyRef.current = true;
         setBusy(true);
         setError("");
         setNotice("");
@@ -30,6 +33,9 @@ export function createRuntimeLockfile(ui: Ui) {
             ...extra,
           });
           setData(result);
+          if ((action === "export" && extra.write) || (action === "apply" && extra.apply)) {
+            onChanged?.();
+          }
           if (action === "export") {
             setNotice(
               result?.written
@@ -50,10 +56,11 @@ export function createRuntimeLockfile(ui: Ui) {
         } catch (reason) {
           setError(errorText(reason));
         } finally {
+          busyRef.current = false;
           setBusy(false);
         }
       },
-      [cwd],
+      [cwd, callTool, onChanged],
     );
 
     const rows: AnyRecord[] = data?.runtimes || data?.lock?.runtimes || [];
@@ -148,7 +155,14 @@ export function createRuntimeLockfile(ui: Ui) {
           style: { flex: 1 },
           value: cwd,
           placeholder: "项目目录；留空使用宿主当前目录",
+          "aria-label": t("runtime.lockfile.cwd"),
           onChange: (event: any) => setCwd(event.target.value),
+          onKeyDown: (event: any) => {
+            if (event.key === "Enter" && !busy) {
+              event.preventDefault();
+              void run("verify");
+            }
+          },
         }),
         h(
           "label",

@@ -392,6 +392,7 @@ export function createRuntimeSources(ui: Ui) {
     const [editing, setEditing] = useState("");
     const [importText, setImportText] = useState("");
     const [importing, setImporting] = useState(false);
+    const locked = busy || importing;
     const load = useCallback(async () => {
       try {
         const data = await callTool("source_list", { runtimeId });
@@ -430,6 +431,7 @@ export function createRuntimeSources(ui: Ui) {
       });
       setEditing(row.id);
       setPendingRemove("");
+      setError("");
       setNotice(`正在编辑 ${row.id}；修改后保存会覆盖该用户源。`);
     };
     const save = async () => {
@@ -666,7 +668,7 @@ export function createRuntimeSources(ui: Ui) {
       {
         title: `${runtimeId} 版本源`,
         onClose,
-        dismissible: !busy && !importing,
+        dismissible: !locked,
         wide: true,
         footer: h(
           "button",
@@ -792,7 +794,7 @@ export function createRuntimeSources(ui: Ui) {
                         {
                           className: "dsh-env-link",
                           onClick: () => test(row.id),
-                          disabled: busy,
+                          disabled: locked,
                         },
                         probes[row.id] || row.health ? "重测" : "测试",
                       ),
@@ -814,7 +816,7 @@ export function createRuntimeSources(ui: Ui) {
                                     className: "dsh-env-btn ghost danger",
                                     key: "confirm",
                                     onClick: () => remove(row.id),
-                                    disabled: busy,
+                                    disabled: locked,
                                   },
                                   "确认删除",
                                 ),
@@ -824,7 +826,7 @@ export function createRuntimeSources(ui: Ui) {
                                     className: "dsh-env-btn ghost",
                                     key: "cancel",
                                     onClick: () => setPendingRemove(""),
-                                    disabled: busy,
+                                    disabled: locked,
                                   },
                                   "取消",
                                 ),
@@ -836,7 +838,7 @@ export function createRuntimeSources(ui: Ui) {
                                     className: "dsh-env-btn ghost",
                                     key: "edit",
                                     onClick: () => edit(row),
-                                    disabled: busy,
+                                    disabled: locked,
                                   },
                                   "编辑",
                                 ),
@@ -846,7 +848,7 @@ export function createRuntimeSources(ui: Ui) {
                                     className: "dsh-env-btn ghost danger",
                                     key: "delete",
                                     onClick: () => setPendingRemove(row.id),
-                                    disabled: busy,
+                                    disabled: locked,
                                   },
                                   "删除",
                                 ),
@@ -961,7 +963,7 @@ export function createRuntimeSources(ui: Ui) {
         { className: "dsh-env-toolbar" },
         h(
           "button",
-          { className: "dsh-env-btn primary", onClick: save, disabled: busy },
+          { className: "dsh-env-btn primary", onClick: save, disabled: locked },
           editing ? "保存修改" : "保存源",
         ),
         editing
@@ -981,19 +983,19 @@ export function createRuntimeSources(ui: Ui) {
                     indexSignature: undefined,
                   });
                 },
-                disabled: busy,
+                disabled: locked,
               },
               "取消编辑",
             )
           : null,
         h(
           "button",
-          { className: "dsh-env-btn ghost", onClick: () => test(undefined), disabled: busy },
+          { className: "dsh-env-btn ghost", onClick: () => test(undefined), disabled: locked },
           "探测全部",
         ),
         h(
           "button",
-          { className: "dsh-env-btn ghost", onClick: exportSources, disabled: busy },
+          { className: "dsh-env-btn ghost", onClick: exportSources, disabled: locked },
           icon("download", 12),
           "导出用户源",
         ),

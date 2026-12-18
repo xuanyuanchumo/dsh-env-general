@@ -288,6 +288,7 @@
       const active = React.useRef(null);
       const pageActive = React.useRef(null);
       const pageBusyRef = React.useRef(false);
+      const loadedScope = React.useRef("");
       const [data, setData] = useState(null);
       const [loading, setLoading] = useState(false);
       const [detailLoading, setDetailLoading] = useState(false);
@@ -300,6 +301,10 @@
         pageActive.current = null;
         pageBusyRef.current = false;
         setPageBusy(false);
+        if (loadedScope.current && loadedScope.current !== scope) {
+          loadedScope.current = "";
+          setData(null);
+        }
         const controller = new AbortController();
         active.current = controller;
         setLoading(true);
@@ -311,6 +316,7 @@
             { signal: controller.signal },
           );
           if (id !== sequence.current) return;
+          loadedScope.current = scope;
           setData(summary);
           setLoading(false);
           setDetailLoading(true);
@@ -319,6 +325,7 @@
             { signal: controller.signal },
           );
           if (id !== sequence.current) return;
+          loadedScope.current = scope;
           setData(full);
           setDetailLoading(false);
         } catch (reason) {
@@ -345,6 +352,7 @@
             { signal: controller.signal },
           );
           if (controller.signal.aborted || pageActive.current !== controller) return;
+          loadedScope.current = scope;
           setData((previous) => {
             if (!previous) return page;
             const seen = new Set((previous.entries ?? []).map((row) => row.key));
@@ -357,6 +365,8 @@
             return {
               ...previous,
               entries,
+              entriesOffset: previous.entriesOffset ?? 0,
+              entriesLimit: (previous.entriesLimit ?? 500) + 500,
               entriesTotal: page.entriesTotal ?? previous.entriesTotal,
             };
           });
@@ -385,11 +395,14 @@
             { signal: controller.signal },
           );
           if (controller.signal.aborted || pageActive.current !== controller) return;
+          loadedScope.current = scope;
           setData((previous) =>
             previous
               ? {
                   ...previous,
                   effective: page.effective ?? [],
+                  effectiveOffset: 0,
+                  effectiveLimit: OVERVIEW_EFFECTIVE_PAGE,
                   effectiveCount: page.effectiveCount ?? page.effective?.length ?? 0,
                   effectiveTotal: page.effectiveTotal ?? page.effectiveCount ?? 0,
                 }
@@ -406,6 +419,53 @@
           }
         }
       }, [scope]);
+      /** Append the next effective-view slice beyond the server's per-request cap. */
+      const loadMoreEffective = useCallback(async () => {
+        if (pageBusyRef.current) return;
+        pageActive.current?.abort();
+        const controller = new AbortController();
+        pageActive.current = controller;
+        pageBusyRef.current = true;
+        setPageBusy(true);
+        setError("");
+        try {
+          const current = Array.isArray(data?.effective) ? data.effective.length : 0;
+          const page = await request(
+            `api/dsh-env/overview?scope=${encodeURIComponent(scope)}&entriesLimit=0&effective=1&effectiveOffset=${current}&effectiveLimit=${OVERVIEW_EFFECTIVE_PAGE}`,
+            { signal: controller.signal },
+          );
+          if (controller.signal.aborted || pageActive.current !== controller) return;
+          loadedScope.current = scope;
+          setData((previous) => {
+            if (!previous) return page;
+            const seen = new Set((previous.effective ?? []).map((row) => row.key));
+            const effective = [...(previous.effective ?? [])];
+            for (const row of page.effective ?? [])
+              if (!seen.has(row.key)) {
+                seen.add(row.key);
+                effective.push(row);
+              }
+            return {
+              ...previous,
+              effective,
+              effectiveOffset: previous.effectiveOffset ?? 0,
+              effectiveLimit: (previous.effectiveLimit ?? 2e3) + OVERVIEW_EFFECTIVE_PAGE,
+              effectiveCount:
+                page.effectiveCount ?? Math.max(previous.effectiveCount ?? 0, effective.length),
+              effectiveTotal: page.effectiveTotal ?? page.effectiveCount ?? previous.effectiveTotal,
+            };
+          });
+        } catch (reason) {
+          if (!controller.signal.aborted && pageActive.current === controller)
+            setError(errorText(reason));
+        } finally {
+          if (pageActive.current === controller) {
+            pageActive.current = null;
+            pageBusyRef.current = false;
+            setPageBusy(false);
+          }
+        }
+      }, [scope, data?.effective?.length]);
       useEffect(() => {
         reload();
         return () => {
@@ -438,6 +498,7 @@
         reload,
         loadMoreEntries,
         loadEffective,
+        loadMoreEffective,
       };
     }
     /**
@@ -1020,6 +1081,7 @@
           reload,
           loadMoreEntries,
           loadEffective,
+          loadMoreEffective,
         } = useOverview(ui, scope);
         const {
           data: osStatus,
@@ -1043,6 +1105,10 @@
         const [conflict, setConflict] = useState(null);
         const [conflictChoices, setConflictChoices] = useState({});
         const [conflictBusy, setConflictBusy] = useState(false);
+        const scrollRef = React.useRef(null);
+        useEffect(() => {
+          if (scrollRef.current) scrollRef.current.scrollTop = 0;
+        }, [tab, scope]);
         useEffect(() => {
           if (!ui.subscribeConfigConflict) return;
           return ui.subscribeConfigConflict((fields, reason) => {
@@ -1083,12 +1149,16 @@
         const planDone = (message) => {
           setModal(null);
           setUpdateReport(null);
+          setError("");
+          setRevealed({});
           notify(message);
           reload();
           setRefreshToken((value) => value + 1);
           if (tab === "audit") loadAudit(auditScoped);
         };
         const refreshAll = () => {
+          setError("");
+          setRevealed({});
           reload();
           setRefreshToken((value) => value + 1);
         };
@@ -1154,6 +1224,7 @@
           setTab("variables");
           setVariableMode("owned");
           setFilter("");
+          setError("");
           setRevealed({});
           setKindFilter("all");
         };
@@ -1187,6 +1258,7 @@
               key: entry.key,
               value: entry.masked ? "" : entry.value,
               kind: entry.kind,
+              masked: entry.masked === true,
               inherited: true,
             },
           });
@@ -1395,6 +1467,12 @@
               setModal(null);
             },
           });
+        const hideRevealed = (key) =>
+          setRevealed((previous) => {
+            const next = { ...previous };
+            delete next[key];
+            return next;
+          });
         const scopeChips = h(
           "div",
           { className: "dsh-env-scopebar" },
@@ -1407,6 +1485,7 @@
                 "aria-pressed": row.id === scope,
                 onClick: () => {
                   setScope(row.id);
+                  setError("");
                   setRevealed({});
                   setFilter("");
                   setKindFilter("all");
@@ -1519,6 +1598,7 @@
           pageBusy,
           loadMoreEntries,
           loadEffective,
+          loadMoreEffective,
           scopes,
           entries,
           effectiveEntries,
@@ -1593,6 +1673,7 @@
           openPlan,
           planDone,
           reveal,
+          hideRevealed,
           copyValue,
           updateBadge,
           downloadAudit,
@@ -1612,6 +1693,7 @@
             case "paths":
               return h(PathPanel, {
                 scope,
+                scopeReadOnly,
                 notify,
                 refreshToken,
                 onChanged: () => {
@@ -1749,6 +1831,7 @@
                   role: "tab",
                   tabIndex: tab === id ? 0 : -1,
                   "aria-selected": tab === id,
+                  "aria-controls": "dsh-env-tabpanel",
                   className: "dsh-env-tab" + (tab === id ? " active" : ""),
                   onClick: () => setTab(id),
                 },
@@ -1758,7 +1841,13 @@
           ),
           h(
             "div",
-            { className: "dsh-env-scroll" },
+            {
+              id: "dsh-env-tabpanel",
+              className: "dsh-env-scroll",
+              role: "tabpanel",
+              "aria-labelledby": `dsh-env-tab-${tab}`,
+              ref: scrollRef,
+            },
             error
               ? h(
                   "div",
@@ -2005,12 +2094,16 @@
           modal?.kind === "version-sources"
             ? h(RuntimeSourcesModal, {
                 runtimeId: modal.runtimeId,
-                onClose: () => setModal(null),
+                onClose: () => {
+                  setModal(null);
+                  reload();
+                },
               })
             : null,
           modal?.kind === "runtime-import"
             ? h(RuntimeImportModal, {
                 cwd: modal.cwd,
+                onChanged: () => reload(),
                 onClose: () => {
                   setModal(null);
                   reload();
@@ -2020,6 +2113,7 @@
           modal?.kind === "runtime-lockfile"
             ? h(RuntimeLockfileModal, {
                 cwd: modal.cwd,
+                onChanged: () => reload(),
                 onClose: () => {
                   setModal(null);
                   reload();
@@ -2115,11 +2209,12 @@
     }
     // src/client/components/edit-modal.ts
     function createEditModal(ui) {
-      const { React, h, useState, callTool, Modal } = ui;
+      const { React, h, useState, callTool, Modal, t } = ui;
       function EditModal(props) {
         const { scope, initial, title, onClose, onPlan } = props;
+        const maskedInitial = initial?.masked === true;
         const [key, setKey] = useState(initial?.key || "");
-        const [value, setValue] = useState(initial?.value || "");
+        const [value, setValue] = useState(maskedInitial ? "" : initial?.value || "");
         const [secret, setSecret] = useState(initial?.kind === "secret");
         const [strategy, setStrategy] = useState(initial?.strategy || "replace");
         const [busy, setBusy] = useState(false);
@@ -2131,6 +2226,10 @@
           if (busyRef.current) return;
           if (!key.trim()) {
             setError("变量名不能为空");
+            return;
+          }
+          if (maskedInitial && !masking && value === "") {
+            setError(t("edit.maskedRequired"));
             return;
           }
           busyRef.current = true;
@@ -2208,7 +2307,15 @@
               value: key,
               placeholder: "例如 NODE_OPTIONS",
               disabled: Boolean(initial),
-              onChange: (event) => setKey(event.target.value),
+              onChange: (event) => {
+                const nextKey = String(event.target.value);
+                setKey(nextKey);
+                const nextIsPath = nextKey.trim().toUpperCase() === "PATH";
+                setStrategy((current) => {
+                  if (nextIsPath) return current;
+                  return current === "replace" || current === "mask" ? current : "replace";
+                });
+              },
               autoFocus: !initial,
             }),
           ),
@@ -2263,9 +2370,15 @@
                   className: "dsh-env-input",
                   value,
                   rows: 3,
-                  placeholder: "支持空格与多行；不会执行其中的命令",
+                  placeholder: maskedInitial
+                    ? t("edit.maskedPlaceholder")
+                    : "支持空格与多行；不会执行其中的命令",
+                  autoFocus: maskedInitial,
                   onChange: (event) => setValue(event.target.value),
                 }),
+                maskedInitial
+                  ? h("div", { className: "dsh-env-muted" }, t("edit.maskedHint"))
+                  : null,
               ),
           masking
             ? null
@@ -2688,6 +2801,7 @@
         scopeLabelOf,
         ConfirmModal,
         ACCENT,
+        t,
       } = ui;
       const PATH_SOURCE_LABELS = {
         process: "进程",
@@ -2696,7 +2810,7 @@
         manual: "手动",
       };
       function PathPanel(props) {
-        const { scope, notify, onChanged, refreshToken } = props;
+        const { scope, scopeReadOnly, notify, onChanged, refreshToken } = props;
         const [data, setData] = useState(null);
         const [busy, setBusy] = useState(false);
         const [error, setError] = useState("");
@@ -2705,6 +2819,7 @@
         const [pending, setPending] = useState(null);
         const sequence = React.useRef(0);
         const active = React.useRef(null);
+        const loadedScope = React.useRef(scope);
         const load = useCallback(async () => {
           const id = ++sequence.current;
           active.current?.abort();
@@ -2725,12 +2840,20 @@
           }
         }, [scope]);
         useEffect(() => {
+          if (loadedScope.current !== scope) {
+            loadedScope.current = scope;
+            setData(null);
+            setError("");
+            setNotice("");
+            setRoot("");
+            setPending(null);
+          }
           load();
           return () => {
             sequence.current += 1;
             active.current?.abort();
           };
-        }, [load, refreshToken]);
+        }, [load, refreshToken, scope]);
         const settings = data?.settings || {
           sources: ["process", "user"],
           roots: [],
@@ -2795,7 +2918,7 @@
           }
         };
         const switchTo = async () => {
-          if (!pending) return;
+          if (!pending || scopeReadOnly) return;
           setBusy(true);
           setError("");
           try {
@@ -3116,8 +3239,10 @@
                                 {
                                   key: hit.runtimeId,
                                   className: "dsh-env-btn ghost",
-                                  disabled: busy || !row.exists,
-                                  title: `把 ${hit.runtimeId} 切到此目录`,
+                                  disabled: busy || scopeReadOnly || !row.exists,
+                                  title: scopeReadOnly
+                                    ? t("path.readOnly")
+                                    : `把 ${hit.runtimeId} 切到此目录`,
                                   onClick: () =>
                                     setPending({
                                       runtimeId: hit.runtimeId,
@@ -3130,7 +3255,9 @@
                             ),
                           row.hits.length === 0
                             ? h("span", { className: "dsh-env-muted" }, "无")
-                            : null,
+                            : row.hits.every((hit) => hit.shadowed)
+                              ? h("span", { className: "dsh-env-muted" }, t("path.shadowedOnly"))
+                              : null,
                         ),
                       ),
                     ),
@@ -3669,10 +3796,11 @@
         );
         useEffect(() => {
           let alive = true;
+          const controller = new AbortController();
           setLoading(true);
           setLoadError("");
           setWarning("");
-          callTool("runtime_versions", { runtimeId })
+          callTool("runtime_versions", { runtimeId }, { signal: controller.signal })
             .then((data) => {
               if (!alive) return;
               setOptions((data?.versions || []).filter((row) => !row.installed));
@@ -3686,13 +3814,14 @@
               });
             })
             .catch((reason) => {
-              if (alive) setLoadError(errorText(reason));
+              if (alive && !controller.signal.aborted) setLoadError(errorText(reason));
             })
             .finally(() => {
               if (alive) setLoading(false);
             });
           return () => {
             alive = false;
+            controller.abort();
           };
         }, [runtimeId, reloadKey]);
         const cancelJob = async () => {
@@ -3805,6 +3934,7 @@
               value: version,
               placeholder: "例如 24.11.0，可从下拉候选选择",
               list: listId,
+              disabled: busy,
               onChange: (event) => setVersion(event.target.value),
               autoFocus: true,
             }),
@@ -3911,6 +4041,7 @@
                     "button",
                     {
                       className: "dsh-env-link",
+                      disabled: busy,
                       onClick: () => setReloadKey((value) => value + 1),
                     },
                     "重试",
@@ -3976,6 +4107,7 @@
                       {
                         className: "dsh-env-link",
                         style: { marginLeft: "6px" },
+                        disabled: busy,
                         onClick: () => setVersion(options[0].version),
                       },
                       "使用最新可用版本",
@@ -5224,6 +5356,7 @@
         const [query, setQuery] = useState("");
         const [busy, setBusy] = useState(false);
         const [error, setError] = useState("");
+        const busyRef = React.useRef(false);
         const needle = query.trim().toLowerCase();
         const visibleRows = (runtimes || []).filter(
           (row) =>
@@ -5255,6 +5388,8 @@
           });
         };
         const submit = async () => {
+          if (busyRef.current) return;
+          busyRef.current = true;
           setBusy(true);
           setError("");
           try {
@@ -5265,6 +5400,7 @@
           } catch (reason) {
             setError(errorText(reason));
           } finally {
+            busyRef.current = false;
             setBusy(false);
           }
         };
@@ -5315,12 +5451,19 @@
               placeholder: "搜索运行时",
               "aria-label": "搜索运行时",
               onChange: (event) => setQuery(event.target.value),
+              onKeyDown: (event) => {
+                if (event.key === "Escape" && query) {
+                  event.preventDefault();
+                  setQuery("");
+                }
+              },
             }),
             h(
               "button",
               {
                 className: "dsh-env-link",
                 type: "button",
+                disabled: busy,
                 onClick: selectVisible,
               },
               "全选",
@@ -5330,6 +5473,7 @@
               {
                 className: "dsh-env-link",
                 type: "button",
+                disabled: busy,
                 onClick: clearVisible,
               },
               "清空",
@@ -5378,7 +5522,7 @@
           exe: initial?.exe || "",
           binSubdir: initial?.binSubdir ?? "bin",
           adapter: initial?.adapter || "",
-          versionArgs: (initial?.versionArgs || ["--version"]).join("\n"),
+          versionArgs: (initial?.versionArgs || ["--version"]).join(", "),
           env: (initial?.env || []).map((row) => `${row.key}=${row.value}`).join("\n"),
           pathTemplate: initial?.pathTemplate || "",
           pathSegments: (initial?.pathSegments || []).join("\n"),
@@ -6594,6 +6738,7 @@
         const [editing, setEditing] = useState("");
         const [importText, setImportText] = useState("");
         const [importing, setImporting] = useState(false);
+        const locked = busy || importing;
         const load = useCallback(async () => {
           try {
             const data = await callTool("source_list", { runtimeId });
@@ -6632,6 +6777,7 @@
           });
           setEditing(row.id);
           setPendingRemove("");
+          setError("");
           setNotice(`正在编辑 ${row.id}；修改后保存会覆盖该用户源。`);
         };
         const save = async () => {
@@ -6879,7 +7025,7 @@
           {
             title: `${runtimeId} 版本源`,
             onClose,
-            dismissible: !busy && !importing,
+            dismissible: !locked,
             wide: true,
             footer: h(
               "button",
@@ -7005,7 +7151,7 @@
                             {
                               className: "dsh-env-link",
                               onClick: () => test(row.id),
-                              disabled: busy,
+                              disabled: locked,
                             },
                             probes[row.id] || row.health ? "重测" : "测试",
                           ),
@@ -7033,7 +7179,7 @@
                                         className: "dsh-env-btn ghost danger",
                                         key: "confirm",
                                         onClick: () => remove(row.id),
-                                        disabled: busy,
+                                        disabled: locked,
                                       },
                                       "确认删除",
                                     ),
@@ -7043,7 +7189,7 @@
                                         className: "dsh-env-btn ghost",
                                         key: "cancel",
                                         onClick: () => setPendingRemove(""),
-                                        disabled: busy,
+                                        disabled: locked,
                                       },
                                       "取消",
                                     ),
@@ -7055,7 +7201,7 @@
                                         className: "dsh-env-btn ghost",
                                         key: "edit",
                                         onClick: () => edit(row),
-                                        disabled: busy,
+                                        disabled: locked,
                                       },
                                       "编辑",
                                     ),
@@ -7065,7 +7211,7 @@
                                         className: "dsh-env-btn ghost danger",
                                         key: "delete",
                                         onClick: () => setPendingRemove(row.id),
-                                        disabled: busy,
+                                        disabled: locked,
                                       },
                                       "删除",
                                     ),
@@ -7224,7 +7370,7 @@
               {
                 className: "dsh-env-btn primary",
                 onClick: save,
-                disabled: busy,
+                disabled: locked,
               },
               editing ? "保存修改" : "保存源",
             ),
@@ -7245,7 +7391,7 @@
                         indexSignature: void 0,
                       });
                     },
-                    disabled: busy,
+                    disabled: locked,
                   },
                   "取消编辑",
                 )
@@ -7255,7 +7401,7 @@
               {
                 className: "dsh-env-btn ghost",
                 onClick: () => test(void 0),
-                disabled: busy,
+                disabled: locked,
               },
               "探测全部",
             ),
@@ -7264,7 +7410,7 @@
               {
                 className: "dsh-env-btn ghost",
                 onClick: exportSources,
-                disabled: busy,
+                disabled: locked,
               },
               icon("download", 12),
               "导出用户源",
@@ -7312,40 +7458,57 @@
     // src/client/components/runtime-import.ts
     /** Preview and apply ecosystem version pins without editing the source files. */
     function createRuntimeImport(ui) {
-      const { h, Modal, callTool, badge, useState, useCallback, useEffect } = ui;
+      const { React, h, Modal, callTool, badge, useState, useCallback, useEffect, t } = ui;
       function RuntimeImportModal(props) {
-        const { cwd: initialCwd, onClose } = props;
+        const { cwd: initialCwd, onClose, onChanged } = props;
         const [cwd, setCwd] = useState(String(initialCwd || ""));
         const [data, setData] = useState(null);
         const [selected, setSelected] = useState([]);
         const [busy, setBusy] = useState(false);
         const [error, setError] = useState("");
         const [notice, setNotice] = useState("");
-        const load = useCallback(async () => {
-          setBusy(true);
-          setError("");
-          try {
-            const result = await callTool("runtime_import", { cwd: cwd.trim() || void 0 });
-            setData(result);
-            setSelected(
-              (result?.pins || [])
-                .filter((row) => row.action === "use")
-                .map((row) => row.runtimeId),
-            );
-          } catch (reason) {
-            setError(errorText(reason));
-          } finally {
-            setBusy(false);
-          }
-        }, [cwd]);
+        const busyRef = React.useRef(false);
+        const initialScanned = React.useRef(false);
+        const scan = useCallback(
+          async (rawCwd) => {
+            if (busyRef.current) return;
+            busyRef.current = true;
+            setBusy(true);
+            setError("");
+            setNotice("");
+            setData(null);
+            setSelected([]);
+            try {
+              const result = await callTool("runtime_import", {
+                cwd: String(rawCwd || "").trim() || void 0,
+              });
+              setData(result);
+              setSelected(
+                (result?.pins || [])
+                  .filter((row) => row.action === "use")
+                  .map((row) => row.runtimeId),
+              );
+            } catch (reason) {
+              setError(errorText(reason));
+            } finally {
+              busyRef.current = false;
+              setBusy(false);
+            }
+          },
+          [callTool],
+        );
         useEffect(() => {
-          if (cwd.trim()) load();
-        }, [load]);
+          if (initialScanned.current) return;
+          initialScanned.current = true;
+          scan(String(initialCwd || ""));
+        }, [scan, initialCwd]);
         const apply = async () => {
+          if (busyRef.current) return;
           if (selected.length === 0) {
             setError("没有可应用的已安装版本。");
             return;
           }
+          busyRef.current = true;
           setBusy(true);
           setError("");
           try {
@@ -7359,9 +7522,11 @@
             const skipped = (result?.skipped || []).length;
             setNotice(`已应用 ${applied} 个，跳过 ${skipped} 个。`);
             setSelected([]);
+            onChanged?.();
           } catch (reason) {
             setError(errorText(reason));
           } finally {
+            busyRef.current = false;
             setBusy(false);
           }
         };
@@ -7425,12 +7590,18 @@
               value: cwd,
               placeholder: "项目目录；留空使用宿主当前目录",
               onChange: (event) => setCwd(event.target.value),
+              onKeyDown: (event) => {
+                if (event.key === "Enter" && !busy) {
+                  event.preventDefault();
+                  scan(cwd);
+                }
+              },
             }),
             h(
               "button",
               {
                 className: "dsh-env-btn",
-                onClick: load,
+                onClick: () => void scan(cwd),
                 disabled: busy,
               },
               busy ? h("span", { className: "dsh-env-spin" }) : null,
@@ -7467,8 +7638,8 @@
                         null,
                         h("input", {
                           type: "checkbox",
-                          checked: selected.includes(row.runtimeId),
-                          disabled: row.action !== "use",
+                          checked: row.action === "use" && selected.includes(row.runtimeId),
+                          disabled: busy || row.action !== "use",
                           onChange: () => toggle(row.runtimeId),
                           "aria-label": `选择 ${row.runtimeId}`,
                         }),
@@ -7512,7 +7683,11 @@
             : h(
                 "div",
                 { className: "dsh-env-empty" },
-                busy ? "扫描中…" : "未发现可导入的版本文件。",
+                busy
+                  ? "扫描中…"
+                  : error
+                    ? t("runtime.import.scanFailed")
+                    : "未发现可导入的版本文件。",
               ),
           data?.warnings?.length
             ? h("div", { className: "dsh-env-banner" }, data.warnings.join("；"))
@@ -7530,17 +7705,20 @@
      * only switches or installs the exact rows named in the file.
      */
     function createRuntimeLockfile(ui) {
-      const { h, Modal, callTool, badge, useState, useCallback } = ui;
+      const { React, h, Modal, callTool, badge, useState, useCallback, t } = ui;
       function RuntimeLockfileModal(props) {
-        const { cwd: initialCwd, onClose } = props;
+        const { cwd: initialCwd, onClose, onChanged } = props;
         const [cwd, setCwd] = useState(String(initialCwd || ""));
         const [data, setData] = useState(null);
         const [strict, setStrict] = useState(false);
         const [busy, setBusy] = useState(false);
         const [error, setError] = useState("");
         const [notice, setNotice] = useState("");
+        const busyRef = React.useRef(false);
         const run = useCallback(
           async (action, extra = {}) => {
+            if (busyRef.current) return;
+            busyRef.current = true;
             setBusy(true);
             setError("");
             setNotice("");
@@ -7551,6 +7729,8 @@
                 ...extra,
               });
               setData(result);
+              if ((action === "export" && extra.write) || (action === "apply" && extra.apply))
+                onChanged?.();
               if (action === "export")
                 setNotice(
                   result?.written
@@ -7571,10 +7751,11 @@
             } catch (reason) {
               setError(errorText(reason));
             } finally {
+              busyRef.current = false;
               setBusy(false);
             }
           },
-          [cwd],
+          [cwd, callTool, onChanged],
         );
         const rows = data?.runtimes || data?.lock?.runtimes || [];
         const actionLabel = (row) => {
@@ -7696,7 +7877,14 @@
               style: { flex: 1 },
               value: cwd,
               placeholder: "项目目录；留空使用宿主当前目录",
+              "aria-label": t("runtime.lockfile.cwd"),
               onChange: (event) => setCwd(event.target.value),
+              onKeyDown: (event) => {
+                if (event.key === "Enter" && !busy) {
+                  event.preventDefault();
+                  run("verify");
+                }
+              },
             }),
             h(
               "label",
@@ -8721,6 +8909,12 @@
                 placeholder: "筛选版本号",
                 "aria-label": "筛选版本号",
                 onChange: (event) => setVersionFilter(event.target.value),
+                onKeyDown: (event) => {
+                  if (event.key === "Escape" && versionFilter) {
+                    event.preventDefault();
+                    setVersionFilter("");
+                  }
+                },
               }),
               h(
                 "label",
@@ -9038,7 +9232,8 @@
                                       "button",
                                       {
                                         className: "dsh-env-btn ghost danger",
-                                        disabled: busy || locked === row.version,
+                                        disabled:
+                                          busy || Boolean(installing) || locked === row.version,
                                         title: row.external
                                           ? "外部安装：确认后会删除该目录，请先确认没有其他工具在使用"
                                           : locked === row.version
@@ -9259,6 +9454,22 @@
         "tool.os.duplicates": "大小写重复 {count} 项",
         "tool.os.retry": "重试",
         "tool.os.polling": "扫描仍在后台进行，点击重试",
+        "edit.maskedRequired": "请输入新的密钥值（当前值已掩码，不会沿用旧值）。",
+        "edit.maskedPlaceholder": "当前密钥已掩码；请输入新值",
+        "edit.maskedHint": "当前值不会回显；保存会用这里输入的新值替换旧密钥，留空不会保留旧值。",
+        "variables.effectiveShown": "已加载 {shown} / {total} 条生效变量。",
+        "variables.loadMore": "加载更多",
+        "variables.hide": "隐藏",
+        "runtime.lockfile.cwd": "项目目录",
+        "variables.loadingMore": "加载中…",
+        "variables.capNote":
+          "该作用域共有 {total} 个变量，当前仅载入 {shown} 条（达到单次载入上限）；完整内容请使用导出或减少变量数量。",
+        "path.readOnly": "当前作用域只读，不能切换运行时版本",
+        "path.shadowedOnly": "已遮蔽",
+        "overview.effectivePartial": "当前作用域跨层合并 · 已载入 {shown} / {total}",
+        "overview.jobsCollapse": "收起任务列表",
+        "overview.jobsExpand": "展开全部 {count} 条任务",
+        "runtime.import.scanFailed": "扫描失败，请查看下方错误信息。",
       },
       en: {
         "app.title": "Environment & runtimes",
@@ -9398,6 +9609,23 @@
         "tool.os.duplicates": "{count} case-duplicate keys",
         "tool.os.retry": "Retry",
         "tool.os.polling": "The scan is still running in the background; click to retry",
+        "edit.maskedRequired": "Enter a new secret value; the masked value is never reused.",
+        "edit.maskedPlaceholder": "Current secret is masked; enter a new value",
+        "edit.maskedHint":
+          "The current value is not echoed. Saving replaces the old secret with the value entered here; leaving it blank does not keep the old value.",
+        "variables.effectiveShown": "Loaded {shown} of {total} effective variables.",
+        "variables.loadMore": "Load more",
+        "variables.hide": "Hide",
+        "runtime.lockfile.cwd": "Project directory",
+        "variables.loadingMore": "Loading…",
+        "variables.capNote":
+          "This scope has {total} variables; only {shown} are loaded (single-load cap). Use export or reduce the variable count for the complete set.",
+        "path.readOnly": "This scope is read-only; runtime version cannot be switched here",
+        "path.shadowedOnly": "Shadowed",
+        "overview.effectivePartial": "Merged across scopes · {shown} of {total} loaded",
+        "overview.jobsCollapse": "Collapse jobs",
+        "overview.jobsExpand": "Show all {count} jobs",
+        "runtime.import.scanFailed": "Scan failed; see the error below.",
       },
     };
     /** Accept a browser language tag or a saved preference. */
@@ -9917,6 +10145,7 @@
         const [pendingDelete, setPendingDelete] = useState("");
         const [customizeOpen, setCustomizeOpen] = useState(false);
         const [jobBusy, setJobBusy] = useState("");
+        const [jobsExpanded, setJobsExpanded] = useState(false);
         const navigateMetric = (id) => {
           if (id === "effective") {
             setVariableMode("effective");
@@ -10075,27 +10304,29 @@
                     : osScan.stale
                       ? `缓存于 ${osScan.finishedAt ? formatTime(osScan.finishedAt) : "较早时间"}，正在刷新…`
                       : `${osScan.entries} 项 · ${osScan.finishedAt ? formatTime(osScan.finishedAt) : "已扫描"}`;
+        const effectiveLoaded = Array.isArray(data?.effective);
+        const hasEffectiveCount = typeof data?.effectiveCount === "number";
+        const effectiveTotal = hasEffectiveCount
+          ? data?.effectiveCount
+          : effectiveLoaded
+            ? effectiveEntries.length
+            : scopes.reduce((n, s) => n + (s.count || 0), 0);
         const metricCards = {
           effective: h(
             "div",
             cardProps("effective"),
             metricHeader("effective", "layers", "生效变量"),
-            h(
-              "div",
-              { className: "dsh-env-metric-value" },
-              String(
-                Array.isArray(data?.effective)
-                  ? effectiveEntries.length
-                  : typeof data?.effectiveCount === "number"
-                    ? data.effectiveCount
-                    : scopes.reduce((n, s) => n + (s.count || 0), 0),
-              ),
-            ),
+            h("div", { className: "dsh-env-metric-value" }, String(effectiveTotal)),
             h(
               "div",
               { className: "dsh-env-metric-hint" },
-              Array.isArray(data?.effective) || typeof data?.effectiveCount === "number"
-                ? "当前作用域跨层合并"
+              hasEffectiveCount || effectiveLoaded
+                ? hasEffectiveCount && effectiveLoaded && effectiveEntries.length < effectiveTotal
+                  ? t("overview.effectivePartial", {
+                      shown: effectiveEntries.length,
+                      total: effectiveTotal,
+                    })
+                  : "当前作用域跨层合并"
                 : "六个作用域合计",
             ),
           ),
@@ -10176,7 +10407,13 @@
             h(
               "div",
               { className: "dsh-env-metric-value" },
-              pending ? pendingValue : String((data?.snapshots || []).length),
+              pending
+                ? pendingValue
+                : String(
+                    (data?.snapshots || []).filter(
+                      (row) => row.scope === (data?.selectedScope || ""),
+                    ).length,
+                  ),
             ),
             pending
               ? pendingHint("正在加载快照…")
@@ -10599,53 +10836,77 @@
                 pending ? "正在加载项目…" : "还没有绑定项目目录。子目录会继承最深匹配的项目变量。",
               ),
         );
-        const jobsSectionBody = (data?.jobs || []).length
-          ? (data?.jobs || []).slice(0, 4).map((row, index) =>
-              h(
-                "div",
-                {
-                  className: "dsh-env-diag",
-                  key: row.id || index,
-                },
-                h("span", {
-                  className:
-                    "dsh-env-diag-dot " +
-                    (row.status === "failed" || row.status === "interrupted" ? "error" : "info"),
-                }),
+        const allJobs = data?.jobs || [];
+        const visibleJobs = jobsExpanded ? allJobs : allJobs.slice(0, 4);
+        const jobsSectionBody = allJobs.length
+          ? h(
+              React.Fragment,
+              null,
+              visibleJobs.map((row, index) =>
                 h(
                   "div",
-                  { className: "dsh-env-diag-body" },
-                  h("div", { className: "dsh-env-diag-msg" }, row.label || row.id),
+                  {
+                    className: "dsh-env-diag",
+                    key: row.id || index,
+                  },
+                  h("span", {
+                    className:
+                      "dsh-env-diag-dot " +
+                      (row.status === "failed" || row.status === "interrupted" ? "error" : "info"),
+                  }),
                   h(
                     "div",
-                    { className: "dsh-env-diag-meta" },
-                    `${row.status}${row.progress ? ` · ${row.progress}` : ""}${row.error?.message ? ` · ${row.error.message}` : ""}`,
+                    { className: "dsh-env-diag-body" },
+                    h("div", { className: "dsh-env-diag-msg" }, row.label || row.id),
+                    h(
+                      "div",
+                      { className: "dsh-env-diag-meta" },
+                      `${row.status}${row.progress ? ` · ${row.progress}` : ""}${row.error?.message ? ` · ${row.error.message}` : ""}`,
+                    ),
                   ),
-                ),
-                row.id && row.status === "running"
-                  ? h(
-                      "button",
-                      {
-                        className: "dsh-env-link",
-                        style: { marginLeft: "auto" },
-                        disabled: jobBusy === row.id + ":cancel",
-                        onClick: () => runJob(row.id, "cancel"),
-                      },
-                      "取消",
-                    )
-                  : row.id && (row.status === "failed" || row.status === "interrupted")
+                  row.id && row.status === "running"
                     ? h(
                         "button",
                         {
                           className: "dsh-env-link",
                           style: { marginLeft: "auto" },
-                          disabled: jobBusy === row.id + ":retry",
-                          onClick: () => runJob(row.id, "retry"),
+                          disabled: jobBusy === row.id + ":cancel",
+                          onClick: () => runJob(row.id, "cancel"),
                         },
-                        "重试",
+                        "取消",
                       )
-                    : null,
+                    : row.id && (row.status === "failed" || row.status === "interrupted")
+                      ? h(
+                          "button",
+                          {
+                            className: "dsh-env-link",
+                            style: { marginLeft: "auto" },
+                            disabled: jobBusy === row.id + ":retry",
+                            onClick: () => runJob(row.id, "retry"),
+                          },
+                          "重试",
+                        )
+                      : null,
+                ),
               ),
+              allJobs.length > 4
+                ? h(
+                    "div",
+                    { style: { marginTop: "6px" } },
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "dsh-env-link",
+                        "aria-expanded": jobsExpanded,
+                        onClick: () => setJobsExpanded(!jobsExpanded),
+                      },
+                      jobsExpanded
+                        ? t("overview.jobsCollapse")
+                        : t("overview.jobsExpand", { count: allJobs.length }),
+                    ),
+                  )
+                : null,
             )
           : h(
               "div",
@@ -11093,6 +11354,12 @@
                 placeholder: "搜索 id / 名称 / 适配器",
                 "aria-label": "搜索运行时",
                 onChange: (event) => setRuntimeFilter(event.target.value),
+                onKeyDown: (event) => {
+                  if (event.key === "Escape" && runtimeFilter) {
+                    event.preventDefault();
+                    setRuntimeFilter("");
+                  }
+                },
               }),
               runtimeQuery
                 ? h(
@@ -11429,8 +11696,12 @@
                           },
                           "使用版本",
                         ),
-                        row.active
-                          ? h("span", { className: "dsh-env-muted" }, `当前生效 ${row.active}`)
+                        row.scopeVersion || row.active
+                          ? h(
+                              "span",
+                              { className: "dsh-env-muted" },
+                              `当前生效 ${row.scopeVersion || row.active}`,
+                            )
                           : h("span", { className: "dsh-env-muted" }, "尚未激活"),
                         h(
                           "details",
@@ -11743,6 +12014,9 @@
           },
           [],
         );
+        useEffect(() => {
+          setScroll(0);
+        }, [filter]);
         const rows = Array.isArray(data?.rows) ? data.rows : [];
         const query = filter.trim().toLowerCase();
         const filtered = rows.filter(
@@ -12158,6 +12432,7 @@
           pageBusy,
           loadMoreEntries,
           loadEffective,
+          loadMoreEffective,
           scopeLabel,
           scope,
           variableMode,
@@ -12176,6 +12451,7 @@
           revealed,
           openSources,
           reveal,
+          hideRevealed,
           copyValue,
           openEdit,
           openVault,
@@ -12224,6 +12500,33 @@
               },
             }),
           );
+        const effectiveMore =
+          variableMode === "effective" &&
+          data &&
+          Array.isArray(data.effective) &&
+          (data.effectiveCount ?? 0) > effectiveEntries.length
+            ? h(
+                "div",
+                {
+                  className: "dsh-env-banner info",
+                  style: { marginTop: "8px" },
+                },
+                t("variables.effectiveShown", {
+                  shown: effectiveEntries.length,
+                  total: data.effectiveCount ?? effectiveEntries.length,
+                }),
+                h(
+                  "button",
+                  {
+                    className: "dsh-env-btn",
+                    style: { marginLeft: "8px" },
+                    disabled: pageBusy,
+                    onClick: () => void loadMoreEffective(),
+                  },
+                  pageBusy ? t("variables.loadingMore") : t("variables.loadMore"),
+                ),
+              )
+            : null;
         React.useEffect(() => {
           setOwnedScroll(0);
           setEffectiveScroll(0);
@@ -12247,6 +12550,7 @@
                 {
                   type: "button",
                   className: variableMode === "owned" ? "active" : "",
+                  "aria-pressed": variableMode === "owned",
                   onClick: () => {
                     setVariableMode("owned");
                     setFilter("");
@@ -12261,6 +12565,7 @@
                 {
                   type: "button",
                   className: variableMode === "effective" ? "active" : "",
+                  "aria-pressed": variableMode === "effective",
                   disabled:
                     data?.partial === true ||
                     (!Array.isArray(data?.effective) && (data?.effectiveCount ?? 0) === 0),
@@ -12282,9 +12587,9 @@
                   "span",
                   { className: "dsh-env-count" },
                   String(
-                    Array.isArray(data?.effective)
-                      ? effectiveEntries.length
-                      : (data?.effectiveCount ?? 0),
+                    typeof data?.effectiveCount === "number"
+                      ? data.effectiveCount
+                      : effectiveEntries.length,
                   ),
                 ),
               ),
@@ -12293,6 +12598,7 @@
                 {
                   type: "button",
                   className: variableMode === "system" ? "active" : "",
+                  "aria-pressed": variableMode === "system",
                   title: "读取进程、注册表与 shell 中的实际环境，并与当前作用域比较",
                   onClick: () => {
                     setVariableMode("system");
@@ -12417,6 +12723,19 @@
                   },
                   pageBusy ? "加载中…" : "加载更多",
                 ),
+              )
+            : null,
+          variableMode === "owned" &&
+            !data?.partial &&
+            (data?.entriesTotal ?? 0) > entries.length &&
+            entries.length >= (data?.entriesCap ?? entries.length)
+            ? h(
+                "div",
+                { className: "dsh-env-banner info" },
+                t("variables.capNote", {
+                  shown: entries.length,
+                  total: data?.entriesTotal ?? entries.length,
+                }),
               )
             : null,
           data?.partial
@@ -12570,10 +12889,20 @@
                                         icon("copy", 12),
                                         "复制",
                                       ),
+                                revealed[entry.key] !== void 0
+                                  ? h(
+                                      "button",
+                                      {
+                                        className: "dsh-env-btn ghost",
+                                        onClick: () => hideRevealed(entry.key),
+                                      },
+                                      t("variables.hide"),
+                                    )
+                                  : null,
                                 !scopeReadOnly &&
-                                  !entry.masked &&
                                   entry.kind !== "ref" &&
-                                  entry.strategy !== "mask"
+                                  entry.strategy !== "mask" &&
+                                  (!entry.masked || entry.kind === "secret")
                                   ? h(
                                       "button",
                                       {
@@ -12651,196 +12980,209 @@
                   )
                 : filteredEffective.length
                   ? h(
-                      "div",
-                      {
-                        style: {
-                          maxHeight: `${viewport}px`,
-                          overflow: "auto",
-                        },
-                        onScroll: (event) => setEffectiveScroll(event.currentTarget.scrollTop),
-                      },
+                      React.Fragment,
+                      null,
                       h(
-                        "table",
-                        { className: "dsh-env-table" },
-                        h(
-                          "thead",
-                          {
-                            style: {
-                              position: "sticky",
-                              top: 0,
-                              zIndex: 2,
-                            },
+                        "div",
+                        {
+                          style: {
+                            maxHeight: `${viewport}px`,
+                            overflow: "auto",
                           },
-                          h(
-                            "tr",
-                            null,
-                            h("th", null, "键"),
-                            h("th", null, "生效值"),
-                            h("th", null, "类型"),
-                            h("th", null, "来源链"),
-                            h("th", null, "操作"),
-                          ),
-                        ),
+                          onScroll: (event) => setEffectiveScroll(event.currentTarget.scrollTop),
+                        },
                         h(
-                          "tbody",
-                          null,
-                          effectiveWindow.start > 0
-                            ? spacer(effectiveWindow.top, 5, "effective-top")
-                            : null,
-                          filteredEffective
-                            .slice(effectiveWindow.start, effectiveWindow.end)
-                            .map((entry) => {
-                              const secret = entry.secret === true || entry.kind === "secret";
-                              const rawEntry = entries.find(
-                                (row) => row.key.toLowerCase() === entry.key.toLowerCase(),
-                              );
-                              return h(
-                                "tr",
-                                { key: entry.key },
-                                h(
-                                  "td",
-                                  { className: "dsh-env-key" },
-                                  entry.key,
-                                  entry.owned ? null : badge("继承", "warn"),
-                                ),
-                                h(
-                                  "td",
-                                  {
-                                    className: "dsh-env-value",
-                                    title: secret ? "密钥已掩码" : entry.value,
-                                  },
-                                  revealed[entry.key] !== void 0
-                                    ? revealed[entry.key]
-                                    : entry.masked
-                                      ? "****"
-                                      : String(entry.value ?? ""),
-                                ),
-                                h(
-                                  "td",
-                                  null,
-                                  secret
-                                    ? badge("密钥", "secret")
-                                    : entry.kind === "path"
-                                      ? badge("PATH", "path")
-                                      : badge(entry.kind || "string"),
-                                ),
-                                h(
-                                  "td",
-                                  null,
+                          "table",
+                          { className: "dsh-env-table" },
+                          h(
+                            "thead",
+                            {
+                              style: {
+                                position: "sticky",
+                                top: 0,
+                                zIndex: 2,
+                              },
+                            },
+                            h(
+                              "tr",
+                              null,
+                              h("th", null, "键"),
+                              h("th", null, "生效值"),
+                              h("th", null, "类型"),
+                              h("th", null, "来源链"),
+                              h("th", null, "操作"),
+                            ),
+                          ),
+                          h(
+                            "tbody",
+                            null,
+                            effectiveWindow.start > 0
+                              ? spacer(effectiveWindow.top, 5, "effective-top")
+                              : null,
+                            filteredEffective
+                              .slice(effectiveWindow.start, effectiveWindow.end)
+                              .map((entry) => {
+                                const secret = entry.secret === true || entry.kind === "secret";
+                                const rawEntry = entries.find(
+                                  (row) => row.key.toLowerCase() === entry.key.toLowerCase(),
+                                );
+                                return h(
+                                  "tr",
+                                  { key: entry.key },
                                   h(
-                                    "div",
-                                    { className: "dsh-env-sourcechain" },
-                                    (entry.sources || []).map((source) =>
-                                      h(
-                                        "span",
-                                        {
-                                          className: "dsh-env-badge path",
-                                          key: source,
-                                        },
-                                        scopeLabelOf(source),
+                                    "td",
+                                    { className: "dsh-env-key" },
+                                    entry.key,
+                                    entry.owned ? null : badge("继承", "warn"),
+                                  ),
+                                  h(
+                                    "td",
+                                    {
+                                      className: "dsh-env-value",
+                                      title: secret ? "密钥已掩码" : entry.value,
+                                    },
+                                    revealed[entry.key] !== void 0
+                                      ? revealed[entry.key]
+                                      : entry.masked
+                                        ? "****"
+                                        : String(entry.value ?? ""),
+                                  ),
+                                  h(
+                                    "td",
+                                    null,
+                                    secret
+                                      ? badge("密钥", "secret")
+                                      : entry.kind === "path"
+                                        ? badge("PATH", "path")
+                                        : badge(entry.kind || "string"),
+                                  ),
+                                  h(
+                                    "td",
+                                    null,
+                                    h(
+                                      "div",
+                                      { className: "dsh-env-sourcechain" },
+                                      (entry.sources || []).map((source) =>
+                                        h(
+                                          "span",
+                                          {
+                                            className: "dsh-env-badge path",
+                                            key: source,
+                                          },
+                                          scopeLabelOf(source),
+                                        ),
                                       ),
                                     ),
                                   ),
-                                ),
-                                h(
-                                  "td",
-                                  null,
                                   h(
-                                    "div",
-                                    { className: "dsh-env-row-actions" },
+                                    "td",
+                                    null,
                                     h(
-                                      "button",
-                                      {
-                                        className: "dsh-env-btn ghost",
-                                        onClick: () => openSources(entry.key),
-                                      },
-                                      "来源",
+                                      "div",
+                                      { className: "dsh-env-row-actions" },
+                                      h(
+                                        "button",
+                                        {
+                                          className: "dsh-env-btn ghost",
+                                          onClick: () => openSources(entry.key),
+                                        },
+                                        "来源",
+                                      ),
+                                      (secret || entry.kind === "ref") &&
+                                        revealed[entry.key] === void 0
+                                        ? h(
+                                            "button",
+                                            {
+                                              className: "dsh-env-btn ghost",
+                                              onClick: () => reveal(entry),
+                                            },
+                                            "显示",
+                                          )
+                                        : h(
+                                            "button",
+                                            {
+                                              className: "dsh-env-btn ghost",
+                                              title: "复制值",
+                                              onClick: () => copyValue(entry),
+                                            },
+                                            icon("copy", 12),
+                                            "复制",
+                                          ),
+                                      revealed[entry.key] !== void 0
+                                        ? h(
+                                            "button",
+                                            {
+                                              className: "dsh-env-btn ghost",
+                                              onClick: () => hideRevealed(entry.key),
+                                            },
+                                            t("variables.hide"),
+                                          )
+                                        : null,
+                                      !scopeReadOnly && !entry.owned
+                                        ? h(
+                                            "button",
+                                            {
+                                              className: "dsh-env-btn ghost",
+                                              onClick: () => openOverride(entry),
+                                            },
+                                            "覆盖",
+                                          )
+                                        : null,
+                                      !scopeReadOnly && !entry.owned
+                                        ? h(
+                                            "button",
+                                            {
+                                              className: "dsh-env-btn ghost",
+                                              title: "显式屏蔽下层定义",
+                                              onClick: () => openMask(entry),
+                                            },
+                                            "屏蔽",
+                                          )
+                                        : null,
+                                      !scopeReadOnly &&
+                                        entry.owned &&
+                                        rawEntry &&
+                                        rawEntry.kind !== "ref" &&
+                                        rawEntry.strategy !== "mask" &&
+                                        (!rawEntry.masked || rawEntry.kind === "secret")
+                                        ? h(
+                                            "button",
+                                            {
+                                              className: "dsh-env-btn ghost",
+                                              onClick: () => openEdit(rawEntry),
+                                            },
+                                            "编辑",
+                                          )
+                                        : null,
+                                      !scopeReadOnly && entry.owned && entry.kind === "secret"
+                                        ? h(
+                                            "button",
+                                            {
+                                              className: "dsh-env-btn ghost",
+                                              title: "存入宿主 Vault 并替换为引用",
+                                              onClick: () => openVault(rawEntry || entry),
+                                            },
+                                            "Vault",
+                                          )
+                                        : null,
+                                      !scopeReadOnly && entry.owned
+                                        ? h(
+                                            "button",
+                                            {
+                                              className: "dsh-env-btn ghost danger",
+                                              onClick: () => openDelete(rawEntry || entry),
+                                            },
+                                            "删除",
+                                          )
+                                        : null,
                                     ),
-                                    (secret || entry.kind === "ref") &&
-                                      revealed[entry.key] === void 0
-                                      ? h(
-                                          "button",
-                                          {
-                                            className: "dsh-env-btn ghost",
-                                            onClick: () => reveal(entry),
-                                          },
-                                          "显示",
-                                        )
-                                      : h(
-                                          "button",
-                                          {
-                                            className: "dsh-env-btn ghost",
-                                            title: "复制值",
-                                            onClick: () => copyValue(entry),
-                                          },
-                                          icon("copy", 12),
-                                          "复制",
-                                        ),
-                                    !scopeReadOnly && !entry.owned
-                                      ? h(
-                                          "button",
-                                          {
-                                            className: "dsh-env-btn ghost",
-                                            onClick: () => openOverride(entry),
-                                          },
-                                          "覆盖",
-                                        )
-                                      : null,
-                                    !scopeReadOnly && !entry.owned
-                                      ? h(
-                                          "button",
-                                          {
-                                            className: "dsh-env-btn ghost",
-                                            title: "显式屏蔽下层定义",
-                                            onClick: () => openMask(entry),
-                                          },
-                                          "屏蔽",
-                                        )
-                                      : null,
-                                    !scopeReadOnly &&
-                                      entry.owned &&
-                                      !secret &&
-                                      rawEntry &&
-                                      !rawEntry.masked &&
-                                      rawEntry.kind !== "ref" &&
-                                      rawEntry.strategy !== "mask"
-                                      ? h(
-                                          "button",
-                                          {
-                                            className: "dsh-env-btn ghost",
-                                            onClick: () => openEdit(rawEntry),
-                                          },
-                                          "编辑",
-                                        )
-                                      : null,
-                                    !scopeReadOnly && entry.owned && entry.kind === "secret"
-                                      ? h(
-                                          "button",
-                                          {
-                                            className: "dsh-env-btn ghost",
-                                            title: "存入宿主 Vault 并替换为引用",
-                                            onClick: () => openVault(rawEntry || entry),
-                                          },
-                                          "Vault",
-                                        )
-                                      : null,
-                                    !scopeReadOnly && entry.owned
-                                      ? h(
-                                          "button",
-                                          {
-                                            className: "dsh-env-btn ghost danger",
-                                            onClick: () => openDelete(rawEntry || entry),
-                                          },
-                                          "删除",
-                                        )
-                                      : null,
                                   ),
-                                ),
-                              );
-                            }),
-                          effectiveWindow.end < filteredEffective.length
-                            ? spacer(effectiveWindow.bottom, 5, "effective-bottom")
-                            : null,
+                                );
+                              }),
+                            effectiveWindow.end < filteredEffective.length
+                              ? spacer(effectiveWindow.bottom, 5, "effective-bottom")
+                              : null,
+                          ),
                         ),
                       ),
                     )
@@ -12853,6 +13195,7 @@
                           ? "没有匹配的变量或来源。"
                           : "当前作用域没有合并后的环境变量。",
                     ),
+          effectiveMore,
         );
       };
     }
@@ -12998,7 +13341,7 @@
 .dsh-env-modal-head{display:flex;align-items:center;justify-content:space-between;padding:14px 16px;border-bottom:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line))}
 .dsh-env-modal-title{font-size:14px;font-weight:650}
 .dsh-env-modal-body{padding:14px 16px;overflow:auto;min-height:0;font-size:12.5px;line-height:1.6}
-.dsh-env-modal-foot{display:flex;justify-content:flex-end;gap:8px;padding:11px 16px;border-top:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line))}
+.dsh-env-modal-foot{display:flex;justify-content:flex-end;flex-wrap:wrap;gap:8px;padding:11px 16px;border-top:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line))}
 .dsh-env-field{display:flex;flex-direction:column;gap:5px;margin-bottom:10px}
 .dsh-env-field label{font-size:11.5px;color:var(--dsw-alias-label-secondary,var(--dsh-env-muted))}
 .dsh-env-field .dsh-env-input{width:100%;box-sizing:border-box}
@@ -13639,6 +13982,7 @@
             ).filter((item) => !item.hasAttribute("hidden") && item.getClientRects().length > 0);
           };
           const handler = (event) => {
+            if (event.defaultPrevented) return;
             if (modalStack[modalStack.length - 1] !== token) return;
             if (event.key === "Escape") {
               event.stopPropagation();
@@ -13791,8 +14135,8 @@
           "div",
           {
             className: "dsh-env-toast" + (toast.kind === "error" ? " error" : ""),
-            role: "status",
-            "aria-live": "polite",
+            role: toast.kind === "error" ? "alert" : "status",
+            "aria-live": toast.kind === "error" ? "assertive" : "polite",
           },
           toast.text,
         );

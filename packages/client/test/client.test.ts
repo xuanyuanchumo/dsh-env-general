@@ -37,7 +37,12 @@ const tools = {
       return { execute: async () => ({ selected: ["node"], runtimes: [] }) };
     }
     if (name === "env_rollback") {
-      return { execute: async () => ({ snapshots: [{ ref: "snap-1", scope: "project" }] }) };
+      return {
+        execute: async (args) => {
+          calls.push({ name: "env_rollback", args });
+          return { snapshots: [{ ref: "snap-1", scope: "project" }] };
+        },
+      };
     }
     if (name === "env_diagnose") {
       return {
@@ -193,6 +198,12 @@ describe("client host bridge", () => {
     } finally {
       jobWarning = undefined;
     }
+  });
+
+  it("lists snapshots across every scope so the tab can filter locally", async () => {
+    await buildOverview(tools, "project");
+    const call = calls.find((entry) => entry.name === "env_rollback");
+    expect(call?.args).toEqual({});
   });
 
   it("builds a six-scope overview from registered tools", async () => {

@@ -140,7 +140,7 @@ export const CSS = `
 .dsh-env-modal-head{display:flex;align-items:center;justify-content:space-between;padding:14px 16px;border-bottom:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line))}
 .dsh-env-modal-title{font-size:14px;font-weight:650}
 .dsh-env-modal-body{padding:14px 16px;overflow:auto;min-height:0;font-size:12.5px;line-height:1.6}
-.dsh-env-modal-foot{display:flex;justify-content:flex-end;gap:8px;padding:11px 16px;border-top:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line))}
+.dsh-env-modal-foot{display:flex;justify-content:flex-end;flex-wrap:wrap;gap:8px;padding:11px 16px;border-top:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line))}
 .dsh-env-field{display:flex;flex-direction:column;gap:5px;margin-bottom:10px}
 .dsh-env-field label{font-size:11.5px;color:var(--dsw-alias-label-secondary,var(--dsh-env-muted))}
 .dsh-env-field .dsh-env-input{width:100%;box-sizing:border-box}

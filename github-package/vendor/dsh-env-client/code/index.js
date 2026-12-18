@@ -827,7 +827,7 @@ async function buildOverview(tools, requestedScope, core, options = {}) {
 	let diagnosticData = {};
 	if (!summary) [runtimeData, snapshotData, diagnosticData] = await Promise.all([
 		safeInvoke(tools, "runtime_list", { scope: selectedScope }, warnings),
-		safeInvoke(tools, "env_rollback", { scope: selectedScope }, warnings),
+		safeInvoke(tools, "env_rollback", {}, warnings),
 		safeInvoke(tools, "env_diagnose", { scope: selectedScope }, warnings)
 	]);
 	let journal = [];

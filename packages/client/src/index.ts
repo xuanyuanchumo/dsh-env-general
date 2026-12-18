@@ -716,7 +716,9 @@ export async function buildOverview(
   if (!summary) {
     [runtimeData, snapshotData, diagnosticData] = await Promise.all([
       safeInvoke(tools, "runtime_list", { scope: selectedScope }, warnings),
-      safeInvoke(tools, "env_rollback", { scope: selectedScope }, warnings),
+      // List every scope's snapshots so the Snapshots tab can switch between
+      // "all" and the current scope; the overview metric filters by scope.
+      safeInvoke(tools, "env_rollback", {}, warnings),
       safeInvoke(tools, "env_diagnose", { scope: selectedScope }, warnings),
     ]);
   }

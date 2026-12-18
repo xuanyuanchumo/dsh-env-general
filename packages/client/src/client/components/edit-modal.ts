@@ -2,12 +2,15 @@ import type { AnyProps, Ui } from "../types.js";
 import { errorText } from "../types.js";
 
 export function createEditModal(ui: Ui) {
-  const { React, h, useState, callTool, Modal } = ui;
+  const { React, h, useState, callTool, Modal, t } = ui;
 
   function EditModal(props: AnyProps) {
     const { scope, initial, title, onClose, onPlan } = props;
+    const maskedInitial = initial?.masked === true;
     const [key, setKey] = useState(initial?.key || "");
-    const [value, setValue] = useState(initial?.value || "");
+    // A masked secret is never prefilled; blank means "not entered yet", not
+    // "replace with an empty string".
+    const [value, setValue] = useState(maskedInitial ? "" : initial?.value || "");
     const [secret, setSecret] = useState(initial?.kind === "secret");
     const [strategy, setStrategy] = useState(initial?.strategy || "replace");
     const [busy, setBusy] = useState(false);
@@ -19,6 +22,10 @@ export function createEditModal(ui: Ui) {
       if (busyRef.current) return;
       if (!key.trim()) {
         setError("变量名不能为空");
+        return;
+      }
+      if (maskedInitial && !masking && value === "") {
+        setError(t("edit.maskedRequired"));
         return;
       }
       busyRef.current = true;
@@ -81,7 +88,15 @@ export function createEditModal(ui: Ui) {
           value: key,
           placeholder: "例如 NODE_OPTIONS",
           disabled: Boolean(initial),
-          onChange: (event: any) => setKey(event.target.value),
+          onChange: (event: any) => {
+            const nextKey = String(event.target.value);
+            setKey(nextKey);
+            const nextIsPath = nextKey.trim().toUpperCase() === "PATH";
+            setStrategy((current: string) => {
+              if (nextIsPath) return current;
+              return current === "replace" || current === "mask" ? current : "replace";
+            });
+          },
           autoFocus: !initial,
         }),
       ),
@@ -127,9 +142,13 @@ export function createEditModal(ui: Ui) {
               className: "dsh-env-input",
               value,
               rows: 3,
-              placeholder: "支持空格与多行；不会执行其中的命令",
+              placeholder: maskedInitial
+                ? t("edit.maskedPlaceholder")
+                : "支持空格与多行；不会执行其中的命令",
+              autoFocus: maskedInitial,
               onChange: (event: any) => setValue(event.target.value),
             }),
+            maskedInitial ? h("div", { className: "dsh-env-muted" }, t("edit.maskedHint")) : null,
           ),
       masking
         ? null

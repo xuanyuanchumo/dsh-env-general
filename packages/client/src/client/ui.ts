@@ -282,6 +282,9 @@ export function createUi(React: typeof ReactNS, locale?: UiLocale): Ui {
         ).filter((item) => !item.hasAttribute("hidden") && item.getClientRects().length > 0);
       };
       const handler = (event: KeyboardEvent) => {
+        // Inputs that consume Escape to clear a filter call preventDefault();
+        // that must not also dismiss the dialog hosting them.
+        if (event.defaultPrevented) return;
         if (modalStack[modalStack.length - 1] !== token) return;
         if (event.key === "Escape") {
           event.stopPropagation();
@@ -419,8 +422,8 @@ export function createUi(React: typeof ReactNS, locale?: UiLocale): Ui {
       "div",
       {
         className: "dsh-env-toast" + (toast.kind === "error" ? " error" : ""),
-        role: "status",
-        "aria-live": "polite",
+        role: toast.kind === "error" ? "alert" : "status",
+        "aria-live": toast.kind === "error" ? "assertive" : "polite",
       },
       toast.text,
     );
