@@ -1,6 +1,12 @@
 import { Service, type Context } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
-import { EnvError, ErrorCode, liveConfig } from "dsh-env-core";
+import {
+  EnvError,
+  ErrorCode,
+  liveConfig,
+  updateOwnVolatileSettings,
+  type SettingsWriteResult,
+} from "dsh-env-core";
 import { readPosixProfiles, writePosixProfiles } from "./posix.js";
 import { sanitizeEnv } from "./sanitize.js";
 import {
@@ -22,7 +28,14 @@ import {
   type OsInventoryOptions,
   type OsScanView,
 } from "./inventory.js";
-import { sampleShellEnvironment } from "./shell-sample.js";
+import { sampleShellEnvironment, type ShellSampleMode } from "./shell-sample.js";
+import {
+  countPathSegments,
+  terminalInventory,
+  type TerminalInventory,
+  type TerminalProfileInfo,
+  type TerminalShellInfo,
+} from "./terminal.js";
 import { describeElevation, type ElevationStatus } from "./elevation.js";
 
 /** Plugin configuration for system providers. */
@@ -64,7 +77,10 @@ export const Config: Schema<Config> = Schema.object({
     .default(false)
     .volatile()
     .description("Resolve profile expansions through a fixed shell sample"),
-  shellSampleMode: Schema.union(["clean", "login"]).default("clean"),
+  shellSampleMode: Schema.union(["clean", "login"])
+    .default("clean")
+    .volatile()
+    .description("clean skips user rc files; login runs the shell's login startup files"),
   inventoryWarmup: Schema.boolean().default(true),
   inventoryCacheMs: Schema.natural()
     .default(30_000)
@@ -139,7 +155,47 @@ export interface EnvSystemDeps {
   writePosix?: (changes: SystemWrite) => Promise<void>;
   /** Optional shell rc/profile reader; defaults by platform. */
   readShell?: () => Promise<OsShellProfileRead>;
+  /** Optional terminal inventory reader; defaults to bounded read-only detection. */
+  readTerminal?: () => Promise<{
+    shells: TerminalShellInfo[];
+    profiles: TerminalProfileInfo[];
+  }>;
+  /** Optional fixed shell-sampling runner; defaults to the bounded host sampler. */
+  runShellSample?: (options: {
+    platform: NodeJS.Platform;
+    mode: ShellSampleMode;
+  }) => Promise<{ shell: string; values: Record<string, string>; truncated: boolean }>;
   isElevated?: () => Promise<boolean>;
+}
+
+/** Read-only terminal management view returned by `envSystem.terminalInfo()`. */
+export interface TerminalSamplingView {
+  enabled: boolean;
+  mode: ShellSampleMode;
+  /** True when a shell on this machine supports the fixed sampling command. */
+  capable: boolean;
+  /** Shell the fixed sampler would pick first, when one exists. */
+  shell?: string;
+}
+
+export interface TerminalReportView extends TerminalInventory {
+  platform: NodeJS.Platform;
+  sampling: TerminalSamplingView;
+  capabilities: { platform: NodeJS.Platform; reads: string[]; writes: string[] };
+  /** True when this platform's terminal profiles receive the managed block. */
+  profileWritable: boolean;
+  error?: string;
+}
+
+/** Values-free summary of one explicit shell sample. */
+export interface TerminalSampleSummary {
+  sampled: boolean;
+  reason?: "disabled";
+  mode: ShellSampleMode;
+  shell?: string;
+  count?: number;
+  truncated?: boolean;
+  pathSegments?: number;
 }
 
 /** Injectable elevation inputs; never used by a normal read/write. */
@@ -155,7 +211,9 @@ export interface ElevationDeps {
 /** System provider API exposed as `ctx.envSystem`. */
 export class EnvSystemService extends Service {
   readonly config: Config;
-  private readonly deps: Required<Omit<EnvSystemDeps, "readShell">> & {
+  private readonly deps: Required<
+    Omit<EnvSystemDeps, "readShell" | "readTerminal" | "runShellSample">
+  > & {
     readShell?: () => Promise<OsShellProfileRead>;
   };
   private readonly elevationDeps: {
@@ -165,7 +223,16 @@ export class EnvSystemService extends Service {
     ipc: boolean;
     exists?: (path: string) => boolean;
   };
+  private readonly ownerContext: Context;
   private readonly inventoryCache: OsInventoryCache;
+  private readonly terminalReader?: () => Promise<{
+    shells: TerminalShellInfo[];
+    profiles: TerminalProfileInfo[];
+  }>;
+  private readonly sampleRunner?: (options: {
+    platform: NodeJS.Platform;
+    mode: ShellSampleMode;
+  }) => Promise<{ shell: string; values: Record<string, string>; truncated: boolean }>;
 
   constructor(
     ctx: Context,
@@ -174,7 +241,13 @@ export class EnvSystemService extends Service {
     elevationDeps: ElevationDeps = {},
   ) {
     super(ctx, "envSystem");
+    // Cordis rebinds `this.ctx` to the caller context when a service is
+    // invoked through another plugin; settings must stay in this plugin's own
+    // namespace, so capture the owner context once at construction.
+    this.ownerContext = ctx;
     this.config = liveConfig(config);
+    this.terminalReader = deps.readTerminal;
+    this.sampleRunner = deps.runShellSample;
     this.deps = {
       platform: deps.platform ?? process.platform,
       readWindows: deps.readWindows ?? readWindows,
@@ -327,6 +400,80 @@ export class EnvSystemService extends Service {
   /** Drop cached OS values after a write or a cross-process change. */
   invalidate(): void {
     this.inventoryCache.invalidate();
+  }
+
+  /**
+   * Read-only terminal management view: detected shells, startup-file metadata
+   * and the current opt-in sampling configuration. Never returns profile
+   * variable values and never spawns a process.
+   */
+  async terminalInfo(): Promise<TerminalReportView> {
+    let inventory: TerminalInventory = { shells: [], profiles: [] };
+    let error: string | undefined;
+    try {
+      inventory = this.terminalReader
+        ? await this.terminalReader()
+        : await terminalInventory({ platform: this.deps.platform });
+    } catch (reason) {
+      error = messageOf(reason);
+    }
+    const shells = Array.isArray(inventory.shells) ? inventory.shells : [];
+    const profiles = Array.isArray(inventory.profiles) ? inventory.profiles : [];
+    const sampleShell = shells.find((row) => row.sampleCapable)?.path;
+    return {
+      platform: this.deps.platform,
+      shells,
+      profiles,
+      sampling: {
+        enabled: this.config.sampleShell === true,
+        mode: this.config.shellSampleMode === "login" ? "login" : "clean",
+        capable: sampleShell !== undefined,
+        ...(sampleShell !== undefined ? { shell: sampleShell } : {}),
+      },
+      capabilities: this.capabilities(),
+      profileWritable: this.deps.platform !== "win32",
+      ...(error !== undefined ? { error } : {}),
+    };
+  }
+
+  /**
+   * Run one explicit shell sample when the opt-in is enabled. Returns counts
+   * and PATH segment metadata only; raw sampled values stay in memory for the
+   * shell domain and never travel through this summary.
+   */
+  async sampleTerminal(): Promise<TerminalSampleSummary> {
+    const mode: ShellSampleMode = this.config.shellSampleMode === "login" ? "login" : "clean";
+    if (this.config.sampleShell !== true) {
+      return { sampled: false, reason: "disabled", mode };
+    }
+    const sampled = await (this.sampleRunner ?? sampleShellEnvironment)({
+      platform: this.deps.platform,
+      mode,
+    });
+    const windows = this.deps.platform === "win32";
+    const pathEntry = Object.entries(sampled.values).find(([key]) => key.toLowerCase() === "path");
+    return {
+      sampled: true,
+      mode,
+      shell: sampled.shell,
+      count: Object.keys(sampled.values).length,
+      truncated: sampled.truncated,
+      pathSegments: countPathSegments(pathEntry?.[1] ?? "", windows),
+    };
+  }
+
+  /** Persist this plugin's own sampling fields through the host settings page. */
+  async configureSampling(patch: {
+    enabled?: boolean;
+    mode?: ShellSampleMode;
+  }): Promise<SettingsWriteResult> {
+    const next: Record<string, unknown> = {};
+    if (typeof patch.enabled === "boolean") next.sampleShell = patch.enabled;
+    if (patch.mode === "clean" || patch.mode === "login") next.shellSampleMode = patch.mode;
+    if (Object.keys(next).length === 0) return { updated: false, reason: "empty_patch" };
+    const result = await updateOwnVolatileSettings(this.ownerContext, next);
+    if (result.updated) this.invalidate();
+    return result;
   }
 
   private async readDomains(ids?: readonly OsDomain[]): Promise<OsDomainRead[]> {

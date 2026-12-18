@@ -447,7 +447,7 @@ async function main() {
     );
   }
 
-  for (const tab of ["总览", "变量", "运行时", "PATH", "快照", "体检", "审计"]) {
+  for (const tab of ["总览", "变量", "运行时", "PATH", "终端", "快照", "体检", "审计"]) {
     const button = page.getByText(tab, { exact: true }).first();
     if (await button.count()) {
       await button.click({ force: true });
@@ -458,6 +458,48 @@ async function main() {
       check(`tab ${tab} renders`, false, "tab not found");
     }
   }
+  const terminalTab = page.getByText("终端", { exact: true }).first();
+  if (await terminalTab.count()) {
+    await terminalTab.click({ force: true });
+    await page.waitForTimeout(1200);
+    const terminalBody = await page.locator("body").innerText();
+    check(
+      "terminal page boundary and sections render",
+      terminalBody.includes("为什么 PATH 不可注入") &&
+        terminalBody.includes("宿主模型 Shell 环境") &&
+        terminalBody.includes("Shell 采样") &&
+        terminalBody.includes("终端启动文件"),
+      terminalBody.slice(0, 240),
+    );
+  } else {
+    check("terminal page boundary and sections render", false, "terminal tab not found");
+  }
+  const terminalRead = await api("env_terminal", { action: "read" });
+  check(
+    "env_terminal read reports PATH boundary",
+    terminalRead.body.data?.action === "read" &&
+      terminalRead.body.data?.hostShell?.pathInjection?.allowed === false &&
+      terminalRead.body.data?.hostShell?.pathInjection?.namespace === "DSH_*" &&
+      Array.isArray(terminalRead.body.data?.terminal?.shells) &&
+      Array.isArray(terminalRead.body.data?.hostShell?.shellEnv?.declared),
+  );
+  const terminalSample = await api("env_terminal", { action: "sample" });
+  check(
+    "env_terminal sample returns summary or disabled state",
+    terminalSample.body.data?.action === "sample" && typeof terminalSample.body.data?.sampled === "boolean",
+  );
+  const initialSampling = terminalRead.body.data?.terminal?.sampling?.enabled === true;
+  const toggled = await api("env_terminal", {
+    action: "configure",
+    samplingEnabled: !initialSampling,
+  });
+  check(
+    "env_terminal configure persists sampling switch",
+    toggled.body.data?.action === "configure" &&
+      toggled.body.data?.updated === true &&
+      toggled.body.data?.sampling?.enabled === !initialSampling,
+  );
+  await api("env_terminal", { action: "configure", samplingEnabled: initialSampling });
   const variablesTab = page.getByText("变量", { exact: true }).first();
   if (await variablesTab.count()) {
     await variablesTab.click({ force: true });

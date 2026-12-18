@@ -482,6 +482,7 @@ const SCOPE_DEFS = [
 const TOOL_NAMES = /* @__PURE__ */ new Set([
 	"env_list",
 	"env_os",
+	"env_terminal",
 	"env_get",
 	"env_set",
 	"env_unset",

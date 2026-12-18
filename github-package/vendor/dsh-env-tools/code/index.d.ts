@@ -10,6 +10,8 @@ export interface Config {
     allowSystemWrite: boolean;
     /** Warn when a vault secret has not been rotated for this many days (0 disables). */
     vaultMaxAgeDays: number;
+    /** Contribute active runtime homes to host model shells as DSH_* facts. */
+    shellEnvContribution: boolean;
 }
 /** Schemastery schema of {@link Config}. */
 export declare const Config: Schema<Config>;
@@ -17,5 +19,5 @@ export declare const Config: Schema<Config>;
 export declare const name = "dsh-env-tools";
 /** Wait for the tool registry and the services the tools call. */
 export declare const inject: string[];
-/** Register the 43 model-facing tools. */
+/** Register the 44 model-facing tools. */
 export declare function apply(ctx: Context, config: Config): void;

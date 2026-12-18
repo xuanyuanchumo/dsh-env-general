@@ -4,7 +4,7 @@ import { EnvSystemService, apply, type EnvSystemDeps } from "../src/index.js";
 
 const config = { allowSystemWrite: false, pathLedger: true, sanitizeEnv: true };
 
-function fakeDeps(platform: NodeJS.Platform): Required<EnvSystemDeps> {
+function fakeDeps(platform: NodeJS.Platform): EnvSystemDeps {
   return {
     platform,
     readWindows: vi.fn(async (scope) => ({ PATH: `${scope}-path` })),
@@ -283,5 +283,141 @@ describe("EnvSystemService", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("terminal management", () => {
+  it("projects terminal inventory, shell capabilities and sampling state", async () => {
+    const deps: EnvSystemDeps = {
+      ...fakeDeps("linux"),
+      readTerminal: vi.fn(async () => ({
+        shells: [
+          {
+            id: "bash:/bin/bash",
+            kind: "bash" as const,
+            label: "Bash",
+            path: "/bin/bash",
+            source: "known-path" as const,
+            sampleCapable: true,
+          },
+        ],
+        profiles: [
+          {
+            path: "/home/u/.profile",
+            group: "profile" as const,
+            exists: true,
+            readable: true,
+            writable: true,
+            managed: true,
+            managedKeys: 2,
+          },
+        ],
+      })),
+    };
+    const service = new EnvSystemService(new Context(), config, deps);
+    const info = await service.terminalInfo();
+    expect(info).toMatchObject({
+      platform: "linux",
+      profileWritable: true,
+      sampling: { enabled: false, mode: "clean", capable: true, shell: "/bin/bash" },
+    });
+    expect(info.shells).toHaveLength(1);
+    expect(info.profiles[0]).toMatchObject({ managed: true, managedKeys: 2 });
+    expect(info.capabilities.reads).toContain("shell");
+    expect(deps.readTerminal).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns a structured error when the terminal reader fails", async () => {
+    const service = new EnvSystemService(new Context(), config, {
+      ...fakeDeps("win32"),
+      readTerminal: async () => {
+        throw new Error("probe offline");
+      },
+    });
+    const info = await service.terminalInfo();
+    expect(info).toMatchObject({
+      platform: "win32",
+      shells: [],
+      profiles: [],
+      error: "probe offline",
+      profileWritable: false,
+      sampling: { enabled: false, mode: "clean", capable: false },
+    });
+    expect(info.sampling.shell).toBeUndefined();
+  });
+
+  it("refuses an explicit sample when sampling is disabled", async () => {
+    const runShellSample = vi.fn();
+    const service = new EnvSystemService(
+      new Context(),
+      { ...config, sampleShell: false, shellSampleMode: "login" },
+      { ...fakeDeps("linux"), runShellSample },
+    );
+    await expect(service.sampleTerminal()).resolves.toEqual({
+      sampled: false,
+      reason: "disabled",
+      mode: "login",
+    });
+    expect(runShellSample).not.toHaveBeenCalled();
+  });
+
+  it("samples through the bounded runner and returns counts only", async () => {
+    const runShellSample = vi.fn(async () => ({
+      shell: "/bin/bash",
+      values: { PATH: "/usr/bin:/bin:", HOME: "/home/u" },
+      truncated: true,
+    }));
+    const service = new EnvSystemService(
+      new Context(),
+      { ...config, sampleShell: true, shellSampleMode: "login" },
+      { ...fakeDeps("linux"), runShellSample },
+    );
+    await expect(service.sampleTerminal()).resolves.toEqual({
+      sampled: true,
+      mode: "login",
+      shell: "/bin/bash",
+      count: 2,
+      truncated: true,
+      pathSegments: 2,
+    });
+    expect(runShellSample).toHaveBeenCalledWith({ platform: "linux", mode: "login" });
+  });
+
+  it("persists sampling fields through host settings and invalidates the cache", async () => {
+    const mutate = vi.fn(async () => undefined);
+    const ctx = new Context();
+    ctx.provide("settings", {
+      describe: () => [{ ns: "dsh-env-system", revision: 7 }],
+      mutate,
+    });
+    Object.assign(ctx.fiber, { entry: { id: "dsh-env-system" } });
+    const service = new EnvSystemService(ctx, config, fakeDeps("linux"));
+    const invalidate = vi.spyOn(service, "invalidate");
+    const result = await service.configureSampling({ enabled: true, mode: "login" });
+    expect(result).toEqual({ updated: true, namespace: "dsh-env-system" });
+    expect(mutate).toHaveBeenCalledWith(
+      "dsh-env-system",
+      [
+        { op: "set", path: ["sampleShell"], value: true },
+        { op: "set", path: ["shellSampleMode"], value: "login" },
+      ],
+      7,
+    );
+    expect(invalidate).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns empty_patch without writing and degrades when settings are absent", async () => {
+    const service = new EnvSystemService(new Context(), config, fakeDeps("linux"));
+    await expect(service.configureSampling({})).resolves.toEqual({
+      updated: false,
+      reason: "empty_patch",
+    });
+    const host = new Context();
+    Object.assign(host.fiber, { entry: { id: "dsh-env-system" } });
+    const withHost = new EnvSystemService(host, config, fakeDeps("linux"));
+    await expect(withHost.configureSampling({ enabled: false })).resolves.toEqual({
+      updated: false,
+      reason: "host_settings_unavailable",
+    });
   });
 });

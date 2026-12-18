@@ -1,9 +1,12 @@
 import { Service, type Context } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
+import { type SettingsWriteResult } from "dsh-env-core";
 import { type WindowsScope, type WindowsWriteScope } from "./windows.js";
 import { type OsDomain, type OsDomainRead } from "./domains.js";
 import { type ShellProfileRead as OsShellProfileRead } from "./shell-profiles.js";
 import { type OsInventory, type OsInventoryOptions, type OsScanView } from "./inventory.js";
+import { type ShellSampleMode } from "./shell-sample.js";
+import { type TerminalInventory, type TerminalProfileInfo, type TerminalShellInfo } from "./terminal.js";
 import { type ElevationStatus } from "./elevation.js";
 /** Plugin configuration for system providers. */
 export interface Config {
@@ -47,7 +50,52 @@ export interface EnvSystemDeps {
     writePosix?: (changes: SystemWrite) => Promise<void>;
     /** Optional shell rc/profile reader; defaults by platform. */
     readShell?: () => Promise<OsShellProfileRead>;
+    /** Optional terminal inventory reader; defaults to bounded read-only detection. */
+    readTerminal?: () => Promise<{
+        shells: TerminalShellInfo[];
+        profiles: TerminalProfileInfo[];
+    }>;
+    /** Optional fixed shell-sampling runner; defaults to the bounded host sampler. */
+    runShellSample?: (options: {
+        platform: NodeJS.Platform;
+        mode: ShellSampleMode;
+    }) => Promise<{
+        shell: string;
+        values: Record<string, string>;
+        truncated: boolean;
+    }>;
     isElevated?: () => Promise<boolean>;
+}
+/** Read-only terminal management view returned by `envSystem.terminalInfo()`. */
+export interface TerminalSamplingView {
+    enabled: boolean;
+    mode: ShellSampleMode;
+    /** True when a shell on this machine supports the fixed sampling command. */
+    capable: boolean;
+    /** Shell the fixed sampler would pick first, when one exists. */
+    shell?: string;
+}
+export interface TerminalReportView extends TerminalInventory {
+    platform: NodeJS.Platform;
+    sampling: TerminalSamplingView;
+    capabilities: {
+        platform: NodeJS.Platform;
+        reads: string[];
+        writes: string[];
+    };
+    /** True when this platform's terminal profiles receive the managed block. */
+    profileWritable: boolean;
+    error?: string;
+}
+/** Values-free summary of one explicit shell sample. */
+export interface TerminalSampleSummary {
+    sampled: boolean;
+    reason?: "disabled";
+    mode: ShellSampleMode;
+    shell?: string;
+    count?: number;
+    truncated?: boolean;
+    pathSegments?: number;
 }
 /** Injectable elevation inputs; never used by a normal read/write. */
 export interface ElevationDeps {
@@ -63,7 +111,10 @@ export declare class EnvSystemService extends Service {
     readonly config: Config;
     private readonly deps;
     private readonly elevationDeps;
+    private readonly ownerContext;
     private readonly inventoryCache;
+    private readonly terminalReader?;
+    private readonly sampleRunner?;
     constructor(ctx: Context, config: Config, deps?: EnvSystemDeps, elevationDeps?: ElevationDeps);
     /**
      * Kick the deferred startup scan and return a disposer. The timer is
@@ -108,6 +159,23 @@ export declare class EnvSystemService extends Service {
     scanStatus(ids?: readonly OsDomain[]): Promise<OsScanView>;
     /** Drop cached OS values after a write or a cross-process change. */
     invalidate(): void;
+    /**
+     * Read-only terminal management view: detected shells, startup-file metadata
+     * and the current opt-in sampling configuration. Never returns profile
+     * variable values and never spawns a process.
+     */
+    terminalInfo(): Promise<TerminalReportView>;
+    /**
+     * Run one explicit shell sample when the opt-in is enabled. Returns counts
+     * and PATH segment metadata only; raw sampled values stay in memory for the
+     * shell domain and never travel through this summary.
+     */
+    sampleTerminal(): Promise<TerminalSampleSummary>;
+    /** Persist this plugin's own sampling fields through the host settings page. */
+    configureSampling(patch: {
+        enabled?: boolean;
+        mode?: ShellSampleMode;
+    }): Promise<SettingsWriteResult>;
     private readDomains;
     /** Apply changes to one OS scope and verify them. */
     write(scope: "user" | "sys", changes: SystemWrite): Promise<void>;

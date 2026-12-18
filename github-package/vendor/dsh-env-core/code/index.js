@@ -76,6 +76,102 @@ function configureSettings(ctx, label) {
 	} catch {}
 	register();
 }
+function messageOf(error) {
+	return error instanceof Error ? error.message : String(error);
+}
+/**
+* Profile entry id owned by the calling plugin context. The host exposes the
+* entry on the fiber; older embeddings may only carry `options.id`.
+*/
+function ownSettingsNamespace(ctx) {
+	const fiber = ctx?.fiber;
+	const optionId = fiber?.entry?.options?.id;
+	if (typeof optionId === "string" && optionId.length > 0) return optionId;
+	const entryId = fiber?.entry?.id;
+	if (typeof entryId !== "string" || entryId.length === 0) return void 0;
+	const separator = entryId.lastIndexOf(":");
+	return separator >= 0 ? entryId.slice(separator + 1) : entryId;
+}
+/**
+* Persist selected volatile fields of this plugin through DSH settings.
+*
+* The host `ctx.settings` service is optional: headless and older hosts may
+* not expose it. A missing service, an unexposed namespace (nested include) or
+* a plugin without volatile fields returns a structured reason instead of
+* throwing, so a settings-page convenience never breaks a tool call. A stale
+* revision is retried once with the fresh descriptor.
+*/
+async function updateOwnVolatileSettings(ctx, patch) {
+	const keys = Object.keys(patch).filter((key) => patch[key] !== void 0);
+	if (keys.length === 0) return {
+		updated: false,
+		reason: "empty_patch"
+	};
+	const settings = ctx?.get?.("settings", false);
+	if (typeof settings?.mutate !== "function" || typeof settings.describe !== "function") return {
+		updated: false,
+		reason: "host_settings_unavailable"
+	};
+	const namespace = ownSettingsNamespace(ctx);
+	if (!namespace) return {
+		updated: false,
+		reason: "namespace_unavailable"
+	};
+	let descriptor;
+	try {
+		descriptor = settings.describe().find((row) => row?.ns === namespace);
+	} catch (error) {
+		return {
+			updated: false,
+			namespace,
+			reason: "settings_describe_failed",
+			message: messageOf(error)
+		};
+	}
+	if (!descriptor) return {
+		updated: false,
+		namespace,
+		reason: "namespace_not_exposed"
+	};
+	const ops = keys.map((key) => ({
+		op: "set",
+		path: [key],
+		value: patch[key]
+	}));
+	const revisionOf = (row) => typeof row?.revision === "number" ? row.revision : void 0;
+	try {
+		await settings.mutate(namespace, ops, revisionOf(descriptor));
+		return {
+			updated: true,
+			namespace
+		};
+	} catch (error) {
+		const message = messageOf(error);
+		if (!(error?.code === "SETTINGS_CONFLICT" || /changed since it was read/u.test(message))) return {
+			updated: false,
+			namespace,
+			reason: "settings_write_failed",
+			message
+		};
+		try {
+			const fresh = settings.describe().find((row) => row?.ns === namespace);
+			await settings.mutate(namespace, ops, revisionOf(fresh));
+			return {
+				updated: true,
+				namespace,
+				reason: "revision_refreshed"
+			};
+		} catch (retryError) {
+			return {
+				updated: false,
+				namespace,
+				reason: "settings_conflict",
+				conflict: true,
+				message: messageOf(retryError)
+			};
+		}
+	}
+}
 // src/errors.ts
 /** Stable failure codes of dsh-env-general. */
 const ErrorCode = {
@@ -4272,4 +4368,4 @@ function apply(ctx, config) {
 	});
 	return service.ready();
 }
-export { CHANGE_MARKER, Config, DIAGNOSTIC_CODES, ENV_KINDS, EnvError, EnvService, ErrorCode, FORWARD_HOST_LINES, FileBlobStore, FileStateStore, HOST_FLOOR, KvStateStore, MemoryBlobStore, MemoryStateStore, SCOPE_ORDER, STRATEGIES, VERIFIED_HOSTS, apply, applyOps, assertHostContract, comparableValue, configureSettings, createEntry, createPlan, createState, currentSession, defaultDataDir, diagnoseAll, diagnoseScope, diffScopeWithOs, diffValues, discoverProjectFile, ensureScope, formatEnvExport, globToRegExp, hostContractSummary, hostTierOf, interpolateValues, isEnvError, isEnvKind, isPathKey, isStrategy, isValidKey, isValidValue, isWindowsPlatform, joinPath, keyId, liveConfig, matchProjectScope, mergeLayers, mountProjectAutoActivation, mountProjectDisposal, name, normalizeScopeId, normalizeSegment, normalizeState, openKvStore, parseEnvFile, parseProjectFile, parseScopeId, previewPath, probeHostContract, projectMatches, readHostVersion, reconcilePath, resolveLayers, resolveScopeId, runWithSession, scopeChain, scopeRank, splitPath, toDotenv, toYaml, validateKey, validateValue, watchProjectDirs };
+export { CHANGE_MARKER, Config, DIAGNOSTIC_CODES, ENV_KINDS, EnvError, EnvService, ErrorCode, FORWARD_HOST_LINES, FileBlobStore, FileStateStore, HOST_FLOOR, KvStateStore, MemoryBlobStore, MemoryStateStore, SCOPE_ORDER, STRATEGIES, VERIFIED_HOSTS, apply, applyOps, assertHostContract, comparableValue, configureSettings, createEntry, createPlan, createState, currentSession, defaultDataDir, diagnoseAll, diagnoseScope, diffScopeWithOs, diffValues, discoverProjectFile, ensureScope, formatEnvExport, globToRegExp, hostContractSummary, hostTierOf, interpolateValues, isEnvError, isEnvKind, isPathKey, isStrategy, isValidKey, isValidValue, isWindowsPlatform, joinPath, keyId, liveConfig, matchProjectScope, mergeLayers, mountProjectAutoActivation, mountProjectDisposal, name, normalizeScopeId, normalizeSegment, normalizeState, openKvStore, ownSettingsNamespace, parseEnvFile, parseProjectFile, parseScopeId, previewPath, probeHostContract, projectMatches, readHostVersion, reconcilePath, resolveLayers, resolveScopeId, runWithSession, scopeChain, scopeRank, splitPath, toDotenv, toYaml, updateOwnVolatileSettings, validateKey, validateValue, watchProjectDirs };

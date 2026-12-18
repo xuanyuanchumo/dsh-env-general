@@ -32,8 +32,17 @@ import {
   type OsDomainRead,
   type ScopeChange,
   type SystemTarget,
+  type TerminalReportView,
 } from "dsh-env-system";
 import { OUT, asJson, coreOf, renderJson } from "./helpers.js";
+import {
+  PATH_INJECTION_BOUNDARY,
+  RUNTIME_SHELL_ENV,
+  SHELL_ENV_CONTRIBUTOR,
+  configureShellEnvContribution,
+  type RuntimeShellEnvBridge,
+  type ShellEnvReport,
+} from "./shell-env.js";
 import {
   approveReveal,
   credentialsOf,
@@ -59,6 +68,41 @@ export interface EnvToolOptions {
   allowSystemWrite?: boolean;
   /** Rotation warning threshold in days; 0 disables the hint. */
   vaultMaxAgeDays?: number;
+  /** Contribute managed runtime homes to the host model shell as DSH_* facts. */
+  shellEnvContribution?: boolean;
+}
+
+/** Values-free status used when the host has no ctx.shellEnv service. */
+export function shellEnvUnavailableReport(enabled: boolean): ShellEnvReport {
+  return {
+    available: false,
+    registered: false,
+    enabled,
+    contributor: SHELL_ENV_CONTRIBUTOR,
+    namespace: "DSH_*",
+    declared: RUNTIME_SHELL_ENV.map((row) => ({ key: row.key, description: row.description })),
+    values: {},
+    reason: "host_unavailable",
+    pathInjection: PATH_INJECTION_BOUNDARY,
+  };
+}
+
+function fallbackTerminalReport(system: SystemTarget | undefined): TerminalReportView {
+  const capability = system?.capabilities?.();
+  const platform = capability?.platform ?? process.platform;
+  return {
+    platform,
+    shells: [],
+    profiles: [],
+    sampling: { enabled: false, mode: "clean", capable: false },
+    capabilities: {
+      platform,
+      reads: capability?.reads ?? [],
+      writes: capability?.writes ?? [],
+    },
+    profileWritable: platform !== "win32",
+    error: "terminal_service_unavailable",
+  };
 }
 
 function systemOf(ctx: Context): SystemTarget | undefined {
@@ -457,7 +501,11 @@ const dryRunParam = {
 };
 
 /** Build the eighteen env_* tools. */
-export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[] {
+export function envTools(
+  ctx: Context,
+  options: EnvToolOptions,
+  shellEnv?: RuntimeShellEnvBridge,
+): ToolDefinition[] {
   return [
     defineTool({
       name: "env_list",
@@ -812,6 +860,166 @@ export function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[
             wantsReveal && !approved
               ? "Reveal was not approved; values stay masked."
               : "Import os-only keys with action=import, or pass keys explicitly.",
+        });
+      },
+    }),
+
+    defineTool({
+      name: "env_terminal",
+      description:
+        "Inspect and configure the host terminal integration. action=read (default) returns detected " +
+        "local shells, startup-file metadata (never variable values), sampling state and the managed " +
+        "DSH_* runtime-home contributor, including why PATH cannot be injected. action=sample runs one " +
+        "fixed shell sample only when sampling is enabled and returns counts only. action=configure " +
+        "toggles samplingEnabled, samplingMode or shellEnvContribution through host settings when available.",
+      parameters: {
+        action: {
+          type: "string",
+          description: "read (default), sample, or configure.",
+        },
+        samplingEnabled: {
+          type: "boolean",
+          description: "configure: enable or disable fixed-command shell sampling.",
+        },
+        samplingMode: {
+          type: "string",
+          description: "configure: clean (skip rc files) or login (run login startup files).",
+        },
+        shellEnvContribution: {
+          type: "boolean",
+          description: "configure: expose managed runtime homes to model shells as DSH_* facts.",
+        },
+      },
+      output: { schema: OUT, render: renderJson },
+      async execute(args) {
+        const action = args.action ?? "read";
+        if (action !== "read" && action !== "sample" && action !== "configure") {
+          throw new EnvError(
+            ErrorCode.valueInvalid,
+            `unknown action ${JSON.stringify(String(action))}; use read, sample or configure`,
+          );
+        }
+        const system = systemOf(ctx);
+        if (action === "configure") {
+          const wantsSampling =
+            typeof args.samplingEnabled === "boolean" || args.samplingMode !== undefined;
+          const wantsContribution = typeof args.shellEnvContribution === "boolean";
+          if (!wantsSampling && !wantsContribution) {
+            throw new EnvError(
+              ErrorCode.valueInvalid,
+              "configure needs shellEnvContribution, samplingEnabled or samplingMode",
+            );
+          }
+          if (
+            args.samplingMode !== undefined &&
+            args.samplingMode !== "clean" &&
+            args.samplingMode !== "login"
+          ) {
+            throw new EnvError(
+              ErrorCode.valueInvalid,
+              `unknown samplingMode ${JSON.stringify(String(args.samplingMode))}; use clean or login`,
+            );
+          }
+          const results: Array<{
+            field: string;
+            updated: boolean;
+            namespace?: string;
+            reason?: string;
+            message?: string;
+            conflict?: boolean;
+          }> = [];
+          if (wantsSampling) {
+            if (!system?.configureSampling) {
+              results.push({
+                field: "sampling",
+                updated: false,
+                reason: "host_service_unavailable",
+              });
+            } else {
+              const row = await system.configureSampling({
+                ...(typeof args.samplingEnabled === "boolean"
+                  ? { enabled: args.samplingEnabled }
+                  : {}),
+                ...(args.samplingMode === "clean" || args.samplingMode === "login"
+                  ? { mode: args.samplingMode }
+                  : {}),
+              });
+              results.push({
+                field: "sampling",
+                updated: row.updated,
+                ...(row.namespace !== undefined ? { namespace: row.namespace } : {}),
+                ...(row.reason !== undefined ? { reason: row.reason } : {}),
+                ...(row.message !== undefined ? { message: row.message } : {}),
+                ...(row.conflict !== undefined ? { conflict: row.conflict } : {}),
+              });
+            }
+          }
+          if (wantsContribution) {
+            if (!shellEnv) {
+              results.push({
+                field: "shellEnvContribution",
+                updated: false,
+                reason: "host_service_unavailable",
+              });
+            } else {
+              const row = await configureShellEnvContribution(
+                ctx,
+                args.shellEnvContribution === true,
+              );
+              results.push({
+                field: "shellEnvContribution",
+                updated: row.updated,
+                ...(row.namespace !== undefined ? { namespace: row.namespace } : {}),
+                ...(row.reason !== undefined ? { reason: row.reason } : {}),
+                ...(row.message !== undefined ? { message: row.message } : {}),
+                ...(row.conflict !== undefined ? { conflict: row.conflict } : {}),
+              });
+              await shellEnv.refresh();
+            }
+          }
+          const updated = results.some((row) => row.updated);
+          const terminal = system?.terminalInfo
+            ? await system.terminalInfo()
+            : fallbackTerminalReport(system);
+          return asJson({
+            action: "configure",
+            updated,
+            results,
+            sampling: terminal.sampling,
+            shellEnv:
+              shellEnv?.report() ??
+              shellEnvUnavailableReport(options.shellEnvContribution !== false),
+          });
+        }
+        if (action === "sample") {
+          if (!system?.sampleTerminal) {
+            throw new EnvError(
+              ErrorCode.providerFailed,
+              "the host does not expose terminal sampling",
+            );
+          }
+          const summary = await system.sampleTerminal();
+          return asJson({
+            action: "sample",
+            ...summary,
+            hint: summary.sampled
+              ? "Raw sampled values are not returned; only counts and PATH segment metadata leave the operation."
+              : "Shell sampling is disabled; enable samplingEnabled with action=configure first.",
+          });
+        }
+        if (shellEnv) await shellEnv.refresh();
+        const terminal = system?.terminalInfo
+          ? await system.terminalInfo()
+          : fallbackTerminalReport(system);
+        return asJson({
+          action: "read",
+          terminal,
+          hostShell: {
+            shellEnv:
+              shellEnv?.report() ??
+              shellEnvUnavailableReport(options.shellEnvContribution !== false),
+            pathInjection: PATH_INJECTION_BOUNDARY,
+          },
         });
       },
     }),

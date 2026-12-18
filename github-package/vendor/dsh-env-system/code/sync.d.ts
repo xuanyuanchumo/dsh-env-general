@@ -1,4 +1,5 @@
-import type { SystemWrite } from "./service.js";
+import type { SettingsWriteResult } from "dsh-env-core";
+import type { SystemWrite, TerminalReportView, TerminalSampleSummary } from "./service.js";
 /** Structural view of one OS environment domain. */
 export interface SystemDomainRead {
     id: string;
@@ -32,6 +33,15 @@ export interface SystemTarget {
     invalidate?(): void;
     /** Values-free inventory status for tool and panel consumers. */
     scanStatus?(ids?: readonly string[]): Promise<unknown>;
+    /** Optional read-only terminal inventory for the host terminal page. */
+    terminalInfo?(): Promise<TerminalReportView>;
+    /** Optional explicit shell sample; returns metadata only. */
+    sampleTerminal?(): Promise<TerminalSampleSummary>;
+    /** Optional persistence of the plugin's own sampling toggles. */
+    configureSampling?(patch: {
+        enabled?: boolean;
+        mode?: "clean" | "login";
+    }): Promise<SettingsWriteResult>;
 }
 /** One value that a scope wants the OS to carry. A missing value means remove. */
 export interface ScopeChange {

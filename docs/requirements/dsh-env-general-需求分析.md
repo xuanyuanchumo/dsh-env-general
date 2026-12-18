@@ -1409,3 +1409,11 @@ available → installing → installed → (mismatch | corrupted)
 | 实际版本 | Real Version          | 命令输出解析版本         |
 | 降级     | Degrade               | 依赖缺失时的受限运行     |
 ```
+
+## 附录 C：v0.9.70 宿主终端管理与注入边界需求增补
+
+- **FR-TERM-01**：系统须只读盘点本机终端 Shell 与启动文件元数据（存在/可读/受管块键数/平台可写性），不得执行待测 Shell、不得返回值；POSIX `.profile` 作为默认写入目标即使缺失也应展示，Windows 启动文件只读。
+- **FR-TERM-02**：Shell 采样须默认关闭并保持 opt-in；`sampleShell` 与 `shellSampleMode` 为 volatile 插件设置，可在宿主 Settings 与终端页切换；显式采样仅在开启且存在支持固定命令的 Shell 时运行，返回计数与 PATH 段数而非值。
+- **FR-TERM-03**：模型 Shell 受管注入须遵循 DSH 宿主 `ctx.shellEnv` 契约：仅注册固定 `DSH_*` 键（不得使用保留键、不得尝试注入 `PATH`），同步解析缓存快照，支持 9 个内置运行时安装根、优先用户 `envKey` 覆盖、跳过 secret/ref/空值；宿主不可用或注册冲突须降级并报告原因，关闭开关时返回空集合。
+- **FR-TERM-04**：插件须向用户/模型明确解释 `PATH` 不可注入的原因与可行路径（OS/POSIX 环境后重启宿主、宿主 Shell 可执行文件设置、`DSH_*` 受管变量），且该说明与工具输出、契约和终端页一致。
+- **FR-TERM-05**：新增 `env_terminal` 工具与终端管理页，支持 read/sample/configure；配置写入经宿主 settings 的 `describe/mutate` 并处理 revision 冲突与结构化失败原因；设置缺失、终端服务缺失不得阻断其余 43 个工具。

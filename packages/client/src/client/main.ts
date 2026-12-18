@@ -22,6 +22,7 @@ import { createDiagnosticsPage } from "./pages/diagnostics.js";
 import { createOverviewPage } from "./pages/overview.js";
 import { createRuntimePage } from "./pages/runtimes.js";
 import { createSnapshotsPage } from "./pages/snapshots.js";
+import { createTerminalPage } from "./pages/terminal.js";
 import { createVariablesPage } from "./pages/variables.js";
 import { createUi, type UiLocale } from "./ui.js";
 
@@ -106,6 +107,7 @@ export function createClient(React: typeof ReactNS) {
       SnapshotsPage: createSnapshotsPage(ui),
       DiagnosticsPage: createDiagnosticsPage(ui),
       AuditPage: createAuditPage(ui),
+      TerminalPage: createTerminalPage(ui),
     };
     const App = createApp(ui, parts);
     let disposeStyle: (() => void) | undefined;

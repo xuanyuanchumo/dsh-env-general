@@ -23,6 +23,12 @@ describe("panel i18n", () => {
     );
     expect(translate("zh", "audit.loadMoreCount", { count: 3 })).toBe("加载更多（3 条）");
     expect(translate("en", "app.languageTitle", { name: "x" })).toBe("切换到中文");
+    expect(translate("zh", "app.tab.terminal")).toBe("终端");
+    expect(translate("en", "app.tab.terminal")).toBe("Terminal");
+    expect(translate("en", "terminal.path.boundary")).toContain("DSH_*");
+    expect(translate("en", "terminal.error.probe", { message: "boom" })).toContain("boom");
+    expect(translate("zh", "terminal.sampling.unsupportedHint")).toContain("固定采样");
+    expect(translate("en", "terminal.sampling.unsupportedHint")).toContain("fixed sampling");
   });
 
   it("switches, persists and toggles the locale", () => {

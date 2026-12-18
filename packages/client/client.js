@@ -1048,6 +1048,7 @@
         SnapshotsPage,
         DiagnosticsPage,
         AuditPage,
+        TerminalPage,
       } = parts;
       function App() {
         const [scope, setScope] = useState("project");
@@ -1701,6 +1702,16 @@
                   reload();
                 },
               });
+            case "terminal":
+              return h(TerminalPage, {
+                refreshToken,
+                notify,
+                callTool,
+                onOpenSystemValues: () => {
+                  setVariableMode("system");
+                  setTab("variables");
+                },
+              });
             case "snapshots":
               return h(SnapshotsPage, model);
             case "diagnostics":
@@ -1715,7 +1726,8 @@
           ["overview", t("app.tab.overview")],
           ["variables", t("app.tab.variables")],
           ["runtimes", t("app.tab.runtimes")],
-          ["paths", "PATH"],
+          ["paths", t("app.tab.paths")],
+          ["terminal", t("app.tab.terminal")],
           ["snapshots", t("app.tab.snapshots")],
           ["diagnostics", t("app.tab.diagnostics")],
           ["audit", t("app.tab.audit")],
@@ -9366,9 +9378,116 @@
         "app.tab.variables": "变量",
         "app.tab.runtimes": "运行时",
         "app.tab.paths": "PATH",
+        "app.tab.terminal": "终端",
         "app.tab.snapshots": "快照",
         "app.tab.diagnostics": "体检",
         "app.tab.audit": "审计",
+        "terminal.title": "终端管理",
+        "terminal.subtitle": "宿主模型 Shell 环境、本机 Shell 与启动文件、采样与受管注入",
+        "terminal.loading": "正在检测本机终端…",
+        "terminal.refresh": "重新检测",
+        "terminal.openSystemValues": "在变量页查看系统值",
+        "terminal.copyKey": "复制变量名",
+        "terminal.keyCopied": "已复制变量名",
+        "terminal.copyFailed": "当前浏览器不允许写入剪贴板",
+        "terminal.error.load": "读取终端信息失败：{message}",
+        "terminal.error.probe": "终端探测返回问题：{message}",
+        "terminal.configureFailed": "设置未保存（{reason}）",
+        "terminal.configureFailedError": "设置保存失败：{message}",
+        "terminal.samplingFailed": "采样失败：{message}",
+        "terminal.footerNote":
+          "终端页只读取 shell、启动文件元数据与受管注入状态，不返回启动文件里的变量值，也不会自动执行 Shell。",
+        "terminal.serviceUnavailable": "当前宿主未提供终端服务。",
+        "terminal.path.title": "为什么 PATH 不可注入？",
+        "terminal.path.boundary": "仅受管 DSH_* 可注入",
+        "terminal.path.allowed": "PATH 可注入",
+        "terminal.path.reason":
+          "宿主模型 Shell 工具只把 ctx.shellEnv.collect 生成的 DSH_* 受管快照作为 dshEnv 传入；贡献者键名必须以 DSH_ 开头，PATH 不在该命名空间内，启动期的 .env 也禁止 PATH。因此本项目可以注入受管 DSH_* 事实，但不能改写模型 Shell 的 PATH。",
+        "terminal.path.reasonUnavailable":
+          "宿主未返回 PATH 边界信息；模型 Shell 的受管环境仍以宿主 DSH_* 规则为准。",
+        "terminal.path.optionsTitle": "可行方式",
+        "terminal.path.opt1": "修改系统/用户 PATH 或 POSIX Shell 受管块后，从新环境重启 DSH。",
+        "terminal.path.opt2":
+          "在宿主设置 → Shell 中选择 Shell 可执行文件（若执行器提供路径配置）。",
+        "terminal.path.opt3": "使用下方 DSH_* 受管变量把活动运行时安装根提供给模型 Shell。",
+        "terminal.shellEnv.title": "宿主模型 Shell 环境",
+        "terminal.shellEnv.active": "受管注入生效",
+        "terminal.shellEnv.inactive": "受管注入已关闭",
+        "terminal.shellEnv.unregistered": "未注册贡献者",
+        "terminal.shellEnv.unavailable": "宿主未提供 shellEnv",
+        "terminal.shellEnv.contributor": "贡献者",
+        "terminal.shellEnv.namespace": "命名空间",
+        "terminal.shellEnv.injectedCount": "当前注入 {count} 项",
+        "terminal.shellEnv.hostError": "宿主注册信息：{message}",
+        "terminal.shellEnv.unavailableHint":
+          "当前宿主未暴露 ctx.shellEnv；插件其余功能不受影响，受管变量仅保存在插件状态中。",
+        "terminal.shellEnv.turnOn": "启用受管注入",
+        "terminal.shellEnv.turnOff": "关闭受管注入",
+        "terminal.shellEnv.colKey": "受管变量",
+        "terminal.shellEnv.colValue": "活动安装根",
+        "terminal.shellEnv.emptyValue": "未设置",
+        "terminal.shellEnv.hint":
+          "仅把 user 作用域中活动的内置运行时安装根映射到固定 DSH_* 键；JAVA_HOME 等标准键不会、也不能通过该通道注入。",
+        "terminal.shellEnv.enabledNotice": "已启用 DSH_* 受管注入",
+        "terminal.shellEnv.disabledNotice": "已关闭 DSH_* 受管注入",
+        "terminal.sampling.title": "Shell 采样",
+        "terminal.sampling.enabled": "采样开启",
+        "terminal.sampling.disabled": "采样关闭",
+        "terminal.sampling.target": "目标 Shell",
+        "terminal.sampling.noTarget": "未检测到可采样 Shell",
+        "terminal.sampling.turnOn": "开启采样",
+        "terminal.sampling.turnOff": "关闭采样",
+        "terminal.sampling.modeLabel": "采样模式",
+        "terminal.sampling.modeClean": "干净模式",
+        "terminal.sampling.modeLogin": "登录模式",
+        "terminal.sampling.run": "立即采样",
+        "terminal.sampling.cleanHint": "干净模式跳过用户 rc 文件，只读取固定命令输出的展开结果。",
+        "terminal.sampling.loginHint":
+          "登录模式会执行 Shell 的登录启动文件；仅在信任本机配置时使用。",
+        "terminal.sampling.disabledHint":
+          "采样默认关闭；开启后才会在读取系统值时运行固定采样命令。",
+        "terminal.sampling.unsupportedHint": "未检测到可执行固定采样命令的 Shell，暂不能立即采样。",
+        "terminal.sampling.result": "采样完成：{count} 个变量，PATH {segments} 段",
+        "terminal.sampling.truncated": "结果已截断",
+        "terminal.sampling.notRun": "本次未采样（采样已关闭）",
+        "terminal.sampling.enabledNotice": "已开启 Shell 采样",
+        "terminal.sampling.disabledNotice": "已关闭 Shell 采样",
+        "terminal.sampling.modeNotice": "采样模式已更新",
+        "terminal.shells.title": "检测到的终端",
+        "terminal.shells.count": "{count} 个 Shell",
+        "terminal.shells.empty": "未在标准位置发现本机 Shell；可检查 PATH 或在系统值中导入。",
+        "terminal.shells.colShell": "Shell",
+        "terminal.shells.colPath": "路径",
+        "terminal.shells.colCapability": "采样能力",
+        "terminal.shells.sourceKnown": "标准路径",
+        "terminal.shells.sourcePath": "PATH 发现",
+        "terminal.shells.sourceEnv": "登录 Shell",
+        "terminal.shells.sampleCapable": "支持固定采样",
+        "terminal.shells.sampleUnsupported": "仅探测",
+        "terminal.profiles.title": "终端启动文件",
+        "terminal.profiles.writable": "POSIX 受管写入",
+        "terminal.profiles.readonly": "Windows 只读",
+        "terminal.profiles.note":
+          "POSIX 应用用户作用域变更时会同步写入 ~/.profile 及已存在的 Shell 启动文件受管块；Windows 的 shell 域仅读取，不写入启动文件。",
+        "terminal.profiles.empty": "尚未发现终端启动文件。",
+        "terminal.profiles.colGroup": "Shell 族",
+        "terminal.profiles.colPath": "文件",
+        "terminal.profiles.colState": "状态",
+        "terminal.profiles.colManaged": "受管块",
+        "terminal.profiles.present": "已存在",
+        "terminal.profiles.missing": "尚未创建",
+        "terminal.profiles.unreadable": "无法读取该启动文件，已跳过内容解析。",
+        "terminal.profiles.unreadableBadge": "不可读",
+        "terminal.profiles.managed": "含受管块",
+        "terminal.profiles.unmanaged": "无受管块",
+        "terminal.profiles.keys": "{count} 个键",
+        "terminal.profiles.notManagedYet": "写入后创建",
+        "terminal.group.powershell7": "PowerShell 7",
+        "terminal.group.windowsPowershell": "Windows PowerShell 5.1",
+        "terminal.group.bash": "Bash / Git Bash",
+        "terminal.group.zsh": "Zsh",
+        "terminal.group.fish": "fish",
+        "terminal.group.profile": "Profile",
         "app.language": "EN",
         "app.languageTitle": "Switch to English",
         "app.feedback": "反馈",
@@ -9392,7 +9511,7 @@
         "common.retry": "重试",
         "feedback.title": "反馈与支持",
         "feedback.projectDesc":
-          "DeepSeek Harness 的统一环境与运行时管理器：六层作用域、9 族运行时、43 个工具。",
+          "DeepSeek Harness 的统一环境与运行时管理器：六层作用域、9 族运行时、44 个工具。",
         "feedback.repo": "项目仓库",
         "feedback.issues": "问题列表",
         "feedback.releases": "版本发布",
@@ -9513,9 +9632,123 @@
         "app.tab.variables": "Variables",
         "app.tab.runtimes": "Runtimes",
         "app.tab.paths": "PATH",
+        "app.tab.terminal": "Terminal",
         "app.tab.snapshots": "Snapshots",
         "app.tab.diagnostics": "Diagnostics",
         "app.tab.audit": "Audit",
+        "terminal.title": "Terminal management",
+        "terminal.subtitle":
+          "Host model-shell environment, local shells and startup files, sampling and managed injection",
+        "terminal.loading": "Detecting local terminals…",
+        "terminal.refresh": "Refresh detection",
+        "terminal.openSystemValues": "View system values",
+        "terminal.copyKey": "Copy variable name",
+        "terminal.keyCopied": "Variable name copied",
+        "terminal.copyFailed": "The browser blocked clipboard access",
+        "terminal.error.load": "Failed to read terminal information: {message}",
+        "terminal.error.probe": "Terminal detection reported a problem: {message}",
+        "terminal.configureFailed": "Setting was not saved ({reason})",
+        "terminal.configureFailedError": "Failed to save setting: {message}",
+        "terminal.samplingFailed": "Sampling failed: {message}",
+        "terminal.footerNote":
+          "This page only reads shells, startup-file metadata and managed-injection state; it never returns values stored in startup files and never runs a shell on its own.",
+        "terminal.serviceUnavailable": "The host does not expose a terminal service.",
+        "terminal.path.title": "Why PATH cannot be injected",
+        "terminal.path.boundary": "Only managed DSH_* facts",
+        "terminal.path.allowed": "PATH injectable",
+        "terminal.path.reason":
+          "Host model-shell tools pass only the managed DSH_* snapshot produced by ctx.shellEnv.collect as dshEnv. Contributor keys must start with DSH_, PATH is outside that namespace, and the bootstrap .env loader forbids PATH. This plugin can therefore inject managed DSH_* facts but cannot rewrite model-shell PATH.",
+        "terminal.path.reasonUnavailable":
+          "The host did not return PATH boundary metadata; the host DSH_* rules still govern model-shell environment injection.",
+        "terminal.path.optionsTitle": "Supported paths",
+        "terminal.path.opt1":
+          "Update system/user PATH or the POSIX shell managed block, then restart DSH from the new environment.",
+        "terminal.path.opt2":
+          "Pick the shell executable in DSH Settings → Shell when the executor exposes a path field.",
+        "terminal.path.opt3":
+          "Use the managed DSH_* variables below to expose active runtime homes to model shells.",
+        "terminal.shellEnv.title": "Host model-shell environment",
+        "terminal.shellEnv.active": "Managed injection active",
+        "terminal.shellEnv.inactive": "Managed injection off",
+        "terminal.shellEnv.unregistered": "Contributor not registered",
+        "terminal.shellEnv.unavailable": "Host has no shellEnv",
+        "terminal.shellEnv.contributor": "Contributor",
+        "terminal.shellEnv.namespace": "Namespace",
+        "terminal.shellEnv.injectedCount": "{count} active values",
+        "terminal.shellEnv.hostError": "Host registration: {message}",
+        "terminal.shellEnv.unavailableHint":
+          "This host does not expose ctx.shellEnv; the rest of the plugin still works and managed values stay in plugin state.",
+        "terminal.shellEnv.turnOn": "Enable managed injection",
+        "terminal.shellEnv.turnOff": "Disable managed injection",
+        "terminal.shellEnv.colKey": "Managed variable",
+        "terminal.shellEnv.colValue": "Active home",
+        "terminal.shellEnv.emptyValue": "Not set",
+        "terminal.shellEnv.hint":
+          "Only active built-in runtime homes from the user scope map to fixed DSH_* keys; standard keys such as JAVA_HOME cannot and will not be injected through this channel.",
+        "terminal.shellEnv.enabledNotice": "DSH_* managed injection enabled",
+        "terminal.shellEnv.disabledNotice": "DSH_* managed injection disabled",
+        "terminal.sampling.title": "Shell sampling",
+        "terminal.sampling.enabled": "Sampling on",
+        "terminal.sampling.disabled": "Sampling off",
+        "terminal.sampling.target": "Target shell",
+        "terminal.sampling.noTarget": "No sample-capable shell detected",
+        "terminal.sampling.turnOn": "Enable sampling",
+        "terminal.sampling.turnOff": "Disable sampling",
+        "terminal.sampling.modeLabel": "Sampling mode",
+        "terminal.sampling.modeClean": "Clean",
+        "terminal.sampling.modeLogin": "Login",
+        "terminal.sampling.run": "Sample now",
+        "terminal.sampling.cleanHint":
+          "Clean mode skips user rc files and reads only expansions from the fixed sampling command.",
+        "terminal.sampling.loginHint":
+          "Login mode runs the shell's login startup files; use it only with trusted local configuration.",
+        "terminal.sampling.disabledHint":
+          "Sampling is off by default; enabling it allows the fixed sampling command to run on system-value reads.",
+        "terminal.sampling.unsupportedHint":
+          "No shell that supports the fixed sampling command was detected, so sampling cannot run yet.",
+        "terminal.sampling.result": "Sample complete: {count} variables, {segments} PATH segments",
+        "terminal.sampling.truncated": "Result truncated",
+        "terminal.sampling.notRun": "No sample taken (sampling is off)",
+        "terminal.sampling.enabledNotice": "Shell sampling enabled",
+        "terminal.sampling.disabledNotice": "Shell sampling disabled",
+        "terminal.sampling.modeNotice": "Sampling mode updated",
+        "terminal.shells.title": "Detected terminals",
+        "terminal.shells.count": "{count} shells",
+        "terminal.shells.empty":
+          "No local shell was found in standard locations; inspect PATH or import system values.",
+        "terminal.shells.colShell": "Shell",
+        "terminal.shells.colPath": "Path",
+        "terminal.shells.colCapability": "Sampling",
+        "terminal.shells.sourceKnown": "Standard path",
+        "terminal.shells.sourcePath": "Found on PATH",
+        "terminal.shells.sourceEnv": "Login shell",
+        "terminal.shells.sampleCapable": "Fixed sampler",
+        "terminal.shells.sampleUnsupported": "Detect only",
+        "terminal.profiles.title": "Terminal startup files",
+        "terminal.profiles.writable": "POSIX managed writes",
+        "terminal.profiles.readonly": "Windows read-only",
+        "terminal.profiles.note":
+          "On POSIX, applying user-scope changes updates the managed block in ~/.profile and existing shell startup files; on Windows the shell domain is read-only and startup files are never written.",
+        "terminal.profiles.empty": "No terminal startup files found yet.",
+        "terminal.profiles.colGroup": "Shell family",
+        "terminal.profiles.colPath": "File",
+        "terminal.profiles.colState": "State",
+        "terminal.profiles.colManaged": "Managed block",
+        "terminal.profiles.present": "Present",
+        "terminal.profiles.missing": "Not created yet",
+        "terminal.profiles.unreadable":
+          "This startup file could not be read; content parsing was skipped.",
+        "terminal.profiles.unreadableBadge": "Unreadable",
+        "terminal.profiles.managed": "Managed block",
+        "terminal.profiles.unmanaged": "No managed block",
+        "terminal.profiles.keys": "{count} keys",
+        "terminal.profiles.notManagedYet": "Created on write",
+        "terminal.group.powershell7": "PowerShell 7",
+        "terminal.group.windowsPowershell": "Windows PowerShell 5.1",
+        "terminal.group.bash": "Bash / Git Bash",
+        "terminal.group.zsh": "Zsh",
+        "terminal.group.fish": "fish",
+        "terminal.group.profile": "Profile",
         "app.language": "中文",
         "app.languageTitle": "切换到中文",
         "app.feedback": "Feedback",
@@ -9541,7 +9774,7 @@
         "common.retry": "Retry",
         "feedback.title": "Feedback & support",
         "feedback.projectDesc":
-          "Unified environment and runtime manager for DeepSeek Harness with six scopes, nine runtime families, and 43 tools.",
+          "Unified environment and runtime manager for DeepSeek Harness with six scopes, nine runtime families, and 44 tools.",
         "feedback.repo": "Repository",
         "feedback.issues": "Issues",
         "feedback.releases": "Releases",
@@ -11967,6 +12200,720 @@
         );
       };
     }
+    // src/client/pages/terminal.ts
+    var PROFILE_GROUPS = {
+      "powershell-7": "terminal.group.powershell7",
+      "windows-powershell": "terminal.group.windowsPowershell",
+      bash: "terminal.group.bash",
+      zsh: "terminal.group.zsh",
+      fish: "terminal.group.fish",
+      profile: "terminal.group.profile",
+    };
+    function configureFailureReason(result) {
+      const failed = (Array.isArray(result?.results) ? result.results : []).find(
+        (row) => row && row.updated !== true,
+      );
+      return String(failed?.reason ?? "host_settings_unavailable");
+    }
+    /**
+     * Host terminal management page: detected shells, startup-file metadata,
+     * opt-in shell sampling and the managed DSH_* model-shell contributor.
+     * Reinforces why PATH is intentionally outside the injectable namespace.
+     */
+    function createTerminalPage(ui) {
+      const { React, h, useCallback, useEffect, useState, icon, badge, t } = ui;
+      return function TerminalPage(props) {
+        const { refreshToken, notify: showToast, callTool: call, onOpenSystemValues } = props;
+        const [data, setData] = useState(null);
+        const [loading, setLoading] = useState(false);
+        const [busy, setBusy] = useState("");
+        const [error, setError] = useState("");
+        const [sample, setSample] = useState(null);
+        const [sampleError, setSampleError] = useState("");
+        const sequence = React.useRef(0);
+        const active = React.useRef(null);
+        const load = useCallback(async () => {
+          const id = ++sequence.current;
+          active.current?.abort();
+          const controller = new AbortController();
+          active.current = controller;
+          setLoading(true);
+          setError("");
+          try {
+            const next = await call(
+              "env_terminal",
+              { action: "read" },
+              { signal: controller.signal },
+            );
+            if (id !== sequence.current || controller.signal.aborted) return;
+            setData(next);
+          } catch (reason) {
+            if (controller.signal.aborted || id !== sequence.current) return;
+            setError(t("terminal.error.load", { message: errorText(reason) }));
+          } finally {
+            if (active.current === controller) active.current = null;
+            if (id === sequence.current) setLoading(false);
+          }
+        }, [call, t]);
+        useEffect(() => {
+          load();
+          return () => {
+            sequence.current += 1;
+            active.current?.abort();
+            active.current = null;
+          };
+        }, [load, refreshToken]);
+        const terminal = data?.terminal || {};
+        const shellEnv = data?.hostShell?.shellEnv || {};
+        const boundary = data?.hostShell?.pathInjection || {};
+        const sampling = terminal.sampling || {};
+        const shells = Array.isArray(terminal.shells) ? terminal.shells : [];
+        const profiles = Array.isArray(terminal.profiles) ? terminal.profiles : [];
+        const declared = Array.isArray(shellEnv.declared) ? shellEnv.declared : [];
+        const injectedCount = Object.keys(shellEnv.values || {}).length;
+        const configure = async (patch, busyKey, messageKey) => {
+          setBusy(busyKey);
+          setError("");
+          try {
+            const result = await call("env_terminal", {
+              action: "configure",
+              ...patch,
+            });
+            if (!result?.updated) {
+              const reason = configureFailureReason(result);
+              showToast(t("terminal.configureFailed", { reason }), "error");
+              setError(t("terminal.configureFailed", { reason }));
+              return false;
+            }
+            setSample(null);
+            setSampleError("");
+            showToast(t(messageKey), "ok");
+            await load();
+            return true;
+          } catch (reason) {
+            const message = t("terminal.configureFailedError", { message: errorText(reason) });
+            showToast(message, "error");
+            setError(message);
+            return false;
+          } finally {
+            setBusy("");
+          }
+        };
+        const runSample = async () => {
+          setBusy("sample");
+          setError("");
+          setSampleError("");
+          try {
+            const result = await call("env_terminal", { action: "sample" });
+            setSample(result);
+          } catch (reason) {
+            setSample(null);
+            setSampleError(t("terminal.samplingFailed", { message: errorText(reason) }));
+          } finally {
+            setBusy("");
+          }
+        };
+        const toggleContribution = async () => {
+          const enabled = shellEnv.enabled !== false;
+          await configure(
+            { shellEnvContribution: !enabled },
+            "contribution",
+            !enabled ? "terminal.shellEnv.enabledNotice" : "terminal.shellEnv.disabledNotice",
+          );
+        };
+        const toggleSampling = async () => {
+          await configure(
+            { samplingEnabled: sampling.enabled !== true },
+            "sampling",
+            sampling.enabled === true
+              ? "terminal.sampling.disabledNotice"
+              : "terminal.sampling.enabledNotice",
+          );
+        };
+        const setSamplingMode = async (mode) => {
+          if (sampling.mode === mode) return;
+          await configure({ samplingMode: mode }, "sampling-mode", "terminal.sampling.modeNotice");
+        };
+        const copy = async (text, messageKey) => {
+          try {
+            await navigator.clipboard.writeText(text);
+            showToast(t(messageKey));
+          } catch {
+            setError(t("terminal.copyFailed"));
+          }
+        };
+        const shellEnvTone = !shellEnv.available
+          ? "warn"
+          : shellEnv.registered && shellEnv.enabled !== false
+            ? "success"
+            : shellEnv.registered
+              ? "info"
+              : "warn";
+        const shellEnvStatus = !shellEnv.available
+          ? t("terminal.shellEnv.unavailable")
+          : shellEnv.registered
+            ? shellEnv.enabled !== false
+              ? t("terminal.shellEnv.active")
+              : t("terminal.shellEnv.inactive")
+            : t("terminal.shellEnv.unregistered");
+        return h(
+          React.Fragment,
+          null,
+          h(
+            "div",
+            { className: "dsh-env-section" },
+            h(
+              "div",
+              { className: "dsh-env-section-title" },
+              icon("terminal", 14),
+              t("terminal.title"),
+              loading ? h("span", { className: "dsh-env-spin" }) : null,
+            ),
+            h("span", { className: "dsh-env-muted" }, t("terminal.subtitle")),
+            h("span", { style: { flex: 1 } }),
+            onOpenSystemValues
+              ? h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "dsh-env-btn ghost",
+                    onClick: onOpenSystemValues,
+                  },
+                  icon("layers", 12),
+                  t("terminal.openSystemValues"),
+                )
+              : null,
+            h(
+              "button",
+              {
+                type: "button",
+                className: "dsh-env-btn",
+                onClick: () => void load(),
+                disabled: loading || Boolean(busy),
+              },
+              icon("refresh", 12),
+              t("terminal.refresh"),
+            ),
+          ),
+          error
+            ? h(
+                "div",
+                {
+                  className: "dsh-env-banner dsh-env-banner-row",
+                  role: "alert",
+                },
+                error,
+              )
+            : null,
+          terminal.error && terminal.error !== "terminal_service_unavailable"
+            ? h(
+                "div",
+                {
+                  className: "dsh-env-banner dsh-env-banner-row",
+                  role: "alert",
+                },
+                t("terminal.error.probe", { message: terminal.error }),
+              )
+            : null,
+          !data && loading ? h("div", { className: "dsh-env-empty" }, t("terminal.loading")) : null,
+          data
+            ? h(
+                React.Fragment,
+                null,
+                h(
+                  "div",
+                  {
+                    className: "dsh-env-terminal-boundary",
+                    "data-testid": "terminal-path-boundary",
+                  },
+                  h(
+                    "div",
+                    { className: "dsh-env-terminal-boundary-head" },
+                    h("strong", null, t("terminal.path.title")),
+                    badge(
+                      boundary.allowed === true
+                        ? t("terminal.path.allowed")
+                        : t("terminal.path.boundary"),
+                      boundary.allowed === true ? "success" : "info",
+                    ),
+                  ),
+                  h(
+                    "p",
+                    { className: "dsh-env-terminal-copy" },
+                    boundary.reasonCode
+                      ? t("terminal.path.reason")
+                      : t("terminal.path.reasonUnavailable"),
+                  ),
+                  h("div", { className: "dsh-env-terminal-sub" }, t("terminal.path.optionsTitle")),
+                  h(
+                    "ul",
+                    { className: "dsh-env-terminal-list" },
+                    h("li", null, t("terminal.path.opt1")),
+                    h("li", null, t("terminal.path.opt2")),
+                    h("li", null, t("terminal.path.opt3")),
+                  ),
+                ),
+                h(
+                  "div",
+                  { className: "dsh-env-terminal-grid" },
+                  h(
+                    "section",
+                    {
+                      className: "dsh-env-terminal-card",
+                      "aria-labelledby": "dsh-env-terminal-host",
+                    },
+                    h(
+                      "div",
+                      { className: "dsh-env-terminal-card-head" },
+                      h("h3", { id: "dsh-env-terminal-host" }, t("terminal.shellEnv.title")),
+                      badge(shellEnvStatus, shellEnvTone),
+                    ),
+                    h(
+                      "div",
+                      { className: "dsh-env-terminal-meta" },
+                      h(
+                        "span",
+                        null,
+                        t("terminal.shellEnv.contributor"),
+                        ": ",
+                        h("code", { className: "dsh-env-code" }, shellEnv.contributor || "—"),
+                      ),
+                      h(
+                        "span",
+                        null,
+                        t("terminal.shellEnv.namespace"),
+                        ": ",
+                        h("code", { className: "dsh-env-code" }, shellEnv.namespace || "DSH_*"),
+                      ),
+                      h(
+                        "span",
+                        null,
+                        t("terminal.shellEnv.injectedCount", { count: injectedCount }),
+                      ),
+                    ),
+                    shellEnv.lastError
+                      ? h(
+                          "div",
+                          { className: "dsh-env-terminal-note warn" },
+                          t("terminal.shellEnv.hostError", { message: shellEnv.lastError }),
+                        )
+                      : null,
+                    !shellEnv.available && shellEnv.reason
+                      ? h(
+                          "div",
+                          { className: "dsh-env-terminal-note" },
+                          t("terminal.shellEnv.unavailableHint"),
+                        )
+                      : null,
+                    h(
+                      "div",
+                      { className: "dsh-env-terminal-actions" },
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          className: "dsh-env-btn",
+                          onClick: () => void toggleContribution(),
+                          disabled: !shellEnv.available || busy !== "" || loading,
+                          "aria-pressed": shellEnv.enabled !== false,
+                        },
+                        shellEnv.enabled !== false
+                          ? t("terminal.shellEnv.turnOff")
+                          : t("terminal.shellEnv.turnOn"),
+                      ),
+                    ),
+                    h(
+                      "div",
+                      { className: "dsh-env-terminal-table-wrap" },
+                      h(
+                        "table",
+                        { className: "dsh-env-table dsh-env-terminal-table" },
+                        h(
+                          "thead",
+                          null,
+                          h(
+                            "tr",
+                            null,
+                            h("th", null, t("terminal.shellEnv.colKey")),
+                            h("th", null, t("terminal.shellEnv.colValue")),
+                          ),
+                        ),
+                        h(
+                          "tbody",
+                          null,
+                          declared.map((row) =>
+                            h(
+                              "tr",
+                              { key: row.key },
+                              h(
+                                "td",
+                                null,
+                                h(
+                                  "button",
+                                  {
+                                    type: "button",
+                                    className: "dsh-env-code dsh-env-terminal-key",
+                                    title: t("terminal.copyKey"),
+                                    onClick: () =>
+                                      void copy(String(row.key || ""), "terminal.keyCopied"),
+                                  },
+                                  row.key,
+                                ),
+                              ),
+                              h(
+                                "td",
+                                { className: "dsh-env-terminal-path" },
+                                row.value
+                                  ? h("code", { className: "dsh-env-code" }, row.value)
+                                  : h(
+                                      "span",
+                                      { className: "dsh-env-muted" },
+                                      t("terminal.shellEnv.emptyValue"),
+                                    ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    h("div", { className: "dsh-env-terminal-note" }, t("terminal.shellEnv.hint")),
+                  ),
+                  h(
+                    "section",
+                    {
+                      className: "dsh-env-terminal-card",
+                      "aria-labelledby": "dsh-env-terminal-sampling",
+                    },
+                    h(
+                      "div",
+                      { className: "dsh-env-terminal-card-head" },
+                      h("h3", { id: "dsh-env-terminal-sampling" }, t("terminal.sampling.title")),
+                      badge(
+                        sampling.enabled === true
+                          ? t("terminal.sampling.enabled")
+                          : t("terminal.sampling.disabled"),
+                        sampling.enabled === true ? "success" : "",
+                      ),
+                    ),
+                    h(
+                      "div",
+                      { className: "dsh-env-terminal-meta" },
+                      h(
+                        "span",
+                        null,
+                        t("terminal.sampling.target"),
+                        ": ",
+                        sampling.shell
+                          ? h("code", { className: "dsh-env-code" }, sampling.shell)
+                          : h(
+                              "span",
+                              { className: "dsh-env-muted" },
+                              t("terminal.sampling.noTarget"),
+                            ),
+                      ),
+                    ),
+                    h(
+                      "div",
+                      { className: "dsh-env-terminal-actions" },
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          className: "dsh-env-btn",
+                          onClick: () => void toggleSampling(),
+                          disabled: busy !== "" || loading,
+                          "aria-pressed": sampling.enabled === true,
+                        },
+                        sampling.enabled === true
+                          ? t("terminal.sampling.turnOff")
+                          : t("terminal.sampling.turnOn"),
+                      ),
+                      h(
+                        "div",
+                        {
+                          className: "dsh-env-segment",
+                          role: "group",
+                          "aria-label": t("terminal.sampling.modeLabel"),
+                        },
+                        h(
+                          "button",
+                          {
+                            type: "button",
+                            className: sampling.mode !== "login" ? "active" : "",
+                            "aria-pressed": sampling.mode !== "login",
+                            disabled: busy !== "" || loading,
+                            onClick: () => void setSamplingMode("clean"),
+                          },
+                          t("terminal.sampling.modeClean"),
+                        ),
+                        h(
+                          "button",
+                          {
+                            type: "button",
+                            className: sampling.mode === "login" ? "active" : "",
+                            "aria-pressed": sampling.mode === "login",
+                            disabled: busy !== "" || loading,
+                            onClick: () => void setSamplingMode("login"),
+                          },
+                          t("terminal.sampling.modeLogin"),
+                        ),
+                      ),
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          className: "dsh-env-btn primary",
+                          onClick: () => void runSample(),
+                          disabled:
+                            sampling.enabled !== true ||
+                            sampling.capable !== true ||
+                            busy !== "" ||
+                            loading,
+                        },
+                        busy === "sample" ? h("span", { className: "dsh-env-spin" }) : null,
+                        t("terminal.sampling.run"),
+                      ),
+                    ),
+                    h(
+                      "div",
+                      { className: "dsh-env-terminal-note" },
+                      sampling.mode === "login"
+                        ? t("terminal.sampling.loginHint")
+                        : t("terminal.sampling.cleanHint"),
+                    ),
+                    sampling.enabled !== true
+                      ? h(
+                          "div",
+                          { className: "dsh-env-terminal-note" },
+                          t("terminal.sampling.disabledHint"),
+                        )
+                      : sampling.capable !== true
+                        ? h(
+                            "div",
+                            { className: "dsh-env-terminal-note warn" },
+                            t("terminal.sampling.unsupportedHint"),
+                          )
+                        : null,
+                    sampleError
+                      ? h(
+                          "div",
+                          {
+                            className: "dsh-env-terminal-note warn",
+                            role: "alert",
+                          },
+                          sampleError,
+                        )
+                      : null,
+                    sample
+                      ? h(
+                          "div",
+                          {
+                            className: "dsh-env-terminal-result",
+                            role: "status",
+                            "aria-live": "polite",
+                          },
+                          sample.sampled === true
+                            ? t("terminal.sampling.result", {
+                                count: Number(sample.count || 0),
+                                segments: Number(sample.pathSegments || 0),
+                              }) +
+                                (sample.truncated ? ` · ${t("terminal.sampling.truncated")}` : "") +
+                                (sample.shell ? ` · ${sample.shell}` : "")
+                            : t("terminal.sampling.notRun"),
+                        )
+                      : null,
+                  ),
+                ),
+                h(
+                  "section",
+                  {
+                    className: "dsh-env-terminal-card",
+                    "aria-labelledby": "dsh-env-terminal-shells",
+                  },
+                  h(
+                    "div",
+                    { className: "dsh-env-terminal-card-head" },
+                    h("h3", { id: "dsh-env-terminal-shells" }, t("terminal.shells.title")),
+                    badge(t("terminal.shells.count", { count: shells.length }), "path"),
+                  ),
+                  shells.length === 0
+                    ? h(
+                        "div",
+                        { className: "dsh-env-empty" },
+                        terminal.error === "terminal_service_unavailable"
+                          ? t("terminal.serviceUnavailable")
+                          : t("terminal.shells.empty"),
+                      )
+                    : h(
+                        "div",
+                        { className: "dsh-env-terminal-table-wrap" },
+                        h(
+                          "table",
+                          { className: "dsh-env-table dsh-env-terminal-table" },
+                          h(
+                            "thead",
+                            null,
+                            h(
+                              "tr",
+                              null,
+                              h("th", null, t("terminal.shells.colShell")),
+                              h("th", null, t("terminal.shells.colPath")),
+                              h("th", null, t("terminal.shells.colCapability")),
+                            ),
+                          ),
+                          h(
+                            "tbody",
+                            null,
+                            shells.map((shell) =>
+                              h(
+                                "tr",
+                                { key: shell.id || shell.path },
+                                h(
+                                  "td",
+                                  null,
+                                  h(
+                                    "div",
+                                    { className: "dsh-env-terminal-shell-name" },
+                                    h("strong", null, shell.label || shell.kind || "—"),
+                                    h(
+                                      "span",
+                                      { className: "dsh-env-badge" },
+                                      t(sourceLabelKey(shell.source)),
+                                    ),
+                                  ),
+                                ),
+                                h(
+                                  "td",
+                                  { className: "dsh-env-terminal-path" },
+                                  h("code", { className: "dsh-env-code" }, shell.path || "—"),
+                                ),
+                                h(
+                                  "td",
+                                  null,
+                                  shell.sampleCapable === true
+                                    ? badge(t("terminal.shells.sampleCapable"), "success")
+                                    : badge(t("terminal.shells.sampleUnsupported"), ""),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                ),
+                h(
+                  "section",
+                  {
+                    className: "dsh-env-terminal-card",
+                    "aria-labelledby": "dsh-env-terminal-profiles",
+                  },
+                  h(
+                    "div",
+                    { className: "dsh-env-terminal-card-head" },
+                    h("h3", { id: "dsh-env-terminal-profiles" }, t("terminal.profiles.title")),
+                    badge(
+                      terminal.profileWritable === true
+                        ? t("terminal.profiles.writable")
+                        : t("terminal.profiles.readonly"),
+                      terminal.profileWritable === true ? "path" : "",
+                    ),
+                  ),
+                  h("div", { className: "dsh-env-terminal-note" }, t("terminal.profiles.note")),
+                  profiles.length === 0
+                    ? h("div", { className: "dsh-env-empty" }, t("terminal.profiles.empty"))
+                    : h(
+                        "div",
+                        { className: "dsh-env-terminal-table-wrap" },
+                        h(
+                          "table",
+                          { className: "dsh-env-table dsh-env-terminal-table" },
+                          h(
+                            "thead",
+                            null,
+                            h(
+                              "tr",
+                              null,
+                              h("th", null, t("terminal.profiles.colGroup")),
+                              h("th", null, t("terminal.profiles.colPath")),
+                              h("th", null, t("terminal.profiles.colState")),
+                              h("th", null, t("terminal.profiles.colManaged")),
+                            ),
+                          ),
+                          h(
+                            "tbody",
+                            null,
+                            profiles.map((profile) =>
+                              h(
+                                "tr",
+                                { key: profile.path },
+                                h(
+                                  "td",
+                                  null,
+                                  t(
+                                    PROFILE_GROUPS[String(profile.group)] ||
+                                      "terminal.group.profile",
+                                  ),
+                                ),
+                                h(
+                                  "td",
+                                  { className: "dsh-env-terminal-path" },
+                                  h("code", { className: "dsh-env-code" }, profile.path || "—"),
+                                  profile.reason
+                                    ? h(
+                                        "div",
+                                        { className: "dsh-env-terminal-note warn" },
+                                        t("terminal.profiles.unreadable"),
+                                      )
+                                    : null,
+                                ),
+                                h(
+                                  "td",
+                                  null,
+                                  profile.exists === false
+                                    ? badge(t("terminal.profiles.missing"), "warn")
+                                    : profile.readable === false
+                                      ? badge(t("terminal.profiles.unreadableBadge"), "error")
+                                      : badge(t("terminal.profiles.present"), "success"),
+                                ),
+                                h(
+                                  "td",
+                                  null,
+                                  profile.managed === true
+                                    ? h(
+                                        "span",
+                                        { className: "dsh-env-terminal-managed" },
+                                        badge(t("terminal.profiles.managed"), "success"),
+                                        h(
+                                          "span",
+                                          { className: "dsh-env-muted" },
+                                          t("terminal.profiles.keys", {
+                                            count: Number(profile.managedKeys || 0),
+                                          }),
+                                        ),
+                                      )
+                                    : badge(
+                                        profile.exists === false
+                                          ? t("terminal.profiles.notManagedYet")
+                                          : t("terminal.profiles.unmanaged"),
+                                        "",
+                                      ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                ),
+                h("div", { className: "dsh-env-terminal-note" }, t("terminal.footerNote")),
+              )
+            : null,
+        );
+      };
+    }
+    function sourceLabelKey(source) {
+      if (source === "path") return "terminal.shells.sourcePath";
+      if (source === "env-shell") return "terminal.shells.sourceEnv";
+      return "terminal.shells.sourceKnown";
+    }
     // src/client/virtual.ts
     /**
      * Compute the visible row slice for a fixed-height table. The table renders
@@ -13454,6 +14401,35 @@
 .dsh-env-select-row{margin-bottom:2px;padding:5px 7px;border-radius:7px;align-items:center;cursor:pointer}
 .dsh-env-select-row:hover{background:rgba(31,35,41,.035)}
 @media (max-width:560px){.dsh-env-customize-row{flex-wrap:wrap}.dsh-env-card-actions{justify-content:flex-start}}
+.dsh-env-terminal-boundary{border:1px solid rgba(47,107,255,.22);background:rgba(47,107,255,.045);border-radius:12px;padding:11px 13px;margin:0 0 12px}
+.dsh-env-terminal-boundary-head{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.dsh-env-terminal-boundary-head strong{font-size:13px;font-weight:650}
+.dsh-env-terminal-copy{font-size:12px;line-height:1.62;margin:6px 0 4px;color:var(--dsw-alias-label-secondary,var(--dsh-env-muted))}
+.dsh-env-terminal-sub{font-size:11.5px;font-weight:600;color:var(--dsh-env-ink);margin-top:6px}
+.dsh-env-terminal-list{margin:3px 0 0;padding-left:18px;font-size:11.5px;line-height:1.65;color:var(--dsw-alias-label-secondary,var(--dsh-env-muted))}
+.dsh-env-terminal-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:12px}
+.dsh-env-terminal-card{border:1px solid var(--dsw-alias-border-l1,var(--dsh-env-line));border-radius:12px;padding:12px 13px;background:var(--dsw-alias-bg-base,#fff);display:flex;flex-direction:column;gap:8px;min-width:0;margin-bottom:10px}
+.dsh-env-terminal-grid .dsh-env-terminal-card{margin-bottom:0}
+.dsh-env-terminal-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.dsh-env-terminal-card-head h3{margin:0;font-size:13px;font-weight:650}
+.dsh-env-terminal-meta{display:flex;flex-direction:column;gap:3px;font-size:11.5px;line-height:1.55;color:var(--dsw-alias-label-tertiary,var(--dsh-env-faint));word-break:break-word}
+.dsh-env-terminal-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.dsh-env-terminal-note{font-size:11.5px;line-height:1.58;color:var(--dsw-alias-label-tertiary,var(--dsh-env-faint))}
+.dsh-env-terminal-note.warn{color:var(--dsh-env-warning-ink)}
+.dsh-env-terminal-table-wrap{overflow-x:auto;max-width:100%;border-radius:11px}
+.dsh-env-terminal-table{min-width:430px;font-size:11.5px}
+.dsh-env-terminal-table td{padding:7px 9px}
+.dsh-env-terminal-path{max-width:360px;word-break:break-all;line-height:1.5}
+.dsh-env-terminal-path code{white-space:normal;word-break:break-all}
+.dsh-env-terminal-key{border:0;background:transparent;padding:0;cursor:pointer;color:var(--dsh-env-accent-ink);text-align:left}
+.dsh-env-terminal-key:hover{text-decoration:underline}
+.dsh-env-terminal-key:focus-visible{outline:2px solid var(--dsh-env-accent);outline-offset:2px;border-radius:3px}
+.dsh-env-terminal-shell-name{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.dsh-env-terminal-managed{display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap}
+.dsh-env-terminal-result{border:1px dashed var(--dsh-env-line-strong);border-radius:8px;padding:6px 9px;font-size:11.5px;line-height:1.5;color:var(--dsh-env-accent-ink);background:rgba(47,107,255,.045);word-break:break-word}
+.dsh-env-segment button:focus-visible,.dsh-env-terminal-card button:focus-visible{outline:2px solid var(--dsh-env-accent);outline-offset:2px}
+@media (max-width:900px){.dsh-env-terminal-grid{grid-template-columns:1fr}}
+@media (max-width:560px){.dsh-env-terminal-card{padding:10px 11px}.dsh-env-terminal-table{min-width:380px}}
 `;
     // src/client/api.ts
     /** Browser API failure that preserves the server's stable code and details. */
@@ -13517,6 +14493,7 @@
       }
       if (name === "runtime_lockfile")
         return args?.action === "apply" ? args?.apply === true : args?.write === true;
+      if (name === "env_terminal") return String(args?.action ?? "read") === "configure";
       return true;
     }
     /**
@@ -14314,6 +15291,7 @@
           SnapshotsPage: createSnapshotsPage(ui),
           DiagnosticsPage: createDiagnosticsPage(ui),
           AuditPage: createAuditPage(ui),
+          TerminalPage: createTerminalPage(ui),
         });
         let disposeStyle;
         if (effect)

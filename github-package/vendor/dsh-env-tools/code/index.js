@@ -1,5 +1,5 @@
 import Schema from "@deepseek-ai/schemastery";
-import { EnvError, ErrorCode, configureSettings, createEntry, defaultDataDir, diffScopeWithOs, formatEnvExport, keyId, liveConfig, runWithSession, toDotenv, validateKey } from "dsh-env-core";
+import { EnvError, ErrorCode, configureSettings, createEntry, defaultDataDir, diffScopeWithOs, formatEnvExport, keyId, liveConfig, runWithSession, toDotenv, updateOwnVolatileSettings, validateKey } from "dsh-env-core";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { defineTool } from "@deepseek-ai/dsh-tools";
@@ -133,6 +133,272 @@ function runtimeOf(ctx) {
 	if (!runtime) throw new EnvError(ErrorCode.stateInconsistent, "envRuntime service is not available");
 	return runtime;
 }
+// src/shell-env.ts
+/** Contributor name registered with `ctx.shellEnv`. */
+const SHELL_ENV_CONTRIBUTOR = "dsh-env-general";
+/**
+* Built-in runtime homes exposed to model shells. The keys are fixed at
+* registration because the host requires every contributor to declare its
+* complete key set before the first command. Java/Maven/Gradle use a `DSH_*`
+* mirror because their conventional homes (`JAVA_HOME`, ...) are outside the
+* managed namespace and cannot be contributed.
+*/
+const RUNTIME_SHELL_ENV = [
+	{
+		runtimeId: "go",
+		key: "DSH_GO_HOME",
+		description: "Active Go home managed by dsh-env-general (user scope)"
+	},
+	{
+		runtimeId: "gradle",
+		key: "DSH_GRADLE_HOME",
+		description: "Active Gradle home managed by dsh-env-general (user scope)"
+	},
+	{
+		runtimeId: "java",
+		key: "DSH_JAVA_HOME",
+		description: "Active Java home managed by dsh-env-general (user scope)"
+	},
+	{
+		runtimeId: "maven",
+		key: "DSH_MAVEN_HOME",
+		description: "Active Maven home managed by dsh-env-general (user scope)"
+	},
+	{
+		runtimeId: "node",
+		key: "DSH_NODE_HOME",
+		description: "Active Node.js home managed by dsh-env-general (user scope)"
+	},
+	{
+		runtimeId: "npm",
+		key: "DSH_NPM_HOME",
+		description: "Active npm home managed by dsh-env-general (user scope)"
+	},
+	{
+		runtimeId: "pnpm",
+		key: "DSH_PNPM_HOME",
+		description: "Active pnpm home managed by dsh-env-general (user scope)"
+	},
+	{
+		runtimeId: "python",
+		key: "DSH_PYTHON_HOME",
+		description: "Active Python home managed by dsh-env-general (user scope)"
+	},
+	{
+		runtimeId: "rust",
+		key: "DSH_RUST_HOME",
+		description: "Active Rust home managed by dsh-env-general (user scope)"
+	}
+];
+/** Declared `variables` object passed to `ctx.shellEnv.register`. */
+const RUNTIME_SHELL_ENV_DECLARATIONS = Object.fromEntries([...RUNTIME_SHELL_ENV].sort((left, right) => left.key.localeCompare(right.key)).map((row) => [row.key, { description: row.description }]));
+/**
+* Documented boundary for PATH injection. Plain-language details are kept in
+* one place so the tool output, the terminal page and the docs agree.
+*/
+const PATH_INJECTION_BOUNDARY = {
+	key: "PATH",
+	allowed: false,
+	namespace: "DSH_*",
+	reasonCode: "host_managed_namespace",
+	reason: "DSH model shell tools pass only the managed DSH_* snapshot (ctx.shellEnv.collect) as dshEnv. Contributor registration rejects any key that does not start with DSH_, PATH is not in that namespace, and the bootstrap .env loader forbids PATH.",
+	options: [
+		"Write OS user PATH or a POSIX shell profile managed block, then start DSH from the updated environment.",
+		"Select the shell binary through DSH Settings -> Shell when the host executor exposes a path field.",
+		"Expose managed runtime homes as DSH_* facts through ctx.shellEnv instead of rewriting PATH."
+	]
+};
+/**
+* Pick the injectable `DSH_*` runtime home values from a resolved user scope.
+*
+* For each built-in runtime the spec's current `envKey` is preferred (so a
+* user override such as `NODE_HOME` is still honored) with the canonical
+* `DSH_*` key as fallback. Secret, ref and empty entries are never copied.
+*/
+function pickRuntimeShellEnv(values, specOf, platform = process.platform) {
+	const windows = platform === "win32";
+	const index = /* @__PURE__ */ new Map();
+	for (const [key, row] of Object.entries(values)) if (row && typeof row === "object") index.set(keyId(key, windows), row);
+	const out = {};
+	for (const binding of RUNTIME_SHELL_ENV) {
+		const specKey = specOf(binding.runtimeId)?.envKey;
+		const candidates = [.../* @__PURE__ */ new Set([...specKey ? [specKey] : [], binding.key])];
+		for (const candidate of candidates) {
+			const row = index.get(keyId(candidate, windows));
+			if (!row || row.secret === true || row.kind === "secret" || row.kind === "ref") continue;
+			if (typeof row.value === "string" && row.value.length > 0) {
+				out[binding.key] = row.value;
+				break;
+			}
+		}
+	}
+	return out;
+}
+function messageOf$1(error) {
+	return error instanceof Error ? error.message : String(error);
+}
+function shellEnvOf(ctx) {
+	const host = ctx;
+	try {
+		const resolved = host.get?.("shellEnv", false);
+		if (resolved && typeof resolved === "object") return resolved;
+	} catch {}
+	return host.shellEnv;
+}
+/**
+* Cached, event-refreshed contributor for the host managed shell environment.
+*/
+var RuntimeShellEnvBridge = class {
+	ctx;
+	options;
+	platform;
+	refreshTtlMs;
+	now;
+	snapshot = {};
+	updatedAt;
+	lastRefreshAt = 0;
+	refreshing;
+	disposed = false;
+	available = false;
+	registered = false;
+	reason;
+	lastError;
+	disposeRegistration;
+	unsubscribers = [];
+	constructor(ctx, options) {
+		this.ctx = ctx;
+		this.options = options;
+		this.platform = options.platform ?? process.platform;
+		this.refreshTtlMs = Math.max(0, options.refreshTtlMs ?? 1e3);
+		this.now = options.now ?? (() => Date.now());
+	}
+	/** Register the contributor and listeners; returns a disposer for the effect. */
+	start() {
+		if (this.disposed) return () => {};
+		const service = shellEnvOf(this.ctx);
+		if (!service || typeof service.register !== "function") {
+			this.available = false;
+			this.reason = "host_unavailable";
+			return () => {};
+		}
+		this.available = true;
+		try {
+			const dispose = service.register({
+				name: SHELL_ENV_CONTRIBUTOR,
+				variables: RUNTIME_SHELL_ENV_DECLARATIONS,
+				resolve: () => this.resolve()
+			});
+			this.disposeRegistration = typeof dispose === "function" ? dispose : () => {};
+			this.registered = true;
+			this.reason = void 0;
+		} catch (error) {
+			this.registered = false;
+			this.lastError = messageOf$1(error);
+			this.reason = /already registered/u.test(this.lastError) ? "name_conflict" : /already owned/u.test(this.lastError) ? "key_conflict" : "registration_failed";
+			return () => {};
+		}
+		this.subscribe();
+		this.refresh();
+		return () => {
+			this.disposed = true;
+			for (const off of this.unsubscribers.splice(0)) try {
+				off();
+			} catch {}
+			try {
+				this.disposeRegistration?.();
+			} catch {}
+			this.disposeRegistration = void 0;
+			this.registered = false;
+		};
+	}
+	subscribe() {
+		const host = this.ctx;
+		if (typeof host.on !== "function") return;
+		for (const event of [
+			"env/changed",
+			"runtime/activated",
+			"runtime/installed",
+			"runtime/removed",
+			"runtime/removed-family",
+			"runtime/path-settings"
+		]) try {
+			const off = host.on(event, () => {
+				this.refresh();
+			});
+			if (typeof off === "function") this.unsubscribers.push(off);
+		} catch {}
+	}
+	/** Synchronous resolver called by `ctx.shellEnv.collect` per shell call. */
+	resolve() {
+		if (this.disposed || !this.options.isEnabled()) return {};
+		if (this.now() - this.lastRefreshAt > this.refreshTtlMs) this.refresh();
+		const out = {};
+		for (const binding of RUNTIME_SHELL_ENV) {
+			const value = this.snapshot[binding.key];
+			if (typeof value === "string" && value.length > 0) out[binding.key] = value;
+		}
+		return out;
+	}
+	/** Recompute the snapshot from the user scope; never rejects. */
+	refresh() {
+		if (this.refreshing) return this.refreshing;
+		this.refreshing = Promise.resolve().then(async () => {
+			try {
+				const values = pickRuntimeShellEnv((await this.options.core().resolve("user")).values, (runtimeId) => {
+					try {
+						const spec = this.options.runtime().spec(runtimeId);
+						return { envKey: typeof spec?.envKey === "string" ? spec.envKey : void 0 };
+					} catch {
+						return;
+					}
+				}, this.platform);
+				if (this.disposed) return;
+				this.snapshot = values;
+				this.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+				this.lastError = void 0;
+			} catch (error) {
+				this.lastError = messageOf$1(error);
+			} finally {
+				this.lastRefreshAt = this.now();
+				this.refreshing = void 0;
+			}
+		});
+		return this.refreshing;
+	}
+	/** Current values-free status plus the active non-secret homes. */
+	report() {
+		const enabled = this.options.isEnabled();
+		const declared = RUNTIME_SHELL_ENV.map((binding) => {
+			const value = this.snapshot[binding.key];
+			return {
+				key: binding.key,
+				description: binding.description,
+				...typeof value === "string" && value.length > 0 ? { value } : {}
+			};
+		});
+		return {
+			available: this.available,
+			registered: this.registered,
+			enabled,
+			contributor: SHELL_ENV_CONTRIBUTOR,
+			namespace: "DSH_*",
+			declared,
+			values: enabled && this.registered ? { ...this.snapshot } : {},
+			...this.updatedAt ? { updatedAt: this.updatedAt } : {},
+			...this.lastError ? { lastError: this.lastError } : {},
+			...this.reason ? { reason: this.reason } : {},
+			pathInjection: PATH_INJECTION_BOUNDARY
+		};
+	}
+};
+/** Persist the `shellEnvContribution` switch through the host settings page. */
+function configureShellEnvContribution(ctx, enabled) {
+	return updateOwnVolatileSettings(ctx, { shellEnvContribution: enabled });
+}
+/** Build the bridge for one plugin mount. */
+function createShellEnvBridge(ctx, options) {
+	return new RuntimeShellEnvBridge(ctx, options);
+}
 // src/vault.ts
 /** Credential provider, when the host composes one. */
 function credentialsOf(ctx) {
@@ -236,6 +502,44 @@ async function approveReveal(ctx, exec, options, toolName, reason) {
 	return options.confirmReveal === true;
 }
 // src/env-tools.ts
+/** Values-free status used when the host has no ctx.shellEnv service. */
+function shellEnvUnavailableReport(enabled) {
+	return {
+		available: false,
+		registered: false,
+		enabled,
+		contributor: SHELL_ENV_CONTRIBUTOR,
+		namespace: "DSH_*",
+		declared: RUNTIME_SHELL_ENV.map((row) => ({
+			key: row.key,
+			description: row.description
+		})),
+		values: {},
+		reason: "host_unavailable",
+		pathInjection: PATH_INJECTION_BOUNDARY
+	};
+}
+function fallbackTerminalReport(system) {
+	const capability = system?.capabilities?.();
+	const platform = capability?.platform ?? process.platform;
+	return {
+		platform,
+		shells: [],
+		profiles: [],
+		sampling: {
+			enabled: false,
+			mode: "clean",
+			capable: false
+		},
+		capabilities: {
+			platform,
+			reads: capability?.reads ?? [],
+			writes: capability?.writes ?? []
+		},
+		profileWritable: platform !== "win32",
+		error: "terminal_service_unavailable"
+	};
+}
 function systemOf(ctx) {
 	return ctx.get?.("envSystem");
 }
@@ -504,7 +808,7 @@ const dryRunParam = {
 	description: "Stage a plan without writing (default depends on plugin config)."
 };
 /** Build the eighteen env_* tools. */
-function envTools(ctx, options) {
+function envTools(ctx, options, shellEnv) {
 	return [
 		defineTool({
 			name: "env_list",
@@ -784,6 +1088,109 @@ function envTools(ctx, options) {
 					...read.scan ? { scan: read.scan } : {},
 					...warnings.length > 0 ? { warnings } : {},
 					hint: wantsReveal && !approved ? "Reveal was not approved; values stay masked." : "Import os-only keys with action=import, or pass keys explicitly."
+				});
+			}
+		}),
+		defineTool({
+			name: "env_terminal",
+			description: "Inspect and configure the host terminal integration. action=read (default) returns detected local shells, startup-file metadata (never variable values), sampling state and the managed DSH_* runtime-home contributor, including why PATH cannot be injected. action=sample runs one fixed shell sample only when sampling is enabled and returns counts only. action=configure toggles samplingEnabled, samplingMode or shellEnvContribution through host settings when available.",
+			parameters: {
+				action: {
+					type: "string",
+					description: "read (default), sample, or configure."
+				},
+				samplingEnabled: {
+					type: "boolean",
+					description: "configure: enable or disable fixed-command shell sampling."
+				},
+				samplingMode: {
+					type: "string",
+					description: "configure: clean (skip rc files) or login (run login startup files)."
+				},
+				shellEnvContribution: {
+					type: "boolean",
+					description: "configure: expose managed runtime homes to model shells as DSH_* facts."
+				}
+			},
+			output: {
+				schema: OUT,
+				render: renderJson
+			},
+			async execute(args) {
+				const action = args.action ?? "read";
+				if (action !== "read" && action !== "sample" && action !== "configure") throw new EnvError(ErrorCode.valueInvalid, `unknown action ${JSON.stringify(String(action))}; use read, sample or configure`);
+				const system = systemOf(ctx);
+				if (action === "configure") {
+					const wantsSampling = typeof args.samplingEnabled === "boolean" || args.samplingMode !== void 0;
+					const wantsContribution = typeof args.shellEnvContribution === "boolean";
+					if (!wantsSampling && !wantsContribution) throw new EnvError(ErrorCode.valueInvalid, "configure needs shellEnvContribution, samplingEnabled or samplingMode");
+					if (args.samplingMode !== void 0 && args.samplingMode !== "clean" && args.samplingMode !== "login") throw new EnvError(ErrorCode.valueInvalid, `unknown samplingMode ${JSON.stringify(String(args.samplingMode))}; use clean or login`);
+					const results = [];
+					if (wantsSampling) {
+						if (!system?.configureSampling) results.push({
+							field: "sampling",
+							updated: false,
+							reason: "host_service_unavailable"
+						});
+						else {
+							const row = await system.configureSampling({
+								...typeof args.samplingEnabled === "boolean" ? { enabled: args.samplingEnabled } : {},
+								...args.samplingMode === "clean" || args.samplingMode === "login" ? { mode: args.samplingMode } : {}
+							});
+							results.push({
+								field: "sampling",
+								updated: row.updated,
+								...row.namespace !== void 0 ? { namespace: row.namespace } : {},
+								...row.reason !== void 0 ? { reason: row.reason } : {},
+								...row.message !== void 0 ? { message: row.message } : {},
+								...row.conflict !== void 0 ? { conflict: row.conflict } : {}
+							});
+						}
+					}
+					if (wantsContribution) {
+						if (!shellEnv) results.push({
+							field: "shellEnvContribution",
+							updated: false,
+							reason: "host_service_unavailable"
+						});
+						else {
+							const row = await configureShellEnvContribution(ctx, args.shellEnvContribution === true);
+							results.push({
+								field: "shellEnvContribution",
+								updated: row.updated,
+								...row.namespace !== void 0 ? { namespace: row.namespace } : {},
+								...row.reason !== void 0 ? { reason: row.reason } : {},
+								...row.message !== void 0 ? { message: row.message } : {},
+								...row.conflict !== void 0 ? { conflict: row.conflict } : {}
+							});
+							await shellEnv.refresh();
+						}
+					}
+					return asJson({
+						action: "configure",
+						updated: results.some((row) => row.updated),
+						results,
+						sampling: (system?.terminalInfo ? await system.terminalInfo() : fallbackTerminalReport(system)).sampling,
+						shellEnv: shellEnv?.report() ?? shellEnvUnavailableReport(options.shellEnvContribution !== false)
+					});
+				}
+				if (action === "sample") {
+					if (!system?.sampleTerminal) throw new EnvError(ErrorCode.providerFailed, "the host does not expose terminal sampling");
+					const summary = await system.sampleTerminal();
+					return asJson({
+						action: "sample",
+						...summary,
+						hint: summary.sampled ? "Raw sampled values are not returned; only counts and PATH segment metadata leave the operation." : "Shell sampling is disabled; enable samplingEnabled with action=configure first."
+					});
+				}
+				if (shellEnv) await shellEnv.refresh();
+				return asJson({
+					action: "read",
+					terminal: system?.terminalInfo ? await system.terminalInfo() : fallbackTerminalReport(system),
+					hostShell: {
+						shellEnv: shellEnv?.report() ?? shellEnvUnavailableReport(options.shellEnvContribution !== false),
+						pathInjection: PATH_INJECTION_BOUNDARY
+					}
 				});
 			}
 		}),
@@ -2641,7 +3048,8 @@ const Config = Schema.object({
 	defaultScope: Schema.string().default("project").volatile().description("Scope used when a tool call omits one"),
 	syncUserScope: Schema.boolean().default(true).volatile().description("Mirror user-scope changes into the OS environment"),
 	allowSystemWrite: Schema.boolean().default(false),
-	vaultMaxAgeDays: Schema.natural().default(90).volatile().description("Warn when a vault secret is older than this many days (0 disables)")
+	vaultMaxAgeDays: Schema.natural().default(90).volatile().description("Warn when a vault secret is older than this many days (0 disables)"),
+	shellEnvContribution: Schema.boolean().default(true).volatile().description("Expose active user-scope runtime homes to host model shells as managed DSH_* facts (the host namespace allows DSH_* only; PATH is never injected)")
 });
 /** Plugin name used in logs. */
 const name = "dsh-env-tools";
@@ -2651,10 +3059,15 @@ const inject = [
 	"envCore",
 	"envRuntime"
 ];
-/** Register the 43 model-facing tools. */
+/** Register the 44 model-facing tools. */
 function apply(ctx, config) {
 	configureSettings(ctx, "dsh-env-tools: settings page");
 	const live = liveConfig(config);
+	const shellEnv = createShellEnvBridge(ctx, {
+		core: () => liveCore(ctx),
+		runtime: () => liveRuntime(ctx),
+		isEnabled: () => live.shellEnvContribution !== false
+	});
 	const bindSession = (definition) => {
 		const execute = definition.execute.bind(definition);
 		return {
@@ -2665,12 +3078,24 @@ function apply(ctx, config) {
 			}
 		};
 	};
-	const definitions = [...envTools(ctx, live), ...runtimeTools(ctx)].map(bindSession);
+	const definitions = [...envTools(ctx, live, shellEnv), ...runtimeTools(ctx)].map(bindSession);
 	ctx.effect(() => {
-		const disposers = definitions.map((definition) => ctx.tools.register(definition));
+		const disposers = [...definitions.map((definition) => ctx.tools.register(definition)), shellEnv.start()];
 		return () => {
 			for (const dispose of disposers) dispose();
 		};
 	});
+}
+function liveCore(ctx) {
+	const host = ctx;
+	const core = host.envCore ?? host.get?.("envCore");
+	if (!core) throw new Error("envCore service is not available");
+	return core;
+}
+function liveRuntime(ctx) {
+	const host = ctx;
+	const runtime = host.envRuntime ?? host.get?.("envRuntime");
+	if (!runtime) throw new Error("envRuntime service is not available");
+	return runtime;
 }
 export { Config, apply, inject, name };

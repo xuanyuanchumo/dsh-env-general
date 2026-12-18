@@ -1,6 +1,7 @@
 import type { Context } from "@deepseek-ai/cordis";
 import { type ToolDefinition } from "@deepseek-ai/dsh-tools";
 import { type EntryView, type EnvService } from "dsh-env-core";
+import { type RuntimeShellEnvBridge, type ShellEnvReport } from "./shell-env.js";
 /** Behaviour switches shared by the env tools. */
 export interface EnvToolOptions {
     dryRunByDefault: boolean;
@@ -15,7 +16,11 @@ export interface EnvToolOptions {
     allowSystemWrite?: boolean;
     /** Rotation warning threshold in days; 0 disables the hint. */
     vaultMaxAgeDays?: number;
+    /** Contribute managed runtime homes to the host model shell as DSH_* facts. */
+    shellEnvContribution?: boolean;
 }
+/** Values-free status used when the host has no ctx.shellEnv service. */
+export declare function shellEnvUnavailableReport(enabled: boolean): ShellEnvReport;
 /** Secret-classed keys whose clear text is visible in a revealed list row. */
 export declare function revealedSecretKeys(entries: readonly EntryView[]): string[];
 /**
@@ -34,4 +39,4 @@ export declare function auditReveal(core: EnvService, scope: string, keys: reado
  */
 export declare function importCaseConflict(windows: boolean, key: string, twin: string | undefined, clash: string | undefined): string | undefined;
 /** Build the eighteen env_* tools. */
-export declare function envTools(ctx: Context, options: EnvToolOptions): ToolDefinition[];
+export declare function envTools(ctx: Context, options: EnvToolOptions, shellEnv?: RuntimeShellEnvBridge): ToolDefinition[];

@@ -454,9 +454,13 @@ describe("api client", () => {
     await api.callTool("env_list", { scope: "project" });
     await api.callTool("runtime_job", { action: "get", jobId: "j1" });
     await api.callTool("runtime_versions", { runtimeId: "node" });
+    await api.callTool("env_terminal", { action: "read" });
+    await api.callTool("env_terminal", { action: "sample" });
     expect(changes).toBe(0);
-    await api.callTool("env_set", { scope: "project", key: "A", value: "1" });
+    await api.callTool("env_terminal", { action: "configure", samplingEnabled: true });
     expect(changes).toBe(1);
+    await api.callTool("env_set", { scope: "project", key: "A", value: "1" });
+    expect(changes).toBe(2);
     unsubscribe();
   });
 

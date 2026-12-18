@@ -1,4 +1,4 @@
-import { EnvError, ErrorCode, configureSettings, liveConfig } from "dsh-env-core";
+import { EnvError, ErrorCode, configureSettings, liveConfig, updateOwnVolatileSettings } from "dsh-env-core";
 import { Service } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
 import { access, chmod, mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
@@ -17,7 +17,7 @@ const END = "# <<< dsh-env-general <<<";
 * exist, so the plugin never creates a zsh/bash/fish configuration a user does
 * not have.
 */
-const PROFILE_CANDIDATES = [
+const POSIX_PROFILE_CANDIDATES = [
 	{
 		name: ".profile",
 		dialect: "posix"
@@ -47,6 +47,7 @@ const PROFILE_CANDIDATES = [
 		dialect: "fish"
 	}
 ];
+const PROFILE_CANDIDATES = POSIX_PROFILE_CANDIDATES;
 /** File that carries the managed block. */
 function posixProfilePath() {
 	return join(homedir(), ".profile");
@@ -727,7 +728,7 @@ const OS_DOMAINS = [
 	"volatile",
 	"shell"
 ];
-function messageOf$3(error) {
+function messageOf$4(error) {
 	return error instanceof Error ? error.message : String(error);
 }
 function processValues(env) {
@@ -749,7 +750,7 @@ async function readWindowsDomain(id, deps) {
 		return {
 			id,
 			available: false,
-			reason: messageOf$3(error),
+			reason: messageOf$4(error),
 			writable: false,
 			values: {}
 		};
@@ -789,7 +790,7 @@ async function readOsDomains(ids = OS_DOMAINS, deps = {}) {
 					source = shell.files.length > 0 ? `实时采样 ${shell.files.join(", ")}` : "实时采样未返回文件";
 				} catch (sampleError) {
 					shell = await readShell();
-					source = `实时采样失败，回退配置文件：${messageOf$3(sampleError)}`;
+					source = `实时采样失败，回退配置文件：${messageOf$4(sampleError)}`;
 				}
 				else {
 					shell = await readShell();
@@ -808,7 +809,7 @@ async function readOsDomains(ids = OS_DOMAINS, deps = {}) {
 				out.push({
 					id,
 					available: false,
-					reason: messageOf$3(error),
+					reason: messageOf$4(error),
 					writable: false,
 					values: {}
 				});
@@ -860,7 +861,7 @@ async function readOsDomains(ids = OS_DOMAINS, deps = {}) {
 			out.push({
 				id,
 				available: false,
-				reason: messageOf$3(error),
+				reason: messageOf$4(error),
 				writable: false,
 				values: {}
 			});
@@ -909,7 +910,7 @@ function mergeDomains(domains) {
 const DEFAULT_CACHE_MS = 3e4;
 /** A failed scan is not repeated on every status poll; the panel retries later. */
 const DEFAULT_RETRY_MS = 3e3;
-function messageOf$2(error) {
+function messageOf$3(error) {
 	return error instanceof Error ? error.message : String(error);
 }
 function iso(value) {
@@ -1069,7 +1070,7 @@ var OsInventoryCache = class {
 			try {
 				domains = await this.deps.read(list);
 			} catch (reason) {
-				error = messageOf$2(reason);
+				error = messageOf$3(reason);
 			}
 			const capturedAt = this.now();
 			const durationMs = Math.max(0, capturedAt - startedAt);
@@ -1240,7 +1241,7 @@ const SHELL_SAMPLE_DEFAULTS = {
 	mode: "clean"
 };
 const KEY = /^[A-Za-z_][A-Za-z0-9_]*$/u;
-function messageOf$1(error) {
+function messageOf$2(error) {
 	return error instanceof Error ? error.message : String(error);
 }
 function isPowerShell(shell) {
@@ -1376,12 +1377,381 @@ async function sampleShellEnvironment(options = {}) {
 			env: shellSampleChildEnv(platform, shell)
 		}));
 	} catch (error) {
-		throw new EnvError(ErrorCode.providerFailed, `shell sampling failed: ${messageOf$1(error)}`);
+		throw new EnvError(ErrorCode.providerFailed, `shell sampling failed: ${messageOf$2(error)}`);
 	}
 	return {
 		shell,
 		...parseShellSample(stdout, options.maxEntries)
 	};
+}
+// src/terminal.ts
+/**
+* Read-only terminal inventory: which shells exist on this machine, which
+* startup files carry the plugin's managed block, and what metadata the
+* terminal page can show without executing any user-controlled command.
+*
+* Detection only checks a fixed list of absolute candidates and bounded PATH
+* directories with `access`; nothing is spawned and no PATH entry is ever
+* executed. Profile inspection reads text and returns metadata only (never
+* variable values), so a secret accidentally assigned in an rc file cannot
+* leak through the terminal report.
+* @module dsh-env-system/terminal
+*/
+function messageOf$1(error) {
+	return error instanceof Error ? error.message : String(error);
+}
+async function defaultExists(file, platform) {
+	try {
+		await access(file, platform === "win32" ? constants.F_OK : constants.X_OK);
+		return true;
+	} catch {
+		return false;
+	}
+}
+function splitPathList(value, separator) {
+	if (!value) return [];
+	const seen = /* @__PURE__ */ new Set();
+	const out = [];
+	for (const raw of value.split(separator)) {
+		const dir = raw.trim().replace(/^"(.*)"$/u, "$1").trim();
+		if (!dir) continue;
+		const key = dir.toLowerCase();
+		if (seen.has(key)) continue;
+		seen.add(key);
+		out.push(dir);
+		if (out.length >= 64) break;
+	}
+	return out;
+}
+function normalizedPathKey(file, platform) {
+	return platform === "win32" ? file.replace(/\//gu, "\\").toLowerCase() : file;
+}
+function sampleCapable(kind, platform) {
+	if (platform === "win32") return kind === "pwsh" || kind === "windows-powershell";
+	return kind === "bash" || kind === "zsh" || kind === "fish" || kind === "sh" || kind === "dash";
+}
+function shellInfo(kind, label, path, source, platform) {
+	return {
+		id: `${kind}:${normalizedPathKey(path, platform)}`,
+		kind,
+		label,
+		path,
+		source,
+		sampleCapable: sampleCapable(kind, platform)
+	};
+}
+async function detectWindowsShells(env, home, exists) {
+	const programFiles = env.ProgramFiles || "C:\\Program Files";
+	const programFilesX86 = env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
+	const systemRoot = env.SystemRoot || env.WINDIR || "C:\\Windows";
+	const localAppData = env.LOCALAPPDATA || win32.join(home, "AppData", "Local");
+	const candidates = [
+		{
+			kind: "pwsh",
+			label: "PowerShell 7",
+			path: win32.join(programFiles, "PowerShell", "7", "pwsh.exe"),
+			source: "known-path"
+		},
+		{
+			kind: "pwsh",
+			label: "PowerShell 7 (preview)",
+			path: win32.join(programFiles, "PowerShell", "7-preview", "pwsh.exe"),
+			source: "known-path"
+		},
+		{
+			kind: "pwsh",
+			label: "PowerShell 7",
+			path: win32.join(programFilesX86, "PowerShell", "7", "pwsh.exe"),
+			source: "known-path"
+		},
+		{
+			kind: "windows-powershell",
+			label: "Windows PowerShell 5.1",
+			path: win32.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+			source: "known-path"
+		},
+		{
+			kind: "git-bash",
+			label: "Git Bash",
+			path: win32.join(programFiles, "Git", "bin", "bash.exe"),
+			source: "known-path"
+		},
+		{
+			kind: "git-bash",
+			label: "Git Bash",
+			path: win32.join(programFiles, "Git", "usr", "bin", "bash.exe"),
+			source: "known-path"
+		},
+		{
+			kind: "git-bash",
+			label: "Git Bash",
+			path: win32.join(programFilesX86, "Git", "bin", "bash.exe"),
+			source: "known-path"
+		},
+		{
+			kind: "git-bash",
+			label: "Git Bash",
+			path: win32.join(localAppData, "Programs", "Git", "bin", "bash.exe"),
+			source: "known-path"
+		},
+		{
+			kind: "git-bash",
+			label: "Git Bash",
+			path: win32.join(localAppData, "Programs", "Git", "usr", "bin", "bash.exe"),
+			source: "known-path"
+		},
+		{
+			kind: "wsl",
+			label: "WSL bash",
+			path: win32.join(systemRoot, "System32", "bash.exe"),
+			source: "known-path"
+		},
+		{
+			kind: "cmd",
+			label: "Command Prompt",
+			path: env.ComSpec || win32.join(systemRoot, "System32", "cmd.exe"),
+			source: "known-path"
+		}
+	];
+	const pathDirs = splitPathList(env.PATH ?? env.Path, ";");
+	for (const dir of pathDirs) {
+		candidates.push({
+			kind: "pwsh",
+			label: "PowerShell 7",
+			path: win32.join(dir, "pwsh.exe"),
+			source: "path"
+		}, {
+			kind: "windows-powershell",
+			label: "Windows PowerShell 5.1",
+			path: win32.join(dir, "powershell.exe"),
+			source: "path"
+		});
+		const bash = win32.join(dir, "bash.exe");
+		if (/\\git\\/iu.test(bash)) candidates.push({
+			kind: "git-bash",
+			label: "Git Bash",
+			path: bash,
+			source: "path"
+		});
+		else if (/\\system32\\bash\.exe$/iu.test(bash)) candidates.push({
+			kind: "wsl",
+			label: "WSL bash",
+			path: bash,
+			source: "path"
+		});
+		let root;
+		if (await exists(win32.join(dir, "git.exe"))) root = /\\cmd$/iu.test(dir) ? win32.dirname(dir) : dir;
+		else if (await exists(win32.join(dir, "cmd", "git.exe"))) root = dir;
+		if (root) candidates.push({
+			kind: "git-bash",
+			label: "Git Bash",
+			path: win32.join(root, "bin", "bash.exe"),
+			source: "path"
+		}, {
+			kind: "git-bash",
+			label: "Git Bash",
+			path: win32.join(root, "usr", "bin", "bash.exe"),
+			source: "path"
+		});
+	}
+	const seen = /* @__PURE__ */ new Set();
+	const found = [];
+	for (const candidate of candidates) {
+		const key = normalizedPathKey(candidate.path, "win32");
+		if (seen.has(key)) continue;
+		seen.add(key);
+		if (!await exists(candidate.path)) continue;
+		found.push(shellInfo(candidate.kind, candidate.label, candidate.path, candidate.source, "win32"));
+	}
+	return found;
+}
+async function detectPosixShells(env, exists) {
+	const known = [
+		{
+			kind: "bash",
+			label: "Bash",
+			candidates: ["/bin/bash", "/usr/bin/bash"]
+		},
+		{
+			kind: "zsh",
+			label: "Zsh",
+			candidates: ["/bin/zsh", "/usr/bin/zsh"]
+		},
+		{
+			kind: "fish",
+			label: "fish",
+			candidates: ["/usr/bin/fish", "/bin/fish"]
+		},
+		{
+			kind: "sh",
+			label: "sh",
+			candidates: ["/bin/sh", "/usr/bin/sh"]
+		},
+		{
+			kind: "dash",
+			label: "dash",
+			candidates: ["/bin/dash", "/usr/bin/dash"]
+		}
+	];
+	const found = [];
+	const seen = /* @__PURE__ */ new Set();
+	for (const row of known) for (const file of row.candidates) {
+		if (!await exists(file)) continue;
+		const key = normalizedPathKey(file, "linux");
+		if (seen.has(key)) break;
+		seen.add(key);
+		found.push(shellInfo(row.kind, row.label, file, "known-path", "linux"));
+		break;
+	}
+	const login = env.SHELL;
+	if (login && login.startsWith("/")) {
+		const name = posix.basename(login).toLowerCase();
+		const kind = known.find((row) => row.kind === name)?.kind;
+		const key = normalizedPathKey(login, "linux");
+		if (kind && !seen.has(key) && await exists(login)) {
+			seen.add(key);
+			found.push({
+				...shellInfo(kind, `${known.find((row) => row.kind === kind).label} (login shell)`, login, "env-shell", "linux"),
+				sampleCapable: known.some((row) => row.kind === kind && row.candidates.includes(login))
+			});
+		}
+	}
+	return found;
+}
+/**
+* Detect local shells without executing them. Results are deterministic and
+* deduplicated by normalized absolute path; missing known candidates are
+* omitted so the panel lists only what exists.
+*/
+async function detectTerminalShells(options = {}) {
+	const platform = options.platform ?? process.platform;
+	const env = options.env ?? process.env;
+	const home = options.home ?? homedir();
+	const exists = options.exists ?? ((file) => defaultExists(file, platform));
+	return platform === "win32" ? detectWindowsShells(env, home, exists) : detectPosixShells(env, exists);
+}
+const BLOCK_BEGIN = "# >>> dsh-env-general >>>";
+const BLOCK_END = "# <<< dsh-env-general <<<";
+const ASSIGNMENT_PATTERNS = [
+	/^\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=/u,
+	/^\s*set\s+(?:-[A-Za-z]+\s+)+[A-Za-z_][A-Za-z0-9_]*\s+/u,
+	/^\s*\$env:[A-Za-z_][A-Za-z0-9_]*\s*=/u,
+	/^\s*Set-Item\s+-Path\s+['"]?Env:/iu
+];
+/** Count managed assignments without returning their values. */
+function inspectManagedBlock(text) {
+	const lines = text.replace(/\r\n?/gu, "\n").split("\n");
+	const begin = lines.findIndex((line) => line.trim() === BLOCK_BEGIN);
+	const end = begin === -1 ? -1 : lines.findIndex((line, index) => index > begin && line.trim() === BLOCK_END);
+	if (begin === -1 || end === -1) return {
+		managed: false,
+		managedKeys: 0
+	};
+	let managedKeys = 0;
+	for (const line of lines.slice(begin + 1, end)) {
+		if (!line.trim() || line.trim().startsWith("#")) continue;
+		if (ASSIGNMENT_PATTERNS.some((pattern) => pattern.test(line))) managedKeys += 1;
+	}
+	return {
+		managed: true,
+		managedKeys
+	};
+}
+function groupOfPosixFile(name) {
+	if (name === ".profile") return "profile";
+	if (name.endsWith(".fish")) return "fish";
+	if (name.includes("zsh") || name.includes("zprofile")) return "zsh";
+	return "bash";
+}
+function profileCandidates(platform, home, env) {
+	const candidates = [];
+	for (const row of POSIX_PROFILE_CANDIDATES) candidates.push({
+		path: platform === "win32" ? win32.join(home, row.name) : posix.join(home, row.name),
+		group: groupOfPosixFile(row.name),
+		optional: platform === "win32" || row.name !== ".profile"
+	});
+	if (platform === "win32") for (const file of powershellProfileFiles(home, env)) {
+		const lower = file.toLowerCase();
+		candidates.push({
+			path: file,
+			group: lower.includes("\\windowspowershell\\") ? "windows-powershell" : "powershell-7",
+			optional: true
+		});
+	}
+	return candidates;
+}
+/**
+* Inspect startup files. Missing optional files are omitted; `.profile` on
+* POSIX is kept as a not-yet-created row because it is the default write
+* target. Values are never returned, only managed-block metadata.
+*/
+async function inspectTerminalProfiles(options = {}) {
+	const platform = options.platform ?? process.platform;
+	const env = options.env ?? process.env;
+	const home = options.home ?? homedir();
+	const exists = options.exists ?? ((file) => defaultExists(file, platform));
+	const readText = options.readText ?? ((file) => readFile(file, "utf8"));
+	const writable = platform !== "win32";
+	const seen = /* @__PURE__ */ new Set();
+	const out = [];
+	for (const candidate of profileCandidates(platform, home, env)) {
+		const key = normalizedPathKey(candidate.path, platform);
+		if (seen.has(key)) continue;
+		seen.add(key);
+		if (!await exists(candidate.path)) {
+			if (candidate.optional) continue;
+			out.push({
+				path: candidate.path,
+				group: candidate.group,
+				exists: false,
+				readable: false,
+				writable,
+				managed: false,
+				managedKeys: 0
+			});
+			continue;
+		}
+		try {
+			const block = inspectManagedBlock(await readText(candidate.path));
+			out.push({
+				path: candidate.path,
+				group: candidate.group,
+				exists: true,
+				readable: true,
+				writable,
+				managed: block.managed,
+				managedKeys: block.managedKeys
+			});
+		} catch (error) {
+			out.push({
+				path: candidate.path,
+				group: candidate.group,
+				exists: true,
+				readable: false,
+				writable,
+				managed: false,
+				managedKeys: 0,
+				reason: messageOf$1(error)
+			});
+		}
+	}
+	return out;
+}
+/** Detect shells and inspect startup files in one pass. */
+async function terminalInventory(options = {}) {
+	const [shells, profiles] = await Promise.all([detectTerminalShells(options), inspectTerminalProfiles(options)]);
+	return {
+		shells,
+		profiles
+	};
+}
+/** Default sample shell candidates, mirroring the fixed sampler allowlist. */
+function sampleShellCandidates(platform, env = process.env) {
+	return platform === "win32" ? windowsShellSampleCandidates(env) : [...SHELL_SAMPLE_CANDIDATES];
+}
+/** True when the path separator-aware PATH string has at least one segment. */
+function countPathSegments(value, windows) {
+	return value.split(windows ? ";" : ":").map((part) => part.trim()).filter(Boolean).length;
 }
 // src/elevation.ts
 /**
@@ -1475,7 +1845,7 @@ const Config = Schema.object({
 	pathLedger: Schema.boolean().default(true).volatile().description("Reconcile PATH while writing"),
 	sanitizeEnv: Schema.boolean().default(true).volatile().description("Strip credentials from child-process environments"),
 	sampleShell: Schema.boolean().default(false).volatile().description("Resolve profile expansions through a fixed shell sample"),
-	shellSampleMode: Schema.union(["clean", "login"]).default("clean"),
+	shellSampleMode: Schema.union(["clean", "login"]).default("clean").volatile().description("clean skips user rc files; login runs the shell's login startup files"),
 	inventoryWarmup: Schema.boolean().default(true),
 	inventoryCacheMs: Schema.natural().default(3e4).volatile().description("Reuse a completed inventory for this many milliseconds")
 });
@@ -1527,10 +1897,16 @@ var EnvSystemService = class extends Service {
 	config;
 	deps;
 	elevationDeps;
+	ownerContext;
 	inventoryCache;
+	terminalReader;
+	sampleRunner;
 	constructor(ctx, config, deps = {}, elevationDeps = {}) {
 		super(ctx, "envSystem");
+		this.ownerContext = ctx;
 		this.config = liveConfig(config);
+		this.terminalReader = deps.readTerminal;
+		this.sampleRunner = deps.runShellSample;
 		this.deps = {
 			platform: deps.platform ?? process.platform,
 			readWindows: deps.readWindows ?? readWindows,
@@ -1649,6 +2025,80 @@ var EnvSystemService = class extends Service {
 	/** Drop cached OS values after a write or a cross-process change. */
 	invalidate() {
 		this.inventoryCache.invalidate();
+	}
+	/**
+	* Read-only terminal management view: detected shells, startup-file metadata
+	* and the current opt-in sampling configuration. Never returns profile
+	* variable values and never spawns a process.
+	*/
+	async terminalInfo() {
+		let inventory = {
+			shells: [],
+			profiles: []
+		};
+		let error;
+		try {
+			inventory = this.terminalReader ? await this.terminalReader() : await terminalInventory({ platform: this.deps.platform });
+		} catch (reason) {
+			error = messageOf(reason);
+		}
+		const shells = Array.isArray(inventory.shells) ? inventory.shells : [];
+		const profiles = Array.isArray(inventory.profiles) ? inventory.profiles : [];
+		const sampleShell = shells.find((row) => row.sampleCapable)?.path;
+		return {
+			platform: this.deps.platform,
+			shells,
+			profiles,
+			sampling: {
+				enabled: this.config.sampleShell === true,
+				mode: this.config.shellSampleMode === "login" ? "login" : "clean",
+				capable: sampleShell !== void 0,
+				...sampleShell !== void 0 ? { shell: sampleShell } : {}
+			},
+			capabilities: this.capabilities(),
+			profileWritable: this.deps.platform !== "win32",
+			...error !== void 0 ? { error } : {}
+		};
+	}
+	/**
+	* Run one explicit shell sample when the opt-in is enabled. Returns counts
+	* and PATH segment metadata only; raw sampled values stay in memory for the
+	* shell domain and never travel through this summary.
+	*/
+	async sampleTerminal() {
+		const mode = this.config.shellSampleMode === "login" ? "login" : "clean";
+		if (this.config.sampleShell !== true) return {
+			sampled: false,
+			reason: "disabled",
+			mode
+		};
+		const sampled = await (this.sampleRunner ?? sampleShellEnvironment)({
+			platform: this.deps.platform,
+			mode
+		});
+		const windows = this.deps.platform === "win32";
+		const pathEntry = Object.entries(sampled.values).find(([key]) => key.toLowerCase() === "path");
+		return {
+			sampled: true,
+			mode,
+			shell: sampled.shell,
+			count: Object.keys(sampled.values).length,
+			truncated: sampled.truncated,
+			pathSegments: countPathSegments(pathEntry?.[1] ?? "", windows)
+		};
+	}
+	/** Persist this plugin's own sampling fields through the host settings page. */
+	async configureSampling(patch) {
+		const next = {};
+		if (typeof patch.enabled === "boolean") next.sampleShell = patch.enabled;
+		if (patch.mode === "clean" || patch.mode === "login") next.shellSampleMode = patch.mode;
+		if (Object.keys(next).length === 0) return {
+			updated: false,
+			reason: "empty_patch"
+		};
+		const result = await updateOwnVolatileSettings(this.ownerContext, next);
+		if (result.updated) this.invalidate();
+		return result;
 	}
 	async readDomains(ids) {
 		let elevated = false;
@@ -1790,4 +2240,4 @@ function apply(ctx, config) {
 	const service = new EnvSystemService(ctx, config, { writeWindows: writeWindowsWithBroadcast });
 	ctx.effect(() => service.start(), "dsh-env-system: inventory warmup");
 }
-export { Config, ENVIRONMENT_BROADCAST_CHANNEL, EnvSystemService, OS_DOMAINS, OS_MERGE_ORDER, OsInventoryCache, POWERSHELL_SAMPLE_COMMAND, REGISTRY_PATHS, SHELL_SAMPLE_CANDIDATES, SHELL_SAMPLE_COMMAND, SHELL_SAMPLE_DEFAULTS, apply, broadcastWindowsEnvironment, classifyRegistryError, describeElevation, isElevatedWindows, isSecretName, mergeDomains, name, parsePowerShellProfile, parseRegQuery, parseShellProfile, parseShellSample, posixProfilePath, posixProfileTargets, powershellProfileFiles, readOsDomains, readPosix, readPosixProfiles, readShellProfiles, readWindows, readWindowsShellProfiles, registryValueType, runShellCommand, sampleShellEnvironment, sanitizeEnv, shellProfileFiles, shellSampleArgs, shellSampleChildEnv, syncSystemScope, syncUserScope, windowsShellSampleCandidates, writePosix, writePosixProfiles, writeWindows, writeWindowsWithBroadcast };
+export { Config, ENVIRONMENT_BROADCAST_CHANNEL, EnvSystemService, OS_DOMAINS, OS_MERGE_ORDER, OsInventoryCache, POSIX_PROFILE_CANDIDATES, POWERSHELL_SAMPLE_COMMAND, REGISTRY_PATHS, SHELL_SAMPLE_CANDIDATES, SHELL_SAMPLE_COMMAND, SHELL_SAMPLE_DEFAULTS, apply, broadcastWindowsEnvironment, classifyRegistryError, countPathSegments, describeElevation, detectTerminalShells, inspectManagedBlock, inspectTerminalProfiles, isElevatedWindows, isSecretName, mergeDomains, name, parsePowerShellProfile, parseRegQuery, parseShellProfile, parseShellSample, posixProfilePath, posixProfileTargets, powershellProfileFiles, readOsDomains, readPosix, readPosixProfiles, readShellProfiles, readWindows, readWindowsShellProfiles, registryValueType, runShellCommand, sampleShellCandidates, sampleShellEnvironment, sanitizeEnv, shellProfileFiles, shellSampleArgs, shellSampleChildEnv, syncSystemScope, syncUserScope, terminalInventory, windowsShellSampleCandidates, writePosix, writePosixProfiles, writeWindows, writeWindowsWithBroadcast };

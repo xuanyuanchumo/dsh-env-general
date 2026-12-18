@@ -22,7 +22,10 @@ export interface PosixProfileTarget {
  * exist, so the plugin never creates a zsh/bash/fish configuration a user does
  * not have.
  */
-const PROFILE_CANDIDATES: readonly { name: string; dialect: PosixProfileDialect }[] = [
+export const POSIX_PROFILE_CANDIDATES: readonly {
+  name: string;
+  dialect: PosixProfileDialect;
+}[] = [
   { name: ".profile", dialect: "posix" },
   { name: ".bash_profile", dialect: "posix" },
   { name: ".bash_login", dialect: "posix" },
@@ -31,6 +34,8 @@ const PROFILE_CANDIDATES: readonly { name: string; dialect: PosixProfileDialect 
   { name: ".zshrc", dialect: "posix" },
   { name: ".config/fish/config.fish", dialect: "fish" },
 ];
+
+const PROFILE_CANDIDATES = POSIX_PROFILE_CANDIDATES;
 
 /** File that carries the managed block. */
 export function posixProfilePath(): string {

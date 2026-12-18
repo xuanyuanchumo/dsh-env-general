@@ -6,8 +6,8 @@ declare module "@deepseek-ai/cordis" {
     }
 }
 export { Config, EnvService, CHANGE_MARKER } from "./service.js";
-export { configureSettings, liveConfig } from "./live-config.js";
-export type { SettingsFace, VolatileValue } from "./live-config.js";
+export { configureSettings, liveConfig, ownSettingsNamespace, updateOwnVolatileSettings, } from "./live-config.js";
+export type { SettingsFace, SettingsMutationFace, SettingsWriteResult, VolatileValue, } from "./live-config.js";
 export { assertHostContract, FORWARD_HOST_LINES, HOST_FLOOR, hostContractSummary, hostTierOf, probeHostContract, readHostVersion, VERIFIED_HOSTS, } from "./host-contract.js";
 export type { HostCapability, HostContractReport, HostTier } from "./host-contract.js";
 export { currentSession, runWithSession } from "./session.js";

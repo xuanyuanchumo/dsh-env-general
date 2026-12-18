@@ -293,6 +293,119 @@ export interface PathData {
   [key: string]: any;
 }
 
+export interface TerminalShellView {
+  id?: string;
+  kind?: string;
+  label?: string;
+  path?: string;
+  source?: "known-path" | "path" | "env-shell" | string;
+  sampleCapable?: boolean;
+  [key: string]: any;
+}
+
+export interface TerminalProfileView {
+  path?: string;
+  group?: string;
+  exists?: boolean;
+  readable?: boolean;
+  writable?: boolean;
+  managed?: boolean;
+  managedKeys?: number;
+  reason?: string;
+  [key: string]: any;
+}
+
+export interface TerminalSamplingView {
+  enabled?: boolean;
+  mode?: "clean" | "login" | string;
+  capable?: boolean;
+  shell?: string;
+  [key: string]: any;
+}
+
+export interface TerminalHostReportView {
+  platform?: string;
+  shells?: TerminalShellView[];
+  profiles?: TerminalProfileView[];
+  sampling?: TerminalSamplingView;
+  capabilities?: { platform?: string; reads?: string[]; writes?: string[] };
+  profileWritable?: boolean;
+  error?: string;
+  [key: string]: any;
+}
+
+export interface ShellEnvDeclaredView {
+  key?: string;
+  description?: string;
+  value?: string;
+  [key: string]: any;
+}
+
+export interface ShellEnvReportView {
+  available?: boolean;
+  registered?: boolean;
+  enabled?: boolean;
+  contributor?: string;
+  namespace?: string;
+  declared?: ShellEnvDeclaredView[];
+  values?: Record<string, string>;
+  updatedAt?: string;
+  lastError?: string;
+  reason?: string;
+  [key: string]: any;
+}
+
+export interface PathInjectionBoundaryView {
+  key?: string;
+  allowed?: boolean;
+  namespace?: string;
+  reasonCode?: string;
+  reason?: string;
+  options?: string[];
+  [key: string]: any;
+}
+
+export interface TerminalReadData {
+  action?: string;
+  terminal?: TerminalHostReportView;
+  hostShell?: {
+    shellEnv?: ShellEnvReportView;
+    pathInjection?: PathInjectionBoundaryView;
+    [key: string]: any;
+  };
+  [key: string]: any;
+}
+
+export interface TerminalSampleData {
+  action?: string;
+  sampled?: boolean;
+  reason?: string;
+  mode?: string;
+  shell?: string;
+  count?: number;
+  truncated?: boolean;
+  pathSegments?: number;
+  hint?: string;
+  [key: string]: any;
+}
+
+export interface TerminalConfigureData {
+  action?: string;
+  updated?: boolean;
+  results?: Array<{
+    field?: string;
+    updated?: boolean;
+    namespace?: string;
+    reason?: string;
+    message?: string;
+    conflict?: boolean;
+    [key: string]: any;
+  }>;
+  sampling?: TerminalSamplingView;
+  shellEnv?: ShellEnvReportView;
+  [key: string]: any;
+}
+
 export interface PlanView {
   planId?: string;
   actions?: string[];

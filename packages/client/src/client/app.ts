@@ -76,6 +76,7 @@ export function createApp(ui: Ui, parts: ClientParts) {
     SnapshotsPage,
     DiagnosticsPage,
     AuditPage,
+    TerminalPage,
   } = parts;
 
   function App() {
@@ -705,6 +706,16 @@ export function createApp(ui: Ui, parts: ClientParts) {
               void reload();
             },
           });
+        case "terminal":
+          return h(TerminalPage, {
+            refreshToken,
+            notify,
+            callTool,
+            onOpenSystemValues: () => {
+              setVariableMode("system");
+              setTab("variables");
+            },
+          });
         case "snapshots":
           return h(SnapshotsPage, model);
         case "diagnostics":
@@ -720,7 +731,8 @@ export function createApp(ui: Ui, parts: ClientParts) {
       ["overview", t("app.tab.overview")],
       ["variables", t("app.tab.variables")],
       ["runtimes", t("app.tab.runtimes")],
-      ["paths", "PATH"],
+      ["paths", t("app.tab.paths")],
+      ["terminal", t("app.tab.terminal")],
       ["snapshots", t("app.tab.snapshots")],
       ["diagnostics", t("app.tab.diagnostics")],
       ["audit", t("app.tab.audit")],

@@ -14,6 +14,29 @@ export interface SettingsFace {
         auto?: boolean;
     }) => unknown;
 }
+/** Minimal structural view of the host settings mutation surface. */
+export interface SettingsMutationFace {
+    describe?: () => Array<{
+        ns?: unknown;
+        revision?: unknown;
+    }>;
+    mutate?: (ns: string, ops: readonly {
+        op: "set";
+        path: readonly string[];
+        value: unknown;
+    }[], expectedRevision?: number) => Promise<void>;
+}
+/** Outcome of a best-effort write to this plugin's own volatile settings. */
+export interface SettingsWriteResult {
+    updated: boolean;
+    namespace?: string;
+    /** Stable reason code when the write did not happen. */
+    reason?: string;
+    /** Host error text, when there was one. */
+    message?: string;
+    /** True when the host refused the write because the revision moved. */
+    conflict?: boolean;
+}
 /** A DSH volatile configuration reference. */
 export interface VolatileValue<T = unknown> {
     get(): T;
@@ -35,3 +58,18 @@ export declare function liveConfig<T extends object>(config: T): T;
  * releases the namespace before the next mount claims it.
  */
 export declare function configureSettings(ctx: unknown, label: string): void;
+/**
+ * Profile entry id owned by the calling plugin context. The host exposes the
+ * entry on the fiber; older embeddings may only carry `options.id`.
+ */
+export declare function ownSettingsNamespace(ctx: unknown): string | undefined;
+/**
+ * Persist selected volatile fields of this plugin through DSH settings.
+ *
+ * The host `ctx.settings` service is optional: headless and older hosts may
+ * not expose it. A missing service, an unexposed namespace (nested include) or
+ * a plugin without volatile fields returns a structured reason instead of
+ * throwing, so a settings-page convenience never breaks a tool call. A stale
+ * revision is retried once with the fresh descriptor.
+ */
+export declare function updateOwnVolatileSettings(ctx: unknown, patch: Record<string, unknown>): Promise<SettingsWriteResult>;

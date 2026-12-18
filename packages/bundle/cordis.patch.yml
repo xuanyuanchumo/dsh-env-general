@@ -34,6 +34,7 @@
         defaultScope: project
         syncUserScope: true
         allowSystemWrite: false
+        shellEnvContribution: true
 
     - id: dsh-env-client
       name: dsh-env-client

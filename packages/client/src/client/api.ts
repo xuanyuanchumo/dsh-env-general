@@ -111,6 +111,11 @@ function isWriteTool(name: string, args?: Record<string, unknown>): boolean {
   if (name === "runtime_lockfile") {
     return args?.action === "apply" ? args?.apply === true : args?.write === true;
   }
+  if (name === "env_terminal") {
+    // read and sample are side-effect free for panel caches; configure writes
+    // volatile plugin settings and must wake every panel.
+    return String(args?.action ?? "read") === "configure";
+  }
   return true;
 }
 

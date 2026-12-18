@@ -23,7 +23,7 @@ const options: EnvToolOptions = {
 describe("tool host semantics", () => {
   it("declares no host override in either host-version spelling", () => {
     const definitions = [...envTools({} as Context, options), ...runtimeTools({} as Context)];
-    expect(definitions).toHaveLength(43);
+    expect(definitions).toHaveLength(44);
     for (const definition of definitions) {
       const row = definition as unknown as Record<string, unknown>;
       expect(row.environment, `${definition.name} must stay local-only`).toBeUndefined();

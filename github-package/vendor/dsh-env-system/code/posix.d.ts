@@ -5,6 +5,16 @@ export interface PosixProfileTarget {
     file: string;
     dialect: PosixProfileDialect;
 }
+/**
+ * Startup files a user's terminal may read. `~/.profile` is always written
+ * (the historical target); the other files are updated only when they already
+ * exist, so the plugin never creates a zsh/bash/fish configuration a user does
+ * not have.
+ */
+export declare const POSIX_PROFILE_CANDIDATES: readonly {
+    name: string;
+    dialect: PosixProfileDialect;
+}[];
 /** File that carries the managed block. */
 export declare function posixProfilePath(): string;
 /** Files and syntax this platform should keep in sync for new terminals. */

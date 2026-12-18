@@ -4,18 +4,43 @@ import { Config, EnvSystemService } from "./service.js";
 import { broadcastWindowsEnvironment, writeWindows } from "./windows.js";
 
 export { Config, EnvSystemService } from "./service.js";
-export type { ElevationDeps, EnvSystemDeps, SystemWrite } from "./service.js";
+export type {
+  ElevationDeps,
+  EnvSystemDeps,
+  SystemWrite,
+  TerminalReportView,
+  TerminalSampleSummary,
+  TerminalSamplingView,
+} from "./service.js";
 export { describeElevation } from "./elevation.js";
 export type { ElevationInput, ElevationMode, ElevationStatus, RelaunchBlock } from "./elevation.js";
 export {
   posixProfilePath,
   posixProfileTargets,
+  POSIX_PROFILE_CANDIDATES,
   readPosix,
   readPosixProfiles,
   writePosix,
   writePosixProfiles,
 } from "./posix.js";
 export type { PosixProfileDialect, PosixProfileTarget } from "./posix.js";
+export {
+  countPathSegments,
+  detectTerminalShells,
+  inspectManagedBlock,
+  inspectTerminalProfiles,
+  sampleShellCandidates,
+  terminalInventory,
+} from "./terminal.js";
+export type {
+  TerminalInventory,
+  TerminalInventoryOptions,
+  TerminalProfileDeps,
+  TerminalProfileGroup,
+  TerminalProfileInfo,
+  TerminalShellInfo,
+  TerminalShellKind,
+} from "./terminal.js";
 export {
   POWERSHELL_SAMPLE_COMMAND,
   SHELL_SAMPLE_CANDIDATES,

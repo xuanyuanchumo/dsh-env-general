@@ -269,6 +269,11 @@ export type AuditPageProps = Pick<
   | "downloadAuditCsv"
 >;
 
+export type TerminalPageProps = Pick<PanelModel, "refreshToken" | "notify" | "callTool"> & {
+  /** Jump to the system-values view inside the variables tab. */
+  onOpenSystemValues?: () => void;
+};
+
 export interface ClientParts {
   EditModal: ReactNS.ComponentType<AnyProps>;
   PlanModal: ReactNS.ComponentType<AnyProps>;
@@ -298,6 +303,7 @@ export interface ClientParts {
   SnapshotsPage: ReactNS.ComponentType<SnapshotsPageProps>;
   DiagnosticsPage: ReactNS.ComponentType<DiagnosticsPageProps>;
   AuditPage: ReactNS.ComponentType<AuditPageProps>;
+  TerminalPage: ReactNS.ComponentType<TerminalPageProps>;
 }
 
 export type H = typeof ReactNS.createElement;
