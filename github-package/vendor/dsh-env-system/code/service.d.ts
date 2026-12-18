@@ -8,6 +8,7 @@ import { type OsInventory, type OsInventoryOptions, type OsScanView } from "./in
 import { type ShellSampleMode } from "./shell-sample.js";
 import { type TerminalInventory, type TerminalProfileInfo, type TerminalShellInfo } from "./terminal.js";
 import { type ElevationStatus } from "./elevation.js";
+import { type StatPath, type SystemSafetyReport } from "./safety.js";
 /** Plugin configuration for system providers. */
 export interface Config {
     /**
@@ -17,6 +18,12 @@ export interface Config {
     allowSystemWrite: boolean;
     /** Reconcile PATH while writing. */
     pathLedger: boolean;
+    /**
+     * Refuse writes that would change variables Windows and POSIX shells rely
+     * on (SystemRoot, ComSpec, HOME…). On by default; the guard cannot repair,
+     * so a deliberate change must go through the OS tools directly.
+     */
+    protectCriticalKeys: boolean;
     /** Strip credentials from child-process environments. */
     sanitizeEnv: boolean;
     /**
@@ -64,6 +71,8 @@ export interface EnvSystemDeps {
         values: Record<string, string>;
         truncated: boolean;
     }>;
+    /** Injectable directory probe for the safety report. */
+    statPath?: StatPath;
     isElevated?: () => Promise<boolean>;
 }
 /** Read-only terminal management view returned by `envSystem.terminalInfo()`. */
@@ -110,6 +119,7 @@ export interface ElevationDeps {
 export declare class EnvSystemService extends Service {
     readonly config: Config;
     private readonly deps;
+    private readonly statPath?;
     private readonly elevationDeps;
     private readonly ownerContext;
     private readonly inventoryCache;
@@ -182,4 +192,12 @@ export declare class EnvSystemService extends Service {
     private writeRaw;
     /** Sanitized copy of the current process environment. */
     childEnv(): NodeJS.ProcessEnv;
+    /**
+     * Read-only safety posture: which keys the guard protects, the limits it
+     * enforces, and a values-free risk inspection of every writable PATH.
+     *
+     * The report never returns a full PATH value; findings name the segment that
+     * triggered them, which is enough to act on in the panel.
+     */
+    safetyReport(): Promise<SystemSafetyReport>;
 }

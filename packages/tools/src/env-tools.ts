@@ -626,11 +626,13 @@ export function envTools(
       description:
         "Read the operating-system environment domains (process, user, sys, volatile, shell) without " +
         "writing, compare them with one plugin scope, and stage a plan that imports selected OS values. " +
+        "The safety action reports the write guard's protected keys and a values-free PATH risk scan. " +
         "Volatile and shell domains are read-only; import writes through the normal plan/apply path.",
       parameters: {
         action: {
           type: "string",
-          description: "read (default) compares domains with a scope; import stages a plan.",
+          description:
+            "read (default) compares domains with a scope; import stages a plan; safety reports the write guard and PATH risk.",
         },
         scope: {
           type: "string",
@@ -670,11 +672,21 @@ export function envTools(
       async execute(args, exec) {
         const core = coreOf(ctx);
         const action = args.action ?? "read";
-        if (action !== "read" && action !== "import") {
+        if (action !== "read" && action !== "import" && action !== "safety") {
           throw new EnvError(
             ErrorCode.valueInvalid,
-            `unknown action ${JSON.stringify(String(action))}; use read or import`,
+            `unknown action ${JSON.stringify(String(action))}; use read, import, or safety`,
           );
+        }
+        if (action === "safety") {
+          const system = systemOf(ctx);
+          if (!system?.safetyReport) {
+            throw new EnvError(
+              ErrorCode.providerFailed,
+              "the host does not expose the environment write guard",
+            );
+          }
+          return asJson(await system.safetyReport());
         }
         const wantsReveal = args.reveal === true;
         const approved =

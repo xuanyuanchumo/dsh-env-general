@@ -990,6 +990,10 @@ async function buildOsView(tools, options = {}) {
 	if (options.refresh === true) args.refresh = true;
 	if (options.domains && options.domains.length > 0) args.domains = options.domains;
 	const data = await safeInvoke(tools, "env_os", args, warnings);
+	const safety = options.system?.safetyReport === void 0 ? null : await options.system.safetyReport().catch((error) => {
+		warnings.push(`envSystem.safetyReport: ${errorBody(error).message}`);
+		return null;
+	});
 	return {
 		scope,
 		platform: data.platform ?? process.platform,
@@ -997,6 +1001,7 @@ async function buildOsView(tools, options = {}) {
 		rows: Array.isArray(data.rows) ? data.rows : [],
 		summary: data.summary ?? null,
 		osDuplicates: Array.isArray(data.osDuplicates) ? data.osDuplicates : [],
+		safety,
 		scan: await readScan(options.domains),
 		warnings
 	};

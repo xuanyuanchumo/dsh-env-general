@@ -1,5 +1,6 @@
 import type { SettingsWriteResult } from "dsh-env-core";
 import type { SystemWrite, TerminalReportView, TerminalSampleSummary } from "./service.js";
+import type { SystemSafetyReport } from "./safety.js";
 
 /** Structural view of one OS environment domain. */
 export interface SystemDomainRead {
@@ -37,6 +38,8 @@ export interface SystemTarget {
     enabled?: boolean;
     mode?: "clean" | "login";
   }): Promise<SettingsWriteResult>;
+  /** Optional read-only safety posture (protected keys, PATH risk). */
+  safetyReport?(): Promise<SystemSafetyReport>;
 }
 
 /** One value that a scope wants the OS to carry. A missing value means remove. */

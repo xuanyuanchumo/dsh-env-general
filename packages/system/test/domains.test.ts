@@ -16,7 +16,12 @@ import {
   type EnvSystemDeps,
 } from "../src/index.js";
 
-const config = { allowSystemWrite: false, pathLedger: true, sanitizeEnv: true };
+const config = {
+  allowSystemWrite: false,
+  pathLedger: true,
+  protectCriticalKeys: true,
+  sanitizeEnv: true,
+};
 const temps: string[] = [];
 
 async function tempDir(): Promise<string> {

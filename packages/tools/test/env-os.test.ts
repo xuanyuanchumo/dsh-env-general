@@ -104,6 +104,25 @@ async function harness(input: HarnessOptions = {}) {
       total: rows.length,
       entries: rows.reduce((total, row) => total + Object.keys(row.values).length, 0),
     }),
+    safetyReport: async () => ({
+      platform,
+      guard: "strict" as const,
+      protectedKeys: platform === "win32" ? ["SystemRoot"] : ["HOME"],
+      limits: { maxValueBytes: 32_767, maxPathBytes: 32_767, warnPathBytes: 8_191 },
+      machineWritable: false,
+      elevated: false,
+      risk: "ok" as const,
+      paths: [
+        {
+          scope: "user" as const,
+          present: true,
+          segments: 2,
+          bytes: 24,
+          risk: "ok" as const,
+          findings: [],
+        },
+      ],
+    }),
   });
   const tool = envTools(ctx, options).find((row) => row.name === "env_os");
   const run = (args: Record<string, unknown>, exec: unknown = {}) =>
@@ -415,6 +434,38 @@ describe("env_os import", () => {
     );
     const tool = envTools(ctx, options).find((row) => row.name === "env_os");
     await expect(tool!.execute!({}, {} as never)).rejects.toMatchObject({
+      code: "E_PROVIDER_FAILED",
+    });
+    await core.dispose();
+  });
+});
+
+describe("env_os safety", () => {
+  it("returns the write guard's posture without reading domains", async () => {
+    const { run, inventory } = await harness();
+    const result = await run({ action: "safety" });
+    expect(result).toMatchObject({ guard: "strict", risk: "ok", machineWritable: false });
+    expect(result.protectedKeys).toContain("SystemRoot");
+    expect(result.paths[0]).toMatchObject({ scope: "user", present: true });
+    expect(inventory).not.toHaveBeenCalled();
+  });
+
+  it("reports a host without the guard as a provider failure", async () => {
+    const ctx = new Context();
+    const core = new EnvService(
+      ctx,
+      {
+        storageBackend: "json",
+        defaultProjectFile: ".dshenv.toml",
+        planTtlMs: 600_000,
+        maxSnapshots: 5,
+        journalLimit: 100,
+      },
+      { store: new MemoryStateStore() },
+    );
+    ctx.provide("envSystem", { read: async () => ({}), write: async () => undefined });
+    const tool = envTools(ctx, options).find((row) => row.name === "env_os");
+    await expect(tool!.execute!({ action: "safety" }, {} as never)).rejects.toMatchObject({
       code: "E_PROVIDER_FAILED",
     });
     await core.dispose();

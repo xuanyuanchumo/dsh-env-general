@@ -7,6 +7,7 @@ export const ErrorCode = {
   conflictRevision: "E_CONFLICT_REVISION",
   strategyInvalid: "E_STRATEGY_INVALID",
   valueInvalid: "E_VALUE_INVALID",
+  unsafeWrite: "E_UNSAFE_WRITE",
   planExpired: "E_PLAN_EXPIRED",
   secretUnavailable: "E_SECRET_UNAVAILABLE",
   referenceCycle: "E_REFERENCE_CYCLE",

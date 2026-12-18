@@ -2,7 +2,12 @@ import { describe, expect, it, vi } from "vitest";
 import { Context } from "@deepseek-ai/cordis";
 import { EnvSystemService, apply, type EnvSystemDeps } from "../src/index.js";
 
-const config = { allowSystemWrite: false, pathLedger: true, sanitizeEnv: true };
+const config = {
+  allowSystemWrite: false,
+  pathLedger: true,
+  protectCriticalKeys: true,
+  sanitizeEnv: true,
+};
 
 function fakeDeps(platform: NodeJS.Platform): EnvSystemDeps {
   return {

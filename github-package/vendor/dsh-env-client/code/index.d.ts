@@ -92,8 +92,35 @@ export interface SystemFace {
     elevation?: () => Promise<ElevationView>;
     /** Values-free scan status; optional for older providers. */
     scanStatus?: (ids?: readonly string[]) => Promise<unknown>;
+    /** Values-free safety posture; optional for older providers. */
+    safetyReport?: () => Promise<SystemSafetyView>;
     /** Drop cached OS reads after a write or a sibling change. */
     invalidate?: () => void;
+}
+/** Structural copy of the system provider's safety report. */
+export interface SystemSafetyView {
+    platform?: string;
+    guard?: string;
+    protectedKeys?: string[];
+    limits?: {
+        maxValueBytes?: number;
+        maxPathBytes?: number;
+        warnPathBytes?: number;
+    };
+    machineWritable?: boolean;
+    elevated?: boolean;
+    risk?: "ok" | "warn" | "high";
+    paths?: {
+        scope?: string;
+        present?: boolean;
+        segments?: number;
+        bytes?: number;
+        risk?: "ok" | "warn" | "high";
+        findings?: {
+            code?: string;
+            detail?: string;
+        }[];
+    }[];
 }
 /** Structural copy of the system provider's elevation report. */
 export interface ElevationView {

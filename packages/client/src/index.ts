@@ -219,8 +219,29 @@ export interface SystemFace {
   elevation?: () => Promise<ElevationView>;
   /** Values-free scan status; optional for older providers. */
   scanStatus?: (ids?: readonly string[]) => Promise<unknown>;
+  /** Values-free safety posture; optional for older providers. */
+  safetyReport?: () => Promise<SystemSafetyView>;
   /** Drop cached OS reads after a write or a sibling change. */
   invalidate?: () => void;
+}
+
+/** Structural copy of the system provider's safety report. */
+export interface SystemSafetyView {
+  platform?: string;
+  guard?: string;
+  protectedKeys?: string[];
+  limits?: { maxValueBytes?: number; maxPathBytes?: number; warnPathBytes?: number };
+  machineWritable?: boolean;
+  elevated?: boolean;
+  risk?: "ok" | "warn" | "high";
+  paths?: {
+    scope?: string;
+    present?: boolean;
+    segments?: number;
+    bytes?: number;
+    risk?: "ok" | "warn" | "high";
+    findings?: { code?: string; detail?: string }[];
+  }[];
 }
 
 /** Structural copy of the system provider's elevation report. */
@@ -924,6 +945,13 @@ export async function buildOsView(
   // property can trip host-side argument validation.
   if (options.domains && options.domains.length > 0) args.domains = options.domains;
   const data = await safeInvoke(tools, "env_os", args, warnings);
+  const safety =
+    options.system?.safetyReport === undefined
+      ? null
+      : await options.system.safetyReport().catch((error: unknown) => {
+          warnings.push(`envSystem.safetyReport: ${errorBody(error).message}`);
+          return null;
+        });
   return {
     scope,
     platform: data.platform ?? process.platform,
@@ -931,6 +959,7 @@ export async function buildOsView(
     rows: Array.isArray(data.rows) ? data.rows : [],
     summary: data.summary ?? null,
     osDuplicates: Array.isArray(data.osDuplicates) ? data.osDuplicates : [],
+    safety,
     scan: await readScan(options.domains),
     warnings,
   };

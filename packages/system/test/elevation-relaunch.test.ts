@@ -2,7 +2,12 @@ import { describe, expect, it, vi } from "vitest";
 import { Context } from "@deepseek-ai/cordis";
 import { describeElevation, EnvSystemService, type ElevationDeps } from "../src/index.js";
 
-const config = { allowSystemWrite: false, pathLedger: true, sanitizeEnv: true };
+const config = {
+  allowSystemWrite: false,
+  pathLedger: true,
+  protectCriticalKeys: true,
+  sanitizeEnv: true,
+};
 const desktopPath = "C:\\Program Files\\DeepSeek Harness\\DeepSeek Harness.exe";
 
 function input(overrides: Partial<Parameters<typeof describeElevation>[0]> = {}) {

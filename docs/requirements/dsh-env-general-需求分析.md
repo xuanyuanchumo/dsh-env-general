@@ -1417,3 +1417,14 @@ available → installing → installed → (mismatch | corrupted)
 - **FR-TERM-03**：模型 Shell 受管注入须遵循 DSH 宿主 `ctx.shellEnv` 契约：仅注册固定 `DSH_*` 键（不得使用保留键、不得尝试注入 `PATH`），同步解析缓存快照，支持 9 个内置运行时安装根、优先用户 `envKey` 覆盖、跳过 secret/ref/空值；宿主不可用或注册冲突须降级并报告原因，关闭开关时返回空集合。
 - **FR-TERM-04**：插件须向用户/模型明确解释 `PATH` 不可注入的原因与可行路径（OS/POSIX 环境后重启宿主、宿主 Shell 可执行文件设置、`DSH_*` 受管变量），且该说明与工具输出、契约和终端页一致。
 - **FR-TERM-05**：新增 `env_terminal` 工具与终端管理页，支持 read/sample/configure；配置写入经宿主 settings 的 `describe/mutate` 并处理 revision 冲突与结构化失败原因；设置缺失、终端服务缺失不得阻断其余 43 个工具。
+
+## 附录 D：v0.9.71 系统环境写入安全需求增补
+
+- **FR-SAFE-01**：所有 OS 环境写入（user/sys）必须在 provider 调用前经过统一门禁；门禁失败不得产生任何部分写入，且错误码、原因码稳定可诊断。
+- **FR-SAFE-02**：变量名须满足可移植命名 `[A-Za-z_][A-Za-z0-9_]*`；值不得含控制字符与 NUL，单值不得超过 32 767 字节。
+- **FR-SAFE-03**：平台关键变量（Windows `SystemRoot/windir/SystemDrive/ComSpec/PATHEXT/ProgramFiles*` 等，POSIX `HOME/USER/LOGNAME/SHELL/PWD` 等）默认不可修改、不可删除；同值重写放行；可用 `protectCriticalKeys=false` 显式关闭。
+- **FR-SAFE-04**：PATH 不得被删除；不得写空 PATH；不得超过 32 767 字节；超过 8 191 字节须产生软告警。
+- **FR-SAFE-05**：本次新增的 PATH 段必须是绝对路径；不得含引号、`..`、设备命名空间（`\\?\`/`\\.\`）；Windows 不得含 `%VAR%`；POSIX 不得含命令替换（`$(`、反引号）。
+- **FR-SAFE-06**：写前已存在的系统关键目录（`%SystemRoot%\system32`、`/usr/bin` 等）不得在写后消失；不得新增重复段或空段。
+- **FR-SAFE-07**：须提供只读安全报告，返回平台、守卫模式、受保护键、限额、各 scope PATH 的段数/字节数/风险级别/发现列表；报告不得返回完整 PATH 或秘密值。
+- **FR-SAFE-08**：`env_os` 须支持 `safety` 动作且不触发 domain 读取；系统环境页须展示风险条（级别、保护键数、各 scope 段数与风险），并在宿主不提供守卫时给出稳定降级。

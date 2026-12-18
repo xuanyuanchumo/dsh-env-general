@@ -6,6 +6,7 @@ export declare const ErrorCode: {
     readonly conflictRevision: "E_CONFLICT_REVISION";
     readonly strategyInvalid: "E_STRATEGY_INVALID";
     readonly valueInvalid: "E_VALUE_INVALID";
+    readonly unsafeWrite: "E_UNSAFE_WRITE";
     readonly planExpired: "E_PLAN_EXPIRED";
     readonly secretUnavailable: "E_SECRET_UNAVAILABLE";
     readonly referenceCycle: "E_REFERENCE_CYCLE";

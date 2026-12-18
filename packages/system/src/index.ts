@@ -68,6 +68,27 @@ export {
 export type { BroadcastRunner, RegistryRunner, WindowsScope } from "./windows.js";
 export { isSecretName, sanitizeEnv } from "./sanitize.js";
 export {
+  DEFAULT_SAFETY_LIMITS,
+  MAX_OS_VALUE_BYTES,
+  MAX_PATH_BYTES,
+  WARN_PATH_BYTES,
+  guardSystemWrite,
+  inspectPathValue,
+  isProtectedKey,
+  protectedKeys,
+} from "./safety.js";
+export type {
+  GuardOptions,
+  GuardedWrite,
+  PathFinding,
+  PathInspection,
+  PathRisk,
+  SafetyLimits,
+  ScopePathReport,
+  StatPath,
+  SystemSafetyReport,
+} from "./safety.js";
+export {
   OS_DOMAINS,
   OS_MERGE_ORDER,
   mergeDomains,

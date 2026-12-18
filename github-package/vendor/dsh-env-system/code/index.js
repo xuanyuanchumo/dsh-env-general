@@ -1,4 +1,4 @@
-import { EnvError, ErrorCode, configureSettings, liveConfig, updateOwnVolatileSettings } from "dsh-env-core";
+import { EnvError, ErrorCode, configureSettings, isPathKey, keyId, liveConfig, normalizeSegment, splitPath, updateOwnVolatileSettings } from "dsh-env-core";
 import { Service } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
 import { access, chmod, mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
@@ -1838,11 +1838,344 @@ function describeElevation(input) {
 	base.command = `Start-Process -FilePath ${psQuote(appPath)} -Verb RunAs`;
 	return base;
 }
+// src/safety.ts
+/**
+* Safety guards for operating-system environment writes.
+*
+* Every OS write passes two independent layers:
+*
+* 1. Pre-write guard: rejects writes that would damage the machine or turn an
+*    environment value into an injection vector. It never inspects the whole
+*    scope; it only judges the keys this write touches, plus the invariants a
+*    PATH transition must keep.
+* 2. Read-back verification: the caller re-reads the scope and compares every
+*    written key, so a provider that silently truncates or rewrites a value is
+*    detected and rolled back.
+*
+* The guard is deliberately conservative: it can only block, never repair.
+* Repairs belong to the reconciliation layer, which is auditable and planned.
+*/
+/** Largest single environment value the Windows environment block accepts. */
+const MAX_OS_VALUE_BYTES = 32767;
+/** PATH shares the environment-block limit; the warning line protects legacy tools. */
+const MAX_PATH_BYTES = 32767;
+/** Legacy tooling truncates PATH near 8 KiB; crossing it is worth a warning. */
+const WARN_PATH_BYTES = 8191;
+/** Default limits shared by the guard and the report. */
+const DEFAULT_SAFETY_LIMITS = {
+	maxValueBytes: MAX_OS_VALUE_BYTES,
+	maxPathBytes: MAX_PATH_BYTES,
+	warnPathBytes: WARN_PATH_BYTES
+};
+/** Variable names this plugin must never modify or remove. */
+const WINDOWS_PROTECTED = [
+	"SystemRoot",
+	"windir",
+	"SystemDrive",
+	"ComSpec",
+	"PATHEXT",
+	"OS",
+	"NUMBER_OF_PROCESSORS",
+	"PROCESSOR_ARCHITECTURE",
+	"ProgramFiles",
+	"ProgramFiles(x86)",
+	"ProgramData",
+	"ALLUSERSPROFILE"
+];
+const POSIX_PROTECTED = [
+	"HOME",
+	"USER",
+	"LOGNAME",
+	"SHELL",
+	"PWD",
+	"OLDPWD"
+];
+/** Directory segments that must survive any PATH rewrite when already present. */
+const WINDOWS_CRITICAL_SEGMENTS = [
+	"%SystemRoot%",
+	"%SystemRoot%\\system32",
+	"%SystemRoot%\\System32\\Wbem",
+	"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0",
+	"C:\\Windows\\System32",
+	"C:\\Windows"
+];
+const POSIX_CRITICAL_SEGMENTS = [
+	"/usr/bin",
+	"/bin",
+	"/usr/sbin",
+	"/sbin",
+	"/usr/local/bin"
+];
+/** Directories that accept files from other users; putting them on PATH is risky. */
+const STAGING_SEGMENTS = [
+	"%TEMP%",
+	"%TMP%",
+	"C:\\Windows\\Temp",
+	"C:\\Temp",
+	"/tmp",
+	"/var/tmp",
+	"/dev/shm"
+];
+const WINDOWS = "win32";
+function windowsOf(platform) {
+	return platform === WINDOWS;
+}
+/** Keys protected on this platform, in declaration order. */
+function protectedKeys(platform) {
+	return windowsOf(platform) ? WINDOWS_PROTECTED : POSIX_PROTECTED;
+}
+/** True when this plugin refuses to change `key`. */
+function isProtectedKey(platform, key) {
+	const id = keyId(key, windowsOf(platform));
+	return protectedKeys(platform).some((name) => keyId(name, windowsOf(platform)) === id);
+}
+/** Portable name pattern accepted by the environment model. */
+const SAFE_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
+function assertSafeKey(key) {
+	if (!SAFE_KEY.test(key)) throw new EnvError(ErrorCode.valueInvalid, `refusing to write ${JSON.stringify(key)}: names must match [A-Za-z_][A-Za-z0-9_]*`, { details: {
+		key,
+		reason: "invalid-name"
+	} });
+}
+function hasControlChars(value) {
+	for (const char of value) {
+		const code = char.codePointAt(0);
+		if (code < 32 || code === 127) return true;
+	}
+	return false;
+}
+/** Byte length in the encoding the OS stores. */
+function byteLength(value) {
+	return Buffer.byteLength(value, "utf8");
+}
+/**
+* Validate one OS write against the safety policy.
+*
+* Returns human-readable warnings for conditions that should be surfaced but
+* must not block a legitimate write. Throws `E_UNSAFE_WRITE` for conditions
+* that can break the machine or inject code.
+*/
+function guardSystemWrite(platform, changes, before = {}, options = {}) {
+	const limits = options.limits ?? DEFAULT_SAFETY_LIMITS;
+	const protect = options.protectCriticalKeys !== false;
+	const windows = windowsOf(platform);
+	const warnings = [];
+	for (const key of Object.keys(changes.set)) {
+		assertSafeKey(key);
+		const value = changes.set[key];
+		if (hasControlChars(value)) throw new EnvError(ErrorCode.valueInvalid, `refusing to write ${key}: OS values must be single-line`, { details: {
+			key,
+			reason: "control-character"
+		} });
+		const size = byteLength(value);
+		if (!isPathKey(key, windows) && size > limits.maxValueBytes) throw new EnvError(ErrorCode.valueInvalid, `refusing to write ${key}: ${size} bytes exceeds ${limits.maxValueBytes}`, { details: {
+			key,
+			reason: "too-long",
+			bytes: size
+		} });
+		if (protect && isProtectedKey(platform, key)) {
+			if (lookup(before, key, windows) !== value) throw new EnvError(ErrorCode.unsafeWrite, `refusing to change protected variable ${key}`, { details: {
+				key,
+				reason: "protected-key"
+			} });
+		}
+	}
+	for (const key of changes.unset) {
+		assertSafeKey(key);
+		if (isPathKey(key, windows)) throw new EnvError(ErrorCode.unsafeWrite, "refusing to remove PATH; write an explicit value instead", { details: {
+			key,
+			reason: "path-removal"
+		} });
+		if (protect && isProtectedKey(platform, key)) throw new EnvError(ErrorCode.unsafeWrite, `refusing to remove protected variable ${key}`, { details: {
+			key,
+			reason: "protected-key"
+		} });
+	}
+	const pathKey = Object.keys(changes.set).find((key) => isPathKey(key, windows));
+	if (pathKey !== void 0) warnings.push(...guardPathTransition(platform, before, changes.set[pathKey], limits));
+	return warnings;
+}
+function lookup(values, key, windows) {
+	if (key in values) return values[key];
+	if (!windows) return void 0;
+	const id = keyId(key, true);
+	const found = Object.keys(values).find((name) => keyId(name, true) === id);
+	return found === void 0 ? void 0 : values[found];
+}
+function findPathValue(values, windows) {
+	const key = Object.keys(values).find((name) => isPathKey(name, windows));
+	return key === void 0 ? void 0 : values[key];
+}
+function segmentSet(value, windows) {
+	return new Set(splitPath(value, windows).map((segment) => normalizeSegment(segment, windows)));
+}
+function duplicateCount(value, windows) {
+	const seen = /* @__PURE__ */ new Set();
+	let duplicates = 0;
+	for (const segment of splitPath(value, windows)) {
+		const id = normalizeSegment(segment, windows);
+		if (seen.has(id)) duplicates += 1;
+		else seen.add(id);
+	}
+	return duplicates;
+}
+function emptySegmentCount(value, windows) {
+	const separator = windows ? ";" : ":";
+	const parts = value.split(separator);
+	if (parts.length <= 1) return 0;
+	return parts.filter((part) => part.trim().length === 0).length;
+}
+/** True when a new Windows segment is an absolute drive or UNC path. */
+function isAbsoluteWindows(segment) {
+	if (/^[A-Za-z]:[\\/]/.test(segment)) return true;
+	if (/^%[^%]+%(?:[\\/]|$)/.test(segment)) return true;
+	return /^\\\\[^\\]+\\[^\\]+/.test(segment);
+}
+/** POSIX segment is absolute, or starts with a home/managed expansion. */
+function isAbsolutePosix(segment) {
+	if (segment.startsWith("/")) return true;
+	return /^\$(?:\{HOME\}|HOME|DSH_[A-Z0-9_]+)[/\\]/.test(segment);
+}
+function guardPathTransition(platform, before, nextValue, limits) {
+	const windows = windowsOf(platform);
+	const warnings = [];
+	if (nextValue.trim().length === 0) throw new EnvError(ErrorCode.unsafeWrite, "refusing to write an empty PATH", { details: { reason: "path-empty" } });
+	const size = byteLength(nextValue);
+	if (size > limits.maxPathBytes) throw new EnvError(ErrorCode.unsafeWrite, `refusing to write PATH: ${size} bytes exceeds ${limits.maxPathBytes}`, { details: {
+		reason: "path-too-long",
+		bytes: size
+	} });
+	if (size > limits.warnPathBytes) warnings.push(`PATH is ${size} bytes; tools that truncate near 8 KiB may lose entries`);
+	const beforeValue = findPathValue(before, windows) ?? "";
+	const beforeSegments = segmentSet(beforeValue, windows);
+	const nextSegments = splitPath(nextValue, windows);
+	if (nextSegments.length === 0) throw new EnvError(ErrorCode.unsafeWrite, "refusing to write a PATH without segments", { details: { reason: "path-empty" } });
+	const added = nextSegments.filter((segment) => !beforeSegments.has(normalizeSegment(segment, windows)));
+	for (const segment of added) {
+		const details = {
+			reason: "path-segment",
+			segment
+		};
+		if (segment.includes("\"") || segment.includes("'")) throw new EnvError(ErrorCode.unsafeWrite, "refusing to add a PATH segment that contains quotes", { details });
+		if (windows && segment.includes("%")) throw new EnvError(ErrorCode.unsafeWrite, "refusing to add a PATH segment that relies on %VAR% expansion", { details });
+		if (segment.startsWith("\\\\?\\") || segment.startsWith("\\\\.\\")) throw new EnvError(ErrorCode.unsafeWrite, "refusing to add a device-namespace PATH segment", { details });
+		if (segment.includes("..")) throw new EnvError(ErrorCode.unsafeWrite, "refusing to add a PATH segment containing ..", { details });
+		if (windows ? !isAbsoluteWindows(segment) : !isAbsolutePosix(segment)) throw new EnvError(ErrorCode.unsafeWrite, "refusing to add a relative PATH segment", { details });
+		if (!windows && (segment.includes("$(") || segment.includes("`"))) throw new EnvError(ErrorCode.unsafeWrite, "refusing to add a PATH segment with command substitution", { details });
+	}
+	const critical = windows ? WINDOWS_CRITICAL_SEGMENTS : POSIX_CRITICAL_SEGMENTS;
+	const nextIds = new Set(nextSegments.map((segment) => normalizeSegment(segment, windows)));
+	for (const segment of critical) {
+		const id = normalizeSegment(segment, windows);
+		if (beforeSegments.has(id) && !nextIds.has(id)) throw new EnvError(ErrorCode.unsafeWrite, "refusing to remove a system directory from PATH", { details: {
+			reason: "path-critical-segment",
+			segment
+		} });
+	}
+	const beforeDuplicates = duplicateCount(beforeValue, windows);
+	const nextDuplicates = duplicateCount(nextValue, windows);
+	if (nextDuplicates > beforeDuplicates) throw new EnvError(ErrorCode.unsafeWrite, "refusing to write a PATH with new duplicates", { details: { reason: "path-duplicate" } });
+	if (nextDuplicates > 0) warnings.push(`PATH still holds ${nextDuplicates} duplicate segment(s)`);
+	const beforeEmpty = emptySegmentCount(beforeValue, windows);
+	if (emptySegmentCount(nextValue, windows) > beforeEmpty) throw new EnvError(ErrorCode.unsafeWrite, "refusing to add empty PATH segments", { details: { reason: "path-empty-segment" } });
+	return warnings;
+}
+function isStaging(segment, windows) {
+	const id = normalizeSegment(segment, windows);
+	return STAGING_SEGMENTS.some((item) => normalizeSegment(item, windows) === id);
+}
+function hasExpansion(segment, windows) {
+	return windows ? segment.includes("%") : segment.includes("$");
+}
+function relativeKind(segment, windows) {
+	if (windows) return !isAbsoluteWindows(segment);
+	return !isAbsolutePosix(segment);
+}
+/**
+* Inspect one PATH value without returning secrets or the full value.
+*
+* Findings are ordered by severity so a UI can show the first item. The
+* function reads directory metadata best effort; an unreadable directory is
+* reported as missing instead of failing the whole report.
+*/
+async function inspectPathValue(platform, value, options = {}) {
+	const limits = options.limits ?? DEFAULT_SAFETY_LIMITS;
+	const windows = windowsOf(platform);
+	const statPath = options.statPath ?? ((path) => stat(path));
+	const segments = splitPath(value, windows);
+	const findings = [];
+	const seen = /* @__PURE__ */ new Set();
+	const duplicates = /* @__PURE__ */ new Set();
+	for (const segment of segments) {
+		const id = normalizeSegment(segment, windows);
+		if (seen.has(id)) duplicates.add(segment);
+		else seen.add(id);
+		const quoted = segment.length > 1 && (segment.startsWith("\"") && segment.endsWith("\"") || segment.startsWith("'") && segment.endsWith("'"));
+		const bare = quoted ? segment.slice(1, -1) : segment;
+		if (relativeKind(bare, windows)) {
+			findings.push({
+				code: "relative-segment",
+				detail: segment
+			});
+			continue;
+		}
+		if (quoted) findings.push({
+			code: "quoted-segment",
+			detail: segment
+		});
+		if (hasExpansion(bare, windows)) findings.push({
+			code: "expandable-segment",
+			detail: segment
+		});
+		if (isStaging(bare, windows)) findings.push({
+			code: "staging-directory",
+			detail: segment
+		});
+		if (windows ? bare.includes("%") : bare.includes("$")) continue;
+		try {
+			const info = await statPath(bare);
+			if (!info.isDirectory()) findings.push({
+				code: "missing-directory",
+				detail: segment
+			});
+			else if (!windows && (info.mode & 2) !== 0) findings.push({
+				code: "world-writable-directory",
+				detail: segment
+			});
+		} catch {
+			findings.push({
+				code: "missing-directory",
+				detail: segment
+			});
+		}
+	}
+	for (const segment of duplicates) findings.push({
+		code: "duplicate-segment",
+		detail: segment
+	});
+	if (emptySegmentCount(value, windows) > 0) findings.push({
+		code: "empty-segment",
+		detail: `${emptySegmentCount(value, windows)} empty`
+	});
+	const bytes = byteLength(value);
+	if (bytes > limits.warnPathBytes) findings.push({
+		code: "too-long",
+		detail: `${bytes} bytes`
+	});
+	const risk = findings.some((item) => item.code === "relative-segment") || bytes > limits.maxPathBytes ? "high" : findings.length > 0 ? "warn" : "ok";
+	return {
+		segments: segments.length,
+		bytes,
+		risk,
+		findings
+	};
+}
 // src/service.ts
 /** Schemastery schema of {@link Config}. */
 const Config = Schema.object({
 	allowSystemWrite: Schema.boolean().default(false),
 	pathLedger: Schema.boolean().default(true).volatile().description("Reconcile PATH while writing"),
+	protectCriticalKeys: Schema.boolean().default(true).description("Refuse writes that would change system-critical variables"),
 	sanitizeEnv: Schema.boolean().default(true).volatile().description("Strip credentials from child-process environments"),
 	sampleShell: Schema.boolean().default(false).volatile().description("Resolve profile expansions through a fixed shell sample"),
 	shellSampleMode: Schema.union(["clean", "login"]).default("clean").volatile().description("clean skips user rc files; login runs the shell's login startup files"),
@@ -1878,24 +2211,11 @@ function restoreChanges(changes, before, caseInsensitive = false) {
 function messageOf(error) {
 	return error instanceof Error ? error.message : String(error);
 }
-/**
-* OS values are line-oriented: shell profile blocks split on newlines and
-* `reg.exe` arguments cannot carry control bytes safely. Reject them here so a
-* stored project value can still contain text, while an OS mirror fails before
-* any partial write.
-*/
-function assertSafeWrite(changes) {
-	for (const [key, value] of Object.entries(changes.set)) for (const char of value) {
-		const code = char.codePointAt(0);
-		if (code >= 32 && code !== 127) continue;
-		const hex = code.toString(16).toUpperCase().padStart(2, "0");
-		throw new EnvError(ErrorCode.valueInvalid, `value for ${key} contains control character 0x${hex}; OS values must be single-line`);
-	}
-}
 /** System provider API exposed as `ctx.envSystem`. */
 var EnvSystemService = class extends Service {
 	config;
 	deps;
+	statPath;
 	elevationDeps;
 	ownerContext;
 	inventoryCache;
@@ -1907,6 +2227,7 @@ var EnvSystemService = class extends Service {
 		this.config = liveConfig(config);
 		this.terminalReader = deps.readTerminal;
 		this.sampleRunner = deps.runShellSample;
+		this.statPath = deps.statPath;
 		this.deps = {
 			platform: deps.platform ?? process.platform,
 			readWindows: deps.readWindows ?? readWindows,
@@ -2131,8 +2452,8 @@ var EnvSystemService = class extends Service {
 	async write(scope, changes) {
 		if (scope === "sys" && !this.machineAllowed()) throw new EnvError(ErrorCode.scopeNotWritable, "system scope is disabled; enable machine writes from the panel in an elevated DSH process");
 		if (this.deps.platform !== "win32" && scope === "sys") throw new EnvError(ErrorCode.scopeNotWritable, "system scope is not supported on this platform");
-		assertSafeWrite(changes);
 		const before = await this.read(scope);
+		guardSystemWrite(this.deps.platform, changes, before, { protectCriticalKeys: this.config.protectCriticalKeys });
 		try {
 			await this.writeRaw(scope, changes);
 		} catch (error) {
@@ -2160,6 +2481,74 @@ var EnvSystemService = class extends Service {
 	/** Sanitized copy of the current process environment. */
 	childEnv() {
 		return this.config.sanitizeEnv ? sanitizeEnv() : { ...process.env };
+	}
+	/**
+	* Read-only safety posture: which keys the guard protects, the limits it
+	* enforces, and a values-free risk inspection of every writable PATH.
+	*
+	* The report never returns a full PATH value; findings name the segment that
+	* triggered them, which is enough to act on in the panel.
+	*/
+	async safetyReport() {
+		const platform = this.deps.platform;
+		const windows = platform === "win32";
+		const scopes = windows ? ["user", "sys"] : ["user"];
+		const paths = [];
+		for (const scope of scopes) try {
+			const values = await this.read(scope);
+			const key = Object.keys(values).find((name) => isPathKey(name, windows));
+			if (key === void 0) {
+				paths.push({
+					scope,
+					present: false,
+					segments: 0,
+					bytes: 0,
+					risk: "ok",
+					findings: []
+				});
+				continue;
+			}
+			const inspection = await inspectPathValue(platform, values[key], {
+				limits: DEFAULT_SAFETY_LIMITS,
+				...this.statPath ? { statPath: this.statPath } : {}
+			});
+			paths.push({
+				scope,
+				present: true,
+				...inspection
+			});
+		} catch {
+			paths.push({
+				scope,
+				present: false,
+				segments: 0,
+				bytes: 0,
+				risk: "ok",
+				findings: []
+			});
+		}
+		let elevated = false;
+		try {
+			elevated = await this.isElevated();
+		} catch {
+			elevated = false;
+		}
+		const order = {
+			ok: 0,
+			warn: 1,
+			high: 2
+		};
+		const risk = paths.reduce((worst, item) => order[item.risk] > order[worst] ? item.risk : worst, "ok");
+		return {
+			platform,
+			guard: "strict",
+			protectedKeys: protectedKeys(platform),
+			limits: DEFAULT_SAFETY_LIMITS,
+			machineWritable: this.machineAllowed(),
+			elevated,
+			risk,
+			paths
+		};
 	}
 };
 // src/sync.ts
@@ -2240,4 +2629,4 @@ function apply(ctx, config) {
 	const service = new EnvSystemService(ctx, config, { writeWindows: writeWindowsWithBroadcast });
 	ctx.effect(() => service.start(), "dsh-env-system: inventory warmup");
 }
-export { Config, ENVIRONMENT_BROADCAST_CHANNEL, EnvSystemService, OS_DOMAINS, OS_MERGE_ORDER, OsInventoryCache, POSIX_PROFILE_CANDIDATES, POWERSHELL_SAMPLE_COMMAND, REGISTRY_PATHS, SHELL_SAMPLE_CANDIDATES, SHELL_SAMPLE_COMMAND, SHELL_SAMPLE_DEFAULTS, apply, broadcastWindowsEnvironment, classifyRegistryError, countPathSegments, describeElevation, detectTerminalShells, inspectManagedBlock, inspectTerminalProfiles, isElevatedWindows, isSecretName, mergeDomains, name, parsePowerShellProfile, parseRegQuery, parseShellProfile, parseShellSample, posixProfilePath, posixProfileTargets, powershellProfileFiles, readOsDomains, readPosix, readPosixProfiles, readShellProfiles, readWindows, readWindowsShellProfiles, registryValueType, runShellCommand, sampleShellCandidates, sampleShellEnvironment, sanitizeEnv, shellProfileFiles, shellSampleArgs, shellSampleChildEnv, syncSystemScope, syncUserScope, terminalInventory, windowsShellSampleCandidates, writePosix, writePosixProfiles, writeWindows, writeWindowsWithBroadcast };
+export { Config, DEFAULT_SAFETY_LIMITS, ENVIRONMENT_BROADCAST_CHANNEL, EnvSystemService, MAX_OS_VALUE_BYTES, MAX_PATH_BYTES, OS_DOMAINS, OS_MERGE_ORDER, OsInventoryCache, POSIX_PROFILE_CANDIDATES, POWERSHELL_SAMPLE_COMMAND, REGISTRY_PATHS, SHELL_SAMPLE_CANDIDATES, SHELL_SAMPLE_COMMAND, SHELL_SAMPLE_DEFAULTS, WARN_PATH_BYTES, apply, broadcastWindowsEnvironment, classifyRegistryError, countPathSegments, describeElevation, detectTerminalShells, guardSystemWrite, inspectManagedBlock, inspectPathValue, inspectTerminalProfiles, isElevatedWindows, isProtectedKey, isSecretName, mergeDomains, name, parsePowerShellProfile, parseRegQuery, parseShellProfile, parseShellSample, posixProfilePath, posixProfileTargets, powershellProfileFiles, protectedKeys, readOsDomains, readPosix, readPosixProfiles, readShellProfiles, readWindows, readWindowsShellProfiles, registryValueType, runShellCommand, sampleShellCandidates, sampleShellEnvironment, sanitizeEnv, shellProfileFiles, shellSampleArgs, shellSampleChildEnv, syncSystemScope, syncUserScope, terminalInventory, windowsShellSampleCandidates, writePosix, writePosixProfiles, writeWindows, writeWindowsWithBroadcast };

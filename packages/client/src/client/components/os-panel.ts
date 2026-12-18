@@ -102,6 +102,12 @@ export function createOsPanel(ui: Ui) {
     const summary = data?.summary || {};
     const warnings: string[] = Array.isArray(data?.warnings) ? data.warnings.map(String) : [];
     const scan = data?.scan && typeof data.scan === "object" ? (data.scan as AnyRecord) : null;
+    const safety =
+      data?.safety && typeof data.safety === "object" ? (data.safety as AnyRecord) : null;
+    const safetyRisk = String(safety?.risk ?? "ok");
+    const safetyPaths: AnyRecord[] = Array.isArray(safety?.paths)
+      ? (safety.paths as AnyRecord[])
+      : [];
     const scanTime = scan?.finishedAt ? formatTime(scan.finishedAt) : "";
     const scanText = !scan
       ? data
@@ -291,6 +297,40 @@ export function createOsPanel(ui: Ui) {
             "div",
             { className: "dsh-env-muted", style: { margin: "0 0 6px" }, title: scanText },
             scanText,
+          )
+        : null,
+      safety
+        ? h(
+            "div",
+            {
+              className: "dsh-env-banner dsh-env-banner-row",
+              "data-testid": "os-safety",
+              style: { display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" },
+            },
+            badge(
+              `${t("os.safety.title")} · ${t(`os.safety.risk.${safetyRisk}`)}`,
+              safetyRisk === "high" ? "secret" : safetyRisk === "warn" ? "warn" : "",
+            ),
+            h(
+              "span",
+              { className: "dsh-env-muted" },
+              t("os.safety.summary", { count: Number(safety.protectedKeys?.length ?? 0) }),
+            ),
+            ...safetyPaths.map((row) =>
+              h(
+                "span",
+                {
+                  key: String(row.scope),
+                  className: "dsh-env-muted",
+                  title: (row.findings || [])
+                    .slice(0, 3)
+                    .map((item: AnyRecord) => `${item.code}: ${item.detail}`)
+                    .join("; "),
+                },
+                `${scopeLabelOf(String(row.scope))}: ${t(`os.safety.risk.${String(row.risk ?? "ok")}`)} · ${Number(row.segments ?? 0)}`,
+              ),
+            ),
+            safety.elevated ? badge(t("os.safety.elevated"), "path") : null,
           )
         : null,
       h(

@@ -172,6 +172,20 @@ try {
     `${hostElevation.mode} elevated=${hostElevation.elevated}`,
   );
 
+  const safetyBefore = platform === "win32" ? digest(await readWindows("user")) : "";
+  const safety = await elevationHost.safetyReport();
+  check(
+    "safety report is read-only",
+    safety.guard === "strict" &&
+      safety.protectedKeys.length > 0 &&
+      Array.isArray(safety.paths) &&
+      ["ok", "warn", "high"].includes(safety.risk),
+    `risk=${safety.risk} paths=${safety.paths.length}`,
+  );
+  if (platform === "win32") {
+    check("safety report left HKCU unchanged", digest(await readWindows("user")) === safetyBefore);
+  }
+
   const desktopPath = "D:\\DSH\\DeepSeek Harness\\DeepSeek Harness.exe";
   if (platform === "win32" && existsSync(desktopPath)) {
     const desktopHost = new EnvSystemService(new Context(), systemConfig, systemDeps, {

@@ -372,7 +372,17 @@ async function main() {
       warnings: osRead.body.data?.warnings ?? [],
     }),
   );
-  const importable = (osRead.body.data?.rows ?? []).find(
+  const osSafety = await api("env_os", { action: "safety" });
+  check(
+    "env_os safety reports the write guard",
+    osSafety.status === 200 &&
+      osSafety.body.data?.guard === "strict" &&
+      Array.isArray(osSafety.body.data?.protectedKeys) &&
+      osSafety.body.data.protectedKeys.length > 0 &&
+      Array.isArray(osSafety.body.data?.paths) &&
+      ["ok", "warn", "high"].includes(osSafety.body.data?.risk),
+    JSON.stringify(osSafety.body.data ?? osSafety.body.error),
+  );  const importable = (osRead.body.data?.rows ?? []).find(
     (row) =>
       row.status === "os-only" &&
       String(row.key).length <= 24 &&
@@ -474,7 +484,25 @@ async function main() {
   } else {
     check("terminal page boundary and sections render", false, "terminal tab not found");
   }
-  const terminalRead = await api("env_terminal", { action: "read" });
+  const variablesTabSafety = page.getByText("变量", { exact: true }).first();
+  if (await variablesTabSafety.count()) {
+    await variablesTabSafety.click({ force: true });
+    await page.waitForTimeout(600);
+  }
+  const osTab = page.getByText("系统值", { exact: true }).first();
+  if (await osTab.count()) {
+    await osTab.click({ force: true });
+    await page.waitForTimeout(1200);
+    const safetyBar = page.locator('[data-testid="os-safety"]');
+    const safetyText = (await safetyBar.count()) ? await safetyBar.first().innerText() : "";
+    check(
+      "system values safety bar renders",
+      safetyText.includes("写入安全策略") && /正常|需留意|高风险/.test(safetyText),
+      safetyText.slice(0, 160),
+    );
+  } else {
+    check("system values safety bar renders", false, "system values tab not found");
+  }  const terminalRead = await api("env_terminal", { action: "read" });
   check(
     "env_terminal read reports PATH boundary",
     terminalRead.body.data?.action === "read" &&

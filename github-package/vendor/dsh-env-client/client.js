@@ -9551,6 +9551,12 @@
         "scope.session": "会话",
         "scope.project": "项目",
         "os.tab": "系统值",
+        "os.safety.title": "写入安全策略",
+        "os.safety.summary": "保护 {count} 个关键变量 · 严格守卫",
+        "os.safety.risk.ok": "正常",
+        "os.safety.risk.warn": "需留意",
+        "os.safety.risk.high": "高风险",
+        "os.safety.elevated": "已提权",
         "os.title": "系统环境域",
         "os.summary": "一致 {same} · 不同 {differs} · 仅系统 {osOnly} · 仅插件 {pluginOnly}",
         "os.filter": "筛选键或域",
@@ -9816,6 +9822,12 @@
         "scope.session": "Session",
         "scope.project": "Project",
         "os.tab": "System values",
+        "os.safety.title": "Write safety",
+        "os.safety.summary": "{count} protected keys · strict guard",
+        "os.safety.risk.ok": "ok",
+        "os.safety.risk.warn": "review",
+        "os.safety.risk.high": "high risk",
+        "os.safety.elevated": "elevated",
         "os.title": "Environment domains",
         "os.summary":
           "same {same} · differ {differs} · OS-only {osOnly} · plugin-only {pluginOnly}",
@@ -13038,6 +13050,9 @@
         const summary = data?.summary || {};
         const warnings = Array.isArray(data?.warnings) ? data.warnings.map(String) : [];
         const scan = data?.scan && typeof data.scan === "object" ? data.scan : null;
+        const safety = data?.safety && typeof data.safety === "object" ? data.safety : null;
+        const safetyRisk = String(safety?.risk ?? "ok");
+        const safetyPaths = Array.isArray(safety?.paths) ? safety.paths : [];
         const scanTime = scan?.finishedAt ? formatTime(scan.finishedAt) : "";
         const scanText = !scan
           ? data
@@ -13249,6 +13264,45 @@
                   title: scanText,
                 },
                 scanText,
+              )
+            : null,
+          safety
+            ? h(
+                "div",
+                {
+                  className: "dsh-env-banner dsh-env-banner-row",
+                  "data-testid": "os-safety",
+                  style: {
+                    display: "flex",
+                    gap: "8px",
+                    alignItems: "center",
+                    flexWrap: "wrap",
+                  },
+                },
+                badge(
+                  `${t("os.safety.title")} · ${t(`os.safety.risk.${safetyRisk}`)}`,
+                  safetyRisk === "high" ? "secret" : safetyRisk === "warn" ? "warn" : "",
+                ),
+                h(
+                  "span",
+                  { className: "dsh-env-muted" },
+                  t("os.safety.summary", { count: Number(safety.protectedKeys?.length ?? 0) }),
+                ),
+                ...safetyPaths.map((row) =>
+                  h(
+                    "span",
+                    {
+                      key: String(row.scope),
+                      className: "dsh-env-muted",
+                      title: (row.findings || [])
+                        .slice(0, 3)
+                        .map((item) => `${item.code}: ${item.detail}`)
+                        .join("; "),
+                    },
+                    `${scopeLabelOf(String(row.scope))}: ${t(`os.safety.risk.${String(row.risk ?? "ok")}`)} · ${Number(row.segments ?? 0)}`,
+                  ),
+                ),
+                safety.elevated ? badge(t("os.safety.elevated"), "path") : null,
               )
             : null,
           h(

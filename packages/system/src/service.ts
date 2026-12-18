@@ -3,6 +3,7 @@ import Schema from "@deepseek-ai/schemastery";
 import {
   EnvError,
   ErrorCode,
+  isPathKey,
   liveConfig,
   updateOwnVolatileSettings,
   type SettingsWriteResult,
@@ -37,6 +38,16 @@ import {
   type TerminalShellInfo,
 } from "./terminal.js";
 import { describeElevation, type ElevationStatus } from "./elevation.js";
+import {
+  DEFAULT_SAFETY_LIMITS,
+  guardSystemWrite,
+  inspectPathValue,
+  protectedKeys,
+  type PathRisk,
+  type ScopePathReport,
+  type StatPath,
+  type SystemSafetyReport,
+} from "./safety.js";
 
 /** Plugin configuration for system providers. */
 export interface Config {
@@ -47,6 +58,12 @@ export interface Config {
   allowSystemWrite: boolean;
   /** Reconcile PATH while writing. */
   pathLedger: boolean;
+  /**
+   * Refuse writes that would change variables Windows and POSIX shells rely
+   * on (SystemRoot, ComSpec, HOME…). On by default; the guard cannot repair,
+   * so a deliberate change must go through the OS tools directly.
+   */
+  protectCriticalKeys: boolean;
   /** Strip credentials from child-process environments. */
   sanitizeEnv: boolean;
   /**
@@ -69,6 +86,9 @@ export interface Config {
 export const Config: Schema<Config> = Schema.object({
   allowSystemWrite: Schema.boolean().default(false),
   pathLedger: Schema.boolean().default(true).volatile().description("Reconcile PATH while writing"),
+  protectCriticalKeys: Schema.boolean()
+    .default(true)
+    .description("Refuse writes that would change system-critical variables"),
   sanitizeEnv: Schema.boolean()
     .default(true)
     .volatile()
@@ -126,26 +146,6 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/**
- * OS values are line-oriented: shell profile blocks split on newlines and
- * `reg.exe` arguments cannot carry control bytes safely. Reject them here so a
- * stored project value can still contain text, while an OS mirror fails before
- * any partial write.
- */
-function assertSafeWrite(changes: SystemWrite): void {
-  for (const [key, value] of Object.entries(changes.set)) {
-    for (const char of value) {
-      const code = char.codePointAt(0)!;
-      if (code >= 0x20 && code !== 0x7f) continue;
-      const hex = code.toString(16).toUpperCase().padStart(2, "0");
-      throw new EnvError(
-        ErrorCode.valueInvalid,
-        `value for ${key} contains control character 0x${hex}; OS values must be single-line`,
-      );
-    }
-  }
-}
-
 /** Injectable OS adapters, primarily for hermetic tests. */
 export interface EnvSystemDeps {
   platform?: NodeJS.Platform;
@@ -165,6 +165,8 @@ export interface EnvSystemDeps {
     platform: NodeJS.Platform;
     mode: ShellSampleMode;
   }) => Promise<{ shell: string; values: Record<string, string>; truncated: boolean }>;
+  /** Injectable directory probe for the safety report. */
+  statPath?: StatPath;
   isElevated?: () => Promise<boolean>;
 }
 
@@ -212,10 +214,11 @@ export interface ElevationDeps {
 export class EnvSystemService extends Service {
   readonly config: Config;
   private readonly deps: Required<
-    Omit<EnvSystemDeps, "readShell" | "readTerminal" | "runShellSample">
+    Omit<EnvSystemDeps, "readShell" | "readTerminal" | "runShellSample" | "statPath">
   > & {
     readShell?: () => Promise<OsShellProfileRead>;
   };
+  private readonly statPath?: StatPath;
   private readonly elevationDeps: {
     env: NodeJS.ProcessEnv;
     execPath: string;
@@ -248,6 +251,7 @@ export class EnvSystemService extends Service {
     this.config = liveConfig(config);
     this.terminalReader = deps.readTerminal;
     this.sampleRunner = deps.runShellSample;
+    this.statPath = deps.statPath;
     this.deps = {
       platform: deps.platform ?? process.platform,
       readWindows: deps.readWindows ?? readWindows,
@@ -523,8 +527,13 @@ export class EnvSystemService extends Service {
         "system scope is not supported on this platform",
       );
     }
-    assertSafeWrite(changes);
     const before = await this.read(scope);
+    // One policy for every provider: critical variables, single-line values,
+    // size limits, and PATH invariants. The guard reads `before` so an
+    // idempotent rewrite of a protected key stays allowed.
+    guardSystemWrite(this.deps.platform, changes, before, {
+      protectCriticalKeys: this.config.protectCriticalKeys,
+    });
     try {
       await this.writeRaw(scope, changes);
     } catch (error) {
@@ -563,5 +572,64 @@ export class EnvSystemService extends Service {
   /** Sanitized copy of the current process environment. */
   childEnv(): NodeJS.ProcessEnv {
     return this.config.sanitizeEnv ? sanitizeEnv() : { ...process.env };
+  }
+
+  /**
+   * Read-only safety posture: which keys the guard protects, the limits it
+   * enforces, and a values-free risk inspection of every writable PATH.
+   *
+   * The report never returns a full PATH value; findings name the segment that
+   * triggered them, which is enough to act on in the panel.
+   */
+  async safetyReport(): Promise<SystemSafetyReport> {
+    const platform = this.deps.platform;
+    const windows = platform === "win32";
+    const scopes: readonly ("user" | "sys")[] = windows ? ["user", "sys"] : ["user"];
+    const paths: ScopePathReport[] = [];
+    for (const scope of scopes) {
+      try {
+        const values = await this.read(scope);
+        const key = Object.keys(values).find((name) => isPathKey(name, windows));
+        if (key === undefined) {
+          paths.push({
+            scope,
+            present: false,
+            segments: 0,
+            bytes: 0,
+            risk: "ok",
+            findings: [],
+          });
+          continue;
+        }
+        const inspection = await inspectPathValue(platform, values[key]!, {
+          limits: DEFAULT_SAFETY_LIMITS,
+          ...(this.statPath ? { statPath: this.statPath } : {}),
+        });
+        paths.push({ scope, present: true, ...inspection });
+      } catch {
+        paths.push({ scope, present: false, segments: 0, bytes: 0, risk: "ok", findings: [] });
+      }
+    }
+    let elevated = false;
+    try {
+      elevated = await this.isElevated();
+    } catch {
+      elevated = false;
+    }
+    const order: Record<PathRisk, number> = { ok: 0, warn: 1, high: 2 };
+    const risk = paths.reduce<PathRisk>(
+      (worst, item) => (order[item.risk] > order[worst] ? item.risk : worst),
+      "ok",
+    );
+    return {
+      platform,
+      guard: "strict",
+      protectedKeys: protectedKeys(platform),
+      limits: DEFAULT_SAFETY_LIMITS,
+      machineWritable: this.machineAllowed(),
+      elevated,
+      risk,
+      paths,
+    };
   }
 }
