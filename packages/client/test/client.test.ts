@@ -400,6 +400,30 @@ describe("api client", () => {
     expect(new Headers(calls[2]?.init?.headers).has("if-none-match")).toBe(false);
   });
 
+  it("clears cached reads before waking subscribers after a write", async () => {
+    const calls: Call[] = [];
+    let listenerRequest: Promise<unknown> | undefined;
+    const api = createApiClient({
+      base: () => "https://host.example/",
+      fetch: async (input, init) => {
+        calls.push({ url: String(input), init });
+        return jsonResponse({ revision: calls.length }, `"v${calls.length}"`);
+      },
+    });
+    await api.request("/api/dsh-env/overview");
+    const unsubscribe = api.subscribeChanges(() => {
+      listenerRequest ??= api.request("/api/dsh-env/overview");
+    });
+    await api.callTool("env_set", { scope: "user", key: "A", value: "1" });
+    await listenerRequest;
+    const overviewCalls = calls.filter((call) => call.url.endsWith("/api/dsh-env/overview"));
+    expect(overviewCalls).toHaveLength(2);
+    // The listener runs inside notifyChanged, so its request must already see
+    // an empty cache rather than revalidating the pre-write ETag.
+    expect(new Headers(overviewCalls[1]?.init?.headers).has("if-none-match")).toBe(false);
+    unsubscribe();
+  });
+
   it("forwards an abort signal and normalizes malformed responses", async () => {
     const calls: Call[] = [];
     const api = createApiClient({

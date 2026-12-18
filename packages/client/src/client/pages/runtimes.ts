@@ -35,6 +35,8 @@ export function createRuntimePage(ui: Ui) {
     } = props;
     const [installedFilter, setInstalledFilter] = useState("all");
     const [customizeOpen, setCustomizeOpen] = useState(false);
+    const [probing, setProbing] = useState("");
+    const probingRef = React.useRef("");
     const allRows = data?.runtimes || [];
     const orderedRows = orderRuntimeRows(visibleRuntimes, runtimePrefs.order);
     const filteredRows = orderedRows.filter((row: any) => {
@@ -223,7 +225,7 @@ export function createRuntimePage(ui: Ui) {
           h(
             "span",
             { className: "dsh-env-muted" },
-            runtimeQuery
+            runtimeQuery || hiddenCount
               ? `${shownRows.length} / ${allRows.length} 个运行时族`
               : `${allRows.length} 个运行时族`,
           ),
@@ -585,6 +587,9 @@ export function createRuntimePage(ui: Ui) {
                           {
                             className: "dsh-env-btn ghost",
                             onClick: async () => {
+                              if (probingRef.current) return;
+                              probingRef.current = row.id;
+                              setProbing(row.id);
                               try {
                                 const detected = await callTool("runtime_detect", {
                                   runtimeId: row.id,
@@ -596,9 +601,14 @@ export function createRuntimePage(ui: Ui) {
                                 );
                               } catch (reason) {
                                 notify(errorText(reason), "error");
+                              } finally {
+                                probingRef.current = "";
+                                setProbing("");
                               }
                             },
+                            disabled: Boolean(probing),
                           },
+                          probing === row.id ? h("span", { className: "dsh-env-spin" }) : null,
                           "探测",
                         ),
                         row.custom

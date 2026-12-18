@@ -86,6 +86,7 @@ export function createAuditPage(ui: Ui) {
             {
               type: "button",
               className: auditScoped ? "" : "active",
+              "aria-pressed": !auditScoped,
               onClick: () => setAuditScoped(false),
             },
             t("audit.scopeAll"),
@@ -95,6 +96,7 @@ export function createAuditPage(ui: Ui) {
             {
               type: "button",
               className: auditScoped ? "active" : "",
+              "aria-pressed": auditScoped,
               onClick: () => setAuditScoped(true),
             },
             t("audit.scopeCurrent"),
@@ -115,7 +117,7 @@ export function createAuditPage(ui: Ui) {
           {
             className: "dsh-env-btn ghost",
             onClick: () => downloadAudit(opFilter),
-            disabled: !rawRecords.length,
+            disabled: !rawRecords.length || auditBusy,
           },
           icon("download", 12),
           "下载 JSON",
@@ -125,7 +127,7 @@ export function createAuditPage(ui: Ui) {
           {
             className: "dsh-env-btn ghost",
             onClick: () => downloadAuditCsv(opFilter),
-            disabled: !rawRecords.length,
+            disabled: !rawRecords.length || auditBusy,
           },
           icon("download", 12),
           "下载 CSV",

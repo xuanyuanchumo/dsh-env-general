@@ -22,9 +22,21 @@ export function createVariablesModals(ui: Ui) {
     const [data, setData] = useState<any>(null);
     const [error, setError] = useState("");
     useEffect(() => {
-      callTool("env_get", { scope, key: keyName })
-        .then(setData)
-        .catch((reason) => setError(errorText(reason)));
+      let active = true;
+      const controller = new AbortController();
+      setData(null);
+      setError("");
+      callTool("env_get", { scope, key: keyName }, { signal: controller.signal })
+        .then((next) => {
+          if (active) setData(next);
+        })
+        .catch((reason) => {
+          if (active && !controller.signal.aborted) setError(errorText(reason));
+        });
+      return () => {
+        active = false;
+        controller.abort();
+      };
     }, [scope, keyName]);
     const stateText: Record<string, string> = {
       winner: t("生效"),
@@ -149,7 +161,9 @@ export function createVariablesModals(ui: Ui) {
               ),
             ),
           )
-        : h("div", { className: "dsh-env-muted" }, t("正在解析来源…")),
+        : error
+          ? null
+          : h("div", { className: "dsh-env-muted" }, t("正在解析来源…")),
     );
   }
 
@@ -159,21 +173,39 @@ export function createVariablesModals(ui: Ui) {
     const [secret, setSecret] = useState(false);
     const [fileName, setFileName] = useState("");
     const [busy, setBusy] = useState(false);
+    const busyRef = React.useRef(false);
+    const pickSeq = React.useRef(0);
     const [error, setError] = useState("");
+    useEffect(
+      () => () => {
+        pickSeq.current += 1;
+      },
+      [],
+    );
     const pick = (event: any) => {
       const file = event.target.files && event.target.files[0];
+      // Reset the native value so picking the same file again still fires change.
+      event.target.value = "";
       if (!file) return;
+      const seq = ++pickSeq.current;
       setFileName(file.name);
+      setError("");
       const reader = new FileReader();
-      reader.onload = () => setText(String(reader.result || ""));
-      reader.onerror = () => setError("读取文件失败");
+      reader.onload = () => {
+        if (seq === pickSeq.current) setText(String(reader.result || ""));
+      };
+      reader.onerror = () => {
+        if (seq === pickSeq.current) setError("读取文件失败");
+      };
       reader.readAsText(file);
     };
     const submit = async () => {
+      if (busyRef.current) return;
       if (!text.trim()) {
         setError("请粘贴 .env 内容或选择文件");
         return;
       }
+      busyRef.current = true;
       setBusy(true);
       setError("");
       try {
@@ -187,6 +219,7 @@ export function createVariablesModals(ui: Ui) {
       } catch (reason) {
         setError(errorText(reason));
       } finally {
+        busyRef.current = false;
         setBusy(false);
       }
     };
@@ -215,7 +248,7 @@ export function createVariablesModals(ui: Ui) {
         h("span", { className: "dsh-env-muted" }, fileName ? `已读取 ${fileName}` : "选择本地文件"),
         h(
           "label",
-          { className: "dsh-env-btn", style: { cursor: "pointer" } },
+          { className: "dsh-env-btn", style: { cursor: busy ? "not-allowed" : "pointer" } },
           icon("upload", 13),
           "选择文件",
           h("input", {
@@ -223,6 +256,7 @@ export function createVariablesModals(ui: Ui) {
             accept: ".env,.txt,text/plain",
             style: { display: "none" },
             onChange: pick,
+            disabled: busy,
           }),
         ),
       ),
@@ -237,6 +271,7 @@ export function createVariablesModals(ui: Ui) {
           placeholder: "FOO=bar\nexport TOKEN=******\n# 支持注释、引号与空行",
           style: { fontFamily: 'var(--ds-font-family-code,"SFMono-Regular",Consolas,monospace)' },
           onChange: (event: any) => setText(event.target.value),
+          disabled: busy,
         }),
       ),
       h(
@@ -246,6 +281,7 @@ export function createVariablesModals(ui: Ui) {
           type: "checkbox",
           checked: secret,
           onChange: (event: any) => setSecret(event.target.checked),
+          disabled: busy,
         }),
         "把本次导入的所有值标记为密钥",
       ),
@@ -368,6 +404,7 @@ export function createVariablesModals(ui: Ui) {
                 key: id,
                 type: "button",
                 className: format === id ? "active" : "",
+                "aria-pressed": format === id,
                 onClick: () => setFormat(String(id)),
               },
               label,

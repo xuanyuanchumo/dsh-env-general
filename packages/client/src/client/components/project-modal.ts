@@ -10,13 +10,15 @@ export function createProjectModal(ui: Ui) {
     const [origin, setOrigin] = useState("");
     const [globs, setGlobs] = useState("");
     const [busy, setBusy] = useState<"" | "save" | "activate">("");
+    const busyRef = React.useRef(false);
     const [error, setError] = useState("");
     const submit = async () => {
-      if (busy) return;
+      if (busyRef.current) return;
       if (!name.trim() || !origin.trim()) {
         setError("项目名与根目录都不能为空");
         return;
       }
+      busyRef.current = true;
       setBusy("save");
       setError("");
       try {
@@ -33,15 +35,17 @@ export function createProjectModal(ui: Ui) {
       } catch (reason) {
         setError(errorText(reason));
       } finally {
+        busyRef.current = false;
         setBusy("");
       }
     };
     const activate = async () => {
-      if (busy) return;
+      if (busyRef.current) return;
       if (!origin.trim()) {
         setError("请先填写根目录，再读取 .dshenv.toml");
         return;
       }
+      busyRef.current = true;
       setBusy("activate");
       setError("");
       try {
@@ -68,6 +72,7 @@ export function createProjectModal(ui: Ui) {
       } catch (reason) {
         setError(errorText(reason));
       } finally {
+        busyRef.current = false;
         setBusy("");
       }
     };
@@ -109,6 +114,7 @@ export function createProjectModal(ui: Ui) {
           placeholder: "例如 dsh-env-general",
           onChange: (event: any) => setName(event.target.value),
           autoFocus: true,
+          disabled: Boolean(busy),
         }),
       ),
       h(
@@ -120,6 +126,7 @@ export function createProjectModal(ui: Ui) {
           value: origin,
           placeholder: "D:\\Projects\\demo",
           onChange: (event: any) => setOrigin(event.target.value),
+          disabled: Boolean(busy),
         }),
       ),
       h(
@@ -132,6 +139,7 @@ export function createProjectModal(ui: Ui) {
           rows: 3,
           placeholder: "每行一个，例如 packages/**",
           onChange: (event: any) => setGlobs(event.target.value),
+          disabled: Boolean(busy),
         }),
         h(
           "div",

@@ -1053,11 +1053,7 @@ export function createApp(ui: Ui, parts: ClientParts) {
         ? h(RuntimeAddModal, {
             initial: modal.initial,
             onClose: () => setModal(null),
-            onDone: (message: string) => {
-              setModal(null);
-              notify(message);
-              reload();
-            },
+            onDone: planDone,
           })
         : null,
       modal?.kind === "runtime-root"
@@ -1066,11 +1062,7 @@ export function createApp(ui: Ui, parts: ClientParts) {
             notify,
             onClose: () => setModal(null),
             onChanged: () => reload(),
-            onDone: (message: string) => {
-              setModal(null);
-              notify(message);
-              reload();
-            },
+            onDone: planDone,
           })
         : null,
       modal?.kind === "version-sources"
@@ -1106,11 +1098,7 @@ export function createApp(ui: Ui, parts: ClientParts) {
         ? h(RuntimeSelectModal, {
             runtimes: modal.runtimes,
             onClose: () => setModal(null),
-            onDone: (message: string) => {
-              setModal(null);
-              notify(message);
-              reload();
-            },
+            onDone: planDone,
           })
         : null,
       modal?.kind === "project"
@@ -1118,11 +1106,7 @@ export function createApp(ui: Ui, parts: ClientParts) {
             onClose: () => setModal(null),
             onPreview: (preview: AnyRecord) =>
               setModal({ kind: "project-activate", preview, title: "确认激活项目" }),
-            onDone: (message: string) => {
-              setModal(null);
-              notify(message);
-              reload();
-            },
+            onDone: planDone,
           })
         : null,
       modal?.kind === "project-activate"
@@ -1130,11 +1114,7 @@ export function createApp(ui: Ui, parts: ClientParts) {
             preview: modal.preview,
             title: modal.title,
             onClose: () => setModal(null),
-            onDone: (message: string) => {
-              setModal(null);
-              notify(message);
-              reload();
-            },
+            onDone: planDone,
           })
         : null,
       modal?.kind === "feedback"

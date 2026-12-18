@@ -7,6 +7,7 @@ export function createDiagnosticsPage(ui: Ui) {
     const [severity, setSeverity] = useState<"all" | "error" | "warning">("all");
     const [query, setQuery] = useState("");
     const keyword = query.trim().toLowerCase();
+    const filtering = severity !== "all" || Boolean(keyword);
     const shown = diagnostics.filter((row) => {
       if (severity !== "all" && row.severity !== severity) return false;
       if (!keyword) return true;
@@ -69,9 +70,28 @@ export function createDiagnosticsPage(ui: Ui) {
             diagnostics.filter((row) => row.severity === "warning").length,
           ),
         ),
+        filtering
+          ? h(
+              "button",
+              {
+                className: "dsh-env-btn ghost",
+                type: "button",
+                title: "清空筛选",
+                onClick: () => {
+                  setSeverity("all");
+                  setQuery("");
+                },
+              },
+              "清空筛选",
+            )
+          : null,
         h(
           "button",
-          { className: "dsh-env-btn", onClick: openFix, disabled: scopeReadOnly },
+          {
+            className: "dsh-env-btn",
+            onClick: openFix,
+            disabled: scopeReadOnly || diagnostics.length === 0,
+          },
           icon("wrench", 12),
           "一键修复",
         ),

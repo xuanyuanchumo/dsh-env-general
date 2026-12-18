@@ -2071,11 +2071,7 @@
             ? h(RuntimeAddModal, {
                 initial: modal.initial,
                 onClose: () => setModal(null),
-                onDone: (message) => {
-                  setModal(null);
-                  notify(message);
-                  reload();
-                },
+                onDone: planDone,
               })
             : null,
           modal?.kind === "runtime-root"
@@ -2084,11 +2080,7 @@
                 notify,
                 onClose: () => setModal(null),
                 onChanged: () => reload(),
-                onDone: (message) => {
-                  setModal(null);
-                  notify(message);
-                  reload();
-                },
+                onDone: planDone,
               })
             : null,
           modal?.kind === "version-sources"
@@ -2124,11 +2116,7 @@
             ? h(RuntimeSelectModal, {
                 runtimes: modal.runtimes,
                 onClose: () => setModal(null),
-                onDone: (message) => {
-                  setModal(null);
-                  notify(message);
-                  reload();
-                },
+                onDone: planDone,
               })
             : null,
           modal?.kind === "project"
@@ -2140,11 +2128,7 @@
                     preview,
                     title: "确认激活项目",
                   }),
-                onDone: (message) => {
-                  setModal(null);
-                  notify(message);
-                  reload();
-                },
+                onDone: planDone,
               })
             : null,
           modal?.kind === "project-activate"
@@ -2152,11 +2136,7 @@
                 preview: modal.preview,
                 title: modal.title,
                 onClose: () => setModal(null),
-                onDone: (message) => {
-                  setModal(null);
-                  notify(message);
-                  reload();
-                },
+                onDone: planDone,
               })
             : null,
           modal?.kind === "feedback"
@@ -3419,13 +3399,15 @@
         const [origin, setOrigin] = useState("");
         const [globs, setGlobs] = useState("");
         const [busy, setBusy] = useState("");
+        const busyRef = React.useRef(false);
         const [error, setError] = useState("");
         const submit = async () => {
-          if (busy) return;
+          if (busyRef.current) return;
           if (!name.trim() || !origin.trim()) {
             setError("项目名与根目录都不能为空");
             return;
           }
+          busyRef.current = true;
           setBusy("save");
           setError("");
           try {
@@ -3442,15 +3424,17 @@
           } catch (reason) {
             setError(errorText(reason));
           } finally {
+            busyRef.current = false;
             setBusy("");
           }
         };
         const activate = async () => {
-          if (busy) return;
+          if (busyRef.current) return;
           if (!origin.trim()) {
             setError("请先填写根目录，再读取 .dshenv.toml");
             return;
           }
+          busyRef.current = true;
           setBusy("activate");
           setError("");
           try {
@@ -3477,6 +3461,7 @@
           } catch (reason) {
             setError(errorText(reason));
           } finally {
+            busyRef.current = false;
             setBusy("");
           }
         };
@@ -3530,6 +3515,7 @@
               placeholder: "例如 dsh-env-general",
               onChange: (event) => setName(event.target.value),
               autoFocus: true,
+              disabled: Boolean(busy),
             }),
           ),
           h(
@@ -3541,6 +3527,7 @@
               value: origin,
               placeholder: "D:\\Projects\\demo",
               onChange: (event) => setOrigin(event.target.value),
+              disabled: Boolean(busy),
             }),
           ),
           h(
@@ -3553,6 +3540,7 @@
               rows: 3,
               placeholder: "每行一个，例如 packages/**",
               onChange: (event) => setGlobs(event.target.value),
+              disabled: Boolean(busy),
             }),
             h(
               "div",
@@ -3576,6 +3564,7 @@
       function ProjectActivateModal(props) {
         const { preview, title, onClose, onDone } = props;
         const [busy, setBusy] = useState(false);
+        const busyRef = React.useRef(false);
         const [error, setError] = useState("");
         const rows = [
           ...(Array.isArray(preview?.set) ? preview.set : []).map((row) => ({
@@ -3590,6 +3579,8 @@
         ];
         const conflict = typeof preview?.conflict === "string" ? preview.conflict : "";
         const activate = async () => {
+          if (busyRef.current || conflict) return;
+          busyRef.current = true;
           setBusy(true);
           setError("");
           try {
@@ -3604,6 +3595,7 @@
           } catch (reason) {
             setError(errorText(reason));
           } finally {
+            busyRef.current = false;
             setBusy(false);
           }
         };
@@ -8150,12 +8142,28 @@
         const [data, setData] = useState(null);
         const [error, setError] = useState("");
         useEffect(() => {
-          callTool("env_get", {
-            scope,
-            key: keyName,
-          })
-            .then(setData)
-            .catch((reason) => setError(errorText(reason)));
+          let active = true;
+          const controller = new AbortController();
+          setData(null);
+          setError("");
+          callTool(
+            "env_get",
+            {
+              scope,
+              key: keyName,
+            },
+            { signal: controller.signal },
+          )
+            .then((next) => {
+              if (active) setData(next);
+            })
+            .catch((reason) => {
+              if (active && !controller.signal.aborted) setError(errorText(reason));
+            });
+          return () => {
+            active = false;
+            controller.abort();
+          };
         }, [scope, keyName]);
         const stateText = {
           winner: t("生效"),
@@ -8294,7 +8302,9 @@
                   ),
                 ),
               )
-            : h("div", { className: "dsh-env-muted" }, t("正在解析来源…")),
+            : error
+              ? null
+              : h("div", { className: "dsh-env-muted" }, t("正在解析来源…")),
         );
       }
       function ImportModal(props) {
@@ -8303,21 +8313,38 @@
         const [secret, setSecret] = useState(false);
         const [fileName, setFileName] = useState("");
         const [busy, setBusy] = useState(false);
+        const busyRef = React.useRef(false);
+        const pickSeq = React.useRef(0);
         const [error, setError] = useState("");
+        useEffect(
+          () => () => {
+            pickSeq.current += 1;
+          },
+          [],
+        );
         const pick = (event) => {
           const file = event.target.files && event.target.files[0];
+          event.target.value = "";
           if (!file) return;
+          const seq = ++pickSeq.current;
           setFileName(file.name);
+          setError("");
           const reader = new FileReader();
-          reader.onload = () => setText(String(reader.result || ""));
-          reader.onerror = () => setError("读取文件失败");
+          reader.onload = () => {
+            if (seq === pickSeq.current) setText(String(reader.result || ""));
+          };
+          reader.onerror = () => {
+            if (seq === pickSeq.current) setError("读取文件失败");
+          };
           reader.readAsText(file);
         };
         const submit = async () => {
+          if (busyRef.current) return;
           if (!text.trim()) {
             setError("请粘贴 .env 内容或选择文件");
             return;
           }
+          busyRef.current = true;
           setBusy(true);
           setError("");
           try {
@@ -8331,6 +8358,7 @@
           } catch (reason) {
             setError(errorText(reason));
           } finally {
+            busyRef.current = false;
             setBusy(false);
           }
         };
@@ -8380,7 +8408,7 @@
               "label",
               {
                 className: "dsh-env-btn",
-                style: { cursor: "pointer" },
+                style: { cursor: busy ? "not-allowed" : "pointer" },
               },
               icon("upload", 13),
               "选择文件",
@@ -8389,6 +8417,7 @@
                 accept: ".env,.txt,text/plain",
                 style: { display: "none" },
                 onChange: pick,
+                disabled: busy,
               }),
             ),
           ),
@@ -8405,6 +8434,7 @@
                 fontFamily: 'var(--ds-font-family-code,"SFMono-Regular",Consolas,monospace)',
               },
               onChange: (event) => setText(event.target.value),
+              disabled: busy,
             }),
           ),
           h(
@@ -8414,6 +8444,7 @@
               type: "checkbox",
               checked: secret,
               onChange: (event) => setSecret(event.target.checked),
+              disabled: busy,
             }),
             "把本次导入的所有值标记为密钥",
           ),
@@ -8557,6 +8588,7 @@
                     key: id,
                     type: "button",
                     className: format === id ? "active" : "",
+                    "aria-pressed": format === id,
                     onClick: () => setFormat(String(id)),
                   },
                   label,
@@ -9747,6 +9779,7 @@
                 {
                   type: "button",
                   className: auditScoped ? "" : "active",
+                  "aria-pressed": !auditScoped,
                   onClick: () => setAuditScoped(false),
                 },
                 t("audit.scopeAll"),
@@ -9756,6 +9789,7 @@
                 {
                   type: "button",
                   className: auditScoped ? "active" : "",
+                  "aria-pressed": auditScoped,
                   onClick: () => setAuditScoped(true),
                 },
                 t("audit.scopeCurrent"),
@@ -9776,7 +9810,7 @@
               {
                 className: "dsh-env-btn ghost",
                 onClick: () => downloadAudit(opFilter),
-                disabled: !rawRecords.length,
+                disabled: !rawRecords.length || auditBusy,
               },
               icon("download", 12),
               "下载 JSON",
@@ -9786,7 +9820,7 @@
               {
                 className: "dsh-env-btn ghost",
                 onClick: () => downloadAuditCsv(opFilter),
-                disabled: !rawRecords.length,
+                disabled: !rawRecords.length || auditBusy,
               },
               icon("download", 12),
               "下载 CSV",
@@ -9977,6 +10011,7 @@
         const [severity, setSeverity] = useState("all");
         const [query, setQuery] = useState("");
         const keyword = query.trim().toLowerCase();
+        const filtering = severity !== "all" || Boolean(keyword);
         const shown = diagnostics.filter((row) => {
           if (severity !== "all" && row.severity !== severity) return false;
           if (!keyword) return true;
@@ -10043,12 +10078,27 @@
                 diagnostics.filter((row) => row.severity === "warning").length,
               ),
             ),
+            filtering
+              ? h(
+                  "button",
+                  {
+                    className: "dsh-env-btn ghost",
+                    type: "button",
+                    title: "清空筛选",
+                    onClick: () => {
+                      setSeverity("all");
+                      setQuery("");
+                    },
+                  },
+                  "清空筛选",
+                )
+              : null,
             h(
               "button",
               {
                 className: "dsh-env-btn",
                 onClick: openFix,
-                disabled: scopeReadOnly,
+                disabled: scopeReadOnly || diagnostics.length === 0,
               },
               icon("wrench", 12),
               "一键修复",
@@ -11129,6 +11179,8 @@
         } = props;
         const [installedFilter, setInstalledFilter] = useState("all");
         const [customizeOpen, setCustomizeOpen] = useState(false);
+        const [probing, setProbing] = useState("");
+        const probingRef = React.useRef("");
         const allRows = data?.runtimes || [];
         const shownRows = orderRuntimeRows(visibleRuntimes, runtimePrefs.order)
           .filter((row) => {
@@ -11324,7 +11376,7 @@
               h(
                 "span",
                 { className: "dsh-env-muted" },
-                runtimeQuery
+                runtimeQuery || hiddenCount
                   ? `${shownRows.length} / ${allRows.length} 个运行时族`
                   : `${allRows.length} 个运行时族`,
               ),
@@ -11726,6 +11778,9 @@
                               {
                                 className: "dsh-env-btn ghost",
                                 onClick: async () => {
+                                  if (probingRef.current) return;
+                                  probingRef.current = row.id;
+                                  setProbing(row.id);
                                   try {
                                     const detected = await callTool("runtime_detect", {
                                       runtimeId: row.id,
@@ -11737,9 +11792,14 @@
                                     );
                                   } catch (reason) {
                                     notify(errorText(reason), "error");
+                                  } finally {
+                                    probingRef.current = "";
+                                    setProbing("");
                                   }
                                 },
+                                disabled: Boolean(probing),
                               },
+                              probing === row.id ? h("span", { className: "dsh-env-spin" }) : null,
                               "探测",
                             ),
                             row.custom
@@ -13676,6 +13736,7 @@
             }),
             signal: options?.signal,
           });
+          cache.clear();
           if (isWriteTool(name, args)) notifyChanged();
           return result;
         } finally {

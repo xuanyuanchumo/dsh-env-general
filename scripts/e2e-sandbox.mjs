@@ -1011,9 +1011,19 @@ async function main() {
       "diagnostics search empty state",
       emptyText.includes("没有匹配的诊断项。") || emptyText.includes("当前作用域没有诊断项。"),
     );
-    await diagSearch.fill("");
   } else {
     check("diagnostics search empty state", false, "diagnostics search missing");
+  }
+  const diagClear = page.getByText("清空筛选", { exact: true }).first();
+  if ((await diagSearch.count()) && (await diagClear.count())) {
+    await diagClear.click({ force: true });
+    await page.waitForTimeout(150);
+    check(
+      "diagnostics filter clear control",
+      (await diagSearch.inputValue()) === "" && (await diagClear.count()) === 0,
+    );
+  } else {
+    check("diagnostics filter clear control", false, "diagnostics clear control missing");
   }
   await page.getByText("快照", { exact: true }).first().click({ force: true });
   await page.waitForTimeout(400);

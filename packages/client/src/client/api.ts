@@ -365,6 +365,10 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
         body: JSON.stringify({ name, args }),
         signal: options?.signal,
       });
+      // Subscribers wake synchronously and often issue a GET immediately. Drop
+      // cached reads before notifying so that follow-up request cannot send a
+      // pre-write ETag and be answered with a stale 304.
+      cache.clear();
       if (isWriteTool(name, args)) notifyChanged();
       return result;
     } finally {

@@ -12,6 +12,7 @@ export function createProjectActivateModal(ui: Ui) {
   function ProjectActivateModal(props: AnyProps) {
     const { preview, title, onClose, onDone } = props;
     const [busy, setBusy] = useState(false);
+    const busyRef = React.useRef(false);
     const [error, setError] = useState("");
     const rows: AnyRecord[] = [
       ...(Array.isArray(preview?.set) ? preview.set : []).map((row: AnyRecord) => ({
@@ -26,6 +27,8 @@ export function createProjectActivateModal(ui: Ui) {
     ];
     const conflict = typeof preview?.conflict === "string" ? preview.conflict : "";
     const activate = async () => {
+      if (busyRef.current || conflict) return;
+      busyRef.current = true;
       setBusy(true);
       setError("");
       try {
@@ -42,6 +45,7 @@ export function createProjectActivateModal(ui: Ui) {
       } catch (reason) {
         setError(errorText(reason));
       } finally {
+        busyRef.current = false;
         setBusy(false);
       }
     };
