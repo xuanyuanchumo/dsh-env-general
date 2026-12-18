@@ -3,7 +3,7 @@ import Schema from "@deepseek-ai/schemastery";
 import { type ApplyResult } from "dsh-env-core";
 import { type RuntimeJobView } from "./jobs.js";
 import { type PathProbeResult, type VersionRunner } from "./pathprobe.js";
-import { type AdapterId, type InstallResult, type PathResolution, type PathScanSettings, type RuntimeConfigurePatch, type RuntimeLockApplyResult, type RuntimeLockExportResult, type RuntimeLockVerifyResult, type RuntimeScan, type RuntimeSpec, type RuntimeView, type SourceProbe, type SourceSpec, type SourceView, type UpdateReport, type UpdateResult, type UseResult, type VersionInfo } from "./types.js";
+import { type AdapterId, type InstallResult, type PathResolution, type PathScanSettings, type RuntimeConfigurePatch, type RuntimeLockApplyResult, type RuntimeLockExportResult, type RuntimeLockVerifyResult, type RuntimeScan, type RuntimeSpec, type RuntimeView, type RuntimeVersionsResult, type SourceProbe, type SourceSpec, type SourceView, type UpdateReport, type UpdateResult, type UseResult } from "./types.js";
 import { type VersionPin } from "./version-files.js";
 import { type MetricAuditRow, type RuntimeMetrics } from "./metrics.js";
 /** Plugin configuration. */
@@ -272,10 +272,7 @@ export declare class EnvRuntimeService extends Service {
     versions(id: string, options?: {
         prerelease?: boolean;
         force?: boolean;
-    }): Promise<{
-        versions: VersionInfo[];
-        warning?: string;
-    }>;
+    }): Promise<RuntimeVersionsResult>;
     /**
      * Scan a project's ecosystem version files and resolve each pin against the
      * versions already installed for this plugin. This is read-only: it does not

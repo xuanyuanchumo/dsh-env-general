@@ -1,11 +1,12 @@
 import type { ProjectView } from "../contracts.js";
 import type { OverviewPageProps, Ui } from "../types.js";
 import { errorText } from "../types.js";
+import { sameUiPath } from "../runtime-paths.js";
 import { moveListItem } from "../ui-prefs.js";
 import type { OverviewMetricId, OverviewPrefs, OverviewSectionId } from "../ui-prefs.js";
 
 export function createOverviewPage(ui: Ui) {
-  const { React, h, icon, badge, formatTime, t, useState } = ui;
+  const { React, h, icon, badge, formatTime, t, useState, scopeLabelOf } = ui;
   return function OverviewPage(props: OverviewPageProps) {
     const {
       data,
@@ -23,6 +24,9 @@ export function createOverviewPage(ui: Ui) {
       resetOverviewPrefs,
       setModal,
       setTab,
+      setVariableMode,
+      setFilter,
+      setKindFilter,
       openVersions,
       openInstall,
       openProject,
@@ -38,6 +42,68 @@ export function createOverviewPage(ui: Ui) {
     const [projectBusy, setProjectBusy] = useState("");
     const [pendingDelete, setPendingDelete] = useState("");
     const [customizeOpen, setCustomizeOpen] = useState(false);
+    const [jobBusy, setJobBusy] = useState("");
+    const navigateMetric = (id: OverviewMetricId) => {
+      if (id === "effective") {
+        setVariableMode("effective");
+        setFilter("");
+        setKindFilter("all");
+        setTab("variables");
+      } else if (id === "system") {
+        setVariableMode("system");
+        setFilter("");
+        setKindFilter("all");
+        setTab("variables");
+      } else if (id === "diagnostics") {
+        setTab("diagnostics");
+      } else if (id === "snapshots") {
+        setTab("snapshots");
+      } else {
+        setTab("runtimes");
+      }
+    };
+    const cardProps = (id: OverviewMetricId) => ({
+      className: "dsh-env-card dsh-env-card-link",
+      title: t("点击查看"),
+      onClick: () => navigateMetric(id),
+    });
+    const metricHeader = (id: OverviewMetricId, iconName: string, label: string) =>
+      h(
+        "div",
+        { className: "dsh-env-metric-head" },
+        h("div", { className: "dsh-env-metric-label" }, icon(iconName, 14), label),
+        h(
+          "button",
+          {
+            type: "button",
+            className: "dsh-env-metric-jump",
+            title: t("点击查看"),
+            "aria-label": label + " · " + t("点击查看"),
+            onClick: (event: any) => {
+              event.stopPropagation();
+              navigateMetric(id);
+            },
+          },
+          "→",
+        ),
+      );
+    const runJob = async (jobId: string, action: "cancel" | "retry") => {
+      if (!jobId) return;
+      setJobBusy(jobId + ":" + action);
+      try {
+        await callTool("runtime_job", {
+          action,
+          jobId,
+          ...(action === "cancel" ? { reason: "cancel from overview panel" } : {}),
+        });
+        notify(action === "cancel" ? "已请求取消后台任务" : "已重试后台任务");
+        await load();
+      } catch (reason) {
+        notify(errorText(reason), "error");
+      } finally {
+        setJobBusy("");
+      }
+    };
     const updateOverview = (patch: Partial<OverviewPrefs>) =>
       setOverviewPrefs({ ...overviewPrefs, ...patch });
     const toggleMetric = (id: OverviewMetricId) => {
@@ -136,8 +202,8 @@ export function createOverviewPage(ui: Ui) {
     const metricCards: Record<OverviewMetricId, any> = {
       effective: h(
         "div",
-        { className: "dsh-env-card" },
-        h("div", { className: "dsh-env-metric-label" }, icon("layers", 14), "生效变量"),
+        cardProps("effective"),
+        metricHeader("effective", "layers", "生效变量"),
         h(
           "div",
           { className: "dsh-env-metric-value" },
@@ -159,8 +225,8 @@ export function createOverviewPage(ui: Ui) {
       ),
       runtimes: h(
         "div",
-        { className: "dsh-env-card" },
-        h("div", { className: "dsh-env-metric-label" }, icon("box", 14), "运行时"),
+        cardProps("runtimes"),
+        metricHeader("runtimes", "box", "运行时"),
         h(
           "div",
           { className: "dsh-env-metric-value" },
@@ -176,8 +242,8 @@ export function createOverviewPage(ui: Ui) {
       ),
       system: h(
         "div",
-        { className: "dsh-env-card" },
-        h("div", { className: "dsh-env-metric-label" }, icon("terminal", 14), "系统环境"),
+        cardProps("system"),
+        metricHeader("system", "terminal", "系统环境"),
         h(
           "div",
           { className: "dsh-env-metric-value" },
@@ -193,7 +259,11 @@ export function createOverviewPage(ui: Ui) {
               {
                 className: "dsh-env-link",
                 style: { marginLeft: "6px" },
-                onClick: () => void reloadOsStatus(),
+                onClick: (event: any) => {
+                  event.stopPropagation();
+                  void reloadOsStatus();
+                },
+                onKeyDown: (event: any) => event.stopPropagation(),
               },
               t("overview.os.retry"),
             ),
@@ -201,8 +271,8 @@ export function createOverviewPage(ui: Ui) {
       ),
       diagnostics: h(
         "div",
-        { className: "dsh-env-card" },
-        h("div", { className: "dsh-env-metric-label" }, icon("alert", 14), "诊断"),
+        cardProps("diagnostics"),
+        metricHeader("diagnostics", "alert", "诊断"),
         h(
           "div",
           { className: "dsh-env-metric-value" },
@@ -218,8 +288,8 @@ export function createOverviewPage(ui: Ui) {
       ),
       snapshots: h(
         "div",
-        { className: "dsh-env-card" },
-        h("div", { className: "dsh-env-metric-label" }, icon("clock", 14), "快照"),
+        cardProps("snapshots"),
+        metricHeader("snapshots", "clock", "快照"),
         h(
           "div",
           { className: "dsh-env-metric-value" },
@@ -466,6 +536,20 @@ export function createOverviewPage(ui: Ui) {
                 },
                 row.root || "未探测到根目录",
               ),
+              row.adapter !== "native" && row.nativeRoot && !sameUiPath(row.nativeRoot, row.root)
+                ? h(
+                    "div",
+                    {
+                      className: "dsh-env-muted dsh-env-runtime-root dsh-env-runtime-native-root",
+                      title: row.nativeRoot,
+                    },
+                    "内置下载/回退根：" +
+                      row.nativeRoot +
+                      ((row.nativeInstalled || []).length
+                        ? " · " + (row.nativeInstalled || []).length + " 个内置版本"
+                        : ""),
+                  )
+                : null,
               h("div", { className: "dsh-env-runtime-meta" }, h("span", null, row.envKey || "—")),
               h(
                 "div",
@@ -627,6 +711,29 @@ export function createOverviewPage(ui: Ui) {
                 }`,
               ),
             ),
+            row.id && row.status === "running"
+              ? h(
+                  "button",
+                  {
+                    className: "dsh-env-link",
+                    style: { marginLeft: "auto" },
+                    disabled: jobBusy === row.id + ":cancel",
+                    onClick: () => runJob(row.id, "cancel"),
+                  },
+                  "取消",
+                )
+              : row.id && (row.status === "failed" || row.status === "interrupted")
+                ? h(
+                    "button",
+                    {
+                      className: "dsh-env-link",
+                      style: { marginLeft: "auto" },
+                      disabled: jobBusy === row.id + ":retry",
+                      onClick: () => runJob(row.id, "retry"),
+                    },
+                    "重试",
+                  )
+                : null,
           ),
         )
       : h(
@@ -650,7 +757,7 @@ export function createOverviewPage(ui: Ui) {
                 h(
                   "div",
                   { className: "dsh-env-diag-meta" },
-                  `${row.scope} · ${row.code}` + (row.key ? ` · ${row.key}` : ""),
+                  `${scopeLabelOf(row.scope)} · ${row.code}` + (row.key ? ` · ${row.key}` : ""),
                 ),
               ),
             ),
@@ -682,7 +789,7 @@ export function createOverviewPage(ui: Ui) {
                 h(
                   "div",
                   { className: "dsh-env-diag-meta" },
-                  `${row.scope} · ${formatTime(row.ts)} · ${row.actor || "unknown"}`,
+                  `${scopeLabelOf(row.scope)} · ${formatTime(row.ts)} · ${row.actor || "unknown"}`,
                 ),
               ),
             ),
@@ -757,7 +864,11 @@ export function createOverviewPage(ui: Ui) {
               { className: "dsh-env-grid" },
               overviewPrefs.metrics.map((id) => metricCards[id]),
             )
-          : null,
+          : h(
+              "div",
+              { className: "dsh-env-empty" },
+              "所有指标卡片已隐藏，可在「自定义总览」中重新显示。",
+            ),
         data?.warnings?.length
           ? h(
               "div",

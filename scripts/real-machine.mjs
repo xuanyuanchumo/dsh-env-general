@@ -34,16 +34,18 @@ try {
   if (platform === "win32") {
     const before = await readWindows("user");
     const beforeDigest = digest(before);
+    const system = await readWindows("sys");
     check(
       "HKCU environment readable",
       Object.keys(before).length > 0,
       `${Object.keys(before).length} values`,
     );
     check(
-      "HKCU carries PATH",
-      Object.keys(before).some((key) => key.toUpperCase() === "PATH"),
+      "registry carries PATH",
+      [before, system].some((scope) =>
+        Object.keys(scope).some((key) => key.toUpperCase() === "PATH"),
+      ),
     );
-    const system = await readWindows("sys");
     check(
       "HKLM environment readable",
       Object.keys(system).length > 0,
@@ -180,9 +182,20 @@ try {
     id: row.id,
     adapter: row.adapter,
     installed: row.installed.length,
+    nativeInstalled: row.nativeInstalled?.length ?? 0,
     active: row.active ?? null,
   }));
   console.log(JSON.stringify(report));
+  check(
+    "runtime root metadata on real host",
+    rows.every(
+      (row) =>
+        typeof row.nativeRoot === "string" &&
+        row.nativeRoot.length > 0 &&
+        Array.isArray(row.nativeInstalled) &&
+        (row.adapter === "native" || Boolean(row.adapterRoot)),
+    ),
+  );
   const detected = await runtime.detect("node");
   check(
     "node binary detected from real host",

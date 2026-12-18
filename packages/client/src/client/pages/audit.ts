@@ -212,6 +212,9 @@ export function createAuditPage(ui: Ui) {
                 const added = diff.filter((item) => item.action === "add").length;
                 const changed = diff.filter((item) => item.action === "update").length;
                 const removed = diff.filter((item) => item.action === "remove").length;
+                const diffKeys = diff
+                  .map((item) => item.key)
+                  .filter((key): key is string => Boolean(key));
                 return h(
                   "tr",
                   { key: row.seq },
@@ -234,6 +237,22 @@ export function createAuditPage(ui: Ui) {
                       added ? badge(`+${added}`, "success") : null,
                       changed ? badge(`~${changed}`, "warn") : null,
                       removed ? badge(`-${removed}`, "error") : null,
+                      diffKeys.length
+                        ? h(
+                            "span",
+                            {
+                              className: "dsh-env-muted",
+                              title: diffKeys.join(", "),
+                              style: {
+                                maxWidth: "180px",
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              },
+                            },
+                            diffKeys.slice(0, 3).join(", ") + (diffKeys.length > 3 ? " …" : ""),
+                          )
+                        : null,
                       diff.length
                         ? null
                         : h(

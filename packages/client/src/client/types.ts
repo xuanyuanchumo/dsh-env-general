@@ -162,6 +162,9 @@ export type OverviewPageProps = Pick<
   | "resetOverviewPrefs"
   | "setModal"
   | "setTab"
+  | "setVariableMode"
+  | "setFilter"
+  | "setKindFilter"
   | "openVersions"
   | "openInstall"
   | "openProject"
@@ -239,7 +242,7 @@ export type RuntimePageProps = Pick<
   | "notify"
 >;
 
-export type SnapshotsPageProps = Pick<PanelModel, "data" | "openRollback">;
+export type SnapshotsPageProps = Pick<PanelModel, "data" | "scope" | "openRollback">;
 
 export type DiagnosticsPageProps = Pick<
   PanelModel,

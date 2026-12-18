@@ -256,6 +256,7 @@ export function createRuntimeEditor(ui: Ui) {
           ? "id 不可改；保存会用新字段覆盖该自定义族，已安装版本与锁不受影响。"
           : "不改插件代码即可登记一个新族；同 id 再次保存会覆盖。PATH 模板留空时使用 home 变量引用。",
       ),
+      h("div", { className: "dsh-env-customize-label", style: { marginTop: "10px" } }, "基础信息"),
       h(
         "div",
         { className: "dsh-env-field" },
@@ -321,13 +322,48 @@ export function createRuntimeEditor(ui: Ui) {
         "div",
         { className: "dsh-env-field" },
         h("label", null, "适配器（可选）"),
-        h("input", { ...field("adapter"), placeholder: "native / nvm / pyenv / rustup" }),
+        h(
+          "select",
+          { ...field("adapter") },
+          Array.from(
+            new Set([
+              "",
+              "auto",
+              "native",
+              "nvm",
+              "fnm",
+              "volta",
+              "sdkman",
+              "pyenv",
+              "pyenv-win",
+              "gvm",
+              "rustup",
+              form.adapter || "",
+            ]),
+          ).map((value) =>
+            h(
+              "option",
+              { key: value || "default", value },
+              value === "" ? "跟随默认（auto）" : value,
+            ),
+          ),
+        ),
+        h(
+          "div",
+          { className: "dsh-env-muted" },
+          "自定义族通常使用 native 内置下载；已接入外部管理器的族可选择对应适配器。",
+        ),
       ),
       h(
         "div",
         { className: "dsh-env-field" },
         h("label", null, "版本参数"),
         h("input", { ...field("versionArgs"), placeholder: "--version" }),
+      ),
+      h(
+        "div",
+        { className: "dsh-env-customize-label", style: { marginTop: "12px" } },
+        "PATH 与命令",
       ),
       h(
         "div",
@@ -366,6 +402,7 @@ export function createRuntimeEditor(ui: Ui) {
           placeholder: "npm=bin/npm-cli.js\nnpx=bin/npx-cli.js",
         }),
       ),
+      h("div", { className: "dsh-env-customize-label", style: { marginTop: "12px" } }, "探测选项"),
       h(
         "label",
         { className: "dsh-env-check" },
@@ -393,7 +430,7 @@ export function createRuntimeEditor(ui: Ui) {
   }
 
   function RuntimeRootModal(props: AnyProps) {
-    const { initial, onClose, onDone } = props;
+    const { initial, onClose, onDone, notify, onChanged } = props;
     const currentAdapter = initial.adapter || "native";
     const managers: Record<string, string[]> = {
       node: ["nvm", "fnm", "volta"],
@@ -416,14 +453,30 @@ export function createRuntimeEditor(ui: Ui) {
     const [additionalRoot, setAdditionalRoot] = useState("");
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState("");
-    const extraRoots: string[] = Array.isArray(initial?.extraRoots) ? initial.extraRoots : [];
-    const additional = (Array.isArray(initial?.installRoots) ? initial.installRoots : []).filter(
-      (item: string) => item !== initial?.root,
+    const [extraRoots, setExtraRoots] = useState<string[]>(() =>
+      Array.isArray(initial?.extraRoots) ? initial.extraRoots : [],
     );
-    const previewAdapter = adapter === "auto" ? currentAdapter : adapter;
+    const configuredRoots = (
+      Array.isArray(initial?.installRoots) ? initial.installRoots : []
+    ).filter((item: string) => item !== initial?.root && !extraRoots.includes(item));
+    const additional = [...configuredRoots, ...extraRoots];
+    const previewAdapter = adapter === "auto" ? initial.defaultAdapter || currentAdapter : adapter;
     const rootEditable = previewAdapter === "native";
     const defaultEnvKey = initial.defaultEnvKey || initial.envKey || "";
     const defaultRoot = initial.defaultRoot || initial.root || "";
+    const nativeRoot = initial.nativeRoot || defaultRoot;
+    const adapterRoot =
+      initial.adapterRoot || (currentAdapter === "native" ? nativeRoot : initial.root || "");
+    const nativeInstalled: string[] = Array.isArray(initial.nativeInstalled)
+      ? initial.nativeInstalled
+      : [];
+    const previewRoot = rootEditable
+      ? root.trim() || defaultRoot
+      : previewAdapter === currentAdapter
+        ? previewAdapter === "native"
+          ? nativeRoot
+          : initial.root || "—"
+        : "";
     const adapterLabel = (value: string) =>
       value === "auto"
         ? "跟随宿主机（自动探测）"
@@ -459,7 +512,10 @@ export function createRuntimeEditor(ui: Ui) {
           action: "add",
           root: value,
         });
-        onDone(`已把 ${value} 加入 ${initial.id} 的只读扫描根`);
+        setExtraRoots((current) => (current.includes(value) ? current : [...current, value]));
+        setAdditionalRoot("");
+        notify?.("已加入只读扫描根：" + value);
+        onChanged?.();
       } catch (reason) {
         setError(errorText(reason));
       } finally {
@@ -475,7 +531,9 @@ export function createRuntimeEditor(ui: Ui) {
           action: "remove",
           root: value,
         });
-        onDone(`已从 ${initial.id} 移除扫描根 ${value}`);
+        setExtraRoots((current) => current.filter((item) => item !== value));
+        notify?.("已移除只读扫描根：" + value);
+        onChanged?.();
       } catch (reason) {
         setError(errorText(reason));
       } finally {
@@ -501,15 +559,55 @@ export function createRuntimeEditor(ui: Ui) {
       },
       h(
         "div",
-        { className: "dsh-env-muted", style: { marginBottom: "8px" } },
-        "当前生效根：" + (initial.root || "—") + " · " + currentAdapter,
+        {
+          className: "dsh-env-install-target dsh-env-root-summary",
+          style: { marginBottom: "10px" },
+        },
+        h(
+          "div",
+          null,
+          "当前生效根：",
+          h("code", { className: "dsh-env-code", title: initial.root || "" }, initial.root || "—"),
+          " · " + currentAdapter,
+        ),
+        currentAdapter !== "native"
+          ? h(
+              "div",
+              null,
+              "外部管理器根：",
+              h("code", { className: "dsh-env-code", title: adapterRoot }, adapterRoot || "—"),
+            )
+          : null,
+        h(
+          "div",
+          null,
+          "内置安装/下载回退根：",
+          h("code", { className: "dsh-env-code", title: nativeRoot }, nativeRoot || "—"),
+          nativeInstalled.length ? " · 已有 " + nativeInstalled.length + " 个内置版本" : "",
+        ),
+        nativeInstalled.length
+          ? h(
+              "div",
+              { className: "dsh-env-muted" },
+              "内置根已有版本：" + nativeInstalled.join("、"),
+            )
+          : null,
+        previewAdapter !== currentAdapter
+          ? h(
+              "div",
+              { className: "dsh-env-muted" },
+              "保存后切换为：" +
+                adapterLabel(previewAdapter) +
+                (previewAdapter === "native" && previewRoot ? "，新版本写入 " + previewRoot : ""),
+            )
+          : null,
       ),
       h(
         "div",
         { className: "dsh-env-muted", style: { marginBottom: "10px" } },
         rootEditable
           ? "覆盖只影响后续安装与扫描，旧根里的版本不会自动移动；清空并保存可恢复默认根。"
-          : "当前主安装根由外部管理器持有；可添加只读扫描根，或把安装方式切换为内置后自定义主根。",
+          : "当前主安装根由外部管理器持有；外部安装失败时，内置下载会写入上方的内置下载/回退根。可添加只读扫描根，或把安装方式切换为内置后自定义主根。",
       ),
       h(
         "div",
@@ -557,6 +655,11 @@ export function createRuntimeEditor(ui: Ui) {
               "div",
               { className: "dsh-env-muted", title: defaultRoot },
               "默认根：" + (defaultRoot || "—"),
+            ),
+            h(
+              "div",
+              { className: "dsh-env-muted", title: previewRoot },
+              "新版本写入：" + (previewRoot || "—") + " / <版本>",
             ),
           )
         : null,

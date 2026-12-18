@@ -1,6 +1,7 @@
 import type { RuntimePageProps, Ui } from "../types.js";
 import { errorText } from "../types.js";
 import { runtimeUseArgs } from "../runtime-use.js";
+import { sameUiPath } from "../runtime-paths.js";
 import { moveListItem, normalizedRuntimeOrder, orderRuntimeRows } from "../ui-prefs.js";
 import type { RuntimePrefs } from "../ui-prefs.js";
 
@@ -213,110 +214,119 @@ export function createRuntimePage(ui: Ui) {
       React.Fragment,
       null,
       h(
-        "div",
-        { className: "dsh-env-section dsh-env-runtime-toolbar" },
-        h("div", { className: "dsh-env-section-title" }, "运行时与版本"),
-        h(
-          "span",
-          { className: "dsh-env-muted" },
-          runtimeQuery
-            ? `${shownRows.length} / ${allRows.length} 个运行时族`
-            : `${allRows.length} 个运行时族`,
-        ),
-        hiddenCount
-          ? h(
-              "span",
-              { className: "dsh-env-muted" },
-              "已隐藏 ",
-              h("span", { className: "dsh-env-count" }, String(hiddenCount)),
-            )
-          : null,
+        React.Fragment,
+        null,
         h(
           "div",
-          { className: "dsh-env-segment", role: "group", "aria-label": "按安装状态筛选" },
-          filterButton("all", "全部", allRows.length),
-          filterButton("installed", "已安装", installedCount),
-          filterButton("empty", "未安装", emptyCount),
-        ),
-        h("input", {
-          className: "dsh-env-input",
-          style: { maxWidth: "180px" },
-          value: runtimeFilter,
-          placeholder: "搜索 id / 名称 / 适配器",
-          "aria-label": "搜索运行时",
-          onChange: (event: any) => setRuntimeFilter(event.target.value),
-        }),
-        runtimeQuery
-          ? h(
-              "button",
-              {
-                className: "dsh-env-link",
-                onClick: () => setRuntimeFilter(""),
-                title: "清除运行时搜索",
-              },
-              "清除",
-            )
-          : null,
-        h(
-          "button",
-          {
-            className: "dsh-env-link",
-            onClick: runUpdateCheck,
-            disabled: updateBusy,
-            title: "批量读取版本索引，只检查不安装",
-          },
-          updateBusy ? h("span", { className: "dsh-env-spin" }) : icon("refresh", 12),
-          updateBusy ? "检查中…" : "检查更新",
-        ),
-        h(
-          "button",
-          {
-            className: "dsh-env-link",
-            onClick: () => setModal({ kind: "runtime-select", runtimes: allRows }),
-          },
-          "自选配置",
-        ),
-        h(
-          "button",
-          { className: "dsh-env-link", onClick: () => setModal({ kind: "runtime-add" }) },
-          "新增自定义",
+          { className: "dsh-env-section dsh-env-runtime-toolbar" },
+          h("div", { className: "dsh-env-section-title" }, "运行时与版本"),
+          h(
+            "span",
+            { className: "dsh-env-muted" },
+            runtimeQuery
+              ? `${shownRows.length} / ${allRows.length} 个运行时族`
+              : `${allRows.length} 个运行时族`,
+          ),
+          hiddenCount
+            ? h(
+                "span",
+                { className: "dsh-env-muted" },
+                "已隐藏 ",
+                h("span", { className: "dsh-env-count" }, String(hiddenCount)),
+              )
+            : null,
+          h(
+            "div",
+            { className: "dsh-env-segment", role: "group", "aria-label": "按安装状态筛选" },
+            filterButton("all", "全部", allRows.length),
+            filterButton("installed", "已安装", installedCount),
+            filterButton("empty", "未安装", emptyCount),
+          ),
+          h("input", {
+            className: "dsh-env-input",
+            style: { maxWidth: "180px" },
+            value: runtimeFilter,
+            placeholder: "搜索 id / 名称 / 适配器",
+            "aria-label": "搜索运行时",
+            onChange: (event: any) => setRuntimeFilter(event.target.value),
+          }),
+          runtimeQuery
+            ? h(
+                "button",
+                {
+                  className: "dsh-env-link",
+                  onClick: () => setRuntimeFilter(""),
+                  title: "清除运行时搜索",
+                },
+                "清除",
+              )
+            : null,
         ),
         h(
-          "button",
-          {
-            className: "dsh-env-link",
-            onClick: () =>
-              setModal({
-                kind: "runtime-import",
-                cwd: data?.activeProject?.cwd || data?.projects?.[0]?.origin || "",
-              }),
-            title: "只读扫描项目版本文件，预览后应用已安装版本",
-          },
-          "导入项目版本",
-        ),
-        h(
-          "button",
-          {
-            className: "dsh-env-link",
-            onClick: () =>
-              setModal({
-                kind: "runtime-lockfile",
-                cwd: data?.activeProject?.cwd || data?.projects?.[0]?.origin || "",
-              }),
-            title: "导出、校验或应用跨机器可复现的运行时锁文件",
-          },
-          "锁文件",
-        ),
-        h(
-          "button",
-          {
-            className: "dsh-env-btn ghost",
-            type: "button",
-            "aria-expanded": customizeOpen,
-            onClick: () => setCustomizeOpen(!customizeOpen),
-          },
-          icon("wrench", 13),
-          customizeOpen ? "完成" : "自定义界面",
+          "div",
+          { className: "dsh-env-toolbar dsh-env-runtime-actions" },
+          h(
+            "button",
+            {
+              className: "dsh-env-link",
+              onClick: runUpdateCheck,
+              disabled: updateBusy,
+              title: "批量读取版本索引，只检查不安装",
+            },
+            updateBusy ? h("span", { className: "dsh-env-spin" }) : icon("refresh", 12),
+            updateBusy ? "检查中…" : "检查更新",
+          ),
+          h(
+            "button",
+            {
+              className: "dsh-env-link",
+              onClick: () => setModal({ kind: "runtime-select", runtimes: allRows }),
+            },
+            "自选配置",
+          ),
+          h(
+            "button",
+            { className: "dsh-env-link", onClick: () => setModal({ kind: "runtime-add" }) },
+            "新增自定义",
+          ),
+          h(
+            "button",
+            {
+              className: "dsh-env-link",
+              onClick: () =>
+                setModal({
+                  kind: "runtime-import",
+                  cwd: data?.activeProject?.cwd || data?.projects?.[0]?.origin || "",
+                }),
+              title: "只读扫描项目版本文件，预览后应用已安装版本",
+            },
+            "导入项目版本",
+          ),
+          h(
+            "button",
+            {
+              className: "dsh-env-link",
+              onClick: () =>
+                setModal({
+                  kind: "runtime-lockfile",
+                  cwd: data?.activeProject?.cwd || data?.projects?.[0]?.origin || "",
+                }),
+              title: "导出、校验或应用跨机器可复现的运行时锁文件",
+            },
+            "锁文件",
+          ),
+          h("span", { style: { flex: 1 } }),
+          h(
+            "button",
+            {
+              className: "dsh-env-btn ghost",
+              type: "button",
+              "aria-expanded": customizeOpen,
+              onClick: () => setCustomizeOpen(!customizeOpen),
+            },
+            icon("wrench", 13),
+            customizeOpen ? "完成" : "自定义界面",
+          ),
         ),
       ),
       customizePanel,
@@ -393,6 +403,23 @@ export function createRuntimePage(ui: Ui) {
                         },
                         row.root || "未探测到根目录",
                       ),
+                      row.adapter !== "native" &&
+                        row.nativeRoot &&
+                        !sameUiPath(row.nativeRoot, row.root)
+                        ? h(
+                            "div",
+                            { className: "dsh-env-runtime-meta dsh-env-runtime-native-root" },
+                            "内置下载/回退根：",
+                            h(
+                              "span",
+                              { className: "dsh-env-runtime-root", title: row.nativeRoot },
+                              row.nativeRoot,
+                            ),
+                            (row.nativeInstalled || []).length
+                              ? " · " + (row.nativeInstalled || []).length + " 个内置版本"
+                              : "",
+                          )
+                        : null,
                       h(
                         "div",
                         { className: "dsh-env-runtime-meta" },
@@ -460,15 +487,22 @@ export function createRuntimePage(ui: Ui) {
                       "div",
                       { className: "dsh-env-chips" },
                       (row.installed || []).length
-                        ? (row.installed || []).map((version: string) =>
-                            h(
+                        ? (row.installed || []).map((version: string) => {
+                            const builtinFallback =
+                              row.adapter !== "native" &&
+                              (row.nativeInstalled || []).includes(version);
+                            return h(
                               "button",
                               {
                                 className:
                                   "dsh-env-chip" +
                                   ((row.scopeVersion || row.active) === version ? " active" : ""),
                                 key: version,
-                                title: row.locked === version ? "已锁定版本" : "使用此版本",
+                                title: builtinFallback
+                                  ? "位于内置下载/回退根，点击使用此版本"
+                                  : row.locked === version
+                                    ? "已锁定版本"
+                                    : "使用此版本",
                                 onClick: () =>
                                   setModal({
                                     kind: "confirm",
@@ -495,8 +529,11 @@ export function createRuntimePage(ui: Ui) {
                                   }),
                               },
                               version,
-                            ),
-                          )
+                              builtinFallback
+                                ? h("span", { className: "dsh-env-chip-tag" }, "内置")
+                                : null,
+                            );
+                          })
                         : h("span", { className: "dsh-env-muted" }, "尚未安装"),
                     ),
                   ),

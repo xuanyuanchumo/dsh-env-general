@@ -4362,6 +4362,9 @@ var EnvRuntimeService = class extends Service {
 			const spec = this.spec(base.id);
 			const installed = await this.installedVersions(spec);
 			const adapter = await this.adapter(spec);
+			const root = await this.root(spec);
+			const nativeRoot = resolve(spec.root);
+			const nativeInstalled = [...(await this.nativeLocations(spec)).keys()].sort((a, b) => compareVersions(b, a));
 			const builtin = this.specs.find((item) => item.id === base.id);
 			rows.push({
 				...spec,
@@ -4369,7 +4372,10 @@ var EnvRuntimeService = class extends Service {
 				adapterSetting: spec.adapter ?? "auto",
 				defaultAdapter: builtin?.adapter,
 				adapterOverride: this.doc.adapterOverrides?.[spec.id],
-				root: await this.root(spec),
+				root,
+				nativeRoot,
+				...adapter === "native" ? {} : { adapterRoot: resolve(root) },
+				nativeInstalled,
 				defaultRoot: builtin?.root,
 				rootOverride: this.doc.rootOverrides?.[spec.id],
 				defaultEnvKey: builtin?.envKey,
@@ -4590,10 +4596,20 @@ var EnvRuntimeService = class extends Service {
 		await this.saveDoc();
 		this.invalidateRuntime(spec.id);
 		this.invalidateIndexes(spec.id);
+		const adapter = await this.adapter(spec);
+		const root = await this.root(spec);
 		return {
 			...spec,
-			adapter: await this.adapter(spec),
-			root: await this.root(spec),
+			adapter,
+			adapterSetting: spec.adapter ?? "auto",
+			adapterOverride: this.doc.adapterOverrides?.[spec.id],
+			root,
+			nativeRoot: resolve(spec.root),
+			...adapter === "native" ? {} : { adapterRoot: resolve(root) },
+			nativeInstalled: [...(await this.nativeLocations(spec)).keys()].sort((a, b) => compareVersions(b, a)),
+			rootOverride: this.doc.rootOverrides?.[spec.id],
+			envKeyOverride: this.doc.envKeyOverrides?.[spec.id],
+			extraRoots: this.doc.extraRoots?.[spec.id] ?? [],
 			installed: await this.installedVersions(spec),
 			active: await this.active(spec),
 			locked: this.doc.locks?.[spec.id],
@@ -5013,9 +5029,16 @@ var EnvRuntimeService = class extends Service {
 			}
 		}
 		const stableOnly = options.prerelease !== true;
+		const rowsOut = [...rows.values()].filter((row) => row.installed || !stableOnly || !row.version.includes("-"));
+		const nativeInstalled = [...(await this.nativeLocations(spec)).keys()].sort((a, b) => compareVersions(b, a));
 		return {
-			versions: sortVersions([...rows.values()].filter((row) => row.installed || !stableOnly || !row.version.includes("-"))),
-			warning
+			versions: sortVersions(rowsOut),
+			warning,
+			adapter: kind,
+			root: adapterRoot,
+			nativeRoot: root,
+			...kind === "native" ? {} : { adapterRoot },
+			nativeInstalled
 		};
 	}
 	/**

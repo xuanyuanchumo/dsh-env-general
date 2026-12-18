@@ -6,7 +6,7 @@
 
 DeepSeek Harness（DSH）的统一环境与运行时管理器。用一个插件管理六层作用域的环境变量，以及 Node、npm、pnpm、Python、Java、Maven、Go、Rust 等运行时的版本安装与切换。
 
-> 当前状态：**v0.9.64 安装根/环境变量配置与总览/运行时界面自定义**。内置运行时族统一提供「安装根」入口：`configureRuntime` 可同时配置安装方式（auto/native/外部管理器）、主安装根与 Home 环境变量，外部管理器持有主根时拒绝写主根并允许添加只读扫描根；Node 默认变量 `DSH_NODE_HOME` 可一键或手动改为 `NODE_HOME`，留空恢复默认，旧变量不自动删除并提示重新切换版本。总览支持指标卡片与分区的显隐、排序、折叠和紧凑模式；运行时页支持卡片/列表布局、紧凑模式、运行时显隐排序、按安装状态筛选与「更多」操作收纳；偏好通过 `localStorage`（`dsh-env.ui-prefs.v1`）持久化、可恢复默认，损坏或不可读存储自动回退默认。i18n 基线为 605 词条 / 0 静态未命中 / 151 模板字面量；六个清单的 `engines.dsh` 仍只声明下限 `>=0.2.3-alpha.2`，挂载时探测七项结构能力。本地 1026 个测试 / 82 文件通过，沙箱/Web 卡片/真机/npm/首屏结果见测试报告 §2.81。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §119](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
+> 当前状态：**v0.9.65 运行时根语义显式化与全界面评审完善**。`RuntimeView` 与 `runtime_versions` 新增 `nativeRoot`、`adapterRoot`、`nativeInstalled`，明确区分外部管理器实际根（`root`/`adapterRoot`）与内置下载/回退根（`nativeRoot`）；运行时卡片、安装弹窗、版本弹窗、安装根弹窗与总览均展示双根位置，内置回退版本带「内置」标识，解决“下载安装位置与安装根不一致”的困惑。安装根弹窗增删只读扫描根不再关闭弹窗并丢失未保存编辑，自定义运行时适配器改为下拉并分区；总览指标卡可跳转、后台任务可取消/重试；运行时工具栏拆行，快照按作用域筛选，诊断支持搜索与严重级别筛选，审计显示变更键摘要。i18n 基线为 646 词条 / 0 静态未命中 / 147 模板字面量；六个清单的 `engines.dsh` 仍只声明下限 `>=0.2.3-alpha.2`，挂载时探测七项结构能力。本地 1029 个测试 / 83 文件通过，沙箱/Web 卡片/真机/npm/首屏结果见测试报告 §2.82。实现边界见 [实现说明](./docs/implementation/00-实现说明.md)，修复回执见 [审计报告 §120](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
 >
 > 历史 npm 包说明：`dsh-env-core/system/runtime/tools/client` 五个 0.9.4 实现层包与 `dsh-env-general@0.9.4` 已 `deprecate` 并指向 `dsh-env-general@latest`。npm 自服务 `unpublish` 对超过 72 小时且存在 dependents/周下载 >300 的包返回 422 `{"success":false}`；本轮已通过网页登录 + WebAuthn 2FA 实测确认该策略阻塞；2026-12-16 已由账号所有者通过 npm support 表单提交删除请求并收到受理提示，等待 npm 邮件回复（见审计报告 §117.3），不会绕过 registry 策略。
 
@@ -32,7 +32,7 @@ DSH 的 profile、项目与会话各自有环境需求，但环境变量和运�
 | 运行时   | 适配器模式：native / nvm / sdkman / pyenv / gvm / rustup，统一 `list / install / remove / use / detect`；一个主安装根加多个只读附加根、每版本安装路径可见，切换写 home + 辅助变量 + PATH，PATH 分段探测、版本识别与冲突标记、读回校验与自动回滚 |
 | 密钥     | `ref` 值只存 vault refId，明文由 `ctx.credentials` 在写入/导出/显示时短暂解析                                                                                                                                                                   |
 | 前端     | 左侧边栏「环境与运行时」入口；同源回环 API，只转发已注册工具；PATH 页签可勾选探测来源                                                                                                                                                           |
-| 测试     | 1026 个单元/集成测试 + 五包覆盖率阈值；真实 Chrome 首屏基准 + 沙箱 E2E + 真实 Web 工具卡片 E2E + 真机只读校验 + 打包产物装配                                                                                                                      |
+| 测试     | 1029 个单元/集成测试 + 五包覆盖率阈值；真实 Chrome 首屏基准 + 沙箱 E2E + 真实 Web 工具卡片 E2E + 真机只读校验 + 打包产物装配                                                                                                                      |
 | 版本     | 根目录 `VERSION` 单一来源，`pnpm version:check` 校验全部包                                                                                                                                                                                      |
 | 技术栈   | Vite+ 单链 + Node 24 + TypeScript 7 + Vitest 5                                                                                                                                                                                                  |
 
@@ -47,7 +47,7 @@ DSH 的 profile、项目与会话各自有环境需求，但环境变量和运�
 - [数据与存储设计](./docs/design/05-数据与存储设计.md)
 - [接口契约](./docs/design/06-接口契约.md)
 - [测试与验收](./docs/design/07-测试与验收.md) ｜ [实施计划](./docs/design/08-实施计划.md)
-- [实现说明（v0.9.64）](./docs/implementation/00-实现说明.md)
+- [实现说明（v0.9.65）](./docs/implementation/00-实现说明.md)
 - [一致性审计与优化建议](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)
 - 参考项目研究：[XuanSysEnv 研究](./docs/research/00-项目研究总览.md)
 
@@ -81,8 +81,8 @@ packages/
 pnpm install
 pnpm engine:check     # Node >=24.11.0；gate 首步也会执行
 pnpm -r run check     # 每个包格式 + Lint + 类型
-pnpm -r run test      # 1026 个测试
-pnpm test:coverage    # 1026 个测试 + 分包含覆盖率阈值
+pnpm -r run test      # 1029 个测试
+pnpm test:coverage    # 1029 个测试 + 分包含覆盖率阈值
 pnpm eol:check        # 校验 LF；.bat/.cmd 允许 CRLF
 pnpm docs:check       # 对照覆盖率和测试数，校验文档硬数字
 pnpm -r run build     # vp pack + tsc 声明
@@ -113,7 +113,7 @@ pnpm package:npm      # 生成唯一公开包 dist/dsh-env-general-<version>.tgz
 
 ## 安装
 
-桌面端与网页端共用 profile 机制。当前发布版本为 `0.9.64`，推荐直接安装唯一公开包：
+桌面端与网页端共用 profile 机制。当前发布版本为 `0.9.65`，推荐直接安装唯一公开包：
 
 ```bash
 # 桌面端

@@ -180,6 +180,11 @@ describe("runtime apply and validation", () => {
       sources: [],
     });
     expect(view.custom).toBe(true);
+    expect(view.nativeRoot).toBe(root);
+    expect(view.adapterRoot).toBeUndefined();
+    expect(view.nativeInstalled).toEqual(["1.0.0"]);
+    expect(view.adapterSetting).toBe("native");
+    expect(view.extraRoots).toEqual([]);
 
     await expect(service.removeRuntime("deno")).rejects.toMatchObject({
       code: "E_STATE_INCONSISTENT",

@@ -375,6 +375,8 @@ interface RuntimeOverrides {
 
 覆盖只作用于内置族（自定义族通过 `runtime_add` 编辑）；`RuntimeView` 同时返回生效值与默认值（`root`/`defaultRoot`、`envKey`/`defaultEnvKey`、`adapter`/`defaultAdapter`/`adapterSetting`、对应 `*Override` 与 `extraRoots`）。外部管理器持有主根时拒绝显式写入主根，只允许添加只读扫描根或切到 `native` 后自定义根；`envKey` 须匹配变量名语法、禁止 `PATH` 且不得与其他运行时的 home/辅助变量冲突；保存 `NODE_HOME` 等新变量名后需要重新执行一次 `runtime_use` 才会按新变量名写入 PATH 与环境，旧变量不会自动删除。失败或拒绝的补丁在写盘前校验，不产生半写状态。
 
+双根语义与位置反馈（v0.9.65）：外部适配器接管安装时，生效安装根是外部管理器根（`root`/`adapterRoot`），而外部安装失败回退或内置下载会写入内置安装/回退根（`nativeRoot`）。`RuntimeView` 与 `runtime_versions` 明确返回 `nativeRoot`、`adapterRoot`（仅非 native）和 `nativeInstalled`（内置根中已安装版本，倒序），不得把回退副本误报为外部管理器根版本。界面必须在运行时卡片、总览、安装弹窗、版本弹窗与安装根弹窗同时展示两个根及版本归属；安装根弹窗增删只读扫描根后保持打开且保留未保存编辑，避免用户配置丢失。界面评审还要求：总览指标卡可跳转到对应页面，后台任务在总览可直接取消/重试；运行时工具栏筛选与操作分区；快照支持按作用域筛选；诊断支持关键词与严重级别筛选；审计记录展示变更键摘要；新增自定义运行时的适配器使用合法枚举下拉并按分组呈现说明。
+
 ## 6.4 版本源与镜像
 
 ```

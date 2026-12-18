@@ -86,6 +86,7 @@ import {
   type RuntimeScanRow,
   type RuntimeSpec,
   type RuntimeView,
+  type RuntimeVersionsResult,
   type SourceHealth,
   type SourceProbe,
   type SourceSignatureKey,
@@ -1151,6 +1152,11 @@ export class EnvRuntimeService extends Service {
       const spec = this.spec(base.id);
       const installed = await this.installedVersions(spec);
       const adapter = await this.adapter(spec);
+      const root = await this.root(spec);
+      const nativeRoot = resolvePath(spec.root);
+      const nativeInstalled = [...(await this.nativeLocations(spec)).keys()].sort((a, b) =>
+        compareVersions(b, a),
+      );
       const builtin = this.specs.find((item) => item.id === base.id);
       rows.push({
         ...spec,
@@ -1158,7 +1164,10 @@ export class EnvRuntimeService extends Service {
         adapterSetting: spec.adapter ?? "auto",
         defaultAdapter: builtin?.adapter,
         adapterOverride: this.doc.adapterOverrides?.[spec.id],
-        root: await this.root(spec),
+        root,
+        nativeRoot,
+        ...(adapter === "native" ? {} : { adapterRoot: resolvePath(root) }),
+        nativeInstalled,
         defaultRoot: builtin?.root,
         rootOverride: this.doc.rootOverrides?.[spec.id],
         defaultEnvKey: builtin?.envKey,
@@ -1434,10 +1443,22 @@ export class EnvRuntimeService extends Service {
     await this.saveDoc();
     this.invalidateRuntime(spec.id);
     this.invalidateIndexes(spec.id);
+    const adapter = await this.adapter(spec);
+    const root = await this.root(spec);
     return {
       ...spec,
-      adapter: await this.adapter(spec),
-      root: await this.root(spec),
+      adapter,
+      adapterSetting: spec.adapter ?? "auto",
+      adapterOverride: this.doc.adapterOverrides?.[spec.id],
+      root,
+      nativeRoot: resolvePath(spec.root),
+      ...(adapter === "native" ? {} : { adapterRoot: resolvePath(root) }),
+      nativeInstalled: [...(await this.nativeLocations(spec)).keys()].sort((a, b) =>
+        compareVersions(b, a),
+      ),
+      rootOverride: this.doc.rootOverrides?.[spec.id],
+      envKeyOverride: this.doc.envKeyOverrides?.[spec.id],
+      extraRoots: this.doc.extraRoots?.[spec.id] ?? [],
       installed: await this.installedVersions(spec),
       active: await this.active(spec),
       locked: this.doc.locks?.[spec.id],
@@ -1902,7 +1923,7 @@ export class EnvRuntimeService extends Service {
   async versions(
     id: string,
     options: { prerelease?: boolean; force?: boolean } = {},
-  ): Promise<{ versions: VersionInfo[]; warning?: string }> {
+  ): Promise<RuntimeVersionsResult> {
     await this.loaded;
     const spec = this.spec(id);
     const kind = await this.adapter(spec);
@@ -2011,7 +2032,18 @@ export class EnvRuntimeService extends Service {
     const rowsOut = [...rows.values()].filter(
       (row) => row.installed || !stableOnly || !row.version.includes("-"),
     );
-    return { versions: sortVersions(rowsOut), warning };
+    const nativeInstalled = [...(await this.nativeLocations(spec)).keys()].sort((a, b) =>
+      compareVersions(b, a),
+    );
+    return {
+      versions: sortVersions(rowsOut),
+      warning,
+      adapter: kind,
+      root: adapterRoot,
+      nativeRoot: root,
+      ...(kind === "native" ? {} : { adapterRoot }),
+      nativeInstalled,
+    };
   }
 
   /**

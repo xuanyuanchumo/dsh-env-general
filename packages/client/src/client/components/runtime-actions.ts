@@ -7,9 +7,16 @@ export function createRuntimeActions(ui: Ui) {
   const { React, h, useEffect, useState, callTool, Modal } = ui;
 
   function InstallModal(props: AnyProps) {
-    const { runtimeId, onClose, onDone } = props;
+    const { runtimeId, row, onClose, onDone } = props;
     const [version, setVersion] = useState("");
     const [options, setOptions] = useState<any[]>([]);
+    const [meta, setMeta] = useState<AnyRecord>(() => ({
+      adapter: row?.adapter,
+      root: row?.root,
+      adapterRoot: row?.adapterRoot,
+      nativeRoot: row?.nativeRoot,
+      nativeInstalled: Array.isArray(row?.nativeInstalled) ? row.nativeInstalled : [],
+    }));
     const [loading, setLoading] = useState(false);
     const [warning, setWarning] = useState("");
     const [loadError, setLoadError] = useState("");
@@ -21,6 +28,14 @@ export function createRuntimeActions(ui: Ui) {
     const listId = `dsh-env-versions-${runtimeId}`;
     const mounted = React.useRef(true);
     const activeJob = React.useRef<AbortController | null>(null);
+    const adapter = String(meta.adapter || "");
+    const externalMode = Boolean(adapter && adapter !== "native");
+    const nativeRoot = String(meta.nativeRoot || "");
+    const adapterRoot = String(meta.adapterRoot || (externalMode ? meta.root || "" : ""));
+    const nativeInstalled: string[] = Array.isArray(meta.nativeInstalled)
+      ? meta.nativeInstalled
+      : [];
+    const targetLabel = version.trim() || "<版本>";
     useEffect(
       () => () => {
         mounted.current = false;
@@ -39,6 +54,13 @@ export function createRuntimeActions(ui: Ui) {
           if (!alive) return;
           setOptions((data?.versions || []).filter((row: AnyRecord) => !row.installed));
           setWarning(data?.warning || "");
+          setMeta({
+            adapter: data?.adapter ?? row?.adapter,
+            root: data?.root ?? row?.root,
+            adapterRoot: data?.adapterRoot ?? row?.adapterRoot,
+            nativeRoot: data?.nativeRoot ?? row?.nativeRoot,
+            nativeInstalled: data?.nativeInstalled ?? row?.nativeInstalled ?? [],
+          });
         })
         .catch((reason) => {
           if (alive) setLoadError(errorText(reason));
@@ -151,6 +173,59 @@ export function createRuntimeActions(ui: Ui) {
             ),
         ),
       ),
+      adapter
+        ? h(
+            "div",
+            { className: "dsh-env-install-target" },
+            h("div", { className: "dsh-env-customize-label" }, "安装位置"),
+            externalMode
+              ? h(
+                  React.Fragment,
+                  null,
+                  h(
+                    "div",
+                    null,
+                    "外部管理器根：",
+                    h(
+                      "code",
+                      { className: "dsh-env-code", title: adapterRoot || row?.root || "" },
+                      adapterRoot || "—",
+                    ),
+                  ),
+                  h(
+                    "div",
+                    null,
+                    "内置下载/回退根：",
+                    h(
+                      "code",
+                      { className: "dsh-env-code", title: nativeRoot || "" },
+                      nativeRoot || "—",
+                    ),
+                    " / ",
+                    targetLabel,
+                  ),
+                )
+              : h(
+                  "div",
+                  null,
+                  "内置安装根：",
+                  h(
+                    "code",
+                    { className: "dsh-env-code", title: nativeRoot || "" },
+                    nativeRoot || "—",
+                  ),
+                  " / ",
+                  targetLabel,
+                ),
+            nativeInstalled.length
+              ? h(
+                  "div",
+                  { className: "dsh-env-muted" },
+                  "内置根已有版本：" + nativeInstalled.join("、"),
+                )
+              : null,
+          )
+        : null,
       loading
         ? h(
             "div",
@@ -227,7 +302,9 @@ export function createRuntimeActions(ui: Ui) {
       h(
         "div",
         { className: "dsh-env-muted", style: { marginTop: "8px" } },
-        "优先使用 nvm / pyenv / rustup 等外部管理器，失败时自动回退内置下载；不会修改管理器全局默认版本。默认只列稳定版本。",
+        externalMode
+          ? "当前由外部管理器接管安装；失败时自动回退内置下载，不会修改管理器全局默认版本。默认只列稳定版本。"
+          : "当前使用内置安装方式；不会修改外部管理器全局默认版本。默认只列稳定版本。",
       ),
       error ? h("div", { className: "dsh-env-banner", style: { marginTop: "10px" } }, error) : null,
     );

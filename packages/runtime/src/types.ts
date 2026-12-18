@@ -278,6 +278,20 @@ export interface RuntimeView extends RuntimeSpec {
   adapter: AdapterId;
   /** Effective install root, which may belong to nvm, pyenv or rustup. */
   root: string;
+  /**
+   * Root used by the plugin's built-in installer and download fallback. It is
+   * always the native spec root (including any built-in root override) and can
+   * differ from `root` when an external version manager owns the active root.
+   */
+  nativeRoot?: string;
+  /** Root owned by the resolved external adapter; absent for the native adapter. */
+  adapterRoot?: string;
+  /**
+   * Versions located under `nativeRoot`. When an external adapter is active
+   * these are built-in fallback copies and may differ from `installed`, which
+   * also merges versions owned by the external manager.
+   */
+  nativeInstalled?: string[];
   /** Configured adapter setting before auto-detection (for example `auto` or `native`). */
   adapterSetting?: AdapterKind;
   /** Built-in default adapter setting, used to explain resets in the panel. */
@@ -328,6 +342,25 @@ export interface VersionInfo {
   external?: boolean;
   /** True when this version is active in at least one known scope. */
   active: boolean;
+}
+
+/**
+ * Result of listing versions for one runtime family. The root metadata lets
+ * the UI explain where an install will be written before it starts, including
+ * the built-in fallback root used when an external manager fails.
+ */
+export interface RuntimeVersionsResult {
+  versions: VersionInfo[];
+  warning?: string;
+  adapter?: AdapterId;
+  /** Effective root of the resolved adapter. */
+  root?: string;
+  /** Built-in installer/download-fallback root. */
+  nativeRoot?: string;
+  /** External adapter root; absent for the native adapter. */
+  adapterRoot?: string;
+  /** Versions currently located under `nativeRoot`. */
+  nativeInstalled?: string[];
 }
 
 /** Update check state of one runtime family. */

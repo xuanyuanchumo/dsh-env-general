@@ -706,6 +706,54 @@ const TEXT_EN_4: Record<string, string> = {
   更多: "More",
   "所有运行时卡片已隐藏，可在「自定义界面」中恢复显示。":
     "All runtime cards are hidden; restore them in “Customize UI”.",
+  安装位置: "Install location",
+  外部管理器根: "External manager root",
+  "外部管理器根：": "External manager root:",
+  "内置下载/回退根：": "Built-in download/fallback root:",
+  "内置安装根：": "Built-in install root:",
+  "内置安装/下载回退根：": "Built-in install/download fallback root:",
+  "内置根已有版本：": "Existing versions in built-in root:",
+  个内置版本: "built-in versions",
+  "<版本>": "<version>",
+  "/ <版本>": "/ <version>",
+  "新版本写入：": "New versions are written to: ",
+  新版本写入: "New versions are written to ",
+  "，新版本写入": ", new versions are written to ",
+  "已加入只读扫描根：": "Added read-only scan root: ",
+  "已移除只读扫描根：": "Removed read-only scan root: ",
+  "· 已有": " · ",
+  "· 新版本写入该目录": " · new versions are written here",
+  "· 外部安装失败时写入这里": " · fallback destination when external install fails",
+  内置回退: "Built-in fallback",
+  "位于内置下载/回退根，点击使用此版本":
+    "Located in the built-in download/fallback root; click to use this version",
+  "当前由外部管理器接管安装；失败时自动回退内置下载，不会修改管理器全局默认版本。默认只列稳定版本。":
+    "An external version manager currently owns installation; failures fall back to the built-in downloader without changing manager defaults. Only stable versions are listed by default.",
+  "当前使用内置安装方式；不会修改外部管理器全局默认版本。默认只列稳定版本。":
+    "Built-in installation is active; external manager defaults are untouched. Only stable versions are listed by default.",
+  "当前主安装根由外部管理器持有；外部安装失败时，内置下载会写入上方的内置下载/回退根。可添加只读扫描根，或把安装方式切换为内置后自定义主根。":
+    "The external manager owns the primary install root; if an external install fails, the built-in downloader writes to the fallback root shown above. Add read-only scan roots or switch the install mode to built-in to customize the primary root.",
+  "保存后切换为：": "After saving, switch to: ",
+  基础信息: "Basic information",
+  "跟随默认（auto）": "Use default (auto)",
+  "自定义族通常使用 native 内置下载；已接入外部管理器的族可选择对应适配器。":
+    "Custom families usually use native built-in downloads; families with an external manager can choose that adapter.",
+  "PATH 与命令": "PATH and commands",
+  探测选项: "Probing options",
+  搜索诊断信息: "Search diagnostics",
+  "搜索诊断信息 / 代码 / 键": "Search message / code / key",
+  按严重级别筛选诊断: "Filter diagnostics by severity",
+  错误: "Errors",
+  警告: "Warnings",
+  "没有匹配的诊断项。": "No diagnostics match the filter.",
+  点击查看: "Click to view",
+  已请求取消后台任务: "Requested background job cancellation",
+  已重试后台任务: "Retried background job",
+  "所有指标卡片已隐藏，可在「自定义总览」中重新显示。":
+    "All metric cards are hidden; show them again in “Customize overview”.",
+  按作用域筛选快照: "Filter snapshots by scope",
+  "当前作用域还没有快照，可切换到「全部」查看其他作用域。":
+    "This scope has no snapshots yet; switch to All to view other scopes.",
 };
 Object.assign(TEXT_EN, TEXT_EN_4);
 

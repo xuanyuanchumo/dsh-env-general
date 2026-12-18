@@ -486,7 +486,7 @@ async function main() {
     await page.waitForTimeout(500);
     overviewText = await page.locator("body").innerText();
   }
-  const systemCard = /系统环境\s*([0-9]+\/[0-9]+)/u.exec(overviewText);
+  const systemCard = /系统环境\s*→?\s*([0-9]+\/[0-9]+)/u.exec(overviewText);
   check("system env startup card", Boolean(systemCard), systemCard?.[1] ?? "card not found");
   check(
     "system env scan settled",
@@ -527,6 +527,19 @@ async function main() {
     );
     await page.getByText("完成", { exact: true }).first().click({ force: true });
     await page.waitForTimeout(200);
+    const metricJump = page.locator(".dsh-env-metric-jump").first();
+    if (await metricJump.count()) {
+      await metricJump.click({ force: true });
+      await page.waitForTimeout(500);
+      check(
+        "overview metric jump navigates",
+        (await page.getByPlaceholder("筛选键或来源").count()) > 0,
+      );
+      await page.getByText("总览", { exact: true }).first().click({ force: true });
+      await page.waitForTimeout(500);
+    } else {
+      check("overview metric jump navigates", false, "metric jump button missing");
+    }
   } else {
     check("overview customize panel opens", false, "自定义总览 missing");
     check("overview compact class applies", false, "自定义总览 missing");
@@ -666,6 +679,66 @@ async function main() {
         modalText.includes("改用 NODE_HOME") &&
         modalText.includes("附加只读扫描根"),
     );
+    check(
+      "install root modal shows effective and builtin roots",
+      modalText.includes("当前生效根：") && modalText.includes("内置安装/下载回退根："),
+    );
+    const scanRoot = join(sandbox, "scan-root");
+    await mkdir(scanRoot, { recursive: true });
+    const scanInput = page.locator('input[placeholder*="other-jdks"]').first();
+    if (await scanInput.count()) {
+      await scanInput.fill(scanRoot);
+      await page.getByRole("button", { name: "添加", exact: true }).first().click({ force: true });
+      await page.waitForTimeout(700);
+      const afterAdd = await page.locator("body").innerText();
+      const afterList = await api("runtime_list", {});
+      const afterNode = (afterList.body.data?.runtimes || []).find((row) => row.id === "node");
+      check(
+        "scan root adds without closing modal",
+        afterAdd.includes("安装根与环境 ·") && afterAdd.includes(scanRoot),
+      );
+      check(
+        "scan root persisted",
+        (afterNode?.extraRoots || []).some(
+          (item) => String(item).toLowerCase() === scanRoot.toLowerCase(),
+        ),
+        JSON.stringify(afterNode?.extraRoots || []),
+      );
+      const removeRoot = page
+        .locator(".dsh-env-chip")
+        .filter({ hasText: scanRoot })
+        .locator("button")
+        .first();
+      if (await removeRoot.count()) {
+        await removeRoot.click({ force: true });
+        await page.waitForTimeout(700);
+        const afterRemove = await page.locator("body").innerText();
+        const clearedList = await api("runtime_list", {});
+        const clearedNode = (clearedList.body.data?.runtimes || []).find(
+          (row) => row.id === "node",
+        );
+        check(
+          "scan root removes without closing modal",
+          afterRemove.includes("安装根与环境 ·") &&
+            (await page.locator(".dsh-env-chip").filter({ hasText: scanRoot }).count()) === 0,
+        );
+        check(
+          "scan root removed from config",
+          !(clearedNode?.extraRoots || []).some(
+            (item) => String(item).toLowerCase() === scanRoot.toLowerCase(),
+          ),
+          JSON.stringify(clearedNode?.extraRoots || []),
+        );
+      } else {
+        check("scan root removes without closing modal", false, "remove button missing");
+        check("scan root removed from config", false, "remove button missing");
+      }
+    } else {
+      check("scan root adds without closing modal", false, "scan root input missing");
+      check("scan root persisted", false, "scan root input missing");
+      check("scan root removes without closing modal", false, "scan root input missing");
+      check("scan root removed from config", false, "scan root input missing");
+    }
     const useNodeHome = page.getByText("改用 NODE_HOME", { exact: true }).first();
     if (await useNodeHome.count()) {
       await useNodeHome.click({ force: true });
@@ -896,6 +969,30 @@ async function main() {
   } else {
     check("runtime lockfile modal", false, "锁文件 not found");
   }
+
+  await page.getByText("体检", { exact: true }).first().click({ force: true });
+  await page.waitForTimeout(400);
+  const diagSearch = page.getByPlaceholder("搜索诊断信息 / 代码 / 键").first();
+  if (await diagSearch.count()) {
+    await diagSearch.fill("zzzz-no-such-diagnostic");
+    await page.waitForTimeout(250);
+    const emptyText = await page.locator("body").innerText();
+    check(
+      "diagnostics search empty state",
+      emptyText.includes("没有匹配的诊断项。") || emptyText.includes("当前作用域没有诊断项。"),
+    );
+    await diagSearch.fill("");
+  } else {
+    check("diagnostics search empty state", false, "diagnostics search missing");
+  }
+  await page.getByText("快照", { exact: true }).first().click({ force: true });
+  await page.waitForTimeout(400);
+  const snapshotBody = await page.locator("body").innerText();
+  check(
+    "snapshot scope filter renders",
+    snapshotBody.includes("当前作用域") &&
+      (await page.locator('[aria-label="按作用域筛选快照"]').count()) === 1,
+  );
 
   const language = page.getByText("EN", { exact: true }).first();
   if (await language.count()) {

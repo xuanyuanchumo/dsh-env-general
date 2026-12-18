@@ -346,7 +346,13 @@ export function createApp(ui: Ui, parts: ClientParts) {
         focusVersion,
       });
     const openProject = () => setModal({ kind: "project" });
-    const openInstall = (runtimeId: string) => setModal({ kind: "install", runtimeId, scope });
+    const openInstall = (runtimeId: string) =>
+      setModal({
+        kind: "install",
+        runtimeId,
+        scope,
+        row: runtimeRows.find((row) => row.id === runtimeId),
+      });
     const openUse = (row: RuntimeView, initial?: string) =>
       setModal({
         kind: "use",
@@ -979,9 +985,14 @@ export function createApp(ui: Ui, parts: ClientParts) {
       modal?.kind === "install"
         ? h(InstallModal, {
             runtimeId: modal.runtimeId,
+            row: modal.row,
             onClose: () => setModal(null),
             onDone: (result: InstallResultView) =>
-              planDone(`已安装 ${result?.runtimeId || modal.runtimeId} ${result?.version || ""}`),
+              planDone(
+                `已安装 ${result?.runtimeId || modal.runtimeId} ${result?.version || ""}${
+                  result?.path ? ` → ${result.path}` : ""
+                }`,
+              ),
           })
         : null,
       modal?.kind === "use"
@@ -1009,7 +1020,9 @@ export function createApp(ui: Ui, parts: ClientParts) {
       modal?.kind === "runtime-root"
         ? h(RuntimeRootModal, {
             initial: modal.row,
+            notify,
             onClose: () => setModal(null),
+            onChanged: () => reload(),
             onDone: (message: string) => {
               setModal(null);
               notify(message);

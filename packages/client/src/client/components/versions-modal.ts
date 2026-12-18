@@ -1,6 +1,7 @@
 import type { AnyProps, AnyRecord, Ui } from "../types.js";
 import { errorText } from "../types.js";
 import { jobOutcomeError, waitForJob } from "../runtime-jobs.js";
+import { isUiPathWithin } from "../runtime-paths.js";
 
 const PAGE_SIZE = 120;
 
@@ -132,7 +133,11 @@ export function createVersionsModal(ui: Ui) {
         });
         if (!mounted.current || controller.signal.aborted) return;
         if (last?.status === "completed") {
-          setNotice(`已安装 ${last.result?.version || version}`);
+          setNotice(
+            "已安装 " +
+              (last.result?.version || version) +
+              (last.result?.path ? " → " + last.result.path : ""),
+          );
           await load(prerelease);
           onChanged();
         } else if (last?.status === "failed") {
@@ -255,6 +260,56 @@ export function createVersionsModal(ui: Ui) {
             "刷新",
           ),
         ),
+        data?.adapter
+          ? h(
+              "div",
+              { className: "dsh-env-install-target", style: { marginBottom: "10px" } },
+              data.adapter === "native"
+                ? h(
+                    "div",
+                    null,
+                    "内置安装根：",
+                    h(
+                      "code",
+                      { className: "dsh-env-code", title: data.nativeRoot || data.root || "" },
+                      data.nativeRoot || data.root || "—",
+                    ),
+                    " · 新版本写入该目录",
+                  )
+                : h(
+                    React.Fragment,
+                    null,
+                    h(
+                      "div",
+                      null,
+                      "外部管理器根：",
+                      h(
+                        "code",
+                        { className: "dsh-env-code", title: data.adapterRoot || data.root || "" },
+                        data.adapterRoot || data.root || "—",
+                      ),
+                    ),
+                    h(
+                      "div",
+                      null,
+                      "内置下载/回退根：",
+                      h(
+                        "code",
+                        { className: "dsh-env-code", title: data.nativeRoot || "" },
+                        data.nativeRoot || "—",
+                      ),
+                      " · 外部安装失败时写入这里",
+                    ),
+                    Array.isArray(data.nativeInstalled) && data.nativeInstalled.length
+                      ? h(
+                          "div",
+                          { className: "dsh-env-muted" },
+                          "内置根已有版本：" + data.nativeInstalled.join("、"),
+                        )
+                      : null,
+                  ),
+            )
+          : null,
         focusVersion
           ? h(
               "div",
@@ -394,7 +449,16 @@ export function createVersionsModal(ui: Ui) {
                           row.path || "—",
                           row.external
                             ? h("span", { style: { marginLeft: "5px" } }, badge("外部安装", "path"))
-                            : null,
+                            : data?.adapter !== "native" &&
+                                data?.nativeRoot &&
+                                row.path &&
+                                isUiPathWithin(row.path, data.nativeRoot)
+                              ? h(
+                                  "span",
+                                  { style: { marginLeft: "5px" } },
+                                  badge("内置回退", "path"),
+                                )
+                              : null,
                         ),
                         h(
                           "td",

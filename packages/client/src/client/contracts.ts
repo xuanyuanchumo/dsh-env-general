@@ -98,6 +98,12 @@ export interface RuntimeView {
   adapter?: string;
   envKey?: string;
   root?: string;
+  /** Root used by built-in downloads and fallback installs. */
+  nativeRoot?: string;
+  /** Root owned by an external manager adapter. */
+  adapterRoot?: string;
+  /** Versions located under `nativeRoot` (fallback copies when adapter is external). */
+  nativeInstalled?: string[];
   rootOverride?: string;
   extraRoots?: string[];
   installRoots?: string[];

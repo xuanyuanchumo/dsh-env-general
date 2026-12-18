@@ -370,6 +370,9 @@ describe("runtime service native lifecycle", () => {
     expect(rows[0]?.installed).toEqual(["1.2.4", "1.2.3"]);
     expect(rows[0]?.selected).toBe(true);
     expect(rows[0]?.active).toBeUndefined();
+    expect(rows[0]?.nativeRoot).toBe(join(dataDir, "runtimes", "demo"));
+    expect(rows[0]?.adapterRoot).toBeUndefined();
+    expect(rows[0]?.nativeInstalled).toEqual(["1.2.4", "1.2.3"]);
 
     const versions = await service.versions("demo");
     expect(versions.versions.map((row) => [row.version, row.installed])).toEqual(
@@ -378,6 +381,13 @@ describe("runtime service native lifecycle", () => {
         ["1.2.4", true],
       ]),
     );
+    expect(versions).toMatchObject({
+      adapter: "native",
+      root: join(dataDir, "runtimes", "demo"),
+      nativeRoot: join(dataDir, "runtimes", "demo"),
+      nativeInstalled: ["1.2.4", "1.2.3"],
+    });
+    expect(versions.adapterRoot).toBeUndefined();
 
     const preview = await service.use("demo", "1.2.3", "project", { dryRun: true });
     expect(preview).toMatchObject({ dryRun: true, applied: 0 });
@@ -464,6 +474,18 @@ describe("runtime service native lifecycle", () => {
     const rows = await service.list();
     expect(rows[0]?.installed).toEqual(["1.2.3"]);
     expect(rows[0]?.adapter).toBe("nvm");
+    expect(rows[0]?.nativeRoot).toBe(join(dataDir, "runtimes", "demo"));
+    expect(rows[0]?.adapterRoot).toBeTruthy();
+    expect(rows[0]?.root).toBe(rows[0]?.adapterRoot);
+    expect(rows[0]?.nativeInstalled).toEqual(["1.2.3"]);
+    const listed = await service.versions("demo");
+    expect(listed).toMatchObject({
+      adapter: "nvm",
+      root: rows[0]?.adapterRoot,
+      adapterRoot: rows[0]?.adapterRoot,
+      nativeRoot: join(dataDir, "runtimes", "demo"),
+      nativeInstalled: ["1.2.3"],
+    });
     expect(await core.ready()).toBeUndefined();
   });
 

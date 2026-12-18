@@ -150,6 +150,7 @@ export type {
   RuntimeScanRow,
   RuntimeSpec,
   RuntimeView,
+  RuntimeVersionsResult,
   ScanOrigin,
   SourceFormat,
   SourceChecksumPolicy,
