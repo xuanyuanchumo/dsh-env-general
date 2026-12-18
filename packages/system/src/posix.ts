@@ -1,4 +1,14 @@
-import { chmod, mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -301,6 +311,8 @@ interface ProfilePlan {
   dialect: PosixProfileDialect;
   /** Content before the write; undefined when the profile did not exist yet. */
   before?: string;
+  /** Permission bits to restore on the rewritten file (new files stay 0600). */
+  mode?: number;
   content: string;
   tmp?: string;
 }
@@ -330,19 +342,38 @@ async function planProfile(
   dialect: PosixProfileDialect,
   options: PosixWriteOptions,
 ): Promise<ProfilePlan> {
-  let before: string | undefined;
+  // R11: lstat first. A dangling symlink at `.profile` (or any candidate) must
+  // be refused, not replaced by a regular file. Relying on readFile alone
+  // reported ENOENT for a dangling link and then renamed over it.
+  let exists = false;
   try {
-    before = await readFile(file, "utf8");
+    await lstat(file);
+    exists = true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
+  let before: string | undefined;
   let target = file;
-  if (before !== undefined) {
+  let mode: number | undefined;
+  if (exists) {
     // R6: dotfiles are often symlinks. Renaming over the link would replace
     // the link itself; resolve it first so the real file keeps its link.
     const resolveReal = options.realpath ?? realpath;
     try {
       target = await resolveReal(file);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        throw new EnvError(
+          ErrorCode.providerFailed,
+          `profile ${file} is a dangling symlink; refusing to replace the link`,
+        );
+      }
+      throw error;
+    }
+    try {
+      before = await readFile(target, "utf8");
+      const info = await stat(target);
+      if (info.isFile()) mode = info.mode & 0o777;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
         throw new EnvError(
@@ -358,6 +389,7 @@ async function planProfile(
     target,
     dialect,
     ...(before !== undefined ? { before } : {}),
+    ...(mode !== undefined ? { mode } : {}),
     content: renderProfileText(before ?? "", changes, dialect),
   };
 }
@@ -397,8 +429,9 @@ async function restorePlan(
   }
   const tmp = `${plan.target}.dsh-env-restore-${randomUUID().slice(0, 8)}.tmp`;
   try {
-    await writeFile(tmp, plan.before, { mode: 0o600 });
-    await chmod(tmp, 0o600);
+    const mode = plan.mode ?? 0o600;
+    await writeFile(tmp, plan.before, { mode });
+    await chmod(tmp, mode);
     await renameFile(tmp, plan.target);
   } finally {
     try {
@@ -443,8 +476,9 @@ async function commitProfiles(
     for (const plan of plans) {
       await mkdir(dirname(plan.target), { recursive: true });
       const tmp = `${plan.target}.dsh-env-${randomUUID().slice(0, 8)}.tmp`;
-      await writeFile(tmp, plan.content, { mode: 0o600 });
-      await chmod(tmp, 0o600);
+      const mode = plan.mode ?? 0o600;
+      await writeFile(tmp, plan.content, { mode });
+      await chmod(tmp, mode);
       plan.tmp = tmp;
     }
   } catch (error) {

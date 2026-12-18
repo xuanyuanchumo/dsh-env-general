@@ -50,7 +50,15 @@ import {
   type StatPath,
   type SystemSafetyReport,
 } from "./safety.js";
-import { DEFAULT_SNAPSHOT_KEEP, listOsSnapshots, writeOsSnapshot } from "./snapshot.js";
+import {
+  DEFAULT_SNAPSHOT_KEEP,
+  listOsSnapshots,
+  planOsRestore,
+  readLatestOsSnapshot,
+  readOsSnapshot,
+  writeOsSnapshot,
+  type OsSnapshotMeta,
+} from "./snapshot.js";
 import { withScopeLock, type ScopeLockOptions } from "./scope-lock.js";
 
 /** Plugin configuration for system providers. */
@@ -198,6 +206,21 @@ export interface SystemWriteReport {
   snapshot?: { revision: number; createdAt: string };
   /** Guard warnings and non-fatal hardening notes for the caller to surface. */
   warnings: string[];
+}
+
+/** Report returned by {@link EnvSystemService.restoreOsSnapshot}. */
+export interface SystemRestoreReport {
+  scope: "user" | "sys";
+  /** True when the scope was actually changed; false for a no-op restore. */
+  restored: boolean;
+  /** Snapshot revision the restore plan was computed from. */
+  restoredFrom: number;
+  /** Revision of the pre-restore snapshot written before applying changes. */
+  snapshot?: { revision: number; createdAt: string };
+  /** Warnings from the guard, skipped keys and non-fatal hardening notes. */
+  warnings: string[];
+  /** Credential-like keys whose redacted values could not be restored. */
+  skippedRedacted: string[];
 }
 
 /** Read-only terminal management view returned by `envSystem.terminalInfo()`. */
@@ -632,35 +655,143 @@ export class EnvSystemService extends Service {
           warnings.push(`pre-write snapshot failed: ${messageOf(error)}`);
         }
       }
-      try {
-        await this.writeRaw(scope, changes);
-      } catch (error) {
-        const restore = restoreChanges(changes, base, this.deps.platform === "win32");
-        try {
-          await this.writeRaw(scope, restore);
-        } catch (rollbackError) {
-          const first = messageOf(error);
-          const second = messageOf(rollbackError);
-          throw new EnvError(
-            ErrorCode.providerFailed,
-            `OS write failed (${first}); automatic restore also failed (${second}). ` +
-              "Inspect the scope before retrying.",
-            { cause: error },
-          );
-        }
-        const code = error instanceof EnvError ? error.code : ErrorCode.providerFailed;
-        throw new EnvError(code, `${messageOf(error)}; previous values were restored`, {
-          cause: error,
-        });
-      } finally {
-        // A write (including a rollback) can change the registry or profile
-        // even when it reports failure. Never let a pre-write snapshot survive it.
-        this.inventoryCache.invalidate();
-      }
+      await this.commitWithRollback(scope, base, changes);
       return { scope, ...(snapshot !== undefined ? { snapshot } : {}), warnings };
     };
     if (dataDir === undefined) return perform();
     return withScopeLock(dataDir, scope, perform, this.lockOptions ?? {});
+  }
+
+  /**
+   * Restore one retained snapshot over the current scope (R9).
+   *
+   * The restore is a normal guarded write: the plan is computed from the
+   * decrypted snapshot and the locked current read, then passed through
+   * `guardSystemWrite`, preceded by a `restore:<rev>` snapshot, and rolled back
+   * on failure. Redacted credential values cannot be reconstructed and are
+   * skipped; protected variables that drifted are skipped with a warning.
+   */
+  async restoreOsSnapshot(scope: "user" | "sys", revision?: number): Promise<SystemRestoreReport> {
+    if (scope === "sys" && !this.machineAllowed()) {
+      throw new EnvError(
+        ErrorCode.scopeNotWritable,
+        "system scope is disabled; enable machine writes from the panel in an elevated DSH process",
+      );
+    }
+    if (this.deps.platform !== "win32" && scope === "sys") {
+      throw new EnvError(
+        ErrorCode.scopeNotWritable,
+        "system scope is not supported on this platform",
+      );
+    }
+    if (revision !== undefined && (!Number.isInteger(revision) || revision <= 0)) {
+      throw new EnvError(ErrorCode.valueInvalid, "snapshot revision must be a positive integer", {
+        details: { reason: "invalid-revision", revision: String(revision) },
+      });
+    }
+    const dataDir = this.dataDir();
+    if (dataDir === undefined) {
+      throw new EnvError(
+        ErrorCode.providerFailed,
+        "OS snapshot storage is unavailable on this host",
+      );
+    }
+    const guardOptions = { protectCriticalKeys: this.config.protectCriticalKeys };
+    const perform = async (): Promise<SystemRestoreReport> => {
+      const record =
+        revision === undefined
+          ? await readLatestOsSnapshot(dataDir, scope)
+          : await readOsSnapshot(dataDir, scope, revision);
+      if (record === undefined) {
+        throw new EnvError(
+          ErrorCode.snapshotMissing,
+          revision === undefined
+            ? `no OS snapshot is available for ${scope}`
+            : `OS snapshot #${revision} for ${scope} was not found or could not be decrypted`,
+        );
+      }
+      const base = await this.read(scope);
+      const plan = planOsRestore(record, base, this.deps.platform);
+      const warnings = [...plan.warnings];
+      const changes: SystemWrite = { set: plan.set, unset: plan.unset };
+      if (Object.keys(changes.set).length === 0 && changes.unset.length === 0) {
+        return {
+          scope,
+          restored: false,
+          restoredFrom: record.revision,
+          warnings,
+          skippedRedacted: plan.skippedRedacted,
+        };
+      }
+      warnings.push(...guardSystemWrite(this.deps.platform, changes, base, guardOptions));
+      let snapshot: SystemRestoreReport["snapshot"];
+      try {
+        const pre = await writeOsSnapshot(
+          dataDir,
+          {
+            scope,
+            platform: this.deps.platform,
+            before: base,
+            changes: { set: Object.keys(changes.set), unset: [...changes.unset] },
+            reason: `restore:${record.revision}`,
+          },
+          { keep: this.config.snapshotKeep ?? DEFAULT_SNAPSHOT_KEEP },
+        );
+        snapshot = { revision: pre.revision, createdAt: pre.createdAt };
+      } catch (error) {
+        warnings.push(`pre-restore snapshot failed: ${messageOf(error)}`);
+      }
+      await this.commitWithRollback(scope, base, changes);
+      return {
+        scope,
+        restored: true,
+        restoredFrom: record.revision,
+        ...(snapshot !== undefined ? { snapshot } : {}),
+        warnings,
+        skippedRedacted: plan.skippedRedacted,
+      };
+    };
+    return withScopeLock(dataDir, scope, perform, this.lockOptions ?? {});
+  }
+
+  /** Values-free metadata of retained OS snapshots (optionally one scope). */
+  async osSnapshots(scope?: "user" | "sys"): Promise<OsSnapshotMeta[]> {
+    const dataDir = this.dataDir();
+    if (dataDir === undefined) return [];
+    return listOsSnapshots(dataDir, scope);
+  }
+
+  /** Provider write with read-back verification and in-memory rollback. */
+  private async commitWithRollback(
+    scope: "user" | "sys",
+    base: Record<string, string>,
+    changes: SystemWrite,
+  ): Promise<void> {
+    try {
+      await this.writeRaw(scope, changes);
+    } catch (error) {
+      const restore = restoreChanges(changes, base, this.deps.platform === "win32");
+      try {
+        await this.writeRaw(scope, restore);
+      } catch (rollbackError) {
+        const first = messageOf(error);
+        const second = messageOf(rollbackError);
+        throw new EnvError(
+          ErrorCode.providerFailed,
+          `OS write failed (${first}); automatic restore also failed (${second}). ` +
+            "Inspect the scope before retrying.",
+          { cause: error },
+        );
+      }
+      const code = error instanceof EnvError ? error.code : ErrorCode.providerFailed;
+      throw new EnvError(code, `${messageOf(error)}; previous values were restored`, {
+        cause: error,
+      });
+    } finally {
+      // A write (including a rollback) can change the registry or profile
+      // even when it reports failure. Never let a pre-write snapshot survive it.
+      this.inventoryCache.invalidate();
+    }
   }
 
   private async writeRaw(scope: "user" | "sys", changes: SystemWrite): Promise<void> {
@@ -744,6 +875,8 @@ export class EnvSystemService extends Service {
     }
     const hardening: HardeningLayers = {
       snapshots: dataDir !== undefined,
+      snapshotEncryption: dataDir !== undefined,
+      snapshotRestore: dataDir !== undefined,
       scopeLock: dataDir !== undefined,
       linkDetection: true,
       valueTypeWhitelist: true,

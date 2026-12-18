@@ -7,6 +7,7 @@ export { Config, EnvSystemService } from "./service.js";
 export type {
   ElevationDeps,
   EnvSystemDeps,
+  SystemRestoreReport,
   SystemWrite,
   SystemWriteReport,
   TerminalReportView,
@@ -27,20 +28,26 @@ export {
 export type { PosixProfileDialect, PosixProfileTarget, PosixWriteOptions } from "./posix.js";
 export {
   OS_SNAPSHOT_DIR,
+  OS_SNAPSHOT_KEY_FILE,
   OS_SNAPSHOT_VERSION,
+  LEGACY_OS_SNAPSHOT_VERSION,
   DEFAULT_SNAPSHOT_KEEP,
   MAX_SNAPSHOT_KEEP,
   snapshotDir,
+  snapshotKeyPath,
   snapshotFileName,
   redactSnapshotBefore,
+  loadOrCreateSnapshotKey,
   parseOsSnapshot,
   writeOsSnapshot,
   pruneOsSnapshots,
   listOsSnapshots,
   readOsSnapshot,
   readLatestOsSnapshot,
+  planOsRestore,
 } from "./snapshot.js";
 export type {
+  OsRestorePlan,
   OsSnapshotChanges,
   OsSnapshotInput,
   OsSnapshotMeta,
@@ -52,6 +59,7 @@ export {
   OS_LOCK_DIR,
   DEFAULT_SCOPE_LOCK_OPTIONS,
   scopeLockPath,
+  scopeReclaimPath,
   withScopeLock,
 } from "./scope-lock.js";
 export type { ScopeLockOptions } from "./scope-lock.js";

@@ -1,10 +1,10 @@
 import { EnvError, ErrorCode, configureSettings, isPathKey, keyId, liveConfig, normalizeSegment, splitPath, updateOwnVolatileSettings } from "dsh-env-core";
 import { Service } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
-import { access, chmod, lstat, mkdir, open, readFile, readdir, realpath, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { access, chmod, link, lstat, mkdir, open, readFile, readdir, realpath, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, posix, resolve, win32 } from "node:path";
-import { createHash, randomUUID } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { constants, existsSync } from "node:fs";
@@ -287,17 +287,28 @@ function renderProfileText(text, changes, dialect) {
 	return lines.join("\n");
 }
 async function planProfile(changes, file, dialect, options) {
-	let before;
+	let exists = false;
 	try {
-		before = await readFile(file, "utf8");
+		await lstat(file);
+		exists = true;
 	} catch (error) {
 		if (error.code !== "ENOENT") throw error;
 	}
+	let before;
 	let target = file;
-	if (before !== void 0) {
+	let mode;
+	if (exists) {
 		const resolveReal = options.realpath ?? realpath;
 		try {
 			target = await resolveReal(file);
+		} catch (error) {
+			if (error.code === "ENOENT") throw new EnvError(ErrorCode.providerFailed, `profile ${file} is a dangling symlink; refusing to replace the link`);
+			throw error;
+		}
+		try {
+			before = await readFile(target, "utf8");
+			const info = await stat(target);
+			if (info.isFile()) mode = info.mode & 511;
 		} catch (error) {
 			if (error.code === "ENOENT") throw new EnvError(ErrorCode.providerFailed, `profile ${file} is a dangling symlink; refusing to replace the link`);
 			throw error;
@@ -308,6 +319,7 @@ async function planProfile(changes, file, dialect, options) {
 		target,
 		dialect,
 		...before !== void 0 ? { before } : {},
+		...mode !== void 0 ? { mode } : {},
 		content: renderProfileText(before ?? "", changes, dialect)
 	};
 }
@@ -325,8 +337,9 @@ async function restorePlan(plan, renameFile) {
 	}
 	const tmp = `${plan.target}.dsh-env-restore-${randomUUID().slice(0, 8)}.tmp`;
 	try {
-		await writeFile(tmp, plan.before, { mode: 384 });
-		await chmod(tmp, 384);
+		const mode = plan.mode ?? 384;
+		await writeFile(tmp, plan.before, { mode });
+		await chmod(tmp, mode);
 		await renameFile(tmp, plan.target);
 	} finally {
 		try {
@@ -358,8 +371,9 @@ async function commitProfiles(plans, changes, options) {
 		for (const plan of plans) {
 			await mkdir(dirname(plan.target), { recursive: true });
 			const tmp = `${plan.target}.dsh-env-${randomUUID().slice(0, 8)}.tmp`;
-			await writeFile(tmp, plan.content, { mode: 384 });
-			await chmod(tmp, 384);
+			const mode = plan.mode ?? 384;
+			await writeFile(tmp, plan.content, { mode });
+			await chmod(tmp, mode);
 			plan.tmp = tmp;
 		}
 	} catch (error) {
@@ -687,6 +701,20 @@ function isStaging(segment, windows) {
 	const id = normalizeSegment(segment, windows);
 	return STAGING_SEGMENTS.some((item) => normalizeSegment(item, windows) === id);
 }
+/** True when `candidate` is `root` itself or lives underneath it. */
+function isWithinDirectory(candidate, root, windows) {
+	let path = normalizeSegment(candidate, windows);
+	let base = normalizeSegment(root, windows);
+	if (windows) {
+		path = path.replace(/\//g, "\\");
+		base = base.replace(/\//g, "\\");
+	}
+	if (!base) return false;
+	if (path === base) return true;
+	const separator = windows ? "\\" : "/";
+	const prefix = base.endsWith(separator) ? base : `${base}${separator}`;
+	return path.startsWith(prefix);
+}
 function hasExpansion(segment, windows) {
 	return windows ? segment.includes("%") : segment.includes("$");
 }
@@ -725,9 +753,13 @@ function criticalSegmentIds(windows) {
 *
 * - `linked-directory`: the directory is a symlink/junction, so its target can
 *   be swapped outside the plugin's control;
-* - `hijack-order`: a risky segment (relative, staging, world-writable or
-*   linked) appears before the first system directory, so a hostile binary
-*   there would win name resolution. The report only flags it; it never
+* - `user-directory`: a directory under the user's home appears before the
+*   first system directory. It is normally an ordinary absolute directory, yet
+*   the same user (or anything running as that user) can drop a shadowing
+*   binary into it;
+* - `hijack-order`: a risky segment (relative, staging, world-writable, linked
+*   or user-owned) appears before the first system directory, so a hostile
+*   binary there would win name resolution. The report only flags it; it never
 *   reorders user segments by itself.
 */
 async function inspectPathValue(platform, value, options = {}) {
@@ -737,6 +769,8 @@ async function inspectPathValue(platform, value, options = {}) {
 	const segments = splitPath(value, windows);
 	const findings = [];
 	const risky = [];
+	const userOwned = [];
+	const home = options.homeDir ?? homedir();
 	const seen = /* @__PURE__ */ new Set();
 	const duplicates = /* @__PURE__ */ new Set();
 	const critical = criticalSegmentIds(windows);
@@ -807,6 +841,10 @@ async function inspectPathValue(platform, value, options = {}) {
 						code: "linked-directory"
 					});
 				}
+				if (home && isWithinDirectory(bare, home, windows)) userOwned.push({
+					index,
+					segment
+				});
 			}
 		} catch {
 			findings.push({
@@ -825,6 +863,18 @@ async function inspectPathValue(platform, value, options = {}) {
 			findings.push({
 				code: "hijack-order",
 				detail: `${item.detail} precedes ${systemSegment}`
+			});
+		}
+		for (const item of userOwned) {
+			if (item.index >= systemIndex || flagged.has(item.index)) continue;
+			flagged.add(item.index);
+			findings.push({
+				code: "user-directory",
+				detail: item.segment
+			});
+			findings.push({
+				code: "hijack-order",
+				detail: `${item.segment} precedes ${systemSegment}`
 			});
 		}
 	}
@@ -2380,7 +2430,7 @@ function describeElevation(input) {
 }
 // src/snapshot.ts
 /**
-* R1: durable pre-write snapshots of operating-system environment scopes.
+* R1/R8: durable pre-write snapshots of operating-system environment scopes.
 *
 * The in-memory rollback path in `EnvSystemService.write` is enough while the
 * process stays alive. A crash between two registry keys or between two POSIX
@@ -2391,20 +2441,37 @@ function describeElevation(input) {
 * - **Bounded**: only the newest `keep` revisions per scope are retained.
 * - **Private**: the directory is created `0700`, files are created `0600` with
 *   exclusive create, and are never world-readable.
+* - **Encrypted at rest (v2)**: values and change lists are sealed with
+*   AES-256-GCM using a per-data-directory key stored `0600` next to the
+*   snapshots. Encryption/authentication binds the public metadata (scope,
+*   revision, timestamp…) as AAD, so swapping files or editing metadata fails
+*   authentication. Legacy v1 plaintext records stay readable.
+* - **Atomic publish**: the ciphertext is written to a private temp file and
+*   linked into place with exclusive semantics, so readers never observe a
+*   half-written snapshot; filesystems without hard links fall back to `wx`.
 * - **Non-secret**: variables whose names look like credentials are stored as
-*   `sha256:<hex>` digests, so equality can still be verified without writing
-*   the secret to disk.
+*   `sha256:<hex>` digests before encryption, so equality can still be verified
+*   without persisting the secret to disk.
 * - **Advisory**: a snapshot failure must never block a guarded write; the
 *   caller surfaces it as a warning instead.
 * @module dsh-env-system/snapshot
 */
 /** Directory under the plugin data directory that holds OS snapshots. */
 const OS_SNAPSHOT_DIR = "os-snapshots";
-/** Current snapshot record version. */
-const OS_SNAPSHOT_VERSION = 1;
+/** Per-data-directory encryption key file (mode 0600, inside the snapshot dir). */
+const OS_SNAPSHOT_KEY_FILE = "snapshot.key";
+/** Current snapshot record version (AES-256-GCM encrypted envelope). */
+const OS_SNAPSHOT_VERSION = 2;
+/** Legacy plaintext snapshot version, still readable for upgrades. */
+const LEGACY_OS_SNAPSHOT_VERSION = 1;
 /** Revisions kept per scope by default and the hard upper bound. */
 const DEFAULT_SNAPSHOT_KEEP = 5;
 const MAX_SNAPSHOT_KEEP = 50;
+const KEY_VERSION = 1;
+const KEY_BYTES = 32;
+const IV_BYTES = 12;
+const TAG_BYTES = 16;
+const CIPHER_ALGORITHM = "aes-256-gcm";
 function scopeOf(scope) {
 	if (scope === "user" || scope === "sys") return scope;
 	throw new Error(`unsupported snapshot scope: ${String(scope)}`);
@@ -2416,6 +2483,10 @@ function clampKeep(keep) {
 /** Directory that holds every scope's snapshots. */
 function snapshotDir(dataDir) {
 	return join(resolve(dataDir), OS_SNAPSHOT_DIR);
+}
+/** Path of the per-data-directory snapshot encryption key. */
+function snapshotKeyPath(dataDir) {
+	return join(snapshotDir(dataDir), OS_SNAPSHOT_KEY_FILE);
 }
 /** File name of one snapshot; padding keeps lexical and numeric order aligned. */
 function snapshotFileName(scope, revision) {
@@ -2440,43 +2511,250 @@ function redactSnapshotBefore(before) {
 		redacted
 	};
 }
-function isRecord(value) {
+function isValidMeta(record) {
+	return (record.scope === "user" || record.scope === "sys") && typeof record.revision === "number" && Number.isInteger(record.revision) && record.revision > 0 && typeof record.createdAt === "string" && typeof record.pid === "number" && typeof record.reason === "string" && Array.isArray(record.redacted) && record.redacted.every((item) => typeof item === "string");
+}
+function isLegacyRecord(value) {
 	if (!value || typeof value !== "object") return false;
 	const record = value;
-	return record.version === 1 && (record.scope === "user" || record.scope === "sys") && typeof record.revision === "number" && Number.isInteger(record.revision) && record.revision > 0 && typeof record.createdAt === "string" && typeof record.pid === "number" && typeof record.reason === "string" && !!record.before && typeof record.before === "object" && Array.isArray(record.redacted) && !!record.changes && Array.isArray(record.changes.set) && Array.isArray(record.changes.unset);
+	if (record.version !== 1) return false;
+	if (!isValidMeta(record)) return false;
+	if (!record.before || typeof record.before !== "object" || Array.isArray(record.before)) return false;
+	const before = record.before;
+	if (!Object.values(before).every((item) => typeof item === "string")) return false;
+	const changes = record.changes;
+	return !!changes && Array.isArray(changes.set) && Array.isArray(changes.unset) && changes.set.every((item) => typeof item === "string") && changes.unset.every((item) => typeof item === "string");
 }
-/** Parse and validate one snapshot payload; returns undefined when malformed. */
-function parseOsSnapshot(text) {
+function isEnvelope(value) {
+	if (!value || typeof value !== "object") return false;
+	const envelope = value;
+	if (envelope.version !== 2) return false;
+	if (!isValidMeta(envelope)) return false;
+	const cipher = envelope.cipher;
+	return !!cipher && cipher.alg === CIPHER_ALGORITHM && typeof cipher.iv === "string" && typeof cipher.tag === "string" && typeof cipher.data === "string";
+}
+function envelopeAad(meta) {
+	return Buffer.from(JSON.stringify([
+		meta.version,
+		meta.scope,
+		meta.platform,
+		meta.revision,
+		meta.createdAt,
+		meta.pid,
+		meta.reason,
+		meta.redacted
+	]), "utf8");
+}
+function parseSnapshotKey(text) {
+	let parsed;
 	try {
-		const parsed = JSON.parse(text);
-		return isRecord(parsed) ? parsed : void 0;
+		parsed = JSON.parse(text);
 	} catch {
-		return;
+		throw new Error("snapshot key file is corrupt");
 	}
+	const body = parsed;
+	if (!body || body.version !== KEY_VERSION || typeof body.key !== "string") throw new Error("snapshot key file is corrupt");
+	const key = Buffer.from(body.key, "base64");
+	if (key.length !== KEY_BYTES) throw new Error("snapshot key file is corrupt");
+	return key;
 }
-async function existingRevisions(dir, scope) {
-	let names;
+async function snapshotNames(dir) {
 	try {
-		names = await readdir(dir);
+		return await readdir(dir);
 	} catch (error) {
 		if (error.code === "ENOENT") return [];
 		throw error;
 	}
+}
+async function hasEncryptedSnapshots(dir) {
+	for (const name of await snapshotNames(dir)) {
+		if (!name.endsWith(".json")) continue;
+		try {
+			if (JSON.parse(await readFile(join(dir, name), "utf8"))?.version === 2) return true;
+		} catch {}
+	}
+	return false;
+}
+/**
+* Load the per-directory snapshot key, creating it on first use.
+*
+* The key is created with exclusive create (`wx`, mode 0600) so concurrent
+* first writers do not overwrite each other. If a key is missing while
+* encrypted snapshots already exist, the function refuses to mint a new key:
+* silently generating one would make every existing encrypted snapshot
+* undecryptable.
+*/
+async function loadOrCreateSnapshotKey(dataDir) {
+	const dir = snapshotDir(dataDir);
+	await mkdir(dir, {
+		recursive: true,
+		mode: 448
+	});
+	const path = snapshotKeyPath(dataDir);
+	try {
+		return parseSnapshotKey(await readFile(path, "utf8"));
+	} catch (error) {
+		if (error.code !== "ENOENT") throw error;
+	}
+	if (await hasEncryptedSnapshots(dir)) throw new Error("snapshot key is missing while encrypted snapshots exist; refusing to create a new key");
+	const material = randomBytes(KEY_BYTES);
+	const body = `${JSON.stringify({
+		version: KEY_VERSION,
+		key: material.toString("base64"),
+		createdAt: (/* @__PURE__ */ new Date()).toISOString()
+	})}\n`;
+	try {
+		const handle = await open(path, "wx", 384);
+		try {
+			await handle.writeFile(body, "utf8");
+			await handle.sync();
+		} finally {
+			await handle.close();
+		}
+		return material;
+	} catch (error) {
+		if (error.code !== "EEXIST") throw error;
+		return parseSnapshotKey(await readFile(path, "utf8"));
+	}
+}
+async function readSnapshotKeyIfPresent(dataDir) {
+	try {
+		return parseSnapshotKey(await readFile(snapshotKeyPath(dataDir), "utf8"));
+	} catch {
+		return;
+	}
+}
+function encryptPayload(meta, payload, key) {
+	const iv = randomBytes(IV_BYTES);
+	const cipher = createCipheriv(CIPHER_ALGORITHM, key, iv);
+	cipher.setAAD(envelopeAad(meta));
+	const plain = Buffer.from(JSON.stringify(payload), "utf8");
+	const data = Buffer.concat([cipher.update(plain), cipher.final()]);
+	return {
+		alg: CIPHER_ALGORITHM,
+		iv: iv.toString("base64"),
+		tag: cipher.getAuthTag().toString("base64"),
+		data: data.toString("base64")
+	};
+}
+function decryptEnvelope(envelope, key) {
+	try {
+		const iv = Buffer.from(envelope.cipher.iv, "base64");
+		const tag = Buffer.from(envelope.cipher.tag, "base64");
+		if (iv.length !== IV_BYTES || tag.length !== TAG_BYTES) return void 0;
+		const decipher = createDecipheriv(CIPHER_ALGORITHM, key, iv);
+		decipher.setAAD(envelopeAad(envelope));
+		decipher.setAuthTag(tag);
+		const plain = Buffer.concat([decipher.update(Buffer.from(envelope.cipher.data, "base64")), decipher.final()]).toString("utf8");
+		const payload = JSON.parse(plain);
+		if (!payload.before || typeof payload.before !== "object" || Array.isArray(payload.before)) return;
+		const before = {};
+		for (const [key, value] of Object.entries(payload.before)) {
+			if (typeof value !== "string") return void 0;
+			before[key] = value;
+		}
+		const changes = payload.changes;
+		if (!changes || !Array.isArray(changes.set) || !Array.isArray(changes.unset) || !changes.set.every((item) => typeof item === "string") || !changes.unset.every((item) => typeof item === "string")) return;
+		return {
+			version: 2,
+			scope: envelope.scope,
+			platform: envelope.platform,
+			revision: envelope.revision,
+			createdAt: envelope.createdAt,
+			pid: envelope.pid,
+			reason: envelope.reason,
+			before,
+			redacted: [...envelope.redacted],
+			changes: {
+				set: [...changes.set],
+				unset: [...changes.unset]
+			}
+		};
+	} catch {
+		return;
+	}
+}
+/**
+* Parse and validate one snapshot payload.
+*
+* Legacy v1 plaintext records parse without a key. Encrypted v2 records need
+* `key`; without it (or when authentication fails) the function returns
+* `undefined`, matching the malformed-input contract.
+*/
+function parseOsSnapshot(text, key) {
+	let parsed;
+	try {
+		parsed = JSON.parse(text);
+	} catch {
+		return;
+	}
+	if (isLegacyRecord(parsed)) return parsed;
+	if (!isEnvelope(parsed)) return void 0;
+	if (key === void 0) return void 0;
+	return decryptEnvelope(parsed, key);
+}
+async function existingRevisions(dir, scope) {
 	const prefix = `${scope}-`;
 	const revisions = [];
-	for (const name of names) {
+	for (const name of await snapshotNames(dir)) {
 		if (!name.startsWith(prefix) || !name.endsWith(".json")) continue;
 		const revision = Number.parseInt(name.slice(prefix.length, -5), 10);
 		if (Number.isInteger(revision) && revision > 0) revisions.push(revision);
 	}
 	return revisions.sort((a, b) => b - a);
 }
+async function writeExclusiveFile(file, body) {
+	const handle = await open(file, "wx", 384);
+	try {
+		await handle.writeFile(body, "utf8");
+		await handle.sync();
+	} catch (error) {
+		try {
+			await handle.close();
+		} catch {}
+		try {
+			await unlink(file);
+		} catch {}
+		throw error;
+	}
+	await handle.close();
+}
+/**
+* Write `body` to a private temp file, sync it, then publish it at `file`
+* without ever exposing a partially written target. Hard links give atomic
+* exclusive publish; filesystems without hard links fall back to `wx`.
+*/
+async function writeTempAndPublish(dir, file, body) {
+	const tmp = join(dir, `.${randomUUID().slice(0, 8)}.snapshot.tmp`);
+	try {
+		await writeExclusiveFile(tmp, body);
+		try {
+			await link(tmp, file);
+			return "ok";
+		} catch (error) {
+			const code = error.code;
+			if (code === "EEXIST") return "exists";
+			if (code !== "EPERM" && code !== "ENOSYS" && code !== "ENOTSUP" && code !== "EOPNOTSUPP" && code !== "EXDEV" && code !== "EACCES") throw error;
+			try {
+				await writeExclusiveFile(file, body);
+				return "ok";
+			} catch (fallbackError) {
+				if (fallbackError.code === "EEXIST") return "exists";
+				throw fallbackError;
+			}
+		}
+	} finally {
+		try {
+			await unlink(tmp);
+		} catch {}
+	}
+}
 /**
 * Persist the pre-write values of one scope and prune older revisions.
 *
-* Exclusive create (`wx`) makes two concurrent writers pick different
-* revisions instead of silently overwriting each other; callers normally hold
-* the scope lock, so a retry loop is only a second line of defence.
+* The ciphertext is published atomically; revision allocation retries on
+* `EEXIST` so callers never overwrite an existing snapshot even if they race
+* outside the scope lock.
 */
 async function writeOsSnapshot(dataDir, input, options = {}) {
 	const scope = scopeOf(input.scope);
@@ -2486,12 +2764,13 @@ async function writeOsSnapshot(dataDir, input, options = {}) {
 		recursive: true,
 		mode: 448
 	});
+	const key = await loadOrCreateSnapshotKey(dataDir);
 	const { values, redacted } = redactSnapshotBefore(input.before);
 	let revision = ((await existingRevisions(dir, scope))[0] ?? 0) + 1;
 	let record;
 	for (let attempt = 0; attempt < 8; attempt += 1) {
 		const candidate = {
-			version: 1,
+			version: 2,
 			scope,
 			platform: input.platform,
 			revision,
@@ -2505,28 +2784,28 @@ async function writeOsSnapshot(dataDir, input, options = {}) {
 				unset: [...input.changes.unset]
 			}
 		};
-		const file = join(dir, snapshotFileName(scope, revision));
-		try {
-			const handle = await open(file, "wx", 384);
-			try {
-				await handle.writeFile(`${JSON.stringify(candidate)}\n`, "utf8");
-				await handle.sync();
-			} catch (error) {
-				try {
-					await handle.close();
-				} catch {}
-				try {
-					await unlink(file);
-				} catch {}
-				throw error;
-			}
-			await handle.close();
+		const meta = {
+			version: 2,
+			scope,
+			platform: candidate.platform,
+			revision: candidate.revision,
+			createdAt: candidate.createdAt,
+			pid: candidate.pid,
+			reason: candidate.reason,
+			redacted: candidate.redacted
+		};
+		const envelope = {
+			...meta,
+			cipher: encryptPayload(meta, {
+				before: candidate.before,
+				changes: candidate.changes
+			}, key)
+		};
+		if (await writeTempAndPublish(dir, join(dir, snapshotFileName(scope, revision)), `${JSON.stringify(envelope)}\n`) === "ok") {
 			record = candidate;
 			break;
-		} catch (error) {
-			if (error.code !== "EEXIST") throw error;
-			revision += 1;
 		}
+		revision += 1;
 	}
 	if (!record) throw new Error(`could not allocate a snapshot revision for ${scope}`);
 	await pruneOsSnapshots(dataDir, scope, keep);
@@ -2545,39 +2824,73 @@ async function pruneOsSnapshots(dataDir, scopeInput, keep = 5) {
 	} catch {}
 	return removed;
 }
-/** Values-free summaries of retained snapshots, newest first. */
+async function loadRecord(dataDir, dir, file, cache) {
+	let text;
+	try {
+		text = await readFile(join(dir, file), "utf8");
+	} catch {
+		return;
+	}
+	let parsed;
+	try {
+		parsed = JSON.parse(text);
+	} catch {
+		return;
+	}
+	if (isLegacyRecord(parsed)) return {
+		record: parsed,
+		bytes: Buffer.byteLength(text, "utf8")
+	};
+	if (!isEnvelope(parsed)) return void 0;
+	if (!cache.loaded) {
+		cache.loaded = true;
+		cache.key = await readSnapshotKeyIfPresent(dataDir);
+	}
+	if (!cache.key) return void 0;
+	const record = decryptEnvelope(parsed, cache.key);
+	return record === void 0 ? void 0 : {
+		record,
+		bytes: Buffer.byteLength(text, "utf8")
+	};
+}
+/**
+* Values-free summaries of retained snapshots, newest first.
+*
+* Encrypted snapshots are authenticated before being listed; a tampered,
+* truncated, or undecryptable entry is skipped so the report never advertises
+* a restore point that cannot be used.
+*/
 async function listOsSnapshots(dataDir, scope) {
 	const dir = snapshotDir(dataDir);
 	const scopes = scope ? [scope] : ["user", "sys"];
+	const cache = { loaded: false };
 	const metas = [];
-	for (const item of scopes) for (const revision of await existingRevisions(dir, item)) try {
-		const text = await readFile(join(dir, snapshotFileName(item, revision)), "utf8");
-		const record = parseOsSnapshot(text);
-		if (!record || record.scope !== item) continue;
+	for (const item of scopes) for (const revision of await existingRevisions(dir, item)) {
+		const loaded = await loadRecord(dataDir, dir, snapshotFileName(item, revision), cache);
+		if (!loaded || loaded.record.scope !== item) continue;
+		const { record, bytes } = loaded;
 		metas.push({
 			scope: item,
 			revision: record.revision,
 			createdAt: record.createdAt,
 			reason: record.reason,
-			bytes: Buffer.byteLength(text, "utf8"),
+			bytes,
 			keys: Object.keys(record.before).length,
 			redacted: record.redacted.length
 		});
-	} catch {}
+	}
 	return metas.sort((a, b) => {
 		if (a.scope !== b.scope) return a.scope === "user" ? -1 : 1;
 		return b.revision - a.revision;
 	});
 }
-/** Load one snapshot record; returns undefined when missing or malformed. */
+/** Load one snapshot record; returns undefined when missing, malformed or unreadable. */
 async function readOsSnapshot(dataDir, scopeInput, revision) {
 	const scope = scopeOf(scopeInput);
 	if (!Number.isInteger(revision) || revision <= 0) return void 0;
-	try {
-		return parseOsSnapshot(await readFile(join(snapshotDir(dataDir), snapshotFileName(scope, revision)), "utf8"));
-	} catch {
-		return;
-	}
+	const loaded = await loadRecord(dataDir, snapshotDir(dataDir), snapshotFileName(scope, revision), { loaded: false });
+	if (!loaded || loaded.record.scope !== scope) return void 0;
+	return loaded.record;
 }
 /** Load the newest valid snapshot of one scope. */
 async function readLatestOsSnapshot(dataDir, scope) {
@@ -2586,6 +2899,56 @@ async function readLatestOsSnapshot(dataDir, scope) {
 		const record = await readOsSnapshot(dataDir, scope, revision);
 		if (record) return record;
 	}
+}
+/**
+* Compute the guarded write that restores one snapshot over `current`.
+*
+* Redacted credentials are never restored (their digest is not the secret);
+* protected variables that drifted since the snapshot are skipped instead of
+* failing the whole restore; PATH is never removed even when the snapshot
+* predates it. The caller still runs the normal write guard on the result.
+*/
+function planOsRestore(record, current, platform) {
+	const windows = platform === "win32";
+	const normalize = (key) => windows ? key.toLowerCase() : key;
+	const currentByKey = /* @__PURE__ */ new Map();
+	for (const key of Object.keys(current)) currentByKey.set(normalize(key), key);
+	const snapshotKeys = new Set(Object.keys(record.before).map(normalize));
+	const redacted = new Set(record.redacted);
+	const plan = {
+		set: {},
+		unset: [],
+		skippedRedacted: [],
+		warnings: []
+	};
+	for (const key of Object.keys(record.before)) {
+		if (redacted.has(key)) {
+			plan.skippedRedacted.push(key);
+			plan.warnings.push(`snapshot value for ${key} was redacted; it cannot be restored`);
+			continue;
+		}
+		const value = record.before[key];
+		const currentKey = currentByKey.get(normalize(key));
+		if (isProtectedKey(platform, key)) {
+			if (currentKey === void 0 || current[currentKey] !== value) plan.warnings.push(`protected variable ${key} changed since snapshot; skipped`);
+			continue;
+		}
+		if (currentKey === void 0) plan.set[key] = value;
+		else if (current[currentKey] !== value) plan.set[currentKey] = value;
+	}
+	for (const key of Object.keys(current)) {
+		if (snapshotKeys.has(normalize(key))) continue;
+		if (isPathKey(key, windows)) {
+			plan.warnings.push(`PATH is not present in snapshot #${record.revision}; refusing to remove it`);
+			continue;
+		}
+		if (isProtectedKey(platform, key)) {
+			plan.warnings.push(`protected variable ${key} was added after snapshot #${record.revision}; skipped`);
+			continue;
+		}
+		plan.unset.push(key);
+	}
+	return plan;
 }
 // src/scope-lock.ts
 /**
@@ -2604,6 +2967,9 @@ async function readLatestOsSnapshot(dataDir, scope) {
 *   over its own lock file;
 * - a lock is stale when its pid is gone (same machine) or when it is older
 *   than `staleMs`, so a crashed writer cannot wedge the scope forever;
+* - reclaiming a stale lock requires a short-lived exclusive `.reclaim` token
+*   and a second observation, so two waiting writers cannot both delete a
+*   fresh lock that a third writer created between observation and removal;
 * - release removes the file only when the nonce still matches.
 * @module dsh-env-system/scope-lock
 */
@@ -2616,9 +2982,15 @@ const DEFAULT_SCOPE_LOCK_OPTIONS = {
 };
 /** A malformed lock payload is not stolen until it is clearly not mid-write. */
 const INVALID_LOCK_GRACE_MS = 5e3;
+/** A crashed reclaimer's token is cleared after this long. */
+const RECLAIM_STALE_MS = 3e4;
 /** Path of the lock file for one scope. */
 function scopeLockPath(dataDir, scope) {
 	return join(resolve(dataDir), OS_LOCK_DIR, `${scope}.lock`);
+}
+/** Path of the short-lived token that serializes stale-lock reclaimers. */
+function scopeReclaimPath(dataDir, scope) {
+	return `${scopeLockPath(dataDir, scope)}.reclaim`;
 }
 function isAlive(pid) {
 	if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -2657,12 +3029,49 @@ async function observe(path) {
 		return { kind: "missing" };
 	}
 }
-async function isStale(path, staleMs) {
-	const observation = await observe(path);
+function isStaleObservation(observation, staleMs) {
 	if (observation.kind === "missing") return true;
 	if (observation.kind === "invalid") return observation.ageMs > Math.min(staleMs, INVALID_LOCK_GRACE_MS);
-	if (observation.payload.pid !== process.pid && !isAlive(observation.payload.pid)) return true;
-	return Date.now() - observation.payload.at > staleMs;
+	return observation.payload.pid !== process.pid && !isAlive(observation.payload.pid) || Date.now() - observation.payload.at > staleMs;
+}
+async function isStale(path, staleMs) {
+	return isStaleObservation(await observe(path), staleMs);
+}
+async function tryAcquireReclaim(path) {
+	const reclaim = `${path}.reclaim`;
+	const nonce = randomUUID();
+	try {
+		const handle = await open(reclaim, "wx", 384);
+		try {
+			const payload = {
+				pid: process.pid,
+				at: Date.now(),
+				nonce
+			};
+			await handle.writeFile(`${JSON.stringify(payload)}\n`, "utf8");
+			await handle.sync();
+		} finally {
+			await handle.close();
+		}
+		return nonce;
+	} catch (error) {
+		if (error.code !== "EEXIST") throw error;
+	}
+	const observation = await observe(reclaim);
+	if (observation.kind === "missing") return void 0;
+	if (observation.kind === "invalid" ? observation.ageMs > Math.min(RECLAIM_STALE_MS, INVALID_LOCK_GRACE_MS) : observation.payload.pid !== process.pid && !isAlive(observation.payload.pid) || Date.now() - observation.payload.at > RECLAIM_STALE_MS) try {
+		await rm(reclaim, { force: true });
+	} catch {}
+}
+async function releaseReclaim(path, nonce) {
+	const reclaim = `${path}.reclaim`;
+	const observation = await observe(reclaim);
+	if (observation.kind === "payload" && observation.payload.nonce !== nonce) return;
+	try {
+		await unlink(reclaim);
+	} catch (error) {
+		if (error.code !== "ENOENT") throw error;
+	}
 }
 function delay(ms) {
 	return new Promise((resolveDelay) => {
@@ -2695,12 +3104,24 @@ async function acquireFileLock(path, options) {
 			if (error.code !== "EEXIST") throw error;
 		}
 		if (await isStale(path, options.staleMs)) {
-			const current = await observe(path);
-			if (current.kind === "missing") continue;
-			if (current.kind === "invalid" ? current.ageMs > Math.min(options.staleMs, INVALID_LOCK_GRACE_MS) : current.payload.pid !== process.pid && !isAlive(current.payload.pid) || Date.now() - current.payload.at > options.staleMs) try {
-				await rm(path, { force: true });
-				continue;
-			} catch {}
+			const reclaimNonce = await tryAcquireReclaim(path);
+			if (reclaimNonce !== void 0) {
+				let removed = false;
+				let missing = false;
+				try {
+					const current = await observe(path);
+					missing = current.kind === "missing";
+					if (!missing && isStaleObservation(current, options.staleMs)) try {
+						await unlink(path);
+						removed = true;
+					} catch (error) {
+						if (error.code === "ENOENT") missing = true;
+					}
+				} finally {
+					await releaseReclaim(path, reclaimNonce).catch(() => void 0);
+				}
+				if (removed || missing) continue;
+			}
 		}
 		if (Date.now() >= deadline) {
 			const observation = await observe(path);
@@ -3088,22 +3509,7 @@ var EnvSystemService = class extends Service {
 			} catch (error) {
 				warnings.push(`pre-write snapshot failed: ${messageOf(error)}`);
 			}
-			try {
-				await this.writeRaw(scope, changes);
-			} catch (error) {
-				const restore = restoreChanges(changes, base, this.deps.platform === "win32");
-				try {
-					await this.writeRaw(scope, restore);
-				} catch (rollbackError) {
-					const first = messageOf(error);
-					const second = messageOf(rollbackError);
-					throw new EnvError(ErrorCode.providerFailed, `OS write failed (${first}); automatic restore also failed (${second}). Inspect the scope before retrying.`, { cause: error });
-				}
-				const code = error instanceof EnvError ? error.code : ErrorCode.providerFailed;
-				throw new EnvError(code, `${messageOf(error)}; previous values were restored`, { cause: error });
-			} finally {
-				this.inventoryCache.invalidate();
-			}
+			await this.commitWithRollback(scope, base, changes);
 			return {
 				scope,
 				...snapshot !== void 0 ? { snapshot } : {},
@@ -3112,6 +3518,99 @@ var EnvSystemService = class extends Service {
 		};
 		if (dataDir === void 0) return perform();
 		return withScopeLock(dataDir, scope, perform, this.lockOptions ?? {});
+	}
+	/**
+	* Restore one retained snapshot over the current scope (R9).
+	*
+	* The restore is a normal guarded write: the plan is computed from the
+	* decrypted snapshot and the locked current read, then passed through
+	* `guardSystemWrite`, preceded by a `restore:<rev>` snapshot, and rolled back
+	* on failure. Redacted credential values cannot be reconstructed and are
+	* skipped; protected variables that drifted are skipped with a warning.
+	*/
+	async restoreOsSnapshot(scope, revision) {
+		if (scope === "sys" && !this.machineAllowed()) throw new EnvError(ErrorCode.scopeNotWritable, "system scope is disabled; enable machine writes from the panel in an elevated DSH process");
+		if (this.deps.platform !== "win32" && scope === "sys") throw new EnvError(ErrorCode.scopeNotWritable, "system scope is not supported on this platform");
+		if (revision !== void 0 && (!Number.isInteger(revision) || revision <= 0)) throw new EnvError(ErrorCode.valueInvalid, "snapshot revision must be a positive integer", { details: {
+			reason: "invalid-revision",
+			revision: String(revision)
+		} });
+		const dataDir = this.dataDir();
+		if (dataDir === void 0) throw new EnvError(ErrorCode.providerFailed, "OS snapshot storage is unavailable on this host");
+		const guardOptions = { protectCriticalKeys: this.config.protectCriticalKeys };
+		const perform = async () => {
+			const record = revision === void 0 ? await readLatestOsSnapshot(dataDir, scope) : await readOsSnapshot(dataDir, scope, revision);
+			if (record === void 0) throw new EnvError(ErrorCode.snapshotMissing, revision === void 0 ? `no OS snapshot is available for ${scope}` : `OS snapshot #${revision} for ${scope} was not found or could not be decrypted`);
+			const base = await this.read(scope);
+			const plan = planOsRestore(record, base, this.deps.platform);
+			const warnings = [...plan.warnings];
+			const changes = {
+				set: plan.set,
+				unset: plan.unset
+			};
+			if (Object.keys(changes.set).length === 0 && changes.unset.length === 0) return {
+				scope,
+				restored: false,
+				restoredFrom: record.revision,
+				warnings,
+				skippedRedacted: plan.skippedRedacted
+			};
+			warnings.push(...guardSystemWrite(this.deps.platform, changes, base, guardOptions));
+			let snapshot;
+			try {
+				const pre = await writeOsSnapshot(dataDir, {
+					scope,
+					platform: this.deps.platform,
+					before: base,
+					changes: {
+						set: Object.keys(changes.set),
+						unset: [...changes.unset]
+					},
+					reason: `restore:${record.revision}`
+				}, { keep: this.config.snapshotKeep ?? 5 });
+				snapshot = {
+					revision: pre.revision,
+					createdAt: pre.createdAt
+				};
+			} catch (error) {
+				warnings.push(`pre-restore snapshot failed: ${messageOf(error)}`);
+			}
+			await this.commitWithRollback(scope, base, changes);
+			return {
+				scope,
+				restored: true,
+				restoredFrom: record.revision,
+				...snapshot !== void 0 ? { snapshot } : {},
+				warnings,
+				skippedRedacted: plan.skippedRedacted
+			};
+		};
+		return withScopeLock(dataDir, scope, perform, this.lockOptions ?? {});
+	}
+	/** Values-free metadata of retained OS snapshots (optionally one scope). */
+	async osSnapshots(scope) {
+		const dataDir = this.dataDir();
+		if (dataDir === void 0) return [];
+		return listOsSnapshots(dataDir, scope);
+	}
+	/** Provider write with read-back verification and in-memory rollback. */
+	async commitWithRollback(scope, base, changes) {
+		try {
+			await this.writeRaw(scope, changes);
+		} catch (error) {
+			const restore = restoreChanges(changes, base, this.deps.platform === "win32");
+			try {
+				await this.writeRaw(scope, restore);
+			} catch (rollbackError) {
+				const first = messageOf(error);
+				const second = messageOf(rollbackError);
+				throw new EnvError(ErrorCode.providerFailed, `OS write failed (${first}); automatic restore also failed (${second}). Inspect the scope before retrying.`, { cause: error });
+			}
+			const code = error instanceof EnvError ? error.code : ErrorCode.providerFailed;
+			throw new EnvError(code, `${messageOf(error)}; previous values were restored`, { cause: error });
+		} finally {
+			this.inventoryCache.invalidate();
+		}
 	}
 	async writeRaw(scope, changes) {
 		if (this.deps.platform === "win32") {
@@ -3202,6 +3701,8 @@ var EnvSystemService = class extends Service {
 		}
 		const hardening = {
 			snapshots: dataDir !== void 0,
+			snapshotEncryption: dataDir !== void 0,
+			snapshotRestore: dataDir !== void 0,
 			scopeLock: dataDir !== void 0,
 			linkDetection: true,
 			valueTypeWhitelist: true,
@@ -3307,4 +3808,4 @@ function apply(ctx, config) {
 	const service = new EnvSystemService(ctx, config, { writeWindows: writeWindowsWithBroadcast });
 	ctx.effect(() => service.start(), "dsh-env-system: inventory warmup");
 }
-export { Config, DEFAULT_SAFETY_LIMITS, DEFAULT_SCOPE_LOCK_OPTIONS, DEFAULT_SNAPSHOT_KEEP, ENVIRONMENT_BROADCAST_CHANNEL, EnvSystemService, MAX_OS_VALUE_BYTES, MAX_PATH_BYTES, MAX_SNAPSHOT_KEEP, OS_DOMAINS, OS_LOCK_DIR, OS_MERGE_ORDER, OS_SNAPSHOT_DIR, OS_SNAPSHOT_VERSION, OsInventoryCache, POSIX_PROFILE_CANDIDATES, POWERSHELL_SAMPLE_COMMAND, REGISTRY_PATHS, SHELL_SAMPLE_CANDIDATES, SHELL_SAMPLE_COMMAND, SHELL_SAMPLE_DEFAULTS, WARN_PATH_BYTES, WINDOWS_EXPANDABLE_KEYS, apply, broadcastWindowsEnvironment, classifyRegistryError, countPathSegments, describeElevation, detectTerminalShells, guardSystemWrite, inspectManagedBlock, inspectPathValue, inspectTerminalProfiles, isElevatedWindows, isExpandableWindowsKey, isProtectedKey, isSecretName, listOsSnapshots, mergeDomains, name, parseOsSnapshot, parsePowerShellProfile, parseRegQuery, parseRegQueryEntries, parseShellProfile, parseShellSample, posixProfilePath, posixProfileTargets, powershellProfileFiles, protectedKeys, pruneOsSnapshots, readLatestOsSnapshot, readOsDomains, readOsSnapshot, readPosix, readPosixProfiles, readShellProfiles, readWindows, readWindowsShellProfiles, redactSnapshotBefore, registryValueType, runShellCommand, sampleShellCandidates, sampleShellEnvironment, sanitizeEnv, scopeLockPath, shellProfileFiles, shellSampleArgs, shellSampleChildEnv, snapshotDir, snapshotFileName, syncSystemScope, syncUserScope, terminalInventory, windowsShellSampleCandidates, withScopeLock, writeOsSnapshot, writePosix, writePosixProfiles, writeWindows, writeWindowsWithBroadcast };
+export { Config, DEFAULT_SAFETY_LIMITS, DEFAULT_SCOPE_LOCK_OPTIONS, DEFAULT_SNAPSHOT_KEEP, ENVIRONMENT_BROADCAST_CHANNEL, EnvSystemService, LEGACY_OS_SNAPSHOT_VERSION, MAX_OS_VALUE_BYTES, MAX_PATH_BYTES, MAX_SNAPSHOT_KEEP, OS_DOMAINS, OS_LOCK_DIR, OS_MERGE_ORDER, OS_SNAPSHOT_DIR, OS_SNAPSHOT_KEY_FILE, OS_SNAPSHOT_VERSION, OsInventoryCache, POSIX_PROFILE_CANDIDATES, POWERSHELL_SAMPLE_COMMAND, REGISTRY_PATHS, SHELL_SAMPLE_CANDIDATES, SHELL_SAMPLE_COMMAND, SHELL_SAMPLE_DEFAULTS, WARN_PATH_BYTES, WINDOWS_EXPANDABLE_KEYS, apply, broadcastWindowsEnvironment, classifyRegistryError, countPathSegments, describeElevation, detectTerminalShells, guardSystemWrite, inspectManagedBlock, inspectPathValue, inspectTerminalProfiles, isElevatedWindows, isExpandableWindowsKey, isProtectedKey, isSecretName, listOsSnapshots, loadOrCreateSnapshotKey, mergeDomains, name, parseOsSnapshot, parsePowerShellProfile, parseRegQuery, parseRegQueryEntries, parseShellProfile, parseShellSample, planOsRestore, posixProfilePath, posixProfileTargets, powershellProfileFiles, protectedKeys, pruneOsSnapshots, readLatestOsSnapshot, readOsDomains, readOsSnapshot, readPosix, readPosixProfiles, readShellProfiles, readWindows, readWindowsShellProfiles, redactSnapshotBefore, registryValueType, runShellCommand, sampleShellCandidates, sampleShellEnvironment, sanitizeEnv, scopeLockPath, scopeReclaimPath, shellProfileFiles, shellSampleArgs, shellSampleChildEnv, snapshotDir, snapshotFileName, snapshotKeyPath, syncSystemScope, syncUserScope, terminalInventory, windowsShellSampleCandidates, withScopeLock, writeOsSnapshot, writePosix, writePosixProfiles, writeWindows, writeWindowsWithBroadcast };

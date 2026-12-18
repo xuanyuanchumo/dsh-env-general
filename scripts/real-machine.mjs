@@ -183,6 +183,8 @@ try {
       safety.hardening?.linkDetection === true &&
       safety.hardening?.hijackOrder === true &&
       safety.hardening?.valueTypeWhitelist === true &&
+      typeof safety.hardening?.snapshotEncryption === "boolean" &&
+      typeof safety.hardening?.snapshotRestore === "boolean" &&
       Array.isArray(safety.snapshots),
     `risk=${safety.risk} paths=${safety.paths.length} layers=${JSON.stringify(safety.hardening)}`,
   );

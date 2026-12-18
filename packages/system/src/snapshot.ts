@@ -1,5 +1,5 @@
 /**
- * R1: durable pre-write snapshots of operating-system environment scopes.
+ * R1/R8: durable pre-write snapshots of operating-system environment scopes.
  *
  * The in-memory rollback path in `EnvSystemService.write` is enough while the
  * process stays alive. A crash between two registry keys or between two POSIX
@@ -10,28 +10,50 @@
  * - **Bounded**: only the newest `keep` revisions per scope are retained.
  * - **Private**: the directory is created `0700`, files are created `0600` with
  *   exclusive create, and are never world-readable.
+ * - **Encrypted at rest (v2)**: values and change lists are sealed with
+ *   AES-256-GCM using a per-data-directory key stored `0600` next to the
+ *   snapshots. Encryption/authentication binds the public metadata (scope,
+ *   revision, timestamp…) as AAD, so swapping files or editing metadata fails
+ *   authentication. Legacy v1 plaintext records stay readable.
+ * - **Atomic publish**: the ciphertext is written to a private temp file and
+ *   linked into place with exclusive semantics, so readers never observe a
+ *   half-written snapshot; filesystems without hard links fall back to `wx`.
  * - **Non-secret**: variables whose names look like credentials are stored as
- *   `sha256:<hex>` digests, so equality can still be verified without writing
- *   the secret to disk.
+ *   `sha256:<hex>` digests before encryption, so equality can still be verified
+ *   without persisting the secret to disk.
  * - **Advisory**: a snapshot failure must never block a guarded write; the
  *   caller surfaces it as a warning instead.
  * @module dsh-env-system/snapshot
  */
 
-import { createHash } from "node:crypto";
-import { mkdir, open, readFile, readdir, rm, unlink } from "node:fs/promises";
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
+import { link, mkdir, open, readFile, readdir, rm, unlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { isPathKey } from "dsh-env-core";
 import { isSecretName } from "./sanitize.js";
+import { isProtectedKey } from "./safety.js";
 
 /** Directory under the plugin data directory that holds OS snapshots. */
 export const OS_SNAPSHOT_DIR = "os-snapshots";
 
-/** Current snapshot record version. */
-export const OS_SNAPSHOT_VERSION = 1;
+/** Per-data-directory encryption key file (mode 0600, inside the snapshot dir). */
+export const OS_SNAPSHOT_KEY_FILE = "snapshot.key";
+
+/** Current snapshot record version (AES-256-GCM encrypted envelope). */
+export const OS_SNAPSHOT_VERSION = 2;
+
+/** Legacy plaintext snapshot version, still readable for upgrades. */
+export const LEGACY_OS_SNAPSHOT_VERSION = 1;
 
 /** Revisions kept per scope by default and the hard upper bound. */
 export const DEFAULT_SNAPSHOT_KEEP = 5;
 export const MAX_SNAPSHOT_KEEP = 50;
+
+const KEY_VERSION = 1;
+const KEY_BYTES = 32;
+const IV_BYTES = 12;
+const TAG_BYTES = 16;
+const CIPHER_ALGORITHM = "aes-256-gcm";
 
 /** Scope names a snapshot can describe. */
 export type OsSnapshotScope = "user" | "sys";
@@ -42,9 +64,9 @@ export interface OsSnapshotChanges {
   unset: readonly string[];
 }
 
-/** One persisted pre-write snapshot. */
+/** One persisted pre-write snapshot, decrypted in memory. */
 export interface OsSnapshotRecord {
-  version: 1;
+  version: typeof LEGACY_OS_SNAPSHOT_VERSION | typeof OS_SNAPSHOT_VERSION;
   scope: OsSnapshotScope;
   platform: NodeJS.Platform;
   revision: number;
@@ -87,6 +109,37 @@ export interface OsSnapshotOptions {
   keep?: number;
 }
 
+/** Changes needed to bring the current scope back to one snapshot. */
+export interface OsRestorePlan {
+  set: Record<string, string>;
+  unset: string[];
+  /** Credential-like keys whose values were redacted and cannot be restored. */
+  skippedRedacted: string[];
+  warnings: string[];
+}
+
+interface EnvelopeV2 {
+  version: typeof OS_SNAPSHOT_VERSION;
+  scope: OsSnapshotScope;
+  platform: NodeJS.Platform;
+  revision: number;
+  createdAt: string;
+  pid: number;
+  reason: string;
+  redacted: string[];
+  cipher: {
+    alg: typeof CIPHER_ALGORITHM;
+    iv: string;
+    tag: string;
+    data: string;
+  };
+}
+
+interface DecryptedPayload {
+  before: Record<string, string>;
+  changes: OsSnapshotChanges;
+}
+
 function scopeOf(scope: string): OsSnapshotScope {
   if (scope === "user" || scope === "sys") return scope;
   throw new Error(`unsupported snapshot scope: ${String(scope)}`);
@@ -100,6 +153,11 @@ function clampKeep(keep: number | undefined): number {
 /** Directory that holds every scope's snapshots. */
 export function snapshotDir(dataDir: string): string {
   return join(resolve(dataDir), OS_SNAPSHOT_DIR);
+}
+
+/** Path of the per-data-directory snapshot encryption key. */
+export function snapshotKeyPath(dataDir: string): string {
+  return join(snapshotDir(dataDir), OS_SNAPSHOT_KEY_FILE);
 }
 
 /** File name of one snapshot; padding keeps lexical and numeric order aligned. */
@@ -130,11 +188,16 @@ export function redactSnapshotBefore(before: Readonly<Record<string, string>>): 
   return { values, redacted };
 }
 
-function isRecord(value: unknown): value is OsSnapshotRecord {
-  if (!value || typeof value !== "object") return false;
-  const record = value as Partial<OsSnapshotRecord>;
+function isValidMeta(record: {
+  scope?: unknown;
+  revision?: unknown;
+  createdAt?: unknown;
+  pid?: unknown;
+  reason?: unknown;
+  redacted?: unknown;
+  changes?: unknown;
+}): boolean {
   return (
-    record.version === OS_SNAPSHOT_VERSION &&
     (record.scope === "user" || record.scope === "sys") &&
     typeof record.revision === "number" &&
     Number.isInteger(record.revision) &&
@@ -142,36 +205,251 @@ function isRecord(value: unknown): value is OsSnapshotRecord {
     typeof record.createdAt === "string" &&
     typeof record.pid === "number" &&
     typeof record.reason === "string" &&
-    !!record.before &&
-    typeof record.before === "object" &&
     Array.isArray(record.redacted) &&
-    !!record.changes &&
-    Array.isArray(record.changes.set) &&
-    Array.isArray(record.changes.unset)
+    record.redacted.every((item) => typeof item === "string")
   );
 }
 
-/** Parse and validate one snapshot payload; returns undefined when malformed. */
-export function parseOsSnapshot(text: string): OsSnapshotRecord | undefined {
+function isLegacyRecord(value: unknown): value is OsSnapshotRecord {
+  if (!value || typeof value !== "object") return false;
+  const record = value as Partial<OsSnapshotRecord>;
+  if (record.version !== LEGACY_OS_SNAPSHOT_VERSION) return false;
+  if (!isValidMeta(record)) return false;
+  if (!record.before || typeof record.before !== "object" || Array.isArray(record.before)) {
+    return false;
+  }
+  const before = record.before as Record<string, unknown>;
+  if (!Object.values(before).every((item) => typeof item === "string")) return false;
+  const changes = record.changes as { set?: unknown; unset?: unknown } | undefined;
+  return (
+    !!changes &&
+    Array.isArray(changes.set) &&
+    Array.isArray(changes.unset) &&
+    changes.set.every((item) => typeof item === "string") &&
+    changes.unset.every((item) => typeof item === "string")
+  );
+}
+
+function isEnvelope(value: unknown): value is EnvelopeV2 {
+  if (!value || typeof value !== "object") return false;
+  const envelope = value as Partial<EnvelopeV2>;
+  if (envelope.version !== OS_SNAPSHOT_VERSION) return false;
+  if (!isValidMeta(envelope)) return false;
+  const cipher = envelope.cipher as Partial<EnvelopeV2["cipher"]> | undefined;
+  return (
+    !!cipher &&
+    cipher.alg === CIPHER_ALGORITHM &&
+    typeof cipher.iv === "string" &&
+    typeof cipher.tag === "string" &&
+    typeof cipher.data === "string"
+  );
+}
+
+function envelopeAad(meta: {
+  version: number;
+  scope: string;
+  platform: string;
+  revision: number;
+  createdAt: string;
+  pid: number;
+  reason: string;
+  redacted: readonly string[];
+}): Buffer {
+  return Buffer.from(
+    JSON.stringify([
+      meta.version,
+      meta.scope,
+      meta.platform,
+      meta.revision,
+      meta.createdAt,
+      meta.pid,
+      meta.reason,
+      meta.redacted,
+    ]),
+    "utf8",
+  );
+}
+
+function parseSnapshotKey(text: string): Buffer {
+  let parsed: unknown;
   try {
-    const parsed: unknown = JSON.parse(text);
-    return isRecord(parsed) ? parsed : undefined;
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error("snapshot key file is corrupt");
+  }
+  const body = parsed as { version?: unknown; key?: unknown } | null;
+  if (!body || body.version !== KEY_VERSION || typeof body.key !== "string") {
+    throw new Error("snapshot key file is corrupt");
+  }
+  const key = Buffer.from(body.key, "base64");
+  if (key.length !== KEY_BYTES) throw new Error("snapshot key file is corrupt");
+  return key;
+}
+
+async function snapshotNames(dir: string): Promise<string[]> {
+  try {
+    return await readdir(dir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+}
+
+async function hasEncryptedSnapshots(dir: string): Promise<boolean> {
+  for (const name of await snapshotNames(dir)) {
+    if (!name.endsWith(".json")) continue;
+    try {
+      const parsed = JSON.parse(await readFile(join(dir, name), "utf8")) as { version?: unknown };
+      if (parsed?.version === OS_SNAPSHOT_VERSION) return true;
+    } catch {
+      // A corrupt or partial file cannot be decrypted either way; ignore it.
+    }
+  }
+  return false;
+}
+
+/**
+ * Load the per-directory snapshot key, creating it on first use.
+ *
+ * The key is created with exclusive create (`wx`, mode 0600) so concurrent
+ * first writers do not overwrite each other. If a key is missing while
+ * encrypted snapshots already exist, the function refuses to mint a new key:
+ * silently generating one would make every existing encrypted snapshot
+ * undecryptable.
+ */
+export async function loadOrCreateSnapshotKey(dataDir: string): Promise<Buffer> {
+  const dir = snapshotDir(dataDir);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const path = snapshotKeyPath(dataDir);
+  try {
+    return parseSnapshotKey(await readFile(path, "utf8"));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  if (await hasEncryptedSnapshots(dir)) {
+    throw new Error(
+      "snapshot key is missing while encrypted snapshots exist; refusing to create a new key",
+    );
+  }
+  const material = randomBytes(KEY_BYTES);
+  const body = `${JSON.stringify({
+    version: KEY_VERSION,
+    key: material.toString("base64"),
+    createdAt: new Date().toISOString(),
+  })}\n`;
+  try {
+    const handle = await open(path, "wx", 0o600);
+    try {
+      await handle.writeFile(body, "utf8");
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    return material;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    return parseSnapshotKey(await readFile(path, "utf8"));
+  }
+}
+
+async function readSnapshotKeyIfPresent(dataDir: string): Promise<Buffer | undefined> {
+  try {
+    return parseSnapshotKey(await readFile(snapshotKeyPath(dataDir), "utf8"));
   } catch {
     return undefined;
   }
 }
 
-async function existingRevisions(dir: string, scope: OsSnapshotScope): Promise<number[]> {
-  let names: string[];
+function encryptPayload(
+  meta: Omit<EnvelopeV2, "cipher">,
+  payload: DecryptedPayload,
+  key: Buffer,
+): EnvelopeV2["cipher"] {
+  const iv = randomBytes(IV_BYTES);
+  const cipher = createCipheriv(CIPHER_ALGORITHM, key, iv);
+  cipher.setAAD(envelopeAad(meta));
+  const plain = Buffer.from(JSON.stringify(payload), "utf8");
+  const data = Buffer.concat([cipher.update(plain), cipher.final()]);
+  return {
+    alg: CIPHER_ALGORITHM,
+    iv: iv.toString("base64"),
+    tag: cipher.getAuthTag().toString("base64"),
+    data: data.toString("base64"),
+  };
+}
+
+function decryptEnvelope(envelope: EnvelopeV2, key: Buffer): OsSnapshotRecord | undefined {
   try {
-    names = await readdir(dir);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw error;
+    const iv = Buffer.from(envelope.cipher.iv, "base64");
+    const tag = Buffer.from(envelope.cipher.tag, "base64");
+    if (iv.length !== IV_BYTES || tag.length !== TAG_BYTES) return undefined;
+    const decipher = createDecipheriv(CIPHER_ALGORITHM, key, iv);
+    decipher.setAAD(envelopeAad(envelope));
+    decipher.setAuthTag(tag);
+    const plain = Buffer.concat([
+      decipher.update(Buffer.from(envelope.cipher.data, "base64")),
+      decipher.final(),
+    ]).toString("utf8");
+    const payload = JSON.parse(plain) as { before?: unknown; changes?: unknown };
+    if (!payload.before || typeof payload.before !== "object" || Array.isArray(payload.before)) {
+      return undefined;
+    }
+    const before: Record<string, string> = {};
+    for (const [key, value] of Object.entries(payload.before as Record<string, unknown>)) {
+      if (typeof value !== "string") return undefined;
+      before[key] = value;
+    }
+    const changes = payload.changes as { set?: unknown; unset?: unknown } | undefined;
+    if (
+      !changes ||
+      !Array.isArray(changes.set) ||
+      !Array.isArray(changes.unset) ||
+      !changes.set.every((item) => typeof item === "string") ||
+      !changes.unset.every((item) => typeof item === "string")
+    ) {
+      return undefined;
+    }
+    return {
+      version: OS_SNAPSHOT_VERSION,
+      scope: envelope.scope,
+      platform: envelope.platform,
+      revision: envelope.revision,
+      createdAt: envelope.createdAt,
+      pid: envelope.pid,
+      reason: envelope.reason,
+      before,
+      redacted: [...envelope.redacted],
+      changes: { set: [...changes.set], unset: [...changes.unset] },
+    };
+  } catch {
+    return undefined;
   }
+}
+
+/**
+ * Parse and validate one snapshot payload.
+ *
+ * Legacy v1 plaintext records parse without a key. Encrypted v2 records need
+ * `key`; without it (or when authentication fails) the function returns
+ * `undefined`, matching the malformed-input contract.
+ */
+export function parseOsSnapshot(text: string, key?: Buffer): OsSnapshotRecord | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  if (isLegacyRecord(parsed)) return parsed;
+  if (!isEnvelope(parsed)) return undefined;
+  if (key === undefined) return undefined;
+  return decryptEnvelope(parsed, key);
+}
+
+async function existingRevisions(dir: string, scope: OsSnapshotScope): Promise<number[]> {
   const prefix = `${scope}-`;
   const revisions: number[] = [];
-  for (const name of names) {
+  for (const name of await snapshotNames(dir)) {
     if (!name.startsWith(prefix) || !name.endsWith(".json")) continue;
     const revision = Number.parseInt(name.slice(prefix.length, -".json".length), 10);
     if (Number.isInteger(revision) && revision > 0) revisions.push(revision);
@@ -179,12 +457,79 @@ async function existingRevisions(dir: string, scope: OsSnapshotScope): Promise<n
   return revisions.sort((a, b) => b - a);
 }
 
+async function writeExclusiveFile(file: string, body: string): Promise<void> {
+  const handle = await open(file, "wx", 0o600);
+  try {
+    await handle.writeFile(body, "utf8");
+    await handle.sync();
+  } catch (error) {
+    try {
+      await handle.close();
+    } catch {
+      // The handle may already be closed by the failed write.
+    }
+    try {
+      await unlink(file);
+    } catch {
+      // A partial file that cannot be removed is ignored by list/read.
+    }
+    throw error;
+  }
+  await handle.close();
+}
+
+/**
+ * Write `body` to a private temp file, sync it, then publish it at `file`
+ * without ever exposing a partially written target. Hard links give atomic
+ * exclusive publish; filesystems without hard links fall back to `wx`.
+ */
+async function writeTempAndPublish(
+  dir: string,
+  file: string,
+  body: string,
+): Promise<"ok" | "exists"> {
+  const tmp = join(dir, `.${randomUUID().slice(0, 8)}.snapshot.tmp`);
+  try {
+    await writeExclusiveFile(tmp, body);
+    try {
+      await link(tmp, file);
+      return "ok";
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "EEXIST") return "exists";
+      if (
+        code !== "EPERM" &&
+        code !== "ENOSYS" &&
+        code !== "ENOTSUP" &&
+        code !== "EOPNOTSUPP" &&
+        code !== "EXDEV" &&
+        code !== "EACCES"
+      ) {
+        throw error;
+      }
+      try {
+        await writeExclusiveFile(file, body);
+        return "ok";
+      } catch (fallbackError) {
+        if ((fallbackError as NodeJS.ErrnoException).code === "EEXIST") return "exists";
+        throw fallbackError;
+      }
+    }
+  } finally {
+    try {
+      await unlink(tmp);
+    } catch {
+      // Best-effort cleanup of the publish temp file.
+    }
+  }
+}
+
 /**
  * Persist the pre-write values of one scope and prune older revisions.
  *
- * Exclusive create (`wx`) makes two concurrent writers pick different
- * revisions instead of silently overwriting each other; callers normally hold
- * the scope lock, so a retry loop is only a second line of defence.
+ * The ciphertext is published atomically; revision allocation retries on
+ * `EEXIST` so callers never overwrite an existing snapshot even if they race
+ * outside the scope lock.
  */
 export async function writeOsSnapshot(
   dataDir: string,
@@ -195,6 +540,7 @@ export async function writeOsSnapshot(
   const keep = clampKeep(options.keep);
   const dir = snapshotDir(dataDir);
   await mkdir(dir, { recursive: true, mode: 0o700 });
+  const key = await loadOrCreateSnapshotKey(dataDir);
   const { values, redacted } = redactSnapshotBefore(input.before);
   const existing = await existingRevisions(dir, scope);
   let revision = (existing[0] ?? 0) + 1;
@@ -216,32 +562,27 @@ export async function writeOsSnapshot(
         unset: [...input.changes.unset],
       },
     };
+    const meta: Omit<EnvelopeV2, "cipher"> = {
+      version: OS_SNAPSHOT_VERSION,
+      scope,
+      platform: candidate.platform,
+      revision: candidate.revision,
+      createdAt: candidate.createdAt,
+      pid: candidate.pid,
+      reason: candidate.reason,
+      redacted: candidate.redacted,
+    };
+    const envelope: EnvelopeV2 = {
+      ...meta,
+      cipher: encryptPayload(meta, { before: candidate.before, changes: candidate.changes }, key),
+    };
     const file = join(dir, snapshotFileName(scope, revision));
-    try {
-      const handle = await open(file, "wx", 0o600);
-      try {
-        await handle.writeFile(`${JSON.stringify(candidate)}\n`, "utf8");
-        await handle.sync();
-      } catch (error) {
-        try {
-          await handle.close();
-        } catch {
-          // The handle may already be closed by the failed write.
-        }
-        try {
-          await unlink(file);
-        } catch {
-          // A partial snapshot that cannot be removed is ignored by list/read.
-        }
-        throw error;
-      }
-      await handle.close();
+    const outcome = await writeTempAndPublish(dir, file, `${JSON.stringify(envelope)}\n`);
+    if (outcome === "ok") {
       record = candidate;
       break;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      revision += 1;
     }
+    revision += 1;
   }
   if (!record) {
     throw new Error(`could not allocate a snapshot revision for ${scope}`);
@@ -273,32 +614,69 @@ export async function pruneOsSnapshots(
   return removed;
 }
 
-/** Values-free summaries of retained snapshots, newest first. */
+interface KeyCache {
+  loaded: boolean;
+  key?: Buffer;
+}
+
+async function loadRecord(
+  dataDir: string,
+  dir: string,
+  file: string,
+  cache: KeyCache,
+): Promise<{ record: OsSnapshotRecord; bytes: number } | undefined> {
+  let text: string;
+  try {
+    text = await readFile(join(dir, file), "utf8");
+  } catch {
+    return undefined;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  if (isLegacyRecord(parsed)) return { record: parsed, bytes: Buffer.byteLength(text, "utf8") };
+  if (!isEnvelope(parsed)) return undefined;
+  if (!cache.loaded) {
+    cache.loaded = true;
+    cache.key = await readSnapshotKeyIfPresent(dataDir);
+  }
+  if (!cache.key) return undefined;
+  const record = decryptEnvelope(parsed, cache.key);
+  return record === undefined ? undefined : { record, bytes: Buffer.byteLength(text, "utf8") };
+}
+
+/**
+ * Values-free summaries of retained snapshots, newest first.
+ *
+ * Encrypted snapshots are authenticated before being listed; a tampered,
+ * truncated, or undecryptable entry is skipped so the report never advertises
+ * a restore point that cannot be used.
+ */
 export async function listOsSnapshots(
   dataDir: string,
   scope?: OsSnapshotScope,
 ): Promise<OsSnapshotMeta[]> {
   const dir = snapshotDir(dataDir);
   const scopes: OsSnapshotScope[] = scope ? [scope] : ["user", "sys"];
+  const cache: KeyCache = { loaded: false };
   const metas: OsSnapshotMeta[] = [];
   for (const item of scopes) {
     for (const revision of await existingRevisions(dir, item)) {
-      try {
-        const text = await readFile(join(dir, snapshotFileName(item, revision)), "utf8");
-        const record = parseOsSnapshot(text);
-        if (!record || record.scope !== item) continue;
-        metas.push({
-          scope: item,
-          revision: record.revision,
-          createdAt: record.createdAt,
-          reason: record.reason,
-          bytes: Buffer.byteLength(text, "utf8"),
-          keys: Object.keys(record.before).length,
-          redacted: record.redacted.length,
-        });
-      } catch {
-        // A snapshot that vanished or cannot be read is skipped, not fatal.
-      }
+      const loaded = await loadRecord(dataDir, dir, snapshotFileName(item, revision), cache);
+      if (!loaded || loaded.record.scope !== item) continue;
+      const { record, bytes } = loaded;
+      metas.push({
+        scope: item,
+        revision: record.revision,
+        createdAt: record.createdAt,
+        reason: record.reason,
+        bytes,
+        keys: Object.keys(record.before).length,
+        redacted: record.redacted.length,
+      });
     }
   }
   return metas.sort((a, b) => {
@@ -307,7 +685,7 @@ export async function listOsSnapshots(
   });
 }
 
-/** Load one snapshot record; returns undefined when missing or malformed. */
+/** Load one snapshot record; returns undefined when missing, malformed or unreadable. */
 export async function readOsSnapshot(
   dataDir: string,
   scopeInput: OsSnapshotScope,
@@ -315,15 +693,11 @@ export async function readOsSnapshot(
 ): Promise<OsSnapshotRecord | undefined> {
   const scope = scopeOf(scopeInput);
   if (!Number.isInteger(revision) || revision <= 0) return undefined;
-  try {
-    const text = await readFile(
-      join(snapshotDir(dataDir), snapshotFileName(scope, revision)),
-      "utf8",
-    );
-    return parseOsSnapshot(text);
-  } catch {
-    return undefined;
-  }
+  const dir = snapshotDir(dataDir);
+  const cache: KeyCache = { loaded: false };
+  const loaded = await loadRecord(dataDir, dir, snapshotFileName(scope, revision), cache);
+  if (!loaded || loaded.record.scope !== scope) return undefined;
+  return loaded.record;
 }
 
 /** Load the newest valid snapshot of one scope. */
@@ -337,4 +711,65 @@ export async function readLatestOsSnapshot(
     if (record) return record;
   }
   return undefined;
+}
+
+/**
+ * Compute the guarded write that restores one snapshot over `current`.
+ *
+ * Redacted credentials are never restored (their digest is not the secret);
+ * protected variables that drifted since the snapshot are skipped instead of
+ * failing the whole restore; PATH is never removed even when the snapshot
+ * predates it. The caller still runs the normal write guard on the result.
+ */
+export function planOsRestore(
+  record: OsSnapshotRecord,
+  current: Readonly<Record<string, string>>,
+  platform: NodeJS.Platform,
+): OsRestorePlan {
+  const windows = platform === "win32";
+  const normalize = (key: string): string => (windows ? key.toLowerCase() : key);
+  const currentByKey = new Map<string, string>();
+  for (const key of Object.keys(current)) currentByKey.set(normalize(key), key);
+  const snapshotKeys = new Set(Object.keys(record.before).map(normalize));
+  const redacted = new Set(record.redacted);
+  const plan: OsRestorePlan = { set: {}, unset: [], skippedRedacted: [], warnings: [] };
+
+  for (const key of Object.keys(record.before)) {
+    if (redacted.has(key)) {
+      plan.skippedRedacted.push(key);
+      plan.warnings.push(`snapshot value for ${key} was redacted; it cannot be restored`);
+      continue;
+    }
+    const value = record.before[key]!;
+    const currentKey = currentByKey.get(normalize(key));
+    if (isProtectedKey(platform, key)) {
+      if (currentKey === undefined || current[currentKey] !== value) {
+        plan.warnings.push(`protected variable ${key} changed since snapshot; skipped`);
+      }
+      continue;
+    }
+    if (currentKey === undefined) {
+      plan.set[key] = value;
+    } else if (current[currentKey] !== value) {
+      plan.set[currentKey] = value;
+    }
+  }
+
+  for (const key of Object.keys(current)) {
+    if (snapshotKeys.has(normalize(key))) continue;
+    if (isPathKey(key, windows)) {
+      plan.warnings.push(
+        `PATH is not present in snapshot #${record.revision}; refusing to remove it`,
+      );
+      continue;
+    }
+    if (isProtectedKey(platform, key)) {
+      plan.warnings.push(
+        `protected variable ${key} was added after snapshot #${record.revision}; skipped`,
+      );
+      continue;
+    }
+    plan.unset.push(key);
+  }
+  return plan;
 }

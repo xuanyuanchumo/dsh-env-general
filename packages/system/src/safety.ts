@@ -16,6 +16,7 @@
  */
 
 import { lstat, stat } from "node:fs/promises";
+import { homedir } from "node:os";
 import { EnvError, ErrorCode, isPathKey, keyId, normalizeSegment, splitPath } from "dsh-env-core";
 
 /** Windows keys that may legitimately store a REG_EXPAND_SZ reference. */
@@ -417,6 +418,7 @@ export type PathFindingCode =
   | "missing-directory"
   | "world-writable-directory"
   | "linked-directory"
+  | "user-directory"
   | "hijack-order"
   | "too-long";
 
@@ -447,6 +449,21 @@ export type StatPath = (path: string) => Promise<{
 function isStaging(segment: string, windows: boolean): boolean {
   const id = normalizeSegment(segment, windows);
   return STAGING_SEGMENTS.some((item) => normalizeSegment(item, windows) === id);
+}
+
+/** True when `candidate` is `root` itself or lives underneath it. */
+function isWithinDirectory(candidate: string, root: string, windows: boolean): boolean {
+  let path = normalizeSegment(candidate, windows);
+  let base = normalizeSegment(root, windows);
+  if (windows) {
+    path = path.replace(/\//g, "\\");
+    base = base.replace(/\//g, "\\");
+  }
+  if (!base) return false;
+  if (path === base) return true;
+  const separator = windows ? "\\" : "/";
+  const prefix = base.endsWith(separator) ? base : `${base}${separator}`;
+  return path.startsWith(prefix);
 }
 
 function hasExpansion(segment: string, windows: boolean): boolean {
@@ -492,15 +509,19 @@ function criticalSegmentIds(windows: boolean): Set<string> {
  *
  * - `linked-directory`: the directory is a symlink/junction, so its target can
  *   be swapped outside the plugin's control;
- * - `hijack-order`: a risky segment (relative, staging, world-writable or
- *   linked) appears before the first system directory, so a hostile binary
- *   there would win name resolution. The report only flags it; it never
+ * - `user-directory`: a directory under the user's home appears before the
+ *   first system directory. It is normally an ordinary absolute directory, yet
+ *   the same user (or anything running as that user) can drop a shadowing
+ *   binary into it;
+ * - `hijack-order`: a risky segment (relative, staging, world-writable, linked
+ *   or user-owned) appears before the first system directory, so a hostile
+ *   binary there would win name resolution. The report only flags it; it never
  *   reorders user segments by itself.
  */
 export async function inspectPathValue(
   platform: NodeJS.Platform,
   value: string,
-  options: { statPath?: StatPath; limits?: SafetyLimits } = {},
+  options: { statPath?: StatPath; limits?: SafetyLimits; homeDir?: string } = {},
 ): Promise<PathInspection> {
   const limits = options.limits ?? DEFAULT_SAFETY_LIMITS;
   const windows = windowsOf(platform);
@@ -508,6 +529,8 @@ export async function inspectPathValue(
   const segments = splitPath(value, windows);
   const findings: PathFinding[] = [];
   const risky: { index: number; detail: string; code: PathFindingCode }[] = [];
+  const userOwned: { index: number; segment: string }[] = [];
+  const home = options.homeDir ?? homedir();
   const seen = new Set<string>();
   const duplicates = new Set<string>();
   const critical = criticalSegmentIds(windows);
@@ -555,13 +578,16 @@ export async function inspectPathValue(
           findings.push({ code: "linked-directory", detail: segment });
           risky.push({ index, detail: segment, code: "linked-directory" });
         }
+        if (home && isWithinDirectory(bare, home, windows)) {
+          userOwned.push({ index, segment });
+        }
       }
     } catch {
       findings.push({ code: "missing-directory", detail: segment });
     }
   }
 
-  // R7: a risky segment ahead of the first system directory can shadow
+  // R7/R12: a risky segment ahead of the first system directory can shadow
   // system tools. Only flag when a system directory is actually present.
   const systemIndex = segments.findIndex((segment) =>
     critical.has(normalizeSegment(segment, windows)),
@@ -575,6 +601,15 @@ export async function inspectPathValue(
       findings.push({
         code: "hijack-order",
         detail: `${item.detail} precedes ${systemSegment}`,
+      });
+    }
+    for (const item of userOwned) {
+      if (item.index >= systemIndex || flagged.has(item.index)) continue;
+      flagged.add(item.index);
+      findings.push({ code: "user-directory", detail: item.segment });
+      findings.push({
+        code: "hijack-order",
+        detail: `${item.segment} precedes ${systemSegment}`,
       });
     }
   }
@@ -607,13 +642,17 @@ export interface ScopePathReport extends PathInspection {
 export interface HardeningLayers {
   /** Pre-write snapshots persisted to the data directory (R1). */
   snapshots: boolean;
-  /** Scope-level cross-process lock around every write (R3). */
+  /** Snapshot payloads are encrypted and authenticated at rest (R8). */
+  snapshotEncryption: boolean;
+  /** Explicit snapshot restore runs through guard + lock (R9). */
+  snapshotRestore: boolean;
+  /** Scope-level cross-process lock around every write (R3/R10). */
   scopeLock: boolean;
   /** Symlink/junction detection in the PATH report (R6). */
   linkDetection: boolean;
   /** Registry value-type whitelist instead of `%` inference (R2). */
   valueTypeWhitelist: boolean;
-  /** Risky-before-system ordering findings (R7). */
+  /** Risky/user-owned before-system ordering findings (R7/R12). */
   hijackOrder: boolean;
 }
 

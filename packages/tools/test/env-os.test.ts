@@ -123,6 +123,37 @@ async function harness(input: HarnessOptions = {}) {
         },
       ],
     }),
+    osSnapshots: async (scope?: "user" | "sys") => {
+      const all = [
+        {
+          scope: "user" as const,
+          revision: 2,
+          createdAt: "2026-12-18T00:00:00.000Z",
+          reason: "write",
+          bytes: 512,
+          keys: 3,
+          redacted: 1,
+        },
+        {
+          scope: "sys" as const,
+          revision: 1,
+          createdAt: "2026-12-18T00:00:00.000Z",
+          reason: "write",
+          bytes: 256,
+          keys: 2,
+          redacted: 0,
+        },
+      ];
+      return scope ? all.filter((row) => row.scope === scope) : all;
+    },
+    restoreOsSnapshot: async (scope: "user" | "sys", revision?: number) => ({
+      scope,
+      restored: true,
+      restoredFrom: revision ?? 1,
+      snapshot: { revision: 3, createdAt: "2026-12-18T00:00:00.000Z" },
+      warnings: [],
+      skippedRedacted: [],
+    }),
   });
   const tool = envTools(ctx, options).find((row) => row.name === "env_os");
   const run = (args: Record<string, unknown>, exec: unknown = {}) =>
@@ -468,6 +499,73 @@ describe("env_os safety", () => {
     await expect(tool!.execute!({ action: "safety" }, {} as never)).rejects.toMatchObject({
       code: "E_PROVIDER_FAILED",
     });
+    await core.dispose();
+  });
+});
+
+describe("env_os snapshots and restore", () => {
+  it("lists values-free snapshot metadata for all scopes or one scope", async () => {
+    const { run, core, inventory } = await harness();
+    const all = await run({ action: "snapshots" });
+    expect(all.snapshots.map((row: { scope: string }) => row.scope)).toEqual(["user", "sys"]);
+    const user = await run({ action: "snapshots", scope: "user" });
+    expect(user.snapshots).toEqual([
+      expect.objectContaining({ scope: "user", revision: 2, keys: 3, redacted: 1 }),
+    ]);
+    expect(inventory).not.toHaveBeenCalled();
+    await expect(run({ action: "snapshots", scope: "project" })).rejects.toMatchObject({
+      code: "E_VALUE_INVALID",
+    });
+    await core.dispose();
+  });
+
+  it("requires an explicit positive revision and a valid OS scope for restore", async () => {
+    const { run, core, inventory } = await harness();
+    await expect(run({ action: "restore" })).rejects.toMatchObject({ code: "E_VALUE_INVALID" });
+    await expect(run({ action: "restore", revision: 0 })).rejects.toMatchObject({
+      code: "E_VALUE_INVALID",
+    });
+    await expect(run({ action: "restore", revision: 1.5 })).rejects.toMatchObject({
+      code: "E_VALUE_INVALID",
+    });
+    await expect(run({ action: "restore", scope: "project", revision: 1 })).rejects.toMatchObject({
+      code: "E_VALUE_INVALID",
+    });
+    const restored = await run({ action: "restore", scope: "user", revision: 2 });
+    expect(restored).toMatchObject({ scope: "user", restored: true, restoredFrom: 2 });
+    expect(inventory).not.toHaveBeenCalled();
+    await core.dispose();
+  });
+
+  it("reports a host without snapshot storage or restore as a provider failure", async () => {
+    const ctx = new Context();
+    const core = new EnvService(
+      ctx,
+      {
+        storageBackend: "json",
+        defaultProjectFile: ".dshenv.toml",
+        planTtlMs: 600_000,
+        maxSnapshots: 5,
+        journalLimit: 100,
+      },
+      { store: new MemoryStateStore() },
+    );
+    ctx.provide("envSystem", { read: async () => ({}), write: async () => undefined });
+    const tool = envTools(ctx, options).find((row) => row.name === "env_os");
+    await expect(tool!.execute!({ action: "snapshots" }, {} as never)).rejects.toMatchObject({
+      code: "E_PROVIDER_FAILED",
+    });
+    await expect(
+      tool!.execute!({ action: "restore", revision: 1 }, {} as never),
+    ).rejects.toMatchObject({ code: "E_PROVIDER_FAILED" });
+    await core.dispose();
+  });
+
+  it("rejects unknown actions with the expanded action list", async () => {
+    const { run, core } = await harness();
+    await expect(run({ action: "explode" })).rejects.toThrow(
+      /read, import, safety, snapshots, or restore/,
+    );
     await core.dispose();
   });
 });

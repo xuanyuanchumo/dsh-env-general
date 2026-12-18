@@ -386,7 +386,14 @@ async function main() {
       osSafety.body.data?.hardening?.linkDetection === true &&
       Array.isArray(osSafety.body.data?.snapshots),
     JSON.stringify(osSafety.body.data ?? osSafety.body.error),
-  );  const importable = (osRead.body.data?.rows ?? []).find(
+  );
+  const osSnapshots = await api("env_os", { action: "snapshots" });
+  check(
+    "env_os snapshots lists values-free metadata",
+    osSnapshots.status === 200 && Array.isArray(osSnapshots.body.data?.snapshots),
+    JSON.stringify(osSnapshots.body.data ?? osSnapshots.body.error),
+  );
+  const importable = (osRead.body.data?.rows ?? []).find(
     (row) =>
       row.status === "os-only" &&
       String(row.key).length <= 24 &&
@@ -511,9 +518,16 @@ async function main() {
       /纵深|defence/.test(layersText) && /快照|snapshots/.test(layersText),
       layersText.slice(0, 160),
     );
+    const snapshotToggle = page.locator('[data-testid="os-snapshots-toggle"]');
+    check(
+      "system values exposes snapshot management",
+      (await snapshotToggle.count()) > 0 && /快照|Snapshots/.test(await snapshotToggle.first().innerText()),
+      (await snapshotToggle.count()) > 0 ? await snapshotToggle.first().innerText() : "missing",
+    );
   } else {
     check("system values safety bar renders", false, "system values tab not found");
-  }  const terminalRead = await api("env_terminal", { action: "read" });
+  }
+  const terminalRead = await api("env_terminal", { action: "read" });
   check(
     "env_terminal read reports PATH boundary",
     terminalRead.body.data?.action === "read" &&

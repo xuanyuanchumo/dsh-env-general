@@ -1437,3 +1437,12 @@ available → installing → installed → (mismatch | corrupted)
 - **FR-SAFE-12（R4 原子提交）**：POSIX 多文件写入须两阶段提交（先全部临时文件，再全部 rename）；任一 rename 或回读校验失败须恢复已提交文件并清理临时文件；恢复失败单独报错；写 profile 前解析真实路径、不替换已有符号链接、拒绝悬空链接。
 - **FR-SAFE-13（R6 链接检测）**：PATH 报告默认用 `lstat` 探测链接目录（含 Windows junction）并给出 `linked-directory` 发现；位于系统关键目录之前的链接段同时命中顺序劫持并升为高风险。
 - **FR-SAFE-14（R7 顺序劫持与姿态）**：相对、staging、world-writable、linked 段位于首个系统关键目录之前须报告 `hijack-order` 并升为高风险，只报告不自动重排；`env_os safety` 返回 `hardening`（5 层姿态）与 `snapshots`（各 scope 数量/最新 revision），系统环境页展示“纵深 N/5 · 快照 M”。
+
+## 附录 F：v0.9.73 残余边界收敛需求增补（R8–R13）
+
+- **FR-SAFE-15（R8 快照静态加密与完整性）**：新写入的 OS 快照须以 AES-256-GCM 加密 `before` 与 `changes`，AAD 绑定 `scope/platform/revision/createdAt/pid/reason/redacted`；每数据目录使用独立 32 字节密钥文件（`0600`、`wx` 创建 + fsync、并发安全）；密钥缺失且已有 v2 快照时拒绝重铸；损坏密钥须导致写入告警但不阻断已过门禁的写入；快照须经临时文件 + fsync + 独占硬链接原子发布（不支持硬链接回退 `wx`）并清理临时文件；读取、列表与恢复前验签，篡改或跨 revision 挪用一律视为损坏；旧 v1 明文快照保持可读。
+- **FR-SAFE-16（R9 快照恢复闭环）**：须提供显式快照恢复（`restoreOsSnapshot`、`env_os action=restore` 与面板二次确认），恢复须重新经过 scope 策略、跨进程锁、门禁与写前快照（`reason=restore:<rev>`），失败按恢复前值回滚；脱敏凭据不可恢复须跳过并告警，受保护变量漂移跳过并告警，快照缺失 PATH 时不得删除 PATH，无差异时不得写入；须提供 values-free 快照列表（`env_os action=snapshots` 与服务 `osSnapshots`）供选择 revision；`revision` 必须为正整数。
+- **FR-SAFE-17（R10 回收竞争收敛）**：回收陈旧写锁前须先独占创建 `<lock>.reclaim` 令牌（`0600`、`{pid,at,nonce}` + fsync），持令牌后再次观察主锁仍陈旧才可删除；未持令牌者只等待并受超时约束；崩溃回收者的令牌可按死 pid、30 s 年龄或畸形宽限清理；正常释放校验 nonce。
+- **FR-SAFE-18（R11 POSIX 边界）**：写 profile 前须先 `lstat` 判定存在性；已存在路径（含符号链接）必须 `realpath` 解析真实目标，悬空链接或真实目标消失时拒绝写入并报 `E_PROVIDER_FAILED`；已有文件须保留原权限位（新文件默认 `0600`），临时文件与回滚恢复使用相同权限位。
+- **FR-SAFE-19（R12 用户目录顺序劫持）**：PATH 报告须识别位于用户家目录之下的目录段；当其位于首个系统关键目录之前时追加 `user-directory` 与 `hijack-order` 发现并把风险升为 `high`；位于系统目录之后不产生该发现，已由其他风险类型标记的段不重复报告；`homeDir` 可注入以便测试。
+- **FR-SAFE-20（R13 姿态与边界登记）**：`HardeningLayers` 扩展为 7 层（新增 `snapshotEncryption`、`snapshotRestore`），`dataDir` 不可用时对应层显示 `false` 且恢复显式报错；面板安全条显示“纵深 N/7”；不可由用户态消除的边界（管理员绕过、同用户密钥可读、Windows ACL 尽力、跨主机共享盘、旧 v1 明文保留期、恢复时内存明文、非家目录启发式上限）须在研究、需求、设计、实现、测试与审计文档中如实登记。

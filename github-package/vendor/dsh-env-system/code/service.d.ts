@@ -9,6 +9,7 @@ import { type ShellSampleMode } from "./shell-sample.js";
 import { type TerminalInventory, type TerminalProfileInfo, type TerminalShellInfo } from "./terminal.js";
 import { type ElevationStatus } from "./elevation.js";
 import { type StatPath, type SystemSafetyReport } from "./safety.js";
+import { type OsSnapshotMeta } from "./snapshot.js";
 import { type ScopeLockOptions } from "./scope-lock.js";
 /** Plugin configuration for system providers. */
 export interface Config {
@@ -100,6 +101,23 @@ export interface SystemWriteReport {
     };
     /** Guard warnings and non-fatal hardening notes for the caller to surface. */
     warnings: string[];
+}
+/** Report returned by {@link EnvSystemService.restoreOsSnapshot}. */
+export interface SystemRestoreReport {
+    scope: "user" | "sys";
+    /** True when the scope was actually changed; false for a no-op restore. */
+    restored: boolean;
+    /** Snapshot revision the restore plan was computed from. */
+    restoredFrom: number;
+    /** Revision of the pre-restore snapshot written before applying changes. */
+    snapshot?: {
+        revision: number;
+        createdAt: string;
+    };
+    /** Warnings from the guard, skipped keys and non-fatal hardening notes. */
+    warnings: string[];
+    /** Credential-like keys whose redacted values could not be restored. */
+    skippedRedacted: string[];
 }
 /** Read-only terminal management view returned by `envSystem.terminalInfo()`. */
 export interface TerminalSamplingView {
@@ -234,6 +252,20 @@ export declare class EnvSystemService extends Service {
      * read-back → in-memory restore on failure.
      */
     writeReport(scope: "user" | "sys", changes: SystemWrite): Promise<SystemWriteReport>;
+    /**
+     * Restore one retained snapshot over the current scope (R9).
+     *
+     * The restore is a normal guarded write: the plan is computed from the
+     * decrypted snapshot and the locked current read, then passed through
+     * `guardSystemWrite`, preceded by a `restore:<rev>` snapshot, and rolled back
+     * on failure. Redacted credential values cannot be reconstructed and are
+     * skipped; protected variables that drifted are skipped with a warning.
+     */
+    restoreOsSnapshot(scope: "user" | "sys", revision?: number): Promise<SystemRestoreReport>;
+    /** Values-free metadata of retained OS snapshots (optionally one scope). */
+    osSnapshots(scope?: "user" | "sys"): Promise<OsSnapshotMeta[]>;
+    /** Provider write with read-back verification and in-memory rollback. */
+    private commitWithRollback;
     private writeRaw;
     /** Sanitized copy of the current process environment. */
     childEnv(): NodeJS.ProcessEnv;

@@ -9557,8 +9557,20 @@
         "os.safety.risk.warn": "需留意",
         "os.safety.risk.high": "高风险",
         "os.safety.elevated": "已提权",
-        "os.safety.hardening": "纵深 {count}/5",
+        "os.safety.hardening": "纵深 {count}/7",
         "os.safety.snapshots": "快照 {count}",
+        "os.snapshots.manage": "快照",
+        "os.snapshots.heading": "保留的写前快照",
+        "os.snapshots.hint": "写前加密快照；恢复需二次确认，凭据键不会恢复",
+        "os.snapshots.loading": "正在读取快照…",
+        "os.snapshots.empty": "暂无快照（首次写入后生成）",
+        "os.snapshots.keys": "{keys} 键 · {redacted} 脱敏",
+        "os.snapshots.restore": "恢复",
+        "os.snapshots.confirm": "确认恢复 #{revision}",
+        "os.snapshots.cancel": "取消",
+        "os.snapshots.done": "已从快照 #{revision} 恢复",
+        "os.snapshots.unchanged": "与快照 #{revision} 一致，无需恢复",
+        "os.snapshots.failed": "恢复失败：{detail}",
         "os.title": "系统环境域",
         "os.summary": "一致 {same} · 不同 {differs} · 仅系统 {osOnly} · 仅插件 {pluginOnly}",
         "os.filter": "筛选键或域",
@@ -9830,8 +9842,21 @@
         "os.safety.risk.warn": "review",
         "os.safety.risk.high": "high risk",
         "os.safety.elevated": "elevated",
-        "os.safety.hardening": "defence {count}/5",
+        "os.safety.hardening": "defence {count}/7",
         "os.safety.snapshots": "snapshots {count}",
+        "os.snapshots.manage": "Snapshots",
+        "os.snapshots.heading": "Retained pre-write snapshots",
+        "os.snapshots.hint":
+          "Encrypted pre-write snapshots; restore needs a second confirmation and never restores credential keys",
+        "os.snapshots.loading": "Loading snapshots…",
+        "os.snapshots.empty": "No snapshots yet (created by the first write)",
+        "os.snapshots.keys": "{keys} keys · {redacted} redacted",
+        "os.snapshots.restore": "Restore",
+        "os.snapshots.confirm": "Confirm restore #{revision}",
+        "os.snapshots.cancel": "Cancel",
+        "os.snapshots.done": "Restored from snapshot #{revision}",
+        "os.snapshots.unchanged": "Already matches snapshot #{revision}; nothing to restore",
+        "os.snapshots.failed": "Restore failed: {detail}",
         "os.title": "Environment domains",
         "os.summary":
           "same {same} · differ {differs} · OS-only {osOnly} · plugin-only {pluginOnly}",
@@ -12991,6 +13016,12 @@
         const [filter, setFilter] = useState("");
         const [selected, setSelected] = useState({});
         const [scroll, setScroll] = useState(0);
+        const [snapshotsOpen, setSnapshotsOpen] = useState(false);
+        const [snapshotList, setSnapshotList] = useState(null);
+        const [snapshotBusy, setSnapshotBusy] = useState(false);
+        const [snapshotError, setSnapshotError] = useState("");
+        const [snapshotNotice, setSnapshotNotice] = useState("");
+        const [restoreTarget, setRestoreTarget] = useState("");
         const sequence = React.useRef(0);
         const active = React.useRef(null);
         const load = useCallback(
@@ -13060,9 +13091,15 @@
         const hardening =
           safety?.hardening && typeof safety.hardening === "object" ? safety.hardening : null;
         const layerCount = hardening
-          ? ["snapshots", "scopeLock", "linkDetection", "valueTypeWhitelist", "hijackOrder"].filter(
-              (name) => hardening[name] === true,
-            ).length
+          ? [
+              "snapshots",
+              "snapshotEncryption",
+              "snapshotRestore",
+              "scopeLock",
+              "linkDetection",
+              "valueTypeWhitelist",
+              "hijackOrder",
+            ].filter((name) => hardening[name] === true).length
           : 0;
         const snapshotRows = Array.isArray(safety?.snapshots) ? safety.snapshots : [];
         const snapshotCount = snapshotRows.reduce((sum, row) => sum + Number(row.count ?? 0), 0);
@@ -13105,6 +13142,57 @@
         const visibleImportable = filtered.filter(importable);
         const chooseVisible = () =>
           setSelected(Object.fromEntries(visibleImportable.map((row) => [row.key, true])));
+        const loadSnapshots = async () => {
+          setSnapshotBusy(true);
+          setSnapshotError("");
+          try {
+            const next = await callTool("env_os", { action: "snapshots" });
+            setSnapshotList(Array.isArray(next?.snapshots) ? next.snapshots : []);
+          } catch (reason) {
+            setSnapshotList([]);
+            setSnapshotError(errorText(reason));
+          } finally {
+            setSnapshotBusy(false);
+          }
+        };
+        const toggleSnapshots = () => {
+          const next = !snapshotsOpen;
+          setSnapshotsOpen(next);
+          setRestoreTarget("");
+          setSnapshotNotice("");
+          setSnapshotError("");
+          if (next) loadSnapshots();
+        };
+        const runRestore = async (restoreScope, revision) => {
+          const id = `${restoreScope}:${revision}`;
+          if (restoreTarget !== id) {
+            setRestoreTarget(id);
+            setSnapshotNotice("");
+            return;
+          }
+          setRestoreTarget("");
+          setSnapshotBusy(true);
+          setSnapshotError("");
+          setSnapshotNotice("");
+          try {
+            const result = await callTool("env_os", {
+              action: "restore",
+              scope: restoreScope,
+              revision,
+            });
+            setSnapshotNotice(
+              result?.restored === false
+                ? t("os.snapshots.unchanged", { revision })
+                : t("os.snapshots.done", { revision }),
+            );
+            await loadSnapshots();
+            await load(true);
+          } catch (reason) {
+            setSnapshotError(t("os.snapshots.failed", { detail: errorText(reason) }));
+          } finally {
+            setSnapshotBusy(false);
+          }
+        };
         const reveal = async () => {
           const id = ++sequence.current;
           active.current?.abort();
@@ -13330,6 +13418,100 @@
                       `${t("os.safety.hardening", { count: layerCount })} · ${t("os.safety.snapshots", { count: snapshotCount })}`,
                     )
                   : null,
+                hardening
+                  ? h(
+                      "button",
+                      {
+                        className: "dsh-env-btn",
+                        type: "button",
+                        "data-testid": "os-snapshots-toggle",
+                        title: t("os.snapshots.hint"),
+                        onClick: toggleSnapshots,
+                      },
+                      snapshotsOpen
+                        ? t("os.snapshots.manage")
+                        : `${t("os.snapshots.manage")} (${snapshotCount})`,
+                    )
+                  : null,
+              )
+            : null,
+          snapshotsOpen
+            ? h(
+                "div",
+                {
+                  className: "dsh-env-banner",
+                  "data-testid": "os-snapshots-panel",
+                  style: {
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: "6px",
+                    marginBottom: "8px",
+                  },
+                },
+                h("div", { className: "dsh-env-muted" }, t("os.snapshots.hint")),
+                snapshotError ? h("div", null, snapshotError) : null,
+                snapshotNotice ? h("div", null, snapshotNotice) : null,
+                snapshotBusy && snapshotList === null
+                  ? h("div", { className: "dsh-env-muted" }, t("os.snapshots.loading"))
+                  : null,
+                snapshotList !== null && snapshotList.length === 0
+                  ? h("div", { className: "dsh-env-muted" }, t("os.snapshots.empty"))
+                  : null,
+                ...(snapshotList || []).map((row) => {
+                  const restoreScope = String(row.scope ?? "user");
+                  const revision = Number(row.revision ?? 0);
+                  const id = `${restoreScope}:${revision}`;
+                  return h(
+                    "div",
+                    {
+                      key: id,
+                      "data-testid": `os-snapshot-${restoreScope}-${revision}`,
+                      style: {
+                        display: "flex",
+                        gap: "8px",
+                        alignItems: "center",
+                        flexWrap: "wrap",
+                      },
+                    },
+                    badge(`#${revision}`, "path"),
+                    h(
+                      "span",
+                      null,
+                      `${scopeLabelOf(restoreScope)} · ${formatTime(String(row.createdAt ?? ""))} · ${String(row.reason ?? "write")}`,
+                    ),
+                    h(
+                      "span",
+                      { className: "dsh-env-muted" },
+                      t("os.snapshots.keys", {
+                        keys: Number(row.keys ?? 0),
+                        redacted: Number(row.redacted ?? 0),
+                      }),
+                    ),
+                    h(
+                      "button",
+                      {
+                        className: "dsh-env-btn",
+                        type: "button",
+                        disabled: snapshotBusy,
+                        onClick: () => void runRestore(restoreScope, revision),
+                      },
+                      restoreTarget === id
+                        ? t("os.snapshots.confirm", { revision })
+                        : t("os.snapshots.restore"),
+                    ),
+                    restoreTarget === id
+                      ? h(
+                          "button",
+                          {
+                            className: "dsh-env-link",
+                            type: "button",
+                            onClick: () => setRestoreTarget(""),
+                          },
+                          t("os.snapshots.cancel"),
+                        )
+                      : null,
+                  );
+                }),
               )
             : null,
           h(

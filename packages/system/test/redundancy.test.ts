@@ -21,20 +21,25 @@ import {
   guardSystemWrite,
   inspectPathValue,
   listOsSnapshots,
+  loadOrCreateSnapshotKey,
   parseOsSnapshot,
+  planOsRestore,
   posixProfilePath,
   pruneOsSnapshots,
   readLatestOsSnapshot,
   readOsSnapshot,
   readPosix,
   scopeLockPath,
+  scopeReclaimPath,
   snapshotDir,
   snapshotFileName,
+  snapshotKeyPath,
   syncSystemScope,
   withScopeLock,
   writeOsSnapshot,
   writePosixProfiles,
   type EnvSystemDeps,
+  type OsSnapshotRecord,
 } from "../src/index.js";
 
 const temporary: string[] = [];
@@ -78,7 +83,7 @@ describe("R1 durable OS snapshots", () => {
       changes: { set: ["Path"], unset: ["OLD"] },
     });
     expect(first).toMatchObject({
-      version: 1,
+      version: 2,
       scope: "user",
       platform: "win32",
       revision: 1,
@@ -406,6 +411,8 @@ describe("service write report with hardening", () => {
     const report = await service.safetyReport();
     expect(report.hardening).toEqual({
       snapshots: true,
+      snapshotEncryption: true,
+      snapshotRestore: true,
       scopeLock: true,
       linkDetection: true,
       valueTypeWhitelist: true,
@@ -733,5 +740,565 @@ describe("R4 transactional POSIX profile writes", () => {
     await expect(
       writePosixProfiles({ set: { FOO: "1" }, unset: [] }, home, { rename: nasty }),
     ).rejects.toThrow(/restore also failed/);
+  });
+});
+
+describe("R8 encrypted, authenticated and atomic snapshots", () => {
+  it("seals values with AES-256-GCM + AAD and keeps legacy plaintext records readable", async () => {
+    const dataDir = await tempDir("dsh-env-snap-enc-");
+    const record = await writeOsSnapshot(dataDir, {
+      scope: "user",
+      platform: "win32",
+      before: { Path: "C:\\Secret\\bin", SECRET_TOKEN: "tok-1" },
+      changes: { set: ["Path"], unset: [] },
+    });
+    const dir = snapshotDir(dataDir);
+    const file = join(dir, snapshotFileName("user", 1));
+    const text = await readFile(file, "utf8");
+    expect(text).not.toContain("Secret");
+    expect(text).not.toContain("tok-1");
+    const envelope = JSON.parse(text) as {
+      version: number;
+      cipher: { alg: string; iv: string; tag: string; data: string };
+    };
+    expect(envelope.version).toBe(2);
+    expect(envelope.cipher.alg).toBe("aes-256-gcm");
+    expect(existsSync(snapshotKeyPath(dataDir))).toBe(true);
+    if (process.platform !== "win32") {
+      expect((await stat(snapshotKeyPath(dataDir))).mode & 0o777).toBe(0o600);
+    }
+    const key = await loadOrCreateSnapshotKey(dataDir);
+    expect(key.length).toBe(32);
+    expect(await loadOrCreateSnapshotKey(dataDir)).toEqual(key);
+    expect(parseOsSnapshot(text)).toBeUndefined();
+    expect(parseOsSnapshot(text, key)).toMatchObject({
+      version: 2,
+      revision: 1,
+      before: record.before,
+    });
+
+    // AAD binds metadata: editing the revision must fail authentication.
+    const tamperedMeta = JSON.parse(text) as Record<string, unknown>;
+    tamperedMeta.revision = 2;
+    expect(parseOsSnapshot(JSON.stringify(tamperedMeta), key)).toBeUndefined();
+
+    // A flipped ciphertext byte must fail authentication in read and list.
+    const tamperedData = JSON.parse(text) as typeof envelope;
+    const bytes = Buffer.from(tamperedData.cipher.data, "base64");
+    bytes[0] = bytes[0]! ^ 0xff;
+    tamperedData.cipher.data = bytes.toString("base64");
+    await writeFile(file, JSON.stringify(tamperedData));
+    expect(await readOsSnapshot(dataDir, "user", 1)).toBeUndefined();
+    expect(await listOsSnapshots(dataDir, "user")).toEqual([]);
+    expect(await readLatestOsSnapshot(dataDir, "user")).toBeUndefined();
+  });
+
+  it("keeps legacy plaintext v1 snapshots readable without a key", async () => {
+    const dataDir = await tempDir("dsh-env-snap-legacy-");
+    const dir = snapshotDir(dataDir);
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    const legacy = {
+      version: 1,
+      scope: "user",
+      platform: "linux",
+      revision: 1,
+      createdAt: new Date().toISOString(),
+      pid: 1,
+      reason: "write",
+      before: { PATH: "/usr/bin" },
+      redacted: [],
+      changes: { set: ["PATH"], unset: [] },
+    };
+    await writeFile(join(dir, snapshotFileName("user", 1)), JSON.stringify(legacy));
+    expect(await readOsSnapshot(dataDir, "user", 1)).toMatchObject({
+      version: 1,
+      before: { PATH: "/usr/bin" },
+    });
+    expect((await listOsSnapshots(dataDir, "user"))[0]).toMatchObject({ revision: 1, keys: 1 });
+    expect(parseOsSnapshot(JSON.stringify(legacy))).toMatchObject({ version: 1 });
+    // Invalid legacy shapes are still rejected.
+    expect(
+      parseOsSnapshot(JSON.stringify({ ...legacy, version: 1, changes: null })),
+    ).toBeUndefined();
+    expect(parseOsSnapshot(JSON.stringify({ ...legacy, version: 1, before: [] }))).toBeUndefined();
+    expect(
+      parseOsSnapshot(JSON.stringify({ ...legacy, version: 1, before: { PATH: 1 } })),
+    ).toBeUndefined();
+  });
+
+  it("refuses to mint a new key while encrypted snapshots exist", async () => {
+    const dataDir = await tempDir("dsh-env-snap-keyless-");
+    await writeOsSnapshot(dataDir, {
+      scope: "user",
+      platform: "linux",
+      before: { PATH: "/usr/bin" },
+      changes: { set: ["PATH"], unset: [] },
+    });
+    const keyFile = snapshotKeyPath(dataDir);
+    const kept = await readFile(keyFile, "utf8");
+    await rm(keyFile);
+    expect(await readOsSnapshot(dataDir, "user", 1)).toBeUndefined();
+    expect(await listOsSnapshots(dataDir)).toEqual([]);
+    await expect(
+      writeOsSnapshot(dataDir, {
+        scope: "user",
+        platform: "linux",
+        before: { PATH: "/usr/bin" },
+        changes: { set: ["PATH"], unset: [] },
+      }),
+    ).rejects.toThrow(/refusing to create a new key/);
+    await writeFile(keyFile, kept);
+    expect((await readOsSnapshot(dataDir, "user", 1))?.revision).toBe(1);
+    await rm(join(snapshotDir(dataDir), snapshotFileName("user", 1)));
+    const next = await writeOsSnapshot(dataDir, {
+      scope: "user",
+      platform: "linux",
+      before: { PATH: "/usr/bin" },
+      changes: { set: [], unset: [] },
+    });
+    expect(next.revision).toBe(1);
+  });
+
+  it("fails loudly on a corrupt key and cleans up publish temp files", async () => {
+    const dataDir = await tempDir("dsh-env-snap-corrupt-");
+    await loadOrCreateSnapshotKey(dataDir);
+    await writeFile(snapshotKeyPath(dataDir), "not-json");
+    await expect(
+      writeOsSnapshot(dataDir, {
+        scope: "user",
+        platform: "linux",
+        before: { PATH: "/usr/bin" },
+        changes: { set: [], unset: [] },
+      }),
+    ).rejects.toThrow(/snapshot key file is corrupt/);
+    expect(await readOsSnapshot(dataDir, "user", 1)).toBeUndefined();
+    await writeFile(snapshotKeyPath(dataDir), JSON.stringify({ version: 1, key: "AAAA" }));
+    await expect(loadOrCreateSnapshotKey(dataDir)).rejects.toThrow(/snapshot key file is corrupt/);
+    await writeFile(snapshotKeyPath(dataDir), JSON.stringify({ version: 9, key: "AAAA" }));
+    await expect(loadOrCreateSnapshotKey(dataDir)).rejects.toThrow(/snapshot key file is corrupt/);
+
+    const clean = await tempDir("dsh-env-snap-atomic-");
+    const input = {
+      scope: "user" as const,
+      platform: "linux" as const,
+      before: { PATH: "/usr/bin" },
+      changes: { set: ["PATH"], unset: [] },
+    };
+    await writeOsSnapshot(clean, input);
+    await writeOsSnapshot(clean, input);
+    const names = await (await import("node:fs/promises")).readdir(snapshotDir(clean));
+    expect(names.filter((name) => name.includes(".tmp"))).toEqual([]);
+    expect(names.sort()).toEqual(["snapshot.key", "user-000001.json", "user-000002.json"]);
+  });
+
+  it("ignores unrecognized or structurally invalid v2 envelopes", async () => {
+    const dataDir = await tempDir("dsh-env-snap-bad-");
+    const dir = snapshotDir(dataDir);
+    await mkdir(dir, { recursive: true });
+    const base = {
+      version: 2,
+      scope: "user",
+      platform: "linux",
+      revision: 1,
+      createdAt: new Date().toISOString(),
+      pid: 1,
+      reason: "write",
+      redacted: [],
+      cipher: { alg: "aes-256-gcm", iv: "AAAA", tag: "AAAA", data: "AAAA" },
+    };
+    await writeFile(join(dir, snapshotFileName("user", 1)), JSON.stringify(base));
+    expect(parseOsSnapshot(JSON.stringify(base), Buffer.alloc(32))).toBeUndefined();
+    expect(parseOsSnapshot(JSON.stringify({ version: 3 }))).toBeUndefined();
+    expect(
+      parseOsSnapshot(
+        JSON.stringify({ ...base, cipher: { ...base.cipher, alg: "rot13" } }),
+        Buffer.alloc(32),
+      ),
+    ).toBeUndefined();
+    expect(await listOsSnapshots(dataDir)).toEqual([]);
+  });
+});
+
+describe("R9 snapshot restore", () => {
+  function statefulWindows(dataDir: string, initial: Record<string, string>) {
+    const state: Record<string, string> = { ...initial };
+    const readWindows = vi.fn(async () => ({ ...state }));
+    const writeWindows = vi.fn(
+      async (
+        _scope: "user" | "sys",
+        changes: { set: Record<string, string>; unset: readonly string[] },
+      ) => {
+        for (const key of changes.unset) delete state[key];
+        for (const [key, value] of Object.entries(changes.set)) state[key] = value;
+      },
+    );
+    const deps = writeDeps(dataDir, { readWindows, writeWindows });
+    return { state, deps, writeWindows };
+  }
+
+  it("plans case-insensitive Windows restore with redacted and protected skips", () => {
+    const record: OsSnapshotRecord = {
+      version: 2,
+      scope: "user",
+      platform: "win32",
+      revision: 4,
+      createdAt: new Date().toISOString(),
+      pid: 1,
+      reason: "write",
+      before: {
+        Path: "C:\\Windows\\system32",
+        FOO: "old",
+        API_TOKEN: "sha256:abc",
+        SystemRoot: "C:\\Windows",
+        RESTORE_ME: "back",
+      },
+      redacted: ["API_TOKEN"],
+      changes: { set: ["Path"], unset: [] },
+    };
+    const plan = planOsRestore(
+      record,
+      {
+        PATH: "C:\\bad",
+        FOO: "new",
+        API_TOKEN: "tok-2",
+        SystemRoot: "D:\\Win",
+        EXTRA: "1",
+      },
+      "win32",
+    );
+    expect(plan.set).toEqual({
+      PATH: "C:\\Windows\\system32",
+      FOO: "old",
+      RESTORE_ME: "back",
+    });
+    expect(plan.unset).toEqual(["EXTRA"]);
+    expect(plan.skippedRedacted).toEqual(["API_TOKEN"]);
+    expect(plan.warnings.join(" | ")).toContain("protected variable SystemRoot");
+    expect(plan.warnings.join(" | ")).toContain("API_TOKEN");
+  });
+
+  it("never removes PATH or protected keys absent from the snapshot", () => {
+    const record: OsSnapshotRecord = {
+      version: 2,
+      scope: "user",
+      platform: "linux",
+      revision: 2,
+      createdAt: new Date().toISOString(),
+      pid: 1,
+      reason: "write",
+      before: { FOO: "old" },
+      redacted: [],
+      changes: { set: ["FOO"], unset: [] },
+    };
+    const plan = planOsRestore(record, { FOO: "old", PATH: "/usr/bin", HOME: "/home" }, "linux");
+    expect(plan.set).toEqual({});
+    expect(plan.unset).toEqual([]);
+    expect(plan.warnings.join(" | ")).toContain("refusing to remove it");
+    expect(plan.warnings.join(" | ")).toContain("protected variable HOME");
+  });
+
+  it("restores through guard, lock and a pre-restore snapshot, then treats repeats as no-ops", async () => {
+    const dataDir = await tempDir("dsh-env-restore-");
+    const { state, deps } = statefulWindows(dataDir, {
+      Path: "C:\\Windows\\system32",
+      FOO: "old",
+      OLD: "keep",
+    });
+    const service = new EnvSystemService(new Context(), config, deps);
+    const first = await service.writeReport("user", { set: { FOO: "new" }, unset: ["OLD"] });
+    expect(first.snapshot?.revision).toBe(1);
+    expect(state).toEqual({ Path: "C:\\Windows\\system32", FOO: "new" });
+
+    const restored = await service.restoreOsSnapshot("user", 1);
+    expect(restored).toMatchObject({
+      scope: "user",
+      restored: true,
+      restoredFrom: 1,
+      skippedRedacted: [],
+    });
+    expect(restored.snapshot?.revision).toBe(2);
+    expect(state).toEqual({ Path: "C:\\Windows\\system32", FOO: "old", OLD: "keep" });
+    expect(existsSync(scopeLockPath(dataDir, "user"))).toBe(false);
+    const pre = await readOsSnapshot(dataDir, "user", 2);
+    expect(pre?.reason).toBe("restore:1");
+    expect(pre?.before).toEqual({ Path: "C:\\Windows\\system32", FOO: "new" });
+
+    const again = await service.restoreOsSnapshot("user", 1);
+    expect(again.restored).toBe(false);
+    expect(again.warnings).toEqual([]);
+    expect((await listOsSnapshots(dataDir, "user")).length).toBe(2);
+
+    const latest = await service.restoreOsSnapshot("user");
+    expect(latest).toMatchObject({ restored: true, restoredFrom: 2 });
+    expect(state).toEqual({ Path: "C:\\Windows\\system32", FOO: "new" });
+    const metas = await service.osSnapshots("user");
+    expect(metas.map((row) => row.revision)).toEqual([3, 2, 1]);
+    expect(await service.osSnapshots("sys")).toEqual([]);
+  });
+
+  it("skips redacted credentials and leaves them untouched with warnings", async () => {
+    const dataDir = await tempDir("dsh-env-restore-redact-");
+    const { state, deps } = statefulWindows(dataDir, { FOO: "old", API_TOKEN: "tok-1" });
+    const service = new EnvSystemService(new Context(), config, deps);
+    await service.writeReport("user", { set: { FOO: "new" }, unset: [] });
+    state.API_TOKEN = "tok-2";
+    const report = await service.restoreOsSnapshot("user", 1);
+    expect(report.restored).toBe(true);
+    expect(report.skippedRedacted).toEqual(["API_TOKEN"]);
+    expect(report.warnings.join(" ")).toContain("API_TOKEN");
+    expect(state).toEqual({ FOO: "old", API_TOKEN: "tok-2" });
+  });
+
+  it("rejects missing snapshots, bad revisions, unavailable storage and disabled sys scope", async () => {
+    const dataDir = await tempDir("dsh-env-restore-err-");
+    const service = new EnvSystemService(new Context(), config, writeDeps(dataDir));
+    await expect(service.restoreOsSnapshot("user", 99)).rejects.toMatchObject({
+      code: ErrorCode.snapshotMissing,
+    });
+    await expect(service.restoreOsSnapshot("user", 0)).rejects.toMatchObject({
+      code: ErrorCode.valueInvalid,
+    });
+    await expect(service.restoreOsSnapshot("user", 1.5)).rejects.toMatchObject({
+      code: ErrorCode.valueInvalid,
+    });
+    await expect(service.restoreOsSnapshot("user")).rejects.toMatchObject({
+      code: ErrorCode.snapshotMissing,
+    });
+    await expect(service.restoreOsSnapshot("sys", 1)).rejects.toMatchObject({
+      code: ErrorCode.scopeNotWritable,
+    });
+    const noData = new EnvSystemService(
+      new Context(),
+      config,
+      writeDeps(dataDir, { dataDir: undefined }),
+    );
+    await expect(noData.restoreOsSnapshot("user", 1)).rejects.toMatchObject({
+      code: ErrorCode.providerFailed,
+    });
+    expect(await noData.osSnapshots()).toEqual([]);
+    await mkdir(snapshotDir(dataDir), { recursive: true });
+    await writeFile(join(snapshotDir(dataDir), snapshotFileName("user", 5)), '{"version":2}');
+    await expect(service.restoreOsSnapshot("user", 5)).rejects.toMatchObject({
+      code: ErrorCode.snapshotMissing,
+    });
+  });
+
+  it("refuses a restore whose snapshot PATH violates the guard", async () => {
+    const dataDir = await tempDir("dsh-env-restore-guard-");
+    await writeOsSnapshot(dataDir, {
+      scope: "user",
+      platform: "win32",
+      before: { Path: "relative;C:\\Windows\\system32" },
+      changes: { set: [], unset: [] },
+    });
+    const deps = writeDeps(dataDir, {
+      readWindows: vi.fn(async () => ({ Path: "C:\\Windows\\system32" })),
+    });
+    const service = new EnvSystemService(new Context(), config, deps);
+    await expect(service.restoreOsSnapshot("user", 1)).rejects.toMatchObject({
+      code: ErrorCode.unsafeWrite,
+    });
+    expect(deps.writeWindows).not.toHaveBeenCalled();
+    expect((await listOsSnapshots(dataDir, "user")).length).toBe(1);
+  });
+
+  it("restores previous values when the provider fails during restore", async () => {
+    const dataDir = await tempDir("dsh-env-restore-fail-");
+    const initial: Record<string, string> = { FOO: "old" };
+    const state: Record<string, string> = { FOO: "new" };
+    const writeWindows = vi.fn(
+      async (
+        _scope: "user" | "sys",
+        changes: { set: Record<string, string>; unset: readonly string[] },
+      ) => {
+        if (writeWindows.mock.calls.length === 1) throw new Error("boom");
+        for (const key of changes.unset) delete state[key];
+        for (const [key, value] of Object.entries(changes.set)) state[key] = value;
+      },
+    );
+    const deps = writeDeps(dataDir, {
+      readWindows: vi.fn(async () => ({ ...state })),
+      writeWindows,
+    });
+    const service = new EnvSystemService(new Context(), config, deps);
+    await writeOsSnapshot(dataDir, {
+      scope: "user",
+      platform: "win32",
+      before: initial,
+      changes: { set: ["FOO"], unset: [] },
+    });
+    await expect(service.restoreOsSnapshot("user", 1)).rejects.toThrow(
+      /previous values were restored/,
+    );
+    // Rollback restores the state immediately before the failed restore.
+    expect(state).toEqual({ FOO: "new" });
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "reports a pre-restore snapshot failure as a warning",
+    async () => {
+      const dataDir = await tempDir("dsh-env-restore-warn-");
+      const { state, deps } = statefulWindows(dataDir, { FOO: "old" });
+      const service = new EnvSystemService(new Context(), config, deps);
+      await service.writeReport("user", { set: { FOO: "new" }, unset: [] });
+      await chmod(snapshotDir(dataDir), 0o500);
+      try {
+        const report = await service.restoreOsSnapshot("user", 1);
+        expect(report.restored).toBe(true);
+        expect(report.warnings.join(" ")).toContain("pre-restore snapshot failed");
+        expect(state).toEqual({ FOO: "old" });
+      } finally {
+        await chmod(snapshotDir(dataDir), 0o700);
+      }
+    },
+  );
+});
+
+describe("R10 lock reclaim token", () => {
+  it("does not steal a stale lock while another reclaimer holds the token", async () => {
+    const dataDir = await tempDir("dsh-env-lock-reclaim-");
+    const path = scopeLockPath(dataDir, "user");
+    const reclaim = scopeReclaimPath(dataDir, "user");
+    await mkdir(join(dataDir, "os-locks"), { recursive: true });
+    await writeFile(path, JSON.stringify({ pid: 2_147_483_647, at: Date.now(), nonce: "dead" }));
+    await writeFile(
+      reclaim,
+      JSON.stringify({ pid: process.pid, at: Date.now(), nonce: "other-reclaimer" }),
+    );
+    await expect(
+      withScopeLock(dataDir, "user", async () => "never", { timeoutMs: 90, retryMs: 10 }),
+    ).rejects.toMatchObject({ code: ErrorCode.stateLocked });
+    expect(JSON.parse(await readFile(path, "utf8")).nonce).toBe("dead");
+    expect(existsSync(reclaim)).toBe(true);
+  });
+
+  it("clears an abandoned reclaim token and then steals the stale lock", async () => {
+    const dataDir = await tempDir("dsh-env-lock-reclaim-old-");
+    const path = scopeLockPath(dataDir, "user");
+    const reclaim = scopeReclaimPath(dataDir, "user");
+    await mkdir(join(dataDir, "os-locks"), { recursive: true });
+    await writeFile(path, JSON.stringify({ pid: 2_147_483_647, at: Date.now(), nonce: "dead" }));
+    await writeFile(reclaim, "{truncated");
+    const old = new Date(Date.now() - 60_000);
+    await utimes(reclaim, old, old);
+    await expect(
+      withScopeLock(dataDir, "user", async () => "recovered", { timeoutMs: 400, retryMs: 10 }),
+    ).resolves.toBe("recovered");
+    expect(existsSync(path)).toBe(false);
+    expect(existsSync(reclaim)).toBe(false);
+  });
+
+  it("clears a reclaim token whose owner pid is gone and completes reclaim", async () => {
+    const dataDir = await tempDir("dsh-env-lock-reclaim-pid-");
+    const path = scopeLockPath(dataDir, "user");
+    const reclaim = scopeReclaimPath(dataDir, "user");
+    await mkdir(join(dataDir, "os-locks"), { recursive: true });
+    await writeFile(
+      path,
+      JSON.stringify({ pid: process.pid, at: Date.now() - 60_000, nonce: "old" }),
+    );
+    await writeFile(
+      reclaim,
+      JSON.stringify({ pid: 2_147_483_647, at: Date.now(), nonce: "dead-reclaimer" }),
+    );
+    await expect(
+      withScopeLock(dataDir, "user", async () => "ok", {
+        timeoutMs: 400,
+        retryMs: 10,
+        staleMs: 5_000,
+      }),
+    ).resolves.toBe("ok");
+    expect(existsSync(reclaim)).toBe(false);
+  });
+});
+
+describe("R11 POSIX profile metadata and dangling link boundaries", () => {
+  it("preserves original permission bits on existing profiles", async () => {
+    const home = await tempDir("dsh-env-mode-");
+    const profile = join(home, ".profile");
+    await writeFile(profile, "# x\n");
+    if (process.platform !== "win32") {
+      await chmod(profile, 0o644);
+      await writePosixProfiles({ set: { FOO: "bar" }, unset: [] }, home);
+      expect((await stat(profile)).mode & 0o777).toBe(0o644);
+    } else {
+      await writePosixProfiles({ set: { FOO: "bar" }, unset: [] }, home);
+      expect(await readPosix(profile)).toEqual({ FOO: "bar" });
+    }
+  });
+
+  it("refuses a dangling target when realpath resolves to a missing file", async () => {
+    const home = await tempDir("dsh-env-dangle-target-");
+    await writeFile(join(home, ".profile"), "# x\n");
+    await expect(
+      writePosixProfiles({ set: { FOO: "x" }, unset: [] }, home, {
+        realpath: async () => join(home, "missing-target"),
+      }),
+    ).rejects.toMatchObject({ code: ErrorCode.providerFailed });
+    expect(await readFile(join(home, ".profile"), "utf8")).toBe("# x\n");
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "refuses a real dangling symlink at .profile",
+    async () => {
+      const home = await tempDir("dsh-env-dangle-real-");
+      const profile = join(home, ".profile");
+      await symlink(join(home, "missing-target"), profile);
+      await expect(writePosixProfiles({ set: { FOO: "x" }, unset: [] }, home)).rejects.toThrow(
+        /dangling symlink/,
+      );
+      const { lstat } = await import("node:fs/promises");
+      expect((await lstat(profile)).isSymbolicLink()).toBe(true);
+    },
+  );
+});
+
+describe("R12 user-owned directories ahead of system directories", () => {
+  const statDirectory = async () => ({ isDirectory: () => true, mode: 0o755 });
+
+  it("flags a home directory before the first system directory", async () => {
+    const report = await inspectPathValue("win32", "C:\\Users\\dev\\bin;C:\\Windows\\system32", {
+      statPath: statDirectory,
+      homeDir: "C:\\Users\\dev",
+    });
+    expect(report.risk).toBe("high");
+    expect(report.findings.map((item) => item.code)).toEqual(
+      expect.arrayContaining(["user-directory", "hijack-order"]),
+    );
+  });
+
+  it("handles forward slashes and a trailing separator in the home directory", async () => {
+    const report = await inspectPathValue("win32", "C:/Users/Dev/Bin;C:\\Windows\\system32", {
+      statPath: statDirectory,
+      homeDir: "c:\\users\\dev\\",
+    });
+    expect(report.findings.map((item) => item.code)).toContain("user-directory");
+  });
+
+  it("flags a POSIX home directory before /usr/bin", async () => {
+    const report = await inspectPathValue("linux", "/home/dev/bin:/usr/bin", {
+      statPath: statDirectory,
+      homeDir: "/home/dev",
+    });
+    expect(report.risk).toBe("high");
+    expect(report.findings.map((item) => item.code)).toContain("user-directory");
+  });
+
+  it("does not add user-directory findings after the system directory", async () => {
+    const report = await inspectPathValue("linux", "/usr/bin:/home/dev/bin", {
+      statPath: statDirectory,
+      homeDir: "/home/dev",
+    });
+    expect(report.findings).toEqual([]);
+    expect(report.risk).toBe("ok");
+  });
+
+  it("does not double-report a staging directory that is also under home", async () => {
+    const report = await inspectPathValue("linux", "/home/dev/tmp:/usr/bin", {
+      statPath: statDirectory,
+      homeDir: "/home/dev",
+    });
+    expect(report.findings.filter((item) => item.code === "user-directory")).toHaveLength(1);
+    expect(report.findings.filter((item) => item.code === "hijack-order")).toHaveLength(1);
   });
 });

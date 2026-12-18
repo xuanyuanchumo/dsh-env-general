@@ -33,6 +33,12 @@ export function createOsPanel(ui: Ui) {
     const [filter, setFilter] = useState("");
     const [selected, setSelected] = useState<Record<string, true>>({});
     const [scroll, setScroll] = useState(0);
+    const [snapshotsOpen, setSnapshotsOpen] = useState(false);
+    const [snapshotList, setSnapshotList] = useState<AnyRecord[] | null>(null);
+    const [snapshotBusy, setSnapshotBusy] = useState(false);
+    const [snapshotError, setSnapshotError] = useState("");
+    const [snapshotNotice, setSnapshotNotice] = useState("");
+    const [restoreTarget, setRestoreTarget] = useState("");
     const sequence = React.useRef(0);
     const active = React.useRef<AbortController | null>(null);
 
@@ -114,6 +120,8 @@ export function createOsPanel(ui: Ui) {
         : null;
     const layerNames = [
       "snapshots",
+      "snapshotEncryption",
+      "snapshotRestore",
       "scopeLock",
       "linkDetection",
       "valueTypeWhitelist",
@@ -163,6 +171,60 @@ export function createOsPanel(ui: Ui) {
     const visibleImportable = filtered.filter(importable);
     const chooseVisible = () =>
       setSelected(Object.fromEntries(visibleImportable.map((row) => [row.key, true])));
+
+    const loadSnapshots = async () => {
+      setSnapshotBusy(true);
+      setSnapshotError("");
+      try {
+        const next = await callTool("env_os", { action: "snapshots" });
+        setSnapshotList(Array.isArray(next?.snapshots) ? next.snapshots : []);
+      } catch (reason) {
+        setSnapshotList([]);
+        setSnapshotError(errorText(reason));
+      } finally {
+        setSnapshotBusy(false);
+      }
+    };
+
+    const toggleSnapshots = () => {
+      const next = !snapshotsOpen;
+      setSnapshotsOpen(next);
+      setRestoreTarget("");
+      setSnapshotNotice("");
+      setSnapshotError("");
+      if (next) void loadSnapshots();
+    };
+
+    const runRestore = async (restoreScope: string, revision: number) => {
+      const id = `${restoreScope}:${revision}`;
+      if (restoreTarget !== id) {
+        setRestoreTarget(id);
+        setSnapshotNotice("");
+        return;
+      }
+      setRestoreTarget("");
+      setSnapshotBusy(true);
+      setSnapshotError("");
+      setSnapshotNotice("");
+      try {
+        const result = await callTool("env_os", {
+          action: "restore",
+          scope: restoreScope,
+          revision,
+        });
+        setSnapshotNotice(
+          result?.restored === false
+            ? t("os.snapshots.unchanged", { revision })
+            : t("os.snapshots.done", { revision }),
+        );
+        await loadSnapshots();
+        await load(true);
+      } catch (reason) {
+        setSnapshotError(t("os.snapshots.failed", { detail: errorText(reason) }));
+      } finally {
+        setSnapshotBusy(false);
+      }
+    };
 
     const reveal = async () => {
       const id = ++sequence.current;
@@ -361,6 +423,95 @@ export function createOsPanel(ui: Ui) {
                   `${t("os.safety.hardening", { count: layerCount })} · ${t("os.safety.snapshots", { count: snapshotCount })}`,
                 )
               : null,
+            hardening
+              ? h(
+                  "button",
+                  {
+                    className: "dsh-env-btn",
+                    type: "button",
+                    "data-testid": "os-snapshots-toggle",
+                    title: t("os.snapshots.hint"),
+                    onClick: toggleSnapshots,
+                  },
+                  snapshotsOpen
+                    ? t("os.snapshots.manage")
+                    : `${t("os.snapshots.manage")} (${snapshotCount})`,
+                )
+              : null,
+          )
+        : null,
+      snapshotsOpen
+        ? h(
+            "div",
+            {
+              className: "dsh-env-banner",
+              "data-testid": "os-snapshots-panel",
+              style: {
+                display: "flex",
+                flexDirection: "column",
+                gap: "6px",
+                marginBottom: "8px",
+              },
+            },
+            h("div", { className: "dsh-env-muted" }, t("os.snapshots.hint")),
+            snapshotError ? h("div", null, snapshotError) : null,
+            snapshotNotice ? h("div", null, snapshotNotice) : null,
+            snapshotBusy && snapshotList === null
+              ? h("div", { className: "dsh-env-muted" }, t("os.snapshots.loading"))
+              : null,
+            snapshotList !== null && snapshotList.length === 0
+              ? h("div", { className: "dsh-env-muted" }, t("os.snapshots.empty"))
+              : null,
+            ...(snapshotList || []).map((row) => {
+              const restoreScope = String(row.scope ?? "user");
+              const revision = Number(row.revision ?? 0);
+              const id = `${restoreScope}:${revision}`;
+              return h(
+                "div",
+                {
+                  key: id,
+                  "data-testid": `os-snapshot-${restoreScope}-${revision}`,
+                  style: { display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" },
+                },
+                badge(`#${revision}`, "path"),
+                h(
+                  "span",
+                  null,
+                  `${scopeLabelOf(restoreScope)} · ${formatTime(String(row.createdAt ?? ""))} · ${String(row.reason ?? "write")}`,
+                ),
+                h(
+                  "span",
+                  { className: "dsh-env-muted" },
+                  t("os.snapshots.keys", {
+                    keys: Number(row.keys ?? 0),
+                    redacted: Number(row.redacted ?? 0),
+                  }),
+                ),
+                h(
+                  "button",
+                  {
+                    className: "dsh-env-btn",
+                    type: "button",
+                    disabled: snapshotBusy,
+                    onClick: () => void runRestore(restoreScope, revision),
+                  },
+                  restoreTarget === id
+                    ? t("os.snapshots.confirm", { revision })
+                    : t("os.snapshots.restore"),
+                ),
+                restoreTarget === id
+                  ? h(
+                      "button",
+                      {
+                        className: "dsh-env-link",
+                        type: "button",
+                        onClick: () => setRestoreTarget(""),
+                      },
+                      t("os.snapshots.cancel"),
+                    )
+                  : null,
+              );
+            }),
           )
         : null,
       h(

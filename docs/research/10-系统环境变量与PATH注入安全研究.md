@@ -298,19 +298,84 @@ v0.9.71 建立了写前门禁、回读校验、内存回滚与只读报告。v0.
 - `EnvSystemService.writeReport` 返回 `{ scope, snapshot?, warnings }`；`write` 保持 `Promise<void>` 兼容；`syncSystemScope` 优先调用 `writeReport` 并把 warnings 带到 `ScopeSyncResult.warnings`。
 - `env_os action=safety` 原样返回新字段；系统环境页安全条增加 `data-testid="os-safety-layers"`（“纵深 N/5 · 快照 M”），悬停显示各 scope 快照数。
 
-### 11.8 仍未消除的边界
+### 11.8 v0.9.72 登记边界与 v0.9.73 处置
 
-- 非对称管理员/内核级攻击者可绕过一切用户态保护（R5）；恶意同名命令位于系统目录之前且**不在**上述四类可检测风险段内（例如用户自建的普通绝对目录）无法静态判定，需要用户自行评估。
-- 快照与锁依赖 `dataDir` 可写；`dataDir` 不可用时降级为内存回滚 + 门禁（`hardening.snapshots=false` 在报告中可见），不会静默冒充启用。
-- 跨主机并发写同一注册表/共享盘不在本机文件锁语义内（本锁面向同一 `dataDir` 的主机实例）。
-- 快照中的非凭据值按设计仍以明文保存于用户私有数据目录（`0600`）；对整目录全量加密留待宿主提供密钥设施。
+- 非对称管理员/内核级攻击者可绕过一切用户态保护（R5）：不可由插件消除，保留为接受项（见 §12.7）。
+- 用户自建的普通绝对目录位于系统目录之前无法静态判定：v0.9.73 新增 `user-directory` 发现（R12，覆盖家目录/临时目录等用户可控目录），命中后同时报 `hijack-order` 并升为高风险；不在用户目录内、也非 staging/world-writable/链接的普通绝对目录仍需人工评估。
+- 快照与锁依赖 `dataDir` 可写：仍保留可见降级（`hardening.snapshots/snapshotEncryption/snapshotRestore/scopeLock=false`）；`env_os restore` 在 `dataDir` 缺失时明确报 `E_PROVIDER_FAILED`，不伪装成功。
+- 跨主机并发写同一注册表/共享盘不在本机文件锁语义内：仍为接受边界（R10 只收敛同机进程间的回收竞争）。
+- 快照非凭据值以明文保存于用户私有目录：v0.9.73 改为 AES-256-GCM + AAD 静态加密并加完整性认证（R8）；但密钥与快照同目录，同用户恶意进程与管理员仍可读取（见 §12.7）。
 
-## 12. 结论
+## 12. v0.9.73 残余边界收敛（R8–R13）
 
-v0.9.71 把“安全管理环境变量与 PATH”从**约定**变成**可执行、可测试、可观测的门禁**；v0.9.72 把上一轮登记的残余风险收敛为**多层互相独立的安全冗余**：
+| 编号 | 残余边界（v0.9.72） | v0.9.73 处理 | 状态 |
+| --- | --- | --- | --- |
+| R8 | 快照以明文保存且没有完整性校验/原子发布 | 快照 v2 使用 AES-256-GCM + AAD（绑定 scope/platform/revision/createdAt/pid/reason/redacted），每数据目录密钥 `snapshot.key`（`0600`、`wx` 创建 + fsync），临时文件 + 硬链接原子发布（不支持硬链接回退 `wx`），读取/列表前验签；旧 v1 明文快照继续可读 | 已收敛 |
+| R9 | 快照只写不读，无可恢复入口（生命周期未闭环） | `restoreOsSnapshot(scope, revision?)`：锁内读取→计划→门禁→`restore:<rev>` 写前快照→provider→失败回滚；脱敏凭据跳过并告警，受保护变量漂移跳过，拒绝删除 PATH；`osSnapshots` 元数据列表；`env_os action=snapshots/restore`；面板快照管理（二次确认恢复）；`SystemRestoreReport` | 已收敛 |
+| R10 | 陈旧锁回收存在“观察到回收—删除”窗口，两个回收者可能误删新锁 | 新增 `<lock>.reclaim` 独占令牌（`wx`、`0600`、`{pid,at,nonce}` + fsync）；回收前先拿令牌、再次观察后才 `unlink`，释放校验 nonce；崩溃回收者按 pid/30 s/畸形 5 s 清理；未拿到令牌只等待并受超时约束 | 已收敛 |
+| R11 | POSIX `.profile` 为悬挂链接时 `readFile` 报 ENOENT 被当作新文件而覆盖链接；写入固定 `0600` 丢失原权限位 | `planProfile` 先 `lstat` 判存在：存在则 `realpath` 解析真实目标，悬空链接（realpath 或读目标 ENOENT）拒绝并报 `E_PROVIDER_FAILED`；捕获并保留原文件权限位（新文件仍 `0600`），临时文件与回滚恢复均使用该权限 | 已收敛 |
+| R12 | R7 只覆盖 relative/staging/world-writable/linked，家目录内普通绝对目录前置漏报 | `inspectPathValue` 新增可选 `homeDir`（默认 `os.homedir()`）与 `isWithinDirectory`（Windows 统一分隔符/大小写）；位于系统关键目录之前的用户家目录下目录报 `user-directory` + `hijack-order` 并升为 `high`；系统目录之后不产生噪声发现；与已有 risky 去重 | 已收敛 |
+| R13 | 无法由用户态消除的边界 | 保留并逐项登记（§12.7）：管理员/内核级绕过、同用户读取密钥、Windows mode 仅尽力、跨主机共享盘并发、`dataDir` 不可写降级、v1 明文快照保留期、恢复时内存明文、非家目录普通绝对目录启发式上限 | 接受并登记 |
 
-- 写前门禁（10 条不变量）→ scope 级跨进程锁 → 持锁重读 + 二次门禁 → 持久快照（R1）→ 类型白名单写入与带类型回读（R2）→ POSIX 两阶段提交（R4）→ 内存回滚；
-- 读取侧：默认链接探测（R6）、顺序劫持报告（R7）、8 类原发现码 + 2 类新增发现码、`hardening`/`snapshots` 姿态；
-- 写入外有只读风险报告与面板提示；宿主侧 PATH 注入面已被官方 API 封死，本插件只管理 OS 会话。
+### 12.1 R8 快照静态加密、完整性认证与原子发布（`system/snapshot.ts`）
 
-安全冗余的核心不是“多加几个 if”，而是**每一层都能独立阻止一类灾难，并且失败时留下可诊断、可回滚的状态**。当前唯一不消除且如实登记的残余风险是 R5（OS 管理员权限模型）。
+- **v2 封装**：`{ version: 2, scope, platform, revision, createdAt, pid, reason, redacted[], cipher: { alg: "aes-256-gcm", iv, tag, data } }`。公开元数据不含任何环境值；`before` 与 `changes` 作为 JSON 加密进 `cipher.data`。
+- **AAD 绑定**：GCM 附加认证数据为元数据数组 `[version, scope, platform, revision, createdAt, pid, reason, redacted]`；改动任一字段或把密文挪到别的 revision/scope 都会验签失败，`readOsSnapshot/listOsSnapshots` 将其视为损坏并跳过。
+- **密钥管理**：`<dataDir>/os-snapshots/snapshot.key`，内容 `{version:1, key:<base64 32B>, createdAt}`；目录 `0700`、文件 `open("wx", 0600)` + fsync，并发首写遇 `EEXIST` 回读同一把密钥。密钥损坏（非 JSON、版本不符、长度不是 32 字节）写入直接失败并在 `warnings` 中上报（不阻断已过门禁的写入）；密钥缺失但已存在 v2 快照时拒绝生成新密钥（避免静默让旧快照全部不可解）；删除旧快照后才允许重铸。
+- **原子发布**：先写私有临时文件 `.xxxx.snapshot.tmp`（`wx`、`0600`、fsync），再 `link(tmp, final)` 原子独占发布；`EEXIST` 时 revision+1 重试至多 8 次；文件系统不支持硬链接（`EPERM/ENOSYS/ENOTSUP/EOPNOTSUPP/EXDEV/EACCES`）回退到最终路径 `wx` 直接写；无论成败清理临时文件。
+- **兼容**：`OS_SNAPSHOT_VERSION = 2`、`LEGACY_OS_SNAPSHOT_VERSION = 1`；v1 明文记录在 `readOsSnapshot/readLatestOsSnapshot/listOsSnapshots/parseOsSnapshot(text)` 仍可读；`parseOsSnapshot(text, key?)` 解析 v2 需要密钥，缺密钥或验签失败返回 `undefined`。
+- **凭据脱敏保持**：密钥加密前仍先对 `isSecretName` 键做 `sha256:<hex>` 摘要，因此磁盘上即使解密也不会出现原始凭据。
+
+### 12.2 R9 快照恢复闭环（服务 / 工具 / 面板）
+
+- **服务**：`restoreOsSnapshot(scope, revision?)`（`revision` 省略时取最新）与 `osSnapshots(scope?)`。恢复是标准受控写入：policy 检查 → `withScopeLock` → 解密读取 → 读取当前值 → `planOsRestore` → `guardSystemWrite`（保护键与 PATH 不变量照常生效）→ 写 `reason="restore:<rev>"` 的写前快照（失败仅告警）→ provider 写入 → 失败按恢复前值回滚 → 失效缓存。
+- **计划规则**：Windows 键名大小写不敏感；快照有而当前缺失→补回，值不同→恢复；当前多出的键→`unset`（`PATH` 永不删除并告警，受保护键跳过并告警）；`redacted` 键无法还原，列入 `skippedRedacted` 并保留当前值告警；`protectCriticalKeys` 下已漂移的受保护键跳过而不整体失败；无差异时 `restored=false` 且不再写快照。
+- **报告**：`SystemRestoreReport { scope, restored, restoredFrom, snapshot?, warnings, skippedRedacted }`；错误复用 `E_STATE_LOCKED/E_SNAPSHOT_MISSING/E_VALUE_INVALID/E_PROVIDER_FAILED/E_SCOPE_NOT_WRITABLE/E_UNSAFE_WRITE`。
+- **工具**：`env_os action=snapshots`（`scope` 省略列全部，或 `user/sys`）返回 `{snapshots: OsSnapshotMeta[]}`（values-free：scope/revision/createdAt/reason/bytes/keys/redacted）；`env_os action=restore` 必须显式 `revision` 正整数，`scope` 默认 `user`（仅接受 `user/sys`），直接返回恢复报告；主机缺方法时 `E_PROVIDER_FAILED`。工具总数仍为 44（环境 19）。
+- **界面**：系统环境页安全条新增 `data-testid="os-snapshots-toggle"`（“快照 (N)”），展开 `data-testid="os-snapshots-panel"` 列出各 scope 保留快照（revision/时间/原因/键数/脱敏数）；恢复需两次点击（“恢复”→“确认恢复 #N”），成功后刷新列表与系统表；提示/失败/无差异文案齐全（12 个 i18n 键中英同步）。安全条“纵深 N/7”计入 `snapshotEncryption` 与 `snapshotRestore`。
+
+### 12.3 R10 写锁回收竞争收敛（`system/scope-lock.ts`）
+
+- 回收陈旧锁前先以 `open("wx", 0600)` 创建 `<lock>.reclaim` 并写入 `{pid, at, nonce}` + fsync；只有持有 `.reclaim` 的进程才会 `unlink` 主锁，且在删除前再次观察主锁仍满足陈旧条件。
+- 未拿到 `.reclaim` 的进程只进入正常等待（受 `timeoutMs` 约束），不会删除仍被其他回收者处理的锁；回收者删除成功后释放令牌并立刻重试创建锁。
+- 回收者崩溃留下的 `.reclaim`：pid 不存在、年龄超过 30 s、或畸形内容超过 `min(30 s, 5 s)` 时允许清理；正常释放校验 nonce。
+- 覆盖测试：活跃 reclaim 令牌阻止抢锁并超时；过期畸形令牌被清理后成功抢锁；死 pid 令牌被清理后抢锁；无残留 `.reclaim`。
+
+### 12.4 R11 POSIX 权限位保留与悬挂链接边界（`system/posix.ts`）
+
+- `planProfile` 先 `lstat(file)` 判断存在性：`ENOENT` 才是新文件（默认 `0600`）；存在（包括符号链接）一律走 `realpath` 解析真实目标，`realpath` 报 `ENOENT`（悬空链接）或读取真实目标报 `ENOENT`（竞态/悬空）都抛 `E_PROVIDER_FAILED: profile ... is a dangling symlink; refusing to replace the link`，不覆盖链接本身。
+- 真实目标可读时捕获 `mode & 0o777` 写入 `ProfilePlan.mode`；两阶段提交创建的临时文件使用该权限位并 `chmod`，回滚恢复同样保留原权限位，避免把用户 `0644` 的 profile 悄悄改成 `0600`。
+- 覆盖测试：`0644` 保留（非 Windows 断言）；注入 `realpath` 返回不存在目标被拒绝且原文件不变；真实悬挂符号链接被拒绝且链接仍在（非 Windows）。
+
+### 12.5 R12 用户目录顺序劫持报告（`system/safety.ts`）
+
+- 新增发现码 `user-directory`；`inspectPathValue` 选项增加 `homeDir`（默认 `os.homedir()`，测试可注入）。`isWithinDirectory` 在 Windows 下统一 `/` 与 `\`、大小写不敏感并处理末尾分隔符，POSIX 下按路径前缀边界匹配。
+- 仅当该用户目录位于首个系统关键目录（`WINDOWS_CRITICAL_SEGMENTS`/`POSIX_CRITICAL_SEGMENTS`）之前时，追加 `user-directory` 与 `hijack-order`，`risk` 升为 `high`；位于系统目录之后不产生任何发现；已因 world-writable/linked/staging 记入 risky 的段不重复报告。
+- `HardeningLayers` 增加 `snapshotEncryption`、`snapshotRestore`（由 `dataDir` 是否可用决定），共 7 层；`SystemSafetyReport.hardening` 与面板“纵深 N/7”同步。
+
+### 12.6 测试与文档回执
+
+- `pnpm test:coverage`：**1187 测试 / 87 文件**（core 276、system 236（Windows 上 2 例 POSIX 专属 `skipIf`）、runtime 385、tools 122、client 168）；覆盖率 core 95.28/88.77/95.84/96.86、system 94.67/87.82/96.02/97.00、runtime 95.39/90.45/94.83/96.46、tools 97.79/88.37/96.51/99.11、client 96.37/88.04/96.47/98.22（语句/分支/函数/行）。
+- 同步文档：需求附录 F（FR-SAFE-15..20）、设计 01 §20、02 §17、06 §12.22、07 §16、实现说明 §5.53、测试报告 §2.90、审计报告 §128、README/docs/README。
+
+### 12.7 R13 仍然存在并接受的边界
+
+- **R5 管理员/内核级绕过**：OS 权限模型本身，用户态插件无法阻止管理员或内核级代码直接改注册表/profile/环境块。
+- **同用户密钥可读**：`snapshot.key` 与快照同目录且 `0600`，同用户恶意进程或管理员可同时读取密钥与密文。R8 的静态加密用于防跨账户读取、备份/磁盘意外泄露与篡改检测，不防同用户恶意软件；建议开启磁盘加密并为敏感环境使用独立账户。后续可接入宿主密钥库/DPAPI/Keychain 替换文件密钥。
+- **Windows 权限位仅尽力**：Node `mode` 在 Windows 上不是完整 ACL 语义；`0600/0700` 依赖数据目录位于用户私有配置目录的继承 ACL。POSIX 上权限位由内核强制。
+- **跨主机/共享盘并发**：scope 锁 `.lock/.reclaim` 是本地文件系统语义，NFS/SMB 跨主机锁一致性不在保证范围内。
+- **`dataDir` 不可用降级**：快照、加密、恢复与写锁均不可用，报告 `hardening.*` 显示 `false`；写入仅剩门禁 + 内存回滚 + provider 回读；`restore` 明确报错。
+- **旧 v1 明文快照保留期**：升级前的 v1 记录仍为明文，会被后续写入的 `snapshotKeep` 剪枝自然淘汰，不自动迁移（避免升级瞬间大量写放大）；如需立即清理可删除旧 `os-snapshots/*.json`（新密钥与 v2 快照不受影响）。
+- **恢复时内存明文**：解密后的 `before` 在恢复期间存在于进程内存，受 OS 进程隔离与内存保护约束。
+- **启发式上限**：`user-directory` 只覆盖 `os.homedir()` 之下的段；位于家目录之外的自建普通绝对目录（如 `D:\tools`）若在系统目录之前且非链接/非 world-writable，仍不会被自动判定，需要用户评估。
+
+## 13. 结论
+
+v0.9.71 把“安全管理环境变量与 PATH”从**约定**变成**可执行、可测试、可观测的门禁**；v0.9.72 把上一轮登记的残余风险收敛为**多层互相独立的安全冗余**；v0.9.73 继续把登记在案的边界推到生命周期闭环与静态加密：
+
+- 写路径：写前门禁（10 条不变量）→ scope 级跨进程锁（带 `.reclaim` 回收令牌，R10）→ 持锁重读 + 二次门禁 → 加密且认证的持久快照（R1/R8）→ 类型白名单写入与带类型回读（R2）→ POSIX 两阶段提交并保留权限位/拒绝悬挂链接（R4/R11）→ 内存回滚；任何一步失败都留下可诊断告警与可恢复快照。
+- 恢复路径：`snapshots` 元数据 → 显式选择 revision → `restoreOsSnapshot` 重新过门禁/锁/写前快照 → `SystemRestoreReport`；脱敏凭据、受保护变量与 PATH 均有安全跳过规则；工具与面板双入口。
+- 读取侧：默认链接探测（R6）、顺序劫持报告（R7）、用户目录前置（R12）、9 类发现码、7 层姿态（`hardening`）。
+- 仍不可消除的边界（R5 管理员绕过、同用户密钥可读、Windows ACL、跨主机共享盘、`dataDir` 降级、旧 v1 明文保留期、内存明文、非家目录启发式上限）在 §12.7 如实登记，不用代码制造虚假的安全感。
+
+安全冗余的核心不是“多加几个 if”，而是**每一层都能独立阻止一类灾难，并且失败时留下可诊断、可回滚、可验证的状态**。

@@ -236,6 +236,8 @@ export interface SystemSafetyView {
   risk?: "ok" | "warn" | "high";
   hardening?: {
     snapshots?: boolean;
+    snapshotEncryption?: boolean;
+    snapshotRestore?: boolean;
     scopeLock?: boolean;
     linkDetection?: boolean;
     valueTypeWhitelist?: boolean;

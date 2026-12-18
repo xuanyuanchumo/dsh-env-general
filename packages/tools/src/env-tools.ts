@@ -627,16 +627,19 @@ export function envTools(
         "Read the operating-system environment domains (process, user, sys, volatile, shell) without " +
         "writing, compare them with one plugin scope, and stage a plan that imports selected OS values. " +
         "The safety action reports the write guard's protected keys and a values-free PATH risk scan. " +
+        "The snapshots action lists retained encrypted pre-write OS snapshots (values-free metadata); " +
+        "restore applies one snapshot back through the guard, scope lock and a pre-restore snapshot. " +
         "Volatile and shell domains are read-only; import writes through the normal plan/apply path.",
       parameters: {
         action: {
           type: "string",
           description:
-            "read (default) compares domains with a scope; import stages a plan; safety reports the write guard and PATH risk.",
+            "read (default) compares domains with a scope; import stages a plan; safety reports the write guard and PATH risk; snapshots lists retained OS snapshots; restore applies one snapshot revision back to the OS.",
         },
         scope: {
           type: "string",
-          description: "Plugin scope to compare or import into; default user.",
+          description:
+            "Plugin scope to compare or import into; default user. For snapshots: omit for all, or user/sys. For restore: the OS scope (user or sys), default user.",
         },
         domains: {
           type: "array",
@@ -667,15 +670,26 @@ export function envTools(
           description: "Second confirmation required when the plugin protects secret reveal.",
         },
         dryRun: dryRunParam,
+        revision: {
+          type: "number",
+          description:
+            "Positive snapshot revision for the restore action (see action=snapshots). Required by restore.",
+        },
       },
       output: { schema: OUT, render: renderJson },
       async execute(args, exec) {
         const core = coreOf(ctx);
         const action = args.action ?? "read";
-        if (action !== "read" && action !== "import" && action !== "safety") {
+        if (
+          action !== "read" &&
+          action !== "import" &&
+          action !== "safety" &&
+          action !== "snapshots" &&
+          action !== "restore"
+        ) {
           throw new EnvError(
             ErrorCode.valueInvalid,
-            `unknown action ${JSON.stringify(String(action))}; use read, import, or safety`,
+            `unknown action ${JSON.stringify(String(action))}; use read, import, safety, snapshots, or restore`,
           );
         }
         if (action === "safety") {
@@ -687,6 +701,47 @@ export function envTools(
             );
           }
           return asJson(await system.safetyReport());
+        }
+        if (action === "snapshots") {
+          const system = systemOf(ctx);
+          if (!system?.osSnapshots) {
+            throw new EnvError(
+              ErrorCode.providerFailed,
+              "the host does not expose OS snapshot storage",
+            );
+          }
+          const rawScope = args.scope;
+          if (rawScope !== undefined && rawScope !== "user" && rawScope !== "sys") {
+            throw new EnvError(
+              ErrorCode.valueInvalid,
+              `snapshots supports only the user or sys OS scope, got ${JSON.stringify(String(rawScope))}`,
+            );
+          }
+          return asJson({ snapshots: await system.osSnapshots(rawScope) });
+        }
+        if (action === "restore") {
+          const system = systemOf(ctx);
+          if (!system?.restoreOsSnapshot) {
+            throw new EnvError(
+              ErrorCode.providerFailed,
+              "the host does not expose OS snapshot restore",
+            );
+          }
+          const rawScope = args.scope ?? "user";
+          if (rawScope !== "user" && rawScope !== "sys") {
+            throw new EnvError(
+              ErrorCode.valueInvalid,
+              `restore supports only the user or sys OS scope, got ${JSON.stringify(String(rawScope))}`,
+            );
+          }
+          const revision = args.revision;
+          if (typeof revision !== "number" || !Number.isInteger(revision) || revision <= 0) {
+            throw new EnvError(
+              ErrorCode.valueInvalid,
+              "restore requires a positive integer revision from action=snapshots",
+            );
+          }
+          return asJson(await system.restoreOsSnapshot(rawScope, revision));
         }
         const wantsReveal = args.reveal === true;
         const approved =

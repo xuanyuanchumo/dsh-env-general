@@ -14,6 +14,9 @@
  *   over its own lock file;
  * - a lock is stale when its pid is gone (same machine) or when it is older
  *   than `staleMs`, so a crashed writer cannot wedge the scope forever;
+ * - reclaiming a stale lock requires a short-lived exclusive `.reclaim` token
+ *   and a second observation, so two waiting writers cannot both delete a
+ *   fresh lock that a third writer created between observation and removal;
  * - release removes the file only when the nonce still matches.
  * @module dsh-env-system/scope-lock
  */
@@ -31,6 +34,8 @@ export interface ScopeLockOptions {
 export declare const DEFAULT_SCOPE_LOCK_OPTIONS: Required<ScopeLockOptions>;
 /** Path of the lock file for one scope. */
 export declare function scopeLockPath(dataDir: string, scope: "user" | "sys"): string;
+/** Path of the short-lived token that serializes stale-lock reclaimers. */
+export declare function scopeReclaimPath(dataDir: string, scope: "user" | "sys"): string;
 /**
  * Run `task` while holding the per-scope lock for this process and any other
  * host that shares `dataDir`. Same-process callers are serialized by a promise

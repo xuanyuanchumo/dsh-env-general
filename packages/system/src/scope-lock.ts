@@ -14,6 +14,9 @@
  *   over its own lock file;
  * - a lock is stale when its pid is gone (same machine) or when it is older
  *   than `staleMs`, so a crashed writer cannot wedge the scope forever;
+ * - reclaiming a stale lock requires a short-lived exclusive `.reclaim` token
+ *   and a second observation, so two waiting writers cannot both delete a
+ *   fresh lock that a third writer created between observation and removal;
  * - release removes the file only when the nonce still matches.
  * @module dsh-env-system/scope-lock
  */
@@ -45,6 +48,9 @@ export const DEFAULT_SCOPE_LOCK_OPTIONS: Required<ScopeLockOptions> = {
 /** A malformed lock payload is not stolen until it is clearly not mid-write. */
 const INVALID_LOCK_GRACE_MS = 5_000;
 
+/** A crashed reclaimer's token is cleared after this long. */
+const RECLAIM_STALE_MS = 30_000;
+
 interface LockPayload {
   pid: number;
   at: number;
@@ -54,6 +60,11 @@ interface LockPayload {
 /** Path of the lock file for one scope. */
 export function scopeLockPath(dataDir: string, scope: "user" | "sys"): string {
   return join(resolve(dataDir), OS_LOCK_DIR, `${scope}.lock`);
+}
+
+/** Path of the short-lived token that serializes stale-lock reclaimers. */
+export function scopeReclaimPath(dataDir: string, scope: "user" | "sys"): string {
+  return `${scopeLockPath(dataDir, scope)}.reclaim`;
 }
 
 function isAlive(pid: number): boolean {
@@ -102,14 +113,64 @@ async function observe(path: string): Promise<Observation> {
   }
 }
 
-async function isStale(path: string, staleMs: number): Promise<boolean> {
-  const observation = await observe(path);
+function isStaleObservation(observation: Observation, staleMs: number): boolean {
   if (observation.kind === "missing") return true;
   if (observation.kind === "invalid") {
     return observation.ageMs > Math.min(staleMs, INVALID_LOCK_GRACE_MS);
   }
-  if (observation.payload.pid !== process.pid && !isAlive(observation.payload.pid)) return true;
-  return Date.now() - observation.payload.at > staleMs;
+  return (
+    (observation.payload.pid !== process.pid && !isAlive(observation.payload.pid)) ||
+    Date.now() - observation.payload.at > staleMs
+  );
+}
+
+async function isStale(path: string, staleMs: number): Promise<boolean> {
+  return isStaleObservation(await observe(path), staleMs);
+}
+
+async function tryAcquireReclaim(path: string): Promise<string | undefined> {
+  const reclaim = `${path}.reclaim`;
+  const nonce = randomUUID();
+  try {
+    const handle = await open(reclaim, "wx", 0o600);
+    try {
+      const payload: LockPayload = { pid: process.pid, at: Date.now(), nonce };
+      await handle.writeFile(`${JSON.stringify(payload)}\n`, "utf8");
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    return nonce;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  }
+  // A reclaimer that crashed mid-reclaim must not block reclaim forever.
+  const observation = await observe(reclaim);
+  if (observation.kind === "missing") return undefined;
+  const abandoned =
+    observation.kind === "invalid"
+      ? observation.ageMs > Math.min(RECLAIM_STALE_MS, INVALID_LOCK_GRACE_MS)
+      : (observation.payload.pid !== process.pid && !isAlive(observation.payload.pid)) ||
+        Date.now() - observation.payload.at > RECLAIM_STALE_MS;
+  if (abandoned) {
+    try {
+      await rm(reclaim, { force: true });
+    } catch {
+      // Another process may have released or replaced it first.
+    }
+  }
+  return undefined;
+}
+
+async function releaseReclaim(path: string, nonce: string): Promise<void> {
+  const reclaim = `${path}.reclaim`;
+  const observation = await observe(reclaim);
+  if (observation.kind === "payload" && observation.payload.nonce !== nonce) return;
+  try {
+    await unlink(reclaim);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
 }
 
 function delay(ms: number): Promise<void> {
@@ -138,23 +199,31 @@ async function acquireFileLock(path: string, options: Required<ScopeLockOptions>
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     }
     if (await isStale(path, options.staleMs)) {
-      // Re-observe before stealing so a fresh lock from a racing process is not
-      // removed; the nonce check on release protects a late release as well.
-      const current = await observe(path);
-      if (current.kind === "missing") continue;
-      const stale =
-        current.kind === "invalid"
-          ? current.ageMs > Math.min(options.staleMs, INVALID_LOCK_GRACE_MS)
-          : (current.payload.pid !== process.pid && !isAlive(current.payload.pid)) ||
-            Date.now() - current.payload.at > options.staleMs;
-      if (stale) {
+      // R10: reclaiming needs the exclusive `.reclaim` token, then a second
+      // observation before unlink. Without the token two waiters could both
+      // observe a stale lock and one could unlink a fresh lock created by a
+      // third writer in between.
+      const reclaimNonce = await tryAcquireReclaim(path);
+      if (reclaimNonce !== undefined) {
+        let removed = false;
+        let missing = false;
         try {
-          await rm(path, { force: true });
-          continue;
-        } catch {
-          // A stale lock we cannot delete falls through to the bounded wait
-          // below so the loop still respects the timeout and poll interval.
+          const current = await observe(path);
+          missing = current.kind === "missing";
+          if (!missing && isStaleObservation(current, options.staleMs)) {
+            try {
+              await unlink(path);
+              removed = true;
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code === "ENOENT") missing = true;
+              // A stale lock we cannot delete falls through to the bounded
+              // wait below so the loop still respects the timeout.
+            }
+          }
+        } finally {
+          await releaseReclaim(path, reclaimNonce).catch(() => undefined);
         }
+        if (removed || missing) continue;
       }
     }
     if (Date.now() >= deadline) {
