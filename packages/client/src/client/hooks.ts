@@ -35,6 +35,8 @@ export function useOverview(ui: Ui, scope: string) {
   const { React, useState, useEffect, useCallback, request } = ui;
   const sequence = React.useRef(0);
   const active = React.useRef<AbortController | null>(null);
+  const pageActive = React.useRef<AbortController | null>(null);
+  const pageBusyRef = React.useRef(false);
   const [data, setData] = useState<OverviewData | null>(null);
   const [loading, setLoading] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -43,6 +45,10 @@ export function useOverview(ui: Ui, scope: string) {
   const reload = useCallback(async () => {
     const id = ++sequence.current;
     active.current?.abort();
+    pageActive.current?.abort();
+    pageActive.current = null;
+    pageBusyRef.current = false;
+    setPageBusy(false);
     const controller = new AbortController();
     active.current = controller;
     setLoading(true);
@@ -74,14 +80,21 @@ export function useOverview(ui: Ui, scope: string) {
     }
   }, [scope]);
   const loadMoreEntries = useCallback(async () => {
-    if (pageBusy) return;
+    if (pageBusyRef.current) return;
+    pageActive.current?.abort();
+    const controller = new AbortController();
+    pageActive.current = controller;
+    pageBusyRef.current = true;
     setPageBusy(true);
+    setError("");
     try {
       const current = data?.entries?.length ?? 0;
       const page = await request<OverviewData>(
         `api/dsh-env/overview?scope=${encodeURIComponent(scope)}` +
           `&entriesOffset=${current}&entriesLimit=${OVERVIEW_ENTRY_PAGE}&effective=0`,
+        { signal: controller.signal },
       );
+      if (controller.signal.aborted || pageActive.current !== controller) return;
       setData((previous) => {
         if (!previous) return page;
         const seen = new Set((previous.entries ?? []).map((row) => row.key));
@@ -94,18 +107,33 @@ export function useOverview(ui: Ui, scope: string) {
         }
         return { ...previous, entries, entriesTotal: page.entriesTotal ?? previous.entriesTotal };
       });
+    } catch (reason) {
+      if (!controller.signal.aborted && pageActive.current === controller) {
+        setError(errorText(reason));
+      }
     } finally {
-      setPageBusy(false);
+      if (pageActive.current === controller) {
+        pageActive.current = null;
+        pageBusyRef.current = false;
+        setPageBusy(false);
+      }
     }
-  }, [scope, data?.entries?.length, pageBusy]);
+  }, [scope, data?.entries?.length]);
   const loadEffective = useCallback(async () => {
-    if (pageBusy) return;
+    if (pageBusyRef.current) return;
+    pageActive.current?.abort();
+    const controller = new AbortController();
+    pageActive.current = controller;
+    pageBusyRef.current = true;
     setPageBusy(true);
+    setError("");
     try {
       const page = await request<OverviewData>(
         `api/dsh-env/overview?scope=${encodeURIComponent(scope)}` +
           `&entriesLimit=0&effective=1&effectiveLimit=${OVERVIEW_EFFECTIVE_PAGE}`,
+        { signal: controller.signal },
       );
+      if (controller.signal.aborted || pageActive.current !== controller) return;
       setData((previous) =>
         previous
           ? {
@@ -116,15 +144,26 @@ export function useOverview(ui: Ui, scope: string) {
             }
           : page,
       );
+    } catch (reason) {
+      if (!controller.signal.aborted && pageActive.current === controller) {
+        setError(errorText(reason));
+      }
     } finally {
-      setPageBusy(false);
+      if (pageActive.current === controller) {
+        pageActive.current = null;
+        pageBusyRef.current = false;
+        setPageBusy(false);
+      }
     }
-  }, [scope, pageBusy]);
+  }, [scope]);
   useEffect(() => {
     reload();
     return () => {
       sequence.current += 1;
       active.current?.abort();
+      pageActive.current?.abort();
+      pageActive.current = null;
+      pageBusyRef.current = false;
     };
   }, [reload]);
   useEffect(() => {
@@ -287,15 +326,22 @@ export function useAudit(
   scope: string,
   tab: string,
   auditScoped: boolean,
+  auditOp: string,
   onError: (message: string) => void,
 ) {
   const { React, useState, useEffect, useCallback, callTool } = ui;
   const sequence = React.useRef(0);
   const active = React.useRef<AbortController | null>(null);
+  const lastQuery = React.useRef("");
   const [audit, setAudit] = useState<AuditData | null>(null);
   const [auditBusy, setAuditBusy] = useState(false);
   const loadAudit = useCallback(
-    async (scoped: boolean, offset = 0) => {
+    async (scoped: boolean, offset = 0, op = auditOp) => {
+      const queryKey = `${scoped ? scope : "*"}:${op || "all"}`;
+      if (offset === 0 && lastQuery.current !== queryKey) {
+        lastQuery.current = queryKey;
+        setAudit(null);
+      }
       const id = ++sequence.current;
       active.current?.abort();
       const controller = new AbortController();
@@ -304,6 +350,7 @@ export function useAudit(
       try {
         const args: Record<string, unknown> = { limit: 500 };
         if (scoped) args.scope = scope;
+        if (op && op !== "all") args.op = op;
         if (offset > 0) args.offset = offset;
         const next = await callTool<AuditData>("env_journal", args, {
           signal: controller.signal,
@@ -318,15 +365,15 @@ export function useAudit(
         if (id === sequence.current) setAuditBusy(false);
       }
     },
-    [scope, callTool, onError],
+    [scope, auditOp, callTool, onError],
   );
   useEffect(() => {
-    if (tab === "audit") loadAudit(auditScoped);
+    if (tab === "audit") void loadAudit(auditScoped);
     return () => {
       sequence.current += 1;
       active.current?.abort();
     };
-  }, [tab, auditScoped, loadAudit]);
+  }, [tab, auditScoped, auditOp, loadAudit]);
   return { audit, auditBusy, loadAudit };
 }
 

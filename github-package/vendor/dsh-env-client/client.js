@@ -286,6 +286,8 @@
       const { React, useState, useEffect, useCallback, request } = ui;
       const sequence = React.useRef(0);
       const active = React.useRef(null);
+      const pageActive = React.useRef(null);
+      const pageBusyRef = React.useRef(false);
       const [data, setData] = useState(null);
       const [loading, setLoading] = useState(false);
       const [detailLoading, setDetailLoading] = useState(false);
@@ -294,6 +296,10 @@
       const reload = useCallback(async () => {
         const id = ++sequence.current;
         active.current?.abort();
+        pageActive.current?.abort();
+        pageActive.current = null;
+        pageBusyRef.current = false;
+        setPageBusy(false);
         const controller = new AbortController();
         active.current = controller;
         setLoading(true);
@@ -325,13 +331,20 @@
         }
       }, [scope]);
       const loadMoreEntries = useCallback(async () => {
-        if (pageBusy) return;
+        if (pageBusyRef.current) return;
+        pageActive.current?.abort();
+        const controller = new AbortController();
+        pageActive.current = controller;
+        pageBusyRef.current = true;
         setPageBusy(true);
+        setError("");
         try {
           const current = data?.entries?.length ?? 0;
           const page = await request(
             `api/dsh-env/overview?scope=${encodeURIComponent(scope)}&entriesOffset=${current}&entriesLimit=500&effective=0`,
+            { signal: controller.signal },
           );
+          if (controller.signal.aborted || pageActive.current !== controller) return;
           setData((previous) => {
             if (!previous) return page;
             const seen = new Set((previous.entries ?? []).map((row) => row.key));
@@ -347,17 +360,31 @@
               entriesTotal: page.entriesTotal ?? previous.entriesTotal,
             };
           });
+        } catch (reason) {
+          if (!controller.signal.aborted && pageActive.current === controller)
+            setError(errorText(reason));
         } finally {
-          setPageBusy(false);
+          if (pageActive.current === controller) {
+            pageActive.current = null;
+            pageBusyRef.current = false;
+            setPageBusy(false);
+          }
         }
-      }, [scope, data?.entries?.length, pageBusy]);
+      }, [scope, data?.entries?.length]);
       const loadEffective = useCallback(async () => {
-        if (pageBusy) return;
+        if (pageBusyRef.current) return;
+        pageActive.current?.abort();
+        const controller = new AbortController();
+        pageActive.current = controller;
+        pageBusyRef.current = true;
         setPageBusy(true);
+        setError("");
         try {
           const page = await request(
             `api/dsh-env/overview?scope=${encodeURIComponent(scope)}&entriesLimit=0&effective=1&effectiveLimit=${OVERVIEW_EFFECTIVE_PAGE}`,
+            { signal: controller.signal },
           );
+          if (controller.signal.aborted || pageActive.current !== controller) return;
           setData((previous) =>
             previous
               ? {
@@ -368,15 +395,25 @@
                 }
               : page,
           );
+        } catch (reason) {
+          if (!controller.signal.aborted && pageActive.current === controller)
+            setError(errorText(reason));
         } finally {
-          setPageBusy(false);
+          if (pageActive.current === controller) {
+            pageActive.current = null;
+            pageBusyRef.current = false;
+            setPageBusy(false);
+          }
         }
-      }, [scope, pageBusy]);
+      }, [scope]);
       useEffect(() => {
         reload();
         return () => {
           sequence.current += 1;
           active.current?.abort();
+          pageActive.current?.abort();
+          pageActive.current = null;
+          pageBusyRef.current = false;
         };
       }, [reload]);
       useEffect(() => {
@@ -539,14 +576,20 @@
         total,
       };
     }
-    function useAudit(ui, scope, tab, auditScoped, onError) {
+    function useAudit(ui, scope, tab, auditScoped, auditOp, onError) {
       const { React, useState, useEffect, useCallback, callTool } = ui;
       const sequence = React.useRef(0);
       const active = React.useRef(null);
+      const lastQuery = React.useRef("");
       const [audit, setAudit] = useState(null);
       const [auditBusy, setAuditBusy] = useState(false);
       const loadAudit = useCallback(
-        async (scoped, offset = 0) => {
+        async (scoped, offset = 0, op = auditOp) => {
+          const queryKey = `${scoped ? scope : "*"}:${op || "all"}`;
+          if (offset === 0 && lastQuery.current !== queryKey) {
+            lastQuery.current = queryKey;
+            setAudit(null);
+          }
           const id = ++sequence.current;
           active.current?.abort();
           const controller = new AbortController();
@@ -555,6 +598,7 @@
           try {
             const args = { limit: 500 };
             if (scoped) args.scope = scope;
+            if (op && op !== "all") args.op = op;
             if (offset > 0) args.offset = offset;
             const next = await callTool("env_journal", args, { signal: controller.signal });
             if (id === sequence.current)
@@ -566,7 +610,7 @@
             if (id === sequence.current) setAuditBusy(false);
           }
         },
-        [scope, callTool, onError],
+        [scope, auditOp, callTool, onError],
       );
       useEffect(() => {
         if (tab === "audit") loadAudit(auditScoped);
@@ -574,7 +618,7 @@
           sequence.current += 1;
           active.current?.abort();
         };
-      }, [tab, auditScoped, loadAudit]);
+      }, [tab, auditScoped, auditOp, loadAudit]);
       return {
         audit,
         auditBusy,
@@ -856,6 +900,48 @@
         }, []),
       };
     }
+    // src/client/audit-csv.ts
+    /**
+     * Columns of the audit CSV export, in the order used by the page and tests.
+     * Keeping this list beside the escaping helper makes the export shape explicit
+     * instead of duplicating it in the React layer.
+     */
+    var AUDIT_CSV_COLUMNS = [
+      "seq",
+      "ts",
+      "op",
+      "scope",
+      "actor",
+      "result",
+      "before",
+      "after",
+      "keys",
+      "warnings",
+    ];
+    /**
+     * Escape one CSV cell and neutralise spreadsheet formula prefixes.
+     *
+     * Audit fields such as `actor` and `keys` can contain user-controlled text. A
+     * cell beginning with `=`, `+`, `-`, `@`, tab or carriage return is treated as
+     * a formula by common spreadsheet programs, so prefix it with an apostrophe
+     * before quoting. The raw value is still preserved after the guard prefix.
+     */
+    function csvCell(value) {
+      const text = Array.isArray(value)
+        ? value.join(" ")
+        : value === void 0 || value === null
+          ? ""
+          : String(value);
+      const guarded = /^[=+\-@\t\r]/u.test(text) ? `'${text}` : text;
+      return /[",\n\r]/u.test(guarded) ? `"${guarded.replaceAll('"', '""')}"` : guarded;
+    }
+    /** Render audit rows as an RFC-4180-style CSV document ending in a newline. */
+    function buildAuditCsv(rows) {
+      const lines = [AUDIT_CSV_COLUMNS.join(",")];
+      for (const row of rows)
+        lines.push(AUDIT_CSV_COLUMNS.map((column) => csvCell(row[column])).join(","));
+      return `${lines.join("\n")}\n`;
+    }
     // src/client/app.ts
     function createApp(ui, parts) {
       const {
@@ -913,6 +999,7 @@
         const [modal, setModal] = useState(null);
         const [runtimeFilter, setRuntimeFilter] = useState("");
         const [auditScoped, setAuditScoped] = useState(false);
+        const [auditOp, setAuditOp] = useState("all");
         const {
           prefs: uiPrefs,
           setOverviewPrefs,
@@ -940,7 +1027,14 @@
           exhausted: osStatusExhausted,
           reloadOsStatus,
         } = useOsStatus(ui, scope, refreshToken);
-        const { audit, auditBusy, loadAudit } = useAudit(ui, scope, tab, auditScoped, setError);
+        const { audit, auditBusy, loadAudit } = useAudit(
+          ui,
+          scope,
+          tab,
+          auditScoped,
+          auditOp,
+          setError,
+        );
         const { updateReport, setUpdateReport, updateBusy, runUpdateCheck } = useUpdateReport(
           ui,
           notify,
@@ -1169,15 +1263,11 @@
             message: `将 ${entry.key} 的明文存入宿主凭据库，并在 ${scope} 原位替换为引用。插件状态、审计与快照之后只保留 refId。`,
             confirmLabel: "存入并替换",
             onConfirm: async () => {
-              try {
-                const result = await callTool("env_vault_import", {
-                  scope,
-                  key: entry.key,
-                });
-                planDone(`已存入 Vault：${result.ref || entry.value}`);
-              } catch (reason) {
-                setError(errorText(reason));
-              }
+              const result = await callTool("env_vault_import", {
+                scope,
+                key: entry.key,
+              });
+              planDone(`已存入 Vault：${result.ref || entry.key}`);
             },
           });
         const openSources = (keyName) =>
@@ -1250,19 +1340,25 @@
             setError(errorText(reason));
           }
         };
-        const fetchAllAudit = () =>
-          fetchAuditTrail((name, args) => callTool(name, args), auditScoped ? { scope } : {});
-        const downloadAudit = async () => {
+        const fetchAllAudit = (op = "all") =>
+          fetchAuditTrail((name, args) => callTool(name, args), {
+            ...(auditScoped ? { scope } : {}),
+            ...(op && op !== "all" ? { op } : {}),
+          });
+        const auditSuffix = (op) =>
+          `${auditScoped ? scope.replace(/[^a-z0-9_-]/gi, "_") : "all"}${op && op !== "all" ? `-${op}` : ""}`;
+        const downloadAudit = async (op = "all") => {
           try {
-            const full = await fetchAllAudit();
+            const full = await fetchAllAudit(op);
             const payload = {
               exportedAt: /* @__PURE__ */ new Date().toISOString(),
               scope: auditScoped ? scope : "all",
+              op: op || "all",
               summary: full.summary,
               records: full.records ?? [],
             };
             downloadText(
-              `dsh-env-audit-${auditScoped ? scope.replace(/[^a-z0-9_-]/gi, "_") : "all"}-${Date.now()}.json`,
+              `dsh-env-audit-${auditSuffix(op)}-${Date.now()}.json`,
               JSON.stringify(payload, null, 2),
             );
             notify(`已下载 ${payload.records.length} 条审计记录`);
@@ -1270,36 +1366,10 @@
             setError(errorText(reason));
           }
         };
-        const downloadAuditCsv = async () => {
+        const downloadAuditCsv = async (op = "all") => {
           try {
-            const rows = (await fetchAllAudit()).records ?? [];
-            const columns = [
-              "seq",
-              "ts",
-              "op",
-              "scope",
-              "actor",
-              "result",
-              "before",
-              "after",
-              "keys",
-              "warnings",
-            ];
-            const cell = (value) => {
-              const text = Array.isArray(value)
-                ? value.join(" ")
-                : value === void 0 || value === null
-                  ? ""
-                  : String(value);
-              return /[",\n\r]/u.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
-            };
-            const lines = [columns.join(",")];
-            for (const row of rows)
-              lines.push(columns.map((column) => cell(row[column])).join(","));
-            downloadText(
-              `dsh-env-audit-${auditScoped ? scope.replace(/[^a-z0-9_-]/gi, "_") : "all"}-${Date.now()}.csv`,
-              `${lines.join("\n")}\n`,
-            );
+            const rows = (await fetchAllAudit(op)).records ?? [];
+            downloadText(`dsh-env-audit-${auditSuffix(op)}-${Date.now()}.csv`, buildAuditCsv(rows));
             notify(`已下载 ${rows.length} 条审计记录（CSV）`);
           } catch (reason) {
             setError(errorText(reason));
@@ -1338,6 +1408,7 @@
                 onClick: () => {
                   setScope(row.id);
                   setRevealed({});
+                  setFilter("");
                   setKindFilter("all");
                 },
                 title: row.readOnly ? "只读作用域" : row.id,
@@ -1464,6 +1535,7 @@
           audit,
           updateReport,
           auditScoped,
+          auditOp,
           auditBusy,
           updateBusy,
           filter,
@@ -1497,6 +1569,7 @@
           setRuntimeFilter,
           setVariableMode,
           setAuditScoped,
+          setAuditOp,
           load: reload,
           loadAudit,
           runUpdateCheck,
@@ -1541,7 +1614,10 @@
                 scope,
                 notify,
                 refreshToken,
-                onChanged: () => setUpdateReport(null),
+                onChanged: () => {
+                  setUpdateReport(null);
+                  reload();
+                },
               });
             case "snapshots":
               return h(SnapshotsPage, model);
@@ -1562,6 +1638,21 @@
           ["diagnostics", t("app.tab.diagnostics")],
           ["audit", t("app.tab.audit")],
         ];
+        const onTabKeyDown = (event) => {
+          if (!["ArrowRight", "ArrowLeft", "Home", "End"].includes(event.key)) return;
+          event.preventDefault();
+          const currentIndex = tabs.findIndex(([id]) => id === tab);
+          let nextIndex = currentIndex < 0 ? 0 : currentIndex;
+          if (event.key === "ArrowRight") nextIndex = (nextIndex + 1) % tabs.length;
+          else if (event.key === "ArrowLeft")
+            nextIndex = (nextIndex - 1 + tabs.length) % tabs.length;
+          else if (event.key === "Home") nextIndex = 0;
+          else if (event.key === "End") nextIndex = tabs.length - 1;
+          const nextId = tabs[nextIndex][0];
+          const nextButton = document.getElementById(`dsh-env-tab-${nextId}`);
+          if (nextButton instanceof HTMLElement) nextButton.focus();
+          setTab(nextId);
+        };
         return h(
           "div",
           {
@@ -1646,14 +1737,17 @@
               className: "dsh-env-tabs",
               role: "tablist",
               "aria-label": "环境面板视图",
+              onKeyDown: onTabKeyDown,
             },
             tabs.map(([id, label]) =>
               h(
                 "button",
                 {
                   key: id,
+                  id: `dsh-env-tab-${id}`,
                   type: "button",
                   role: "tab",
+                  tabIndex: tab === id ? 0 : -1,
                   "aria-selected": tab === id,
                   className: "dsh-env-tab" + (tab === id ? " active" : ""),
                   onClick: () => setTab(id),
@@ -2030,13 +2124,16 @@
         const [strategy, setStrategy] = useState(initial?.strategy || "replace");
         const [busy, setBusy] = useState(false);
         const [error, setError] = useState("");
+        const busyRef = React.useRef(false);
         const isPathKey = key.trim().toUpperCase() === "PATH";
         const masking = strategy === "mask";
         const submit = async () => {
+          if (busyRef.current) return;
           if (!key.trim()) {
             setError("变量名不能为空");
             return;
           }
+          busyRef.current = true;
           setBusy(true);
           setError("");
           try {
@@ -2052,6 +2149,7 @@
           } catch (reason) {
             setError(errorText(reason));
           } finally {
+            busyRef.current = false;
             setBusy(false);
           }
         };
@@ -2060,6 +2158,7 @@
           {
             title: title || (initial ? "编辑环境变量" : "新增环境变量"),
             onClose,
+            dismissible: !busy,
             footer: h(
               React.Fragment,
               null,
@@ -3080,8 +3179,11 @@
         const { plan, title, onClose, onDone } = props;
         const [busy, setBusy] = useState(false);
         const [error, setError] = useState("");
+        const busyRef = React.useRef(false);
         const rows = Array.isArray(plan?.diff) ? plan.diff : [];
         const apply = async () => {
+          if (busyRef.current) return;
+          busyRef.current = true;
           setBusy(true);
           setError("");
           try {
@@ -3090,6 +3192,7 @@
           } catch (reason) {
             setError(errorText(reason));
           } finally {
+            busyRef.current = false;
             setBusy(false);
           }
         };
@@ -3098,6 +3201,7 @@
           {
             title: title || "确认变更",
             onClose,
+            dismissible: !busy,
             footer: h(
               React.Fragment,
               null,
@@ -3187,14 +3291,15 @@
         const [name, setName] = useState("");
         const [origin, setOrigin] = useState("");
         const [globs, setGlobs] = useState("");
-        const [busy, setBusy] = useState(false);
+        const [busy, setBusy] = useState("");
         const [error, setError] = useState("");
         const submit = async () => {
+          if (busy) return;
           if (!name.trim() || !origin.trim()) {
             setError("项目名与根目录都不能为空");
             return;
           }
-          setBusy(true);
+          setBusy("save");
           setError("");
           try {
             await callTool("env_project", {
@@ -3210,15 +3315,16 @@
           } catch (reason) {
             setError(errorText(reason));
           } finally {
-            setBusy(false);
+            setBusy("");
           }
         };
         const activate = async () => {
+          if (busy) return;
           if (!origin.trim()) {
             setError("请先填写根目录，再读取 .dshenv.toml");
             return;
           }
-          setBusy(true);
+          setBusy("activate");
           setError("");
           try {
             const preview = await callTool("env_project", {
@@ -3244,7 +3350,7 @@
           } catch (reason) {
             setError(errorText(reason));
           } finally {
-            setBusy(false);
+            setBusy("");
           }
         };
         return h(
@@ -3252,6 +3358,7 @@
           {
             title: "绑定项目作用域",
             onClose,
+            dismissible: !busy,
             footer: h(
               React.Fragment,
               null,
@@ -3260,7 +3367,7 @@
                 {
                   className: "dsh-env-btn",
                   onClick: onClose,
-                  disabled: busy,
+                  disabled: Boolean(busy),
                 },
                 "取消",
               ),
@@ -3269,8 +3376,9 @@
                 {
                   className: "dsh-env-btn ghost",
                   onClick: activate,
-                  disabled: busy,
+                  disabled: Boolean(busy),
                 },
+                busy === "activate" ? h("span", { className: "dsh-env-spin" }) : null,
                 "预览并激活",
               ),
               h(
@@ -3278,9 +3386,9 @@
                 {
                   className: "dsh-env-btn primary",
                   onClick: submit,
-                  disabled: busy,
+                  disabled: Boolean(busy),
                 },
-                busy ? h("span", { className: "dsh-env-spin" }) : null,
+                busy === "save" ? h("span", { className: "dsh-env-spin" }) : null,
                 "保存",
               ),
             ),
@@ -3377,6 +3485,7 @@
           {
             title: title || "确认激活项目",
             onClose,
+            dismissible: !busy,
             footer: h(
               React.Fragment,
               null,
@@ -3662,6 +3771,7 @@
           {
             title: `安装 ${runtimeId}`,
             onClose,
+            dismissible: !busy,
             footer: h(
               React.Fragment,
               null,
@@ -3924,6 +4034,7 @@
           {
             title: `使用 ${runtimeId}`,
             onClose,
+            dismissible: !busy,
             footer: h(
               React.Fragment,
               null,
@@ -4037,6 +4148,7 @@
           {
             title: `版本锁定 · ${runtimeId}`,
             onClose,
+            dismissible: !busy,
             footer: h(
               React.Fragment,
               null,
@@ -5161,6 +5273,7 @@
           {
             title: "自选运行环境",
             onClose,
+            dismissible: !busy,
             footer: h(
               React.Fragment,
               null,
@@ -5375,6 +5488,7 @@
           {
             title: initial ? `编辑自定义运行时 ${initial.id}` : "新增自定义运行时",
             onClose,
+            dismissible: !busy,
             wide: true,
             footer: h(
               React.Fragment,
@@ -5747,6 +5861,7 @@
           {
             title: "安装根与环境 · " + (initial.displayName || initial.id),
             onClose,
+            dismissible: !busy,
             footer: h(
               React.Fragment,
               null,
@@ -6764,12 +6879,14 @@
           {
             title: `${runtimeId} 版本源`,
             onClose,
+            dismissible: !busy && !importing,
             wide: true,
             footer: h(
               "button",
               {
                 className: "dsh-env-btn",
                 onClick: onClose,
+                disabled: busy || importing,
               },
               "关闭",
             ),
@@ -7261,6 +7378,7 @@
           {
             title: "从项目版本文件导入",
             onClose,
+            dismissible: !busy,
             wide: true,
             footer: h(
               "div",
@@ -7284,6 +7402,7 @@
                 {
                   className: "dsh-env-btn",
                   onClick: onClose,
+                  disabled: busy,
                 },
                 "关闭",
               ),
@@ -7490,6 +7609,7 @@
           {
             title: "运行时锁文件",
             onClose,
+            dismissible: !busy,
             wide: true,
             footer: h(
               "div",
@@ -7554,6 +7674,7 @@
                 {
                   className: "dsh-env-btn",
                   onClick: onClose,
+                  disabled: busy,
                 },
                 "关闭",
               ),
@@ -8030,6 +8151,7 @@
           {
             title: `导入 .env → ${scope}`,
             onClose,
+            dismissible: !busy,
             wide: true,
             footer: h(
               React.Fragment,
@@ -8135,27 +8257,43 @@
         const [data, setData] = useState(null);
         const [busy, setBusy] = useState(false);
         const [error, setError] = useState("");
+        const sequence = React.useRef(0);
+        const active = React.useRef(null);
         const load = useCallback(async () => {
+          const id = ++sequence.current;
+          active.current?.abort();
+          const controller = new AbortController();
+          active.current = controller;
           setBusy(true);
           setError("");
+          setData(null);
           try {
-            setData(
-              await callTool("env_export", {
+            const next = await callTool(
+              "env_export",
+              {
                 scope,
                 format,
                 includeSecrets,
                 confirmReveal: includeSecrets,
                 inline: true,
-              }),
+              },
+              { signal: controller.signal },
             );
+            if (id === sequence.current) setData(next);
           } catch (reason) {
-            setError(errorText(reason));
+            if (!controller.signal.aborted && id === sequence.current) setError(errorText(reason));
           } finally {
-            setBusy(false);
+            if (active.current === controller) active.current = null;
+            if (id === sequence.current) setBusy(false);
           }
         }, [scope, format, includeSecrets]);
         useEffect(() => {
           load();
+          return () => {
+            sequence.current += 1;
+            active.current?.abort();
+            active.current = null;
+          };
         }, [load]);
         const extension = format === "json" ? "json" : format === "yaml" ? "yaml" : "env";
         const text = data?.content || "";
@@ -8164,6 +8302,7 @@
           {
             title: `导出 ${scope}`,
             onClose,
+            dismissible: !busy,
             wide: true,
             footer: h(
               React.Fragment,
@@ -8173,6 +8312,7 @@
                 {
                   className: "dsh-env-btn",
                   onClick: onClose,
+                  disabled: busy,
                 },
                 "关闭",
               ),
@@ -8541,6 +8681,9 @@
           setOnlyInstalled(false);
           setOnlyLts(false);
         };
+        const focusActive =
+          Boolean(focusVersion) &&
+          versionFilter.trim().toLowerCase() === String(focusVersion).trim().toLowerCase();
         return h(
           React.Fragment,
           null,
@@ -8549,12 +8692,14 @@
             {
               title: `${runtimeId} 版本`,
               onClose,
+              dismissible: !busy && !installing,
               wide: true,
               footer: h(
                 "button",
                 {
                   className: "dsh-env-btn",
                   onClick: onClose,
+                  disabled: busy || Boolean(installing),
                 },
                 "关闭",
               ),
@@ -8680,14 +8825,28 @@
                       ),
                 )
               : null,
-            focusVersion
+            focusActive
               ? h(
                   "div",
                   {
                     className: "dsh-env-banner info",
-                    style: { marginBottom: "10px" },
+                    style: {
+                      marginBottom: "10px",
+                      display: "flex",
+                      alignItems: "center",
+                      gap: "8px",
+                    },
                   },
-                  `已定位到 ${focusVersion}；清空筛选可查看全部版本。`,
+                  h("span", null, `已定位到 ${focusVersion}；清空筛选可查看全部版本。`),
+                  h(
+                    "button",
+                    {
+                      className: "dsh-env-link",
+                      type: "button",
+                      onClick: () => setVersionFilter(""),
+                    },
+                    "清空筛选",
+                  ),
                 )
               : null,
             loading
@@ -9049,6 +9208,9 @@
         "os.title": "系统环境域",
         "os.summary": "一致 {same} · 不同 {differs} · 仅系统 {osOnly} · 仅插件 {pluginOnly}",
         "os.filter": "筛选键或域",
+        "os.clearFilter": "清空筛选",
+        "os.filterEmpty": "没有匹配的系统变量。",
+        "os.loading": "正在读取系统环境…",
         "os.refresh": "重读",
         "os.reveal": "显示密钥值",
         "os.selectImportable": "全选可导入",
@@ -9182,6 +9344,9 @@
         "os.summary":
           "same {same} · differ {differs} · OS-only {osOnly} · plugin-only {pluginOnly}",
         "os.filter": "Filter keys or domains",
+        "os.clearFilter": "Clear filter",
+        "os.filterEmpty": "No system variables match the filter.",
+        "os.loading": "Reading the system environment…",
         "os.refresh": "Re-read",
         "os.reveal": "Show secret values",
         "os.selectImportable": "Select importable",
@@ -9299,27 +9464,36 @@
       return op === "reveal" ? "audit.op.reveal" : void 0;
     }
     function createAuditPage(ui) {
-      const { React, h, icon, badge, formatTime, useState, t } = ui;
+      const { React, h, icon, badge, formatTime, t } = ui;
       return function AuditPage(props) {
         const {
           audit,
           data,
           auditScoped,
           setAuditScoped,
+          auditOp,
+          setAuditOp,
           loadAudit,
           auditBusy,
           downloadAudit,
           downloadAuditCsv,
         } = props;
-        const [opFilter, setOpFilter] = useState("all");
-        const allRecords = (audit?.records || data?.journal || []).filter(Boolean);
-        const auditRecords = filterAuditRecords(allRecords, opFilter);
-        const total = audit?.total ?? data?.journalTotal ?? allRecords.length;
-        const remaining = Math.max(0, total - allRecords.length);
-        const canLoadMore = Boolean(audit?.records) && remaining > 0 && allRecords.length < 2e3;
+        const opFilter = AUDIT_OP_FILTERS.includes(auditOp) ? auditOp : "all";
+        const rawRecords = (audit?.records || data?.journal || []).filter(Boolean);
+        const auditRecords = filterAuditRecords(rawRecords, opFilter);
+        const usingAudit = Boolean(audit?.records);
+        const total = usingAudit
+          ? (audit?.total ?? auditRecords.length)
+          : opFilter === "all"
+            ? (data?.journalTotal ?? rawRecords.length)
+            : auditRecords.length;
+        const remaining = Math.max(0, total - rawRecords.length);
+        const canLoadMore = usingAudit && remaining > 0 && rawRecords.length < 2e3;
         const archiveErrors = Array.isArray(audit?.archive?.errors) ? audit.archive.errors : [];
         const countText =
-          opFilter === "all" ? `${total} 条` : `${auditRecords.length} / ${allRecords.length} 条`;
+          opFilter === "all" || usingAudit
+            ? `${total} 条`
+            : `${auditRecords.length} / ${rawRecords.length} 条`;
         return h(
           React.Fragment,
           null,
@@ -9363,7 +9537,7 @@
               "button",
               {
                 className: "dsh-env-btn ghost",
-                onClick: () => loadAudit(auditScoped),
+                onClick: () => loadAudit(auditScoped, 0, opFilter),
                 disabled: auditBusy,
               },
               auditBusy ? h("span", { className: "dsh-env-spin" }) : icon("refresh", 12),
@@ -9373,8 +9547,8 @@
               "button",
               {
                 className: "dsh-env-btn ghost",
-                onClick: downloadAudit,
-                disabled: !allRecords.length,
+                onClick: () => downloadAudit(opFilter),
+                disabled: !rawRecords.length,
               },
               icon("download", 12),
               "下载 JSON",
@@ -9383,8 +9557,8 @@
               "button",
               {
                 className: "dsh-env-btn ghost",
-                onClick: downloadAuditCsv,
-                disabled: !allRecords.length,
+                onClick: () => downloadAuditCsv(opFilter),
+                disabled: !rawRecords.length,
               },
               icon("download", 12),
               "下载 CSV",
@@ -9426,7 +9600,7 @@
                   type: "button",
                   className: opFilter === op ? "active" : "",
                   "aria-pressed": opFilter === op,
-                  onClick: () => setOpFilter(op),
+                  onClick: () => setAuditOp(op),
                 },
                 t(AUDIT_OP_KEYS[op]),
               ),
@@ -9449,11 +9623,11 @@
                   null,
                   canLoadMore
                     ? t("audit.window", {
-                        shown: allRecords.length,
+                        shown: rawRecords.length,
                         total,
                       })
                     : t("audit.cap", {
-                        shown: allRecords.length,
+                        shown: rawRecords.length,
                         total,
                       }),
                 ),
@@ -9463,7 +9637,7 @@
                       {
                         type: "button",
                         className: "dsh-env-btn ghost",
-                        onClick: () => loadAudit(auditScoped, allRecords.length),
+                        onClick: () => loadAudit(auditScoped, rawRecords.length, opFilter),
                         disabled: auditBusy,
                       },
                       auditBusy ? h("span", { className: "dsh-env-spin" }) : icon("refresh", 12),
@@ -9615,6 +9789,12 @@
               placeholder: "搜索诊断信息 / 代码 / 键",
               "aria-label": "搜索诊断信息",
               onChange: (event) => setQuery(event.target.value),
+              onKeyDown: (event) => {
+                if (event.key === "Escape" && query) {
+                  event.preventDefault();
+                  setQuery("");
+                }
+              },
             }),
             h(
               "div",
@@ -9630,9 +9810,9 @@
                 diagnostics.filter((row) => row.severity === "error").length,
               ),
               severityButton(
-                "warn",
+                "warning",
                 "警告",
-                diagnostics.filter((row) => row.severity === "warn").length,
+                diagnostics.filter((row) => row.severity === "warning").length,
               ),
             ),
             h(
@@ -11517,27 +11697,52 @@
         const [filter, setFilter] = useState("");
         const [selected, setSelected] = useState({});
         const [scroll, setScroll] = useState(0);
+        const sequence = React.useRef(0);
+        const active = React.useRef(null);
         const load = useCallback(
           async (force = false) => {
+            const id = ++sequence.current;
+            active.current?.abort();
+            const controller = new AbortController();
+            active.current = controller;
             setLoading(true);
             setError("");
             try {
               const next = await ui.request(
                 `api/dsh-env/os?scope=${encodeURIComponent(scope)}` + (force ? "&refresh=1" : ""),
+                { signal: controller.signal },
               );
+              if (controller.signal.aborted || id !== sequence.current) return;
               setData(next);
               setSelected({});
             } catch (reason) {
-              setError(errorText(reason));
+              if (!controller.signal.aborted && id === sequence.current)
+                setError(errorText(reason));
             } finally {
-              setLoading(false);
+              if (active.current === controller) active.current = null;
+              if (id === sequence.current) setLoading(false);
             }
           },
           [scope],
         );
         useEffect(() => {
+          setData(null);
+          setSelected({});
+          setFilter("");
+          setScroll(0);
+          setError("");
+        }, [scope]);
+        useEffect(() => {
           load();
         }, [load, refreshToken]);
+        useEffect(
+          () => () => {
+            sequence.current += 1;
+            active.current?.abort();
+            active.current = null;
+          },
+          [],
+        );
         const rows = Array.isArray(data?.rows) ? data.rows : [];
         const query = filter.trim().toLowerCase();
         const filtered = rows.filter(
@@ -11585,19 +11790,28 @@
             else next[key] = true;
             return next;
           });
+        const visibleImportable = filtered.filter(importable);
         const chooseVisible = () =>
-          setSelected(
-            Object.fromEntries(filtered.filter(importable).map((row) => [row.key, true])),
-          );
+          setSelected(Object.fromEntries(visibleImportable.map((row) => [row.key, true])));
         const reveal = async () => {
+          const id = ++sequence.current;
+          active.current?.abort();
+          const controller = new AbortController();
+          active.current = controller;
           setLoading(true);
+          setError("");
           try {
-            const next = await callTool("env_os", {
-              action: "read",
-              scope,
-              reveal: true,
-              confirmReveal: true,
-            });
+            const next = await callTool(
+              "env_os",
+              {
+                action: "read",
+                scope,
+                reveal: true,
+                confirmReveal: true,
+              },
+              { signal: controller.signal },
+            );
+            if (controller.signal.aborted || id !== sequence.current) return;
             setData((current) =>
               current
                 ? {
@@ -11609,9 +11823,10 @@
                 : next,
             );
           } catch (reason) {
-            setError(errorText(reason));
+            if (!controller.signal.aborted && id === sequence.current) setError(errorText(reason));
           } finally {
-            setLoading(false);
+            if (active.current === controller) active.current = null;
+            if (id === sequence.current) setLoading(false);
           }
         };
         const runImport = async () => {
@@ -11685,7 +11900,24 @@
               placeholder: t("os.filter"),
               value: filter,
               onChange: (event) => setFilter(event.target.value),
+              onKeyDown: (event) => {
+                if (event.key === "Escape" && filter) {
+                  event.preventDefault();
+                  setFilter("");
+                }
+              },
             }),
+            filter
+              ? h(
+                  "button",
+                  {
+                    className: "dsh-env-link",
+                    type: "button",
+                    onClick: () => setFilter(""),
+                  },
+                  t("os.clearFilter"),
+                )
+              : null,
             h(
               "button",
               {
@@ -11711,7 +11943,7 @@
               {
                 className: "dsh-env-btn",
                 onClick: chooseVisible,
-                disabled: filtered.length === 0,
+                disabled: visibleImportable.length === 0,
               },
               t("os.selectImportable"),
             ),
@@ -11772,118 +12004,138 @@
                 }),
               )
             : null,
-          rows.length === 0 && !loading
-            ? h(
-                "div",
-                { className: "dsh-env-empty" },
-                h("div", null, t("os.empty")),
-                h(
+          rows.length === 0
+            ? loading || (!data && !error)
+              ? h("div", { className: "dsh-env-empty" }, t("os.loading"))
+              : error
+                ? null
+                : h(
+                    "div",
+                    { className: "dsh-env-empty" },
+                    h("div", null, t("os.empty")),
+                    h(
+                      "div",
+                      {
+                        className: "dsh-env-muted",
+                        style: { marginTop: "6px" },
+                      },
+                      t("os.emptyHint"),
+                    ),
+                  )
+            : filtered.length === 0
+              ? h(
+                  "div",
+                  { className: "dsh-env-empty" },
+                  t("os.filterEmpty"),
+                  h(
+                    "button",
+                    {
+                      className: "dsh-env-link",
+                      type: "button",
+                      style: { marginLeft: "6px" },
+                      onClick: () => setFilter(""),
+                    },
+                    t("os.clearFilter"),
+                  ),
+                )
+              : h(
                   "div",
                   {
-                    className: "dsh-env-muted",
-                    style: { marginTop: "6px" },
-                  },
-                  t("os.emptyHint"),
-                ),
-              )
-            : h(
-                "div",
-                {
-                  style: {
-                    maxHeight: `${viewport}px`,
-                    overflow: "auto",
-                  },
-                  onScroll: (event) => setScroll(event.currentTarget.scrollTop),
-                },
-                h(
-                  "table",
-                  { className: "dsh-env-table" },
-                  h(
-                    "thead",
-                    {
-                      style: {
-                        position: "sticky",
-                        top: 0,
-                        zIndex: 2,
-                      },
+                    style: {
+                      maxHeight: `${viewport}px`,
+                      overflow: "auto",
                     },
-                    h(
-                      "tr",
-                      null,
-                      h("th", { style: { width: "34px" } }, ""),
-                      h("th", null, t("os.columnKey")),
-                      h("th", null, t("os.columnStatus")),
-                      h("th", null, t("os.columnPlugin")),
-                      h("th", null, t("os.columnOs")),
-                      h("th", null, t("os.columnDomains")),
-                    ),
-                  ),
+                    onScroll: (event) => setScroll(event.currentTarget.scrollTop),
+                  },
                   h(
-                    "tbody",
-                    null,
-                    window.start > 0 ? spacer(window.top, 6, "os-top") : null,
-                    filtered.slice(window.start, window.end).map((row) =>
+                    "table",
+                    { className: "dsh-env-table" },
+                    h(
+                      "thead",
+                      {
+                        style: {
+                          position: "sticky",
+                          top: 0,
+                          zIndex: 2,
+                        },
+                      },
                       h(
                         "tr",
-                        { key: row.key },
+                        null,
+                        h("th", { style: { width: "34px" } }, ""),
+                        h("th", null, t("os.columnKey")),
+                        h("th", null, t("os.columnStatus")),
+                        h("th", null, t("os.columnPlugin")),
+                        h("th", null, t("os.columnOs")),
+                        h("th", null, t("os.columnDomains")),
+                      ),
+                    ),
+                    h(
+                      "tbody",
+                      null,
+                      window.start > 0 ? spacer(window.top, 6, "os-top") : null,
+                      filtered.slice(window.start, window.end).map((row) =>
                         h(
-                          "td",
-                          null,
-                          importable(row)
-                            ? h("input", {
-                                type: "checkbox",
-                                "aria-label": `${t("os.importOne")} ${row.key}`,
-                                checked: Boolean(selected[row.key]),
-                                onChange: () => toggle(row.key),
-                              })
-                            : null,
-                        ),
-                        h("td", { className: "dsh-env-key" }, row.key),
-                        h("td", null, statusBadge(ui, String(row.status))),
-                        h(
-                          "td",
-                          {
-                            className: "dsh-env-value",
-                            title: row.plugin?.masked ? t("os.masked") : row.plugin?.value,
-                          },
-                          row.plugin
-                            ? String(row.plugin.value)
-                            : h("span", { className: "dsh-env-muted" }, "—"),
-                        ),
-                        h(
-                          "td",
-                          {
-                            className: "dsh-env-value",
-                            title: row.os?.masked ? t("os.masked") : row.os?.value,
-                          },
-                          row.os
-                            ? String(row.os.value)
-                            : h("span", { className: "dsh-env-muted" }, "—"),
-                        ),
-                        h(
-                          "td",
-                          null,
+                          "tr",
+                          { key: row.key },
                           h(
-                            "div",
-                            { className: "dsh-env-sourcechain" },
-                            (row.os?.domains || []).map((id) =>
-                              h(
-                                "span",
-                                {
-                                  key: id,
-                                  className: "dsh-env-badge path",
-                                },
-                                osDomainLabel(id),
+                            "td",
+                            null,
+                            importable(row)
+                              ? h("input", {
+                                  type: "checkbox",
+                                  "aria-label": `${t("os.importOne")} ${row.key}`,
+                                  checked: Boolean(selected[row.key]),
+                                  onChange: () => toggle(row.key),
+                                })
+                              : null,
+                          ),
+                          h("td", { className: "dsh-env-key" }, row.key),
+                          h("td", null, statusBadge(ui, String(row.status))),
+                          h(
+                            "td",
+                            {
+                              className: "dsh-env-value",
+                              title: row.plugin?.masked ? t("os.masked") : row.plugin?.value,
+                            },
+                            row.plugin
+                              ? String(row.plugin.value)
+                              : h("span", { className: "dsh-env-muted" }, "—"),
+                          ),
+                          h(
+                            "td",
+                            {
+                              className: "dsh-env-value",
+                              title: row.os?.masked ? t("os.masked") : row.os?.value,
+                            },
+                            row.os
+                              ? String(row.os.value)
+                              : h("span", { className: "dsh-env-muted" }, "—"),
+                          ),
+                          h(
+                            "td",
+                            null,
+                            h(
+                              "div",
+                              { className: "dsh-env-sourcechain" },
+                              (row.os?.domains || []).map((id) =>
+                                h(
+                                  "span",
+                                  {
+                                    key: id,
+                                    className: "dsh-env-badge path",
+                                  },
+                                  osDomainLabel(id),
+                                ),
                               ),
                             ),
                           ),
                         ),
                       ),
+                      window.end < filtered.length ? spacer(window.bottom, 6, "os-bottom") : null,
                     ),
-                    window.end < filtered.length ? spacer(window.bottom, 6, "os-bottom") : null,
                   ),
                 ),
-              ),
           h(
             "div",
             {
@@ -11937,6 +12189,7 @@
         } = props;
         const rowHeight = 34;
         const viewport = 360;
+        const filtering = Boolean(filter.trim()) || kindFilter !== "all";
         const [ownedScroll, setOwnedScroll] = React.useState(0);
         const [effectiveScroll, setEffectiveScroll] = React.useState(0);
         React.useEffect(() => {
@@ -12077,6 +12330,12 @@
                 placeholder: variableMode === "effective" ? "筛选键或来源" : "筛选变量",
                 value: filter,
                 onChange: (event) => setFilter(event.target.value),
+                onKeyDown: (event) => {
+                  if (event.key === "Escape" && filter) {
+                    event.preventDefault();
+                    setFilter("");
+                  }
+                },
               }),
             ),
             h(
@@ -12093,6 +12352,21 @@
               h("option", { value: "path" }, "PATH"),
               variableMode === "owned" ? h("option", { value: "mask" }, "mask 屏蔽") : null,
             ),
+            filtering
+              ? h(
+                  "button",
+                  {
+                    className: "dsh-env-btn ghost",
+                    type: "button",
+                    onClick: () => {
+                      setFilter("");
+                      setKindFilter("all");
+                    },
+                    title: "清空筛选",
+                  },
+                  "清空筛选",
+                )
+              : null,
             h(
               "button",
               {
@@ -12168,6 +12442,7 @@
                 : null,
           variableMode === "system"
             ? h(OsPanel, {
+                key: scope,
                 scope,
                 callTool,
                 openPlan,
@@ -12295,7 +12570,10 @@
                                         icon("copy", 12),
                                         "复制",
                                       ),
-                                !scopeReadOnly && !entry.masked && entry.strategy !== "mask"
+                                !scopeReadOnly &&
+                                  !entry.masked &&
+                                  entry.kind !== "ref" &&
+                                  entry.strategy !== "mask"
                                   ? h(
                                       "button",
                                       {
@@ -12519,14 +12797,31 @@
                                           "屏蔽",
                                         )
                                       : null,
-                                    !scopeReadOnly && entry.owned && !secret
+                                    !scopeReadOnly &&
+                                      entry.owned &&
+                                      !secret &&
+                                      rawEntry &&
+                                      !rawEntry.masked &&
+                                      rawEntry.kind !== "ref" &&
+                                      rawEntry.strategy !== "mask"
                                       ? h(
                                           "button",
                                           {
                                             className: "dsh-env-btn ghost",
-                                            onClick: () => openEdit(rawEntry || entry),
+                                            onClick: () => openEdit(rawEntry),
                                           },
                                           "编辑",
+                                        )
+                                      : null,
+                                    !scopeReadOnly && entry.owned && entry.kind === "secret"
+                                      ? h(
+                                          "button",
+                                          {
+                                            className: "dsh-env-btn ghost",
+                                            title: "存入宿主 Vault 并替换为引用",
+                                            onClick: () => openVault(rawEntry || entry),
+                                          },
+                                          "Vault",
                                         )
                                       : null,
                                     !scopeReadOnly && entry.owned
@@ -13112,6 +13407,8 @@
       const api = createApiClient();
       const { request, subscribeChanges } = api;
       const conflictListeners = /* @__PURE__ */ new Set();
+      /** Topmost modal owns Escape and Tab; nested confirmations must not close their parent. */
+      const modalStack = [];
       /**
        * Every component calls through this seam, so a conflict raised by a modal
        * reaches the same global resolver as one raised by a page action.
@@ -13319,31 +13616,80 @@
           return `${label === key ? "Project" : label} · ${String(id).slice(8)}`;
         return label === key ? id : label;
       }
-      function Modal({ title, onClose, children, footer, wide }) {
+      function Modal({ title, onClose, children, footer, wide, dismissible }) {
         const panel = React.useRef(null);
         const onCloseRef = React.useRef(onClose);
         onCloseRef.current = onClose;
+        const dismissibleRef = React.useRef(true);
+        dismissibleRef.current = dismissible !== false;
         useEffect(() => {
           const previous = document.activeElement;
-          panel.current?.focus();
+          const token = Symbol("dsh-env-modal");
+          modalStack.push(token);
+          const current = document.activeElement;
+          if (!panel.current?.contains(current) || current === panel.current)
+            panel.current?.focus();
+          const focusables = () => {
+            const root = panel.current;
+            if (!root) return [];
+            return Array.from(
+              root.querySelectorAll(
+                'a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])',
+              ),
+            ).filter((item) => !item.hasAttribute("hidden") && item.getClientRects().length > 0);
+          };
           const handler = (event) => {
+            if (modalStack[modalStack.length - 1] !== token) return;
             if (event.key === "Escape") {
               event.stopPropagation();
+              if (!dismissibleRef.current) {
+                event.preventDefault();
+                return;
+              }
               onCloseRef.current();
+              return;
+            }
+            if (event.key !== "Tab") return;
+            const list = focusables();
+            if (list.length === 0) {
+              event.preventDefault();
+              panel.current?.focus();
+              return;
+            }
+            const first = list[0];
+            const last = list[list.length - 1];
+            const activeElement = document.activeElement;
+            if (event.shiftKey) {
+              if (
+                activeElement === first ||
+                activeElement === panel.current ||
+                !panel.current?.contains(activeElement)
+              ) {
+                event.preventDefault();
+                last.focus();
+              }
+            } else if (activeElement === last) {
+              event.preventDefault();
+              first.focus();
             }
           };
           window.addEventListener("keydown", handler);
           return () => {
             window.removeEventListener("keydown", handler);
+            const index = modalStack.lastIndexOf(token);
+            if (index >= 0) modalStack.splice(index, 1);
             if (previous instanceof HTMLElement) previous.focus();
           };
         }, []);
+        const requestClose = () => {
+          if (dismissibleRef.current) onCloseRef.current();
+        };
         return h(
           "div",
           {
             className: "dsh-env-overlay",
             onMouseDown: (event) => {
-              if (event.target === event.currentTarget) onClose();
+              if (event.target === event.currentTarget) requestClose();
             },
           },
           h(
@@ -13365,7 +13711,8 @@
                 "button",
                 {
                   className: "dsh-env-btn ghost",
-                  onClick: onClose,
+                  onClick: requestClose,
+                  disabled: dismissible === false,
                   "aria-label": t("common.close"),
                   title: t("common.close"),
                 },
@@ -13380,14 +13727,18 @@
       function ConfirmModal({ title, message, confirmLabel, danger, onClose, onConfirm }) {
         const [busy, setBusy] = useState(false);
         const [error, setError] = useState("");
+        const busyRef = React.useRef(false);
         const run = async () => {
+          if (busyRef.current) return;
+          busyRef.current = true;
           setBusy(true);
           setError("");
           try {
             await onConfirm();
-            setBusy(false);
           } catch (reason) {
             setError(errorText(reason));
+          } finally {
+            busyRef.current = false;
             setBusy(false);
           }
         };
@@ -13396,6 +13747,7 @@
           {
             title,
             onClose,
+            dismissible: !busy,
             footer: h(
               React.Fragment,
               null,

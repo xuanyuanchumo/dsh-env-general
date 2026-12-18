@@ -139,6 +139,7 @@ export function createRuntimeActions(ui: Ui) {
       {
         title: `安装 ${runtimeId}`,
         onClose,
+        dismissible: !busy,
         footer: h(
           React.Fragment,
           null,
@@ -339,6 +340,7 @@ export function createRuntimeActions(ui: Ui) {
       {
         title: `使用 ${runtimeId}`,
         onClose,
+        dismissible: !busy,
         footer: h(
           React.Fragment,
           null,
@@ -418,6 +420,7 @@ export function createRuntimeActions(ui: Ui) {
       {
         title: `版本锁定 · ${runtimeId}`,
         onClose,
+        dismissible: !busy,
         footer: h(
           React.Fragment,
           null,

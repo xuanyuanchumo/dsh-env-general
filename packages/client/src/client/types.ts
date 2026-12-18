@@ -82,6 +82,7 @@ export interface PanelModel {
   audit: AuditData | null;
   updateReport: UpdateReportView | null;
   auditScoped: boolean;
+  auditOp: string;
   auditBusy: boolean;
   updateBusy: boolean;
   filter: string;
@@ -110,6 +111,7 @@ export interface PanelModel {
   setRuntimeFilter: (value: string) => void;
   setVariableMode: (value: string) => void;
   setAuditScoped: (value: boolean) => void;
+  setAuditOp: (value: string) => void;
   load: Handler;
   loadAudit: Handler;
   runUpdateCheck: Handler;
@@ -255,6 +257,8 @@ export type AuditPageProps = Pick<
   | "data"
   | "auditScoped"
   | "setAuditScoped"
+  | "auditOp"
+  | "setAuditOp"
   | "loadAudit"
   | "auditBusy"
   | "downloadAudit"

@@ -50,6 +50,7 @@ export function createProjectActivateModal(ui: Ui) {
       {
         title: title || "确认激活项目",
         onClose,
+        dismissible: !busy,
         footer: h(
           React.Fragment,
           null,

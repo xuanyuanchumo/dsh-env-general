@@ -666,8 +666,13 @@ export function createRuntimeSources(ui: Ui) {
       {
         title: `${runtimeId} 版本源`,
         onClose,
+        dismissible: !busy && !importing,
         wide: true,
-        footer: h("button", { className: "dsh-env-btn", onClick: onClose }, "关闭"),
+        footer: h(
+          "button",
+          { className: "dsh-env-btn", onClick: onClose, disabled: busy || importing },
+          "关闭",
+        ),
       },
       h(
         "div",

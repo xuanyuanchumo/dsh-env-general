@@ -8,6 +8,7 @@ import {
 } from "../src/client/pages/audit.js";
 import { translate } from "../src/client/i18n.js";
 import { fetchAuditTrail, mergeAuditPages } from "../src/client/hooks.js";
+import { AUDIT_CSV_COLUMNS, buildAuditCsv, csvCell } from "../src/client/audit-csv.js";
 
 const rows: JournalView[] = [
   { seq: 3, ts: "2026-12-14T00:00:03.000Z", op: "apply", scope: "user" },
@@ -80,5 +81,40 @@ describe("audit operation filter", () => {
     expect(offsets).toEqual([0, 2]);
     expect(full.records?.map((row) => row.seq)).toEqual([3, 2, 1]);
     expect(full.total).toBe(3);
+  });
+
+  it("forwards the operation filter when walking audit pages", async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    await fetchAuditTrail(
+      async (_name, args) => {
+        seen.push(args);
+        return { records: [], total: 0 };
+      },
+      { scope: "user", op: "reveal" },
+      2,
+    );
+    expect(seen).toEqual([{ limit: 2, scope: "user", op: "reveal" }]);
+  });
+
+  it("guards exported CSV cells against spreadsheet formula injection", () => {
+    expect(csvCell("=SUM(A1)")).toBe("'=SUM(A1)");
+    expect(csvCell("@cmd")).toBe("'@cmd");
+    expect(csvCell("-1+1")).toBe("'-1+1");
+    expect(csvCell('a,"b"')).toBe('"a,""b"""');
+    expect(AUDIT_CSV_COLUMNS[0]).toBe("seq");
+    const csv = buildAuditCsv([
+      {
+        seq: 7,
+        ts: "2026-12-18T00:00:00.000Z",
+        op: "apply",
+        scope: "project",
+        actor: "=cmd",
+        result: "ok",
+        keys: ["TOKEN", "A,B"],
+      },
+    ]);
+    const lines = csv.split("\n");
+    expect(lines[0]).toBe("seq,ts,op,scope,actor,result,before,after,keys,warnings");
+    expect(lines[1]).toBe(`7,2026-12-18T00:00:00.000Z,apply,project,'=cmd,ok,,,"TOKEN A,B",`);
   });
 });

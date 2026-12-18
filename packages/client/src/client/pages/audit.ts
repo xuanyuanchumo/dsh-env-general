@@ -36,30 +36,40 @@ export function auditOpKey(op: string): string | undefined {
 }
 
 export function createAuditPage(ui: Ui) {
-  const { React, h, icon, badge, formatTime, useState, t } = ui;
+  const { React, h, icon, badge, formatTime, t } = ui;
   return function AuditPage(props: AuditPageProps) {
     const {
       audit,
       data,
       auditScoped,
       setAuditScoped,
+      auditOp,
+      setAuditOp,
       loadAudit,
       auditBusy,
       downloadAudit,
       downloadAuditCsv,
     } = props;
-    const [opFilter, setOpFilter] = useState<AuditOpFilter>("all");
-    const allRecords = (audit?.records || data?.journal || []).filter(Boolean) as JournalView[];
-    const auditRecords = filterAuditRecords(allRecords, opFilter);
-    const total = audit?.total ?? data?.journalTotal ?? allRecords.length;
-    const remaining = Math.max(0, total - allRecords.length);
-    const canLoadMore =
-      Boolean(audit?.records) && remaining > 0 && allRecords.length < AUDIT_MAX_ROWS;
+    const opFilter: AuditOpFilter = (AUDIT_OP_FILTERS as readonly string[]).includes(auditOp)
+      ? (auditOp as AuditOpFilter)
+      : "all";
+    const rawRecords = (audit?.records || data?.journal || []).filter(Boolean) as JournalView[];
+    const auditRecords = filterAuditRecords(rawRecords, opFilter);
+    const usingAudit = Boolean(audit?.records);
+    const total = usingAudit
+      ? (audit?.total ?? auditRecords.length)
+      : opFilter === "all"
+        ? (data?.journalTotal ?? rawRecords.length)
+        : auditRecords.length;
+    const remaining = Math.max(0, total - rawRecords.length);
+    const canLoadMore = usingAudit && remaining > 0 && rawRecords.length < AUDIT_MAX_ROWS;
     const archiveErrors = Array.isArray(audit?.archive?.errors)
       ? (audit.archive.errors as string[])
       : [];
     const countText =
-      opFilter === "all" ? `${total} 条` : `${auditRecords.length} / ${allRecords.length} 条`;
+      opFilter === "all" || usingAudit
+        ? `${total} 条`
+        : `${auditRecords.length} / ${rawRecords.length} 条`;
     return h(
       React.Fragment,
       null,
@@ -94,7 +104,7 @@ export function createAuditPage(ui: Ui) {
           "button",
           {
             className: "dsh-env-btn ghost",
-            onClick: () => loadAudit(auditScoped),
+            onClick: () => loadAudit(auditScoped, 0, opFilter),
             disabled: auditBusy,
           },
           auditBusy ? h("span", { className: "dsh-env-spin" }) : icon("refresh", 12),
@@ -104,8 +114,8 @@ export function createAuditPage(ui: Ui) {
           "button",
           {
             className: "dsh-env-btn ghost",
-            onClick: downloadAudit,
-            disabled: !allRecords.length,
+            onClick: () => downloadAudit(opFilter),
+            disabled: !rawRecords.length,
           },
           icon("download", 12),
           "下载 JSON",
@@ -114,8 +124,8 @@ export function createAuditPage(ui: Ui) {
           "button",
           {
             className: "dsh-env-btn ghost",
-            onClick: downloadAuditCsv,
-            disabled: !allRecords.length,
+            onClick: () => downloadAuditCsv(opFilter),
+            disabled: !rawRecords.length,
           },
           icon("download", 12),
           "下载 CSV",
@@ -147,7 +157,7 @@ export function createAuditPage(ui: Ui) {
               type: "button",
               className: opFilter === op ? "active" : "",
               "aria-pressed": opFilter === op,
-              onClick: () => setOpFilter(op),
+              onClick: () => setAuditOp(op),
             },
             t(AUDIT_OP_KEYS[op]),
           ),
@@ -169,8 +179,8 @@ export function createAuditPage(ui: Ui) {
               "span",
               null,
               canLoadMore
-                ? t("audit.window", { shown: allRecords.length, total })
-                : t("audit.cap", { shown: allRecords.length, total }),
+                ? t("audit.window", { shown: rawRecords.length, total })
+                : t("audit.cap", { shown: rawRecords.length, total }),
             ),
             canLoadMore
               ? h(
@@ -178,7 +188,7 @@ export function createAuditPage(ui: Ui) {
                   {
                     type: "button",
                     className: "dsh-env-btn ghost",
-                    onClick: () => loadAudit(auditScoped, allRecords.length),
+                    onClick: () => loadAudit(auditScoped, rawRecords.length, opFilter),
                     disabled: auditBusy,
                   },
                   auditBusy ? h("span", { className: "dsh-env-spin" }) : icon("refresh", 12),

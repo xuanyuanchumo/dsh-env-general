@@ -70,6 +70,8 @@ export function createUi(React: typeof ReactNS, locale?: UiLocale): Ui {
   const api = createApiClient();
   const { request, subscribeChanges } = api;
   const conflictListeners = new Set<(fields: ConfigConflictFieldView[], reason: unknown) => void>();
+  /** Topmost modal owns Escape and Tab; nested confirmations must not close their parent. */
+  const modalStack: symbol[] = [];
 
   /**
    * Every component calls through this seam, so a conflict raised by a modal
@@ -254,31 +256,83 @@ export function createUi(React: typeof ReactNS, locale?: UiLocale): Ui {
     return label === key ? id : label;
   }
 
-  function Modal({ title, onClose, children, footer, wide }: AnyProps) {
+  function Modal({ title, onClose, children, footer, wide, dismissible }: AnyProps) {
     const panel = React.useRef<HTMLDivElement | null>(null);
     const onCloseRef = React.useRef(onClose);
     onCloseRef.current = onClose;
+    const dismissibleRef = React.useRef(true);
+    dismissibleRef.current = dismissible !== false;
     useEffect(() => {
       const previous = document.activeElement;
-      panel.current?.focus();
+      const token = Symbol("dsh-env-modal");
+      modalStack.push(token);
+      // Preserve an autoFocus field inside the dialog; otherwise focus the
+      // dialog container so Escape/Tab work immediately.
+      const current = document.activeElement;
+      if (!panel.current?.contains(current) || current === panel.current) {
+        panel.current?.focus();
+      }
+      const focusables = (): HTMLElement[] => {
+        const root = panel.current;
+        if (!root) return [];
+        return Array.from(
+          root.querySelectorAll<HTMLElement>(
+            'a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])',
+          ),
+        ).filter((item) => !item.hasAttribute("hidden") && item.getClientRects().length > 0);
+      };
       const handler = (event: KeyboardEvent) => {
+        if (modalStack[modalStack.length - 1] !== token) return;
         if (event.key === "Escape") {
           event.stopPropagation();
+          if (!dismissibleRef.current) {
+            event.preventDefault();
+            return;
+          }
           onCloseRef.current();
+          return;
+        }
+        if (event.key !== "Tab") return;
+        const list = focusables();
+        if (list.length === 0) {
+          event.preventDefault();
+          panel.current?.focus();
+          return;
+        }
+        const first = list[0]!;
+        const last = list[list.length - 1]!;
+        const activeElement = document.activeElement;
+        if (event.shiftKey) {
+          if (
+            activeElement === first ||
+            activeElement === panel.current ||
+            !panel.current?.contains(activeElement)
+          ) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (activeElement === last) {
+          event.preventDefault();
+          first.focus();
         }
       };
       window.addEventListener("keydown", handler);
       return () => {
         window.removeEventListener("keydown", handler);
+        const index = modalStack.lastIndexOf(token);
+        if (index >= 0) modalStack.splice(index, 1);
         if (previous instanceof HTMLElement) previous.focus();
       };
     }, []);
+    const requestClose = () => {
+      if (dismissibleRef.current) onCloseRef.current();
+    };
     return h(
       "div",
       {
         className: "dsh-env-overlay",
         onMouseDown: (event: ReactNS.MouseEvent<HTMLDivElement>) => {
-          if (event.target === event.currentTarget) onClose();
+          if (event.target === event.currentTarget) requestClose();
         },
       },
       h(
@@ -300,7 +354,8 @@ export function createUi(React: typeof ReactNS, locale?: UiLocale): Ui {
             "button",
             {
               className: "dsh-env-btn ghost",
-              onClick: onClose,
+              onClick: requestClose,
+              disabled: dismissible === false,
               "aria-label": t("common.close"),
               title: t("common.close"),
             },
@@ -316,14 +371,18 @@ export function createUi(React: typeof ReactNS, locale?: UiLocale): Ui {
   function ConfirmModal({ title, message, confirmLabel, danger, onClose, onConfirm }: AnyProps) {
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState("");
+    const busyRef = React.useRef(false);
     const run = async () => {
+      if (busyRef.current) return;
+      busyRef.current = true;
       setBusy(true);
       setError("");
       try {
         await onConfirm();
-        setBusy(false);
       } catch (reason) {
         setError(errorText(reason));
+      } finally {
+        busyRef.current = false;
         setBusy(false);
       }
     };
@@ -332,6 +391,7 @@ export function createUi(React: typeof ReactNS, locale?: UiLocale): Ui {
       {
         title,
         onClose,
+        dismissible: !busy,
         footer: h(
           React.Fragment,
           null,

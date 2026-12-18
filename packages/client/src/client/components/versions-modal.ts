@@ -186,6 +186,9 @@ export function createVersionsModal(ui: Ui) {
       setOnlyInstalled(false);
       setOnlyLts(false);
     };
+    const focusActive =
+      Boolean(focusVersion) &&
+      versionFilter.trim().toLowerCase() === String(focusVersion).trim().toLowerCase();
     return h(
       React.Fragment,
       null,
@@ -194,8 +197,13 @@ export function createVersionsModal(ui: Ui) {
         {
           title: `${runtimeId} 版本`,
           onClose,
+          dismissible: !busy && !installing,
           wide: true,
-          footer: h("button", { className: "dsh-env-btn", onClick: onClose }, "关闭"),
+          footer: h(
+            "button",
+            { className: "dsh-env-btn", onClick: onClose, disabled: busy || Boolean(installing) },
+            "关闭",
+          ),
         },
         h(
           "div",
@@ -310,11 +318,28 @@ export function createVersionsModal(ui: Ui) {
                   ),
             )
           : null,
-        focusVersion
+        focusActive
           ? h(
               "div",
-              { className: "dsh-env-banner info", style: { marginBottom: "10px" } },
-              `已定位到 ${focusVersion}；清空筛选可查看全部版本。`,
+              {
+                className: "dsh-env-banner info",
+                style: {
+                  marginBottom: "10px",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: "8px",
+                },
+              },
+              h("span", null, `已定位到 ${focusVersion}；清空筛选可查看全部版本。`),
+              h(
+                "button",
+                {
+                  className: "dsh-env-link",
+                  type: "button",
+                  onClick: () => setVersionFilter(""),
+                },
+                "清空筛选",
+              ),
             )
           : null,
         loading

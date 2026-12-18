@@ -75,6 +75,7 @@ export function createRuntimeImport(ui: Ui) {
       {
         title: "从项目版本文件导入",
         onClose,
+        dismissible: !busy,
         wide: true,
         footer: h(
           "div",
@@ -84,7 +85,7 @@ export function createRuntimeImport(ui: Ui) {
             { className: "dsh-env-btn primary", onClick: apply, disabled: busy || !rows.length },
             "应用已安装版本",
           ),
-          h("button", { className: "dsh-env-btn", onClick: onClose }, "关闭"),
+          h("button", { className: "dsh-env-btn", onClick: onClose, disabled: busy }, "关闭"),
         ),
       },
       h(

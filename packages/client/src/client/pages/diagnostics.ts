@@ -4,7 +4,7 @@ export function createDiagnosticsPage(ui: Ui) {
   const { React, h, icon, badge, useState, scopeLabelOf } = ui;
   return function DiagnosticsPage(props: DiagnosticsPageProps) {
     const { diagnostics, errors, warnings, scopeReadOnly, openFix, openExport } = props;
-    const [severity, setSeverity] = useState<"all" | "error" | "warn">("all");
+    const [severity, setSeverity] = useState<"all" | "error" | "warning">("all");
     const [query, setQuery] = useState("");
     const keyword = query.trim().toLowerCase();
     const shown = diagnostics.filter((row) => {
@@ -14,7 +14,7 @@ export function createDiagnosticsPage(ui: Ui) {
         .filter((value) => value !== undefined && value !== null)
         .some((value) => String(value).toLowerCase().includes(keyword));
     });
-    const severityButton = (id: "all" | "error" | "warn", label: string, count: number) =>
+    const severityButton = (id: "all" | "error" | "warning", label: string, count: number) =>
       h(
         "button",
         {
@@ -47,6 +47,12 @@ export function createDiagnosticsPage(ui: Ui) {
           placeholder: "搜索诊断信息 / 代码 / 键",
           "aria-label": "搜索诊断信息",
           onChange: (event: any) => setQuery(event.target.value),
+          onKeyDown: (event: any) => {
+            if (event.key === "Escape" && query) {
+              event.preventDefault();
+              setQuery("");
+            }
+          },
         }),
         h(
           "div",
@@ -58,9 +64,9 @@ export function createDiagnosticsPage(ui: Ui) {
             diagnostics.filter((row) => row.severity === "error").length,
           ),
           severityButton(
-            "warn",
+            "warning",
             "警告",
-            diagnostics.filter((row) => row.severity === "warn").length,
+            diagnostics.filter((row) => row.severity === "warning").length,
           ),
         ),
         h(

@@ -195,6 +195,7 @@ export function createVariablesModals(ui: Ui) {
       {
         title: `导入 .env → ${scope}`,
         onClose,
+        dismissible: !busy,
         wide: true,
         footer: h(
           React.Fragment,
@@ -265,27 +266,45 @@ export function createVariablesModals(ui: Ui) {
     const [data, setData] = useState<any>(null);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState("");
+    const sequence = React.useRef(0);
+    const active = React.useRef<AbortController | null>(null);
     const load = useCallback(async () => {
+      const id = ++sequence.current;
+      active.current?.abort();
+      const controller = new AbortController();
+      active.current = controller;
       setBusy(true);
       setError("");
+      setData(null);
       try {
-        setData(
-          await callTool("env_export", {
+        const next = await callTool(
+          "env_export",
+          {
             scope,
             format,
             includeSecrets,
             confirmReveal: includeSecrets,
             inline: true,
-          }),
+          },
+          { signal: controller.signal },
         );
+        if (id === sequence.current) setData(next);
       } catch (reason) {
-        setError(errorText(reason));
+        if (!controller.signal.aborted && id === sequence.current) {
+          setError(errorText(reason));
+        }
       } finally {
-        setBusy(false);
+        if (active.current === controller) active.current = null;
+        if (id === sequence.current) setBusy(false);
       }
     }, [scope, format, includeSecrets]);
     useEffect(() => {
-      load();
+      void load();
+      return () => {
+        sequence.current += 1;
+        active.current?.abort();
+        active.current = null;
+      };
     }, [load]);
     const extension = format === "json" ? "json" : format === "yaml" ? "yaml" : "env";
     const text = data?.content || "";
@@ -294,11 +313,12 @@ export function createVariablesModals(ui: Ui) {
       {
         title: `导出 ${scope}`,
         onClose,
+        dismissible: !busy,
         wide: true,
         footer: h(
           React.Fragment,
           null,
-          h("button", { className: "dsh-env-btn", onClick: onClose }, "关闭"),
+          h("button", { className: "dsh-env-btn", onClick: onClose, disabled: busy }, "关闭"),
           h(
             "button",
             {

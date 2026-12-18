@@ -8,8 +8,11 @@ export function createPlanModal(ui: Ui) {
     const { plan, title, onClose, onDone } = props;
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState("");
+    const busyRef = React.useRef(false);
     const rows = Array.isArray(plan?.diff) ? plan.diff : [];
     const apply = async () => {
+      if (busyRef.current) return;
+      busyRef.current = true;
       setBusy(true);
       setError("");
       try {
@@ -18,6 +21,7 @@ export function createPlanModal(ui: Ui) {
       } catch (reason) {
         setError(errorText(reason));
       } finally {
+        busyRef.current = false;
         setBusy(false);
       }
     };
@@ -26,6 +30,7 @@ export function createPlanModal(ui: Ui) {
       {
         title: title || "确认变更",
         onClose,
+        dismissible: !busy,
         footer: h(
           React.Fragment,
           null,

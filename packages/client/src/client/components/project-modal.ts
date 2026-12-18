@@ -9,14 +9,15 @@ export function createProjectModal(ui: Ui) {
     const [name, setName] = useState("");
     const [origin, setOrigin] = useState("");
     const [globs, setGlobs] = useState("");
-    const [busy, setBusy] = useState(false);
+    const [busy, setBusy] = useState<"" | "save" | "activate">("");
     const [error, setError] = useState("");
     const submit = async () => {
+      if (busy) return;
       if (!name.trim() || !origin.trim()) {
         setError("项目名与根目录都不能为空");
         return;
       }
-      setBusy(true);
+      setBusy("save");
       setError("");
       try {
         await callTool("env_project", {
@@ -32,15 +33,16 @@ export function createProjectModal(ui: Ui) {
       } catch (reason) {
         setError(errorText(reason));
       } finally {
-        setBusy(false);
+        setBusy("");
       }
     };
     const activate = async () => {
+      if (busy) return;
       if (!origin.trim()) {
         setError("请先填写根目录，再读取 .dshenv.toml");
         return;
       }
-      setBusy(true);
+      setBusy("activate");
       setError("");
       try {
         const preview = await callTool("env_project", {
@@ -66,7 +68,7 @@ export function createProjectModal(ui: Ui) {
       } catch (reason) {
         setError(errorText(reason));
       } finally {
-        setBusy(false);
+        setBusy("");
       }
     };
     return h(
@@ -74,19 +76,25 @@ export function createProjectModal(ui: Ui) {
       {
         title: "绑定项目作用域",
         onClose,
+        dismissible: !busy,
         footer: h(
           React.Fragment,
           null,
-          h("button", { className: "dsh-env-btn", onClick: onClose, disabled: busy }, "取消"),
           h(
             "button",
-            { className: "dsh-env-btn ghost", onClick: activate, disabled: busy },
+            { className: "dsh-env-btn", onClick: onClose, disabled: Boolean(busy) },
+            "取消",
+          ),
+          h(
+            "button",
+            { className: "dsh-env-btn ghost", onClick: activate, disabled: Boolean(busy) },
+            busy === "activate" ? h("span", { className: "dsh-env-spin" }) : null,
             "预览并激活",
           ),
           h(
             "button",
-            { className: "dsh-env-btn primary", onClick: submit, disabled: busy },
-            busy ? h("span", { className: "dsh-env-spin" }) : null,
+            { className: "dsh-env-btn primary", onClick: submit, disabled: Boolean(busy) },
+            busy === "save" ? h("span", { className: "dsh-env-spin" }) : null,
             "保存",
           ),
         ),

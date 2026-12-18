@@ -90,6 +90,7 @@ export function createRuntimeLockfile(ui: Ui) {
       {
         title: "运行时锁文件",
         onClose,
+        dismissible: !busy,
         wide: true,
         footer: h(
           "div",
@@ -131,7 +132,7 @@ export function createRuntimeLockfile(ui: Ui) {
             },
             "应用并切换",
           ),
-          h("button", { className: "dsh-env-btn", onClick: onClose }, "关闭"),
+          h("button", { className: "dsh-env-btn", onClick: onClose, disabled: busy }, "关闭"),
         ),
       },
       h(

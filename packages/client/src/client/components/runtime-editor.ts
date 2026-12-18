@@ -69,6 +69,7 @@ export function createRuntimeEditor(ui: Ui) {
       {
         title: "自选运行环境",
         onClose,
+        dismissible: !busy,
         footer: h(
           React.Fragment,
           null,
@@ -236,6 +237,7 @@ export function createRuntimeEditor(ui: Ui) {
       {
         title: initial ? `编辑自定义运行时 ${initial.id}` : "新增自定义运行时",
         onClose,
+        dismissible: !busy,
         wide: true,
         footer: h(
           React.Fragment,
@@ -545,6 +547,7 @@ export function createRuntimeEditor(ui: Ui) {
       {
         title: "安装根与环境 · " + (initial.displayName || initial.id),
         onClose,
+        dismissible: !busy,
         footer: h(
           React.Fragment,
           null,

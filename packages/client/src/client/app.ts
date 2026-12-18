@@ -30,6 +30,7 @@ import {
   useVariableFilters,
 } from "./hooks.js";
 import { useUiPrefs } from "./ui-prefs.js";
+import { buildAuditCsv } from "./audit-csv.js";
 
 export function createApp(ui: Ui, parts: ClientParts) {
   const {
@@ -88,6 +89,7 @@ export function createApp(ui: Ui, parts: ClientParts) {
     const [modal, setModal] = useState<ModalState | null>(null);
     const [runtimeFilter, setRuntimeFilter] = useState("");
     const [auditScoped, setAuditScoped] = useState(false);
+    const [auditOp, setAuditOp] = useState("all");
     const {
       prefs: uiPrefs,
       setOverviewPrefs,
@@ -115,7 +117,14 @@ export function createApp(ui: Ui, parts: ClientParts) {
       exhausted: osStatusExhausted,
       reloadOsStatus,
     } = useOsStatus(ui, scope, refreshToken);
-    const { audit, auditBusy, loadAudit } = useAudit(ui, scope, tab, auditScoped, setError);
+    const { audit, auditBusy, loadAudit } = useAudit(
+      ui,
+      scope,
+      tab,
+      auditScoped,
+      auditOp,
+      setError,
+    );
     const { updateReport, setUpdateReport, updateBusy, runUpdateCheck } = useUpdateReport(
       ui,
       notify,
@@ -327,12 +336,8 @@ export function createApp(ui: Ui, parts: ClientParts) {
         message: `将 ${entry.key} 的明文存入宿主凭据库，并在 ${scope} 原位替换为引用。插件状态、审计与快照之后只保留 refId。`,
         confirmLabel: "存入并替换",
         onConfirm: async () => {
-          try {
-            const result = await callTool("env_vault_import", { scope, key: entry.key });
-            planDone(`已存入 Vault：${result.ref || entry.value}`);
-          } catch (reason) {
-            setError(errorText(reason));
-          }
+          const result = await callTool("env_vault_import", { scope, key: entry.key });
+          planDone(`已存入 Vault：${result.ref || entry.key}`);
         },
       });
     const openSources = (keyName: string) => setModal({ kind: "sources", scope, keyName });
@@ -393,22 +398,27 @@ export function createApp(ui: Ui, parts: ClientParts) {
         setError(errorText(reason));
       }
     };
-    const fetchAllAudit = () =>
-      fetchAuditTrail(
-        (name, args) => callTool<AuditData>(name, args),
-        auditScoped ? { scope } : {},
-      );
-    const downloadAudit = async () => {
+    const fetchAllAudit = (op = "all") =>
+      fetchAuditTrail((name, args) => callTool<AuditData>(name, args), {
+        ...(auditScoped ? { scope } : {}),
+        ...(op && op !== "all" ? { op } : {}),
+      });
+    const auditSuffix = (op: string) =>
+      `${auditScoped ? scope.replace(/[^a-z0-9_-]/gi, "_") : "all"}${
+        op && op !== "all" ? `-${op}` : ""
+      }`;
+    const downloadAudit = async (op = "all") => {
       try {
-        const full = await fetchAllAudit();
+        const full = await fetchAllAudit(op);
         const payload = {
           exportedAt: new Date().toISOString(),
           scope: auditScoped ? scope : "all",
+          op: op || "all",
           summary: full.summary,
           records: full.records ?? [],
         };
         downloadText(
-          `dsh-env-audit-${auditScoped ? scope.replace(/[^a-z0-9_-]/gi, "_") : "all"}-${Date.now()}.json`,
+          `dsh-env-audit-${auditSuffix(op)}-${Date.now()}.json`,
           JSON.stringify(payload, null, 2),
         );
         notify(`已下载 ${payload.records.length} 条审计记录`);
@@ -416,37 +426,13 @@ export function createApp(ui: Ui, parts: ClientParts) {
         setError(errorText(reason));
       }
     };
-    const downloadAuditCsv = async () => {
+    const downloadAuditCsv = async (op = "all") => {
       try {
-        const full = await fetchAllAudit();
+        const full = await fetchAllAudit(op);
         const rows = full.records ?? [];
-        const columns = [
-          "seq",
-          "ts",
-          "op",
-          "scope",
-          "actor",
-          "result",
-          "before",
-          "after",
-          "keys",
-          "warnings",
-        ];
-        const cell = (value: unknown) => {
-          const text = Array.isArray(value)
-            ? value.join(" ")
-            : value === undefined || value === null
-              ? ""
-              : String(value);
-          return /[",\n\r]/u.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
-        };
-        const lines = [columns.join(",")];
-        for (const row of rows) {
-          lines.push(columns.map((column) => cell(row[column])).join(","));
-        }
         downloadText(
-          `dsh-env-audit-${auditScoped ? scope.replace(/[^a-z0-9_-]/gi, "_") : "all"}-${Date.now()}.csv`,
-          `${lines.join("\n")}\n`,
+          `dsh-env-audit-${auditSuffix(op)}-${Date.now()}.csv`,
+          buildAuditCsv(rows as unknown as AnyRecord[]),
         );
         notify(`已下载 ${rows.length} 条审计记录（CSV）`);
       } catch (reason) {
@@ -487,6 +473,7 @@ export function createApp(ui: Ui, parts: ClientParts) {
             onClick: () => {
               setScope(row.id);
               setRevealed({});
+              setFilter("");
               setKindFilter("all");
             },
             title: row.readOnly ? "只读作用域" : row.id,
@@ -616,6 +603,7 @@ export function createApp(ui: Ui, parts: ClientParts) {
       audit,
       updateReport,
       auditScoped,
+      auditOp,
       auditBusy,
       updateBusy,
       filter,
@@ -643,6 +631,7 @@ export function createApp(ui: Ui, parts: ClientParts) {
       setRuntimeFilter,
       setVariableMode,
       setAuditScoped,
+      setAuditOp,
       load: reload,
       loadAudit,
       runUpdateCheck,
@@ -688,7 +677,10 @@ export function createApp(ui: Ui, parts: ClientParts) {
             scope,
             notify,
             refreshToken,
-            onChanged: () => setUpdateReport(null),
+            onChanged: () => {
+              setUpdateReport(null);
+              void reload();
+            },
           });
         case "snapshots":
           return h(SnapshotsPage, model);
@@ -710,6 +702,20 @@ export function createApp(ui: Ui, parts: ClientParts) {
       ["diagnostics", t("app.tab.diagnostics")],
       ["audit", t("app.tab.audit")],
     ];
+    const onTabKeyDown = (event: AnyRecord) => {
+      if (!["ArrowRight", "ArrowLeft", "Home", "End"].includes(event.key)) return;
+      event.preventDefault();
+      const currentIndex = tabs.findIndex(([id]) => id === tab);
+      let nextIndex = currentIndex < 0 ? 0 : currentIndex;
+      if (event.key === "ArrowRight") nextIndex = (nextIndex + 1) % tabs.length;
+      else if (event.key === "ArrowLeft") nextIndex = (nextIndex - 1 + tabs.length) % tabs.length;
+      else if (event.key === "Home") nextIndex = 0;
+      else if (event.key === "End") nextIndex = tabs.length - 1;
+      const nextId = tabs[nextIndex]![0];
+      const nextButton = document.getElementById(`dsh-env-tab-${nextId}`);
+      if (nextButton instanceof HTMLElement) nextButton.focus();
+      setTab(nextId);
+    };
 
     return h(
       "div",
@@ -781,14 +787,21 @@ export function createApp(ui: Ui, parts: ClientParts) {
       ),
       h(
         "div",
-        { className: "dsh-env-tabs", role: "tablist", "aria-label": "环境面板视图" },
+        {
+          className: "dsh-env-tabs",
+          role: "tablist",
+          "aria-label": "环境面板视图",
+          onKeyDown: onTabKeyDown,
+        },
         tabs.map(([id, label]) =>
           h(
             "button",
             {
               key: id,
+              id: `dsh-env-tab-${id}`,
               type: "button",
               role: "tab",
+              tabIndex: tab === id ? 0 : -1,
               "aria-selected": tab === id,
               className: "dsh-env-tab" + (tab === id ? " active" : ""),
               onClick: () => setTab(id),

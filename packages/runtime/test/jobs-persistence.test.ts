@@ -24,6 +24,18 @@ async function waitFor(assertion: () => Promise<boolean>, timeoutMs = 30_000): P
   throw new Error("condition not met before timeout");
 }
 
+/** A background save can be mid-write; a missing file simply means "not yet". */
+async function readSavedRuntime(
+  dataDir: string,
+): Promise<{ jobs?: { id: string; status: string; request?: unknown }[] } | undefined> {
+  try {
+    return JSON.parse(await readFile(join(dataDir, "runtime.json"), "utf8"));
+  } catch (reason) {
+    if ((reason as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw reason;
+  }
+}
+
 describe("runtime job persistence", () => {
   it("restores a running job as interrupted and persists the correction", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-jobs-"));
@@ -66,10 +78,9 @@ describe("runtime job persistence", () => {
     });
     expect(service.jobGet("install-done")).toMatchObject({ status: "completed" });
     await waitFor(async () => {
-      const saved = JSON.parse(await readFile(join(dataDir, "runtime.json"), "utf8"));
-      return saved.jobs?.some(
-        (job: { id: string; status: string }) =>
-          job.id === "install-old" && job.status === "interrupted",
+      const saved = await readSavedRuntime(dataDir);
+      return Boolean(
+        saved?.jobs?.some((job) => job.id === "install-old" && job.status === "interrupted"),
       );
     });
   }, 60_000);
@@ -89,8 +100,8 @@ describe("runtime job persistence", () => {
     await waitFor(async () => second.jobGet(secondId)?.status !== "running");
 
     await waitFor(async () => {
-      const saved = JSON.parse(await readFile(join(dataDir, "runtime.json"), "utf8"));
-      const ids = (saved.jobs ?? []).map((job: { id: string }) => job.id);
+      const saved = await readSavedRuntime(dataDir);
+      const ids = (saved?.jobs ?? []).map((job) => job.id);
       return ids.includes(firstId) && ids.includes(secondId);
     });
   });
@@ -145,8 +156,8 @@ describe("runtime job persistence", () => {
     expect(service.jobGet(id)?.status).toBe("failed");
 
     await waitFor(async () => {
-      const saved = JSON.parse(await readFile(join(dataDir, "runtime.json"), "utf8"));
-      return saved.jobs?.some((job: { id: string; status: string }) => job.id === id);
+      const saved = await readSavedRuntime(dataDir);
+      return Boolean(saved?.jobs?.some((job) => job.id === id));
     });
   });
 
@@ -167,8 +178,8 @@ describe("runtime job persistence", () => {
     });
 
     await waitFor(async () => {
-      const saved = JSON.parse(await readFile(join(dataDir, "runtime.json"), "utf8"));
-      return saved.jobs?.some((job: { request?: unknown }) => job.request);
+      const saved = await readSavedRuntime(dataDir);
+      return Boolean(saved?.jobs?.some((job) => job.request));
     });
 
     const retried = service.jobRetry(first);
@@ -194,8 +205,8 @@ describe("runtime job persistence", () => {
     const id = first.installBackground("node", "0.0.0-offline");
     await waitFor(async () => first.jobGet(id)?.status !== "running");
     await waitFor(async () => {
-      const saved = JSON.parse(await readFile(join(dataDir, "runtime.json"), "utf8"));
-      return saved.jobs?.some((job: { id: string }) => job.id === id);
+      const saved = await readSavedRuntime(dataDir);
+      return Boolean(saved?.jobs?.some((job) => job.id === id));
     });
 
     const doc = JSON.parse(await readFile(join(dataDir, "runtime.json"), "utf8"));

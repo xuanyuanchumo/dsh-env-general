@@ -12,13 +12,16 @@ export function createEditModal(ui: Ui) {
     const [strategy, setStrategy] = useState(initial?.strategy || "replace");
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState("");
+    const busyRef = React.useRef(false);
     const isPathKey = key.trim().toUpperCase() === "PATH";
     const masking = strategy === "mask";
     const submit = async () => {
+      if (busyRef.current) return;
       if (!key.trim()) {
         setError("变量名不能为空");
         return;
       }
+      busyRef.current = true;
       setBusy(true);
       setError("");
       try {
@@ -34,6 +37,7 @@ export function createEditModal(ui: Ui) {
       } catch (reason) {
         setError(errorText(reason));
       } finally {
+        busyRef.current = false;
         setBusy(false);
       }
     };
@@ -42,6 +46,7 @@ export function createEditModal(ui: Ui) {
       {
         title: title || (initial ? "编辑环境变量" : "新增环境变量"),
         onClose,
+        dismissible: !busy,
         footer: h(
           React.Fragment,
           null,

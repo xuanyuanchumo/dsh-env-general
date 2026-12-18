@@ -43,6 +43,7 @@ export function createVariablesPage(ui: Ui) {
     } = props;
     const rowHeight = 34;
     const viewport = 360;
+    const filtering = Boolean(filter.trim()) || kindFilter !== "all";
     const [ownedScroll, setOwnedScroll] = React.useState(0);
     const [effectiveScroll, setEffectiveScroll] = React.useState(0);
     React.useEffect(() => {
@@ -161,6 +162,12 @@ export function createVariablesPage(ui: Ui) {
             placeholder: variableMode === "effective" ? "筛选键或来源" : "筛选变量",
             value: filter,
             onChange: (event: React.ChangeEvent<HTMLInputElement>) => setFilter(event.target.value),
+            onKeyDown: (event: React.KeyboardEvent<HTMLInputElement>) => {
+              if (event.key === "Escape" && filter) {
+                event.preventDefault();
+                setFilter("");
+              }
+            },
           }),
         ),
         h(
@@ -178,6 +185,21 @@ export function createVariablesPage(ui: Ui) {
           h("option", { value: "path" }, "PATH"),
           variableMode === "owned" ? h("option", { value: "mask" }, "mask 屏蔽") : null,
         ),
+        filtering
+          ? h(
+              "button",
+              {
+                className: "dsh-env-btn ghost",
+                type: "button",
+                onClick: () => {
+                  setFilter("");
+                  setKindFilter("all");
+                },
+                title: "清空筛选",
+              },
+              "清空筛选",
+            )
+          : null,
         h(
           "button",
           {
@@ -249,7 +271,7 @@ export function createVariablesPage(ui: Ui) {
               )
             : null,
       variableMode === "system"
-        ? h(OsPanel, { scope, callTool, openPlan, refreshToken })
+        ? h(OsPanel, { key: scope, scope, callTool, openPlan, refreshToken })
         : variableMode === "owned"
           ? filtered.length
             ? h(
@@ -361,7 +383,10 @@ export function createVariablesPage(ui: Ui) {
                                     icon("copy", 12),
                                     "复制",
                                   ),
-                            !scopeReadOnly && !entry.masked && entry.strategy !== "mask"
+                            !scopeReadOnly &&
+                              !entry.masked &&
+                              entry.kind !== "ref" &&
+                              entry.strategy !== "mask"
                               ? h(
                                   "button",
                                   {
@@ -574,14 +599,31 @@ export function createVariablesPage(ui: Ui) {
                                       "屏蔽",
                                     )
                                   : null,
-                                !scopeReadOnly && entry.owned && !secret
+                                !scopeReadOnly &&
+                                  entry.owned &&
+                                  !secret &&
+                                  rawEntry &&
+                                  !rawEntry.masked &&
+                                  rawEntry.kind !== "ref" &&
+                                  rawEntry.strategy !== "mask"
                                   ? h(
                                       "button",
                                       {
                                         className: "dsh-env-btn ghost",
-                                        onClick: () => openEdit(rawEntry || entry),
+                                        onClick: () => openEdit(rawEntry),
                                       },
                                       "编辑",
+                                    )
+                                  : null,
+                                !scopeReadOnly && entry.owned && entry.kind === "secret"
+                                  ? h(
+                                      "button",
+                                      {
+                                        className: "dsh-env-btn ghost",
+                                        title: "存入宿主 Vault 并替换为引用",
+                                        onClick: () => openVault(rawEntry || entry),
+                                      },
+                                      "Vault",
                                     )
                                   : null,
                                 !scopeReadOnly && entry.owned

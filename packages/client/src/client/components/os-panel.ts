@@ -33,31 +33,57 @@ export function createOsPanel(ui: Ui) {
     const [filter, setFilter] = useState("");
     const [selected, setSelected] = useState<Record<string, true>>({});
     const [scroll, setScroll] = useState(0);
+    const sequence = React.useRef(0);
+    const active = React.useRef<AbortController | null>(null);
 
     const load = useCallback(
       async (force = false) => {
+        const id = ++sequence.current;
+        active.current?.abort();
+        const controller = new AbortController();
+        active.current = controller;
         setLoading(true);
         setError("");
         try {
           const next = await ui.request(
             `api/dsh-env/os?scope=${encodeURIComponent(scope)}` + (force ? "&refresh=1" : ""),
+            { signal: controller.signal },
           );
+          if (controller.signal.aborted || id !== sequence.current) return;
           setData(next);
           setSelected({});
         } catch (reason) {
-          setError(errorText(reason));
+          if (!controller.signal.aborted && id === sequence.current) {
+            setError(errorText(reason));
+          }
         } finally {
-          setLoading(false);
+          if (active.current === controller) active.current = null;
+          if (id === sequence.current) setLoading(false);
         }
       },
       [scope],
     );
 
     useEffect(() => {
+      setData(null);
+      setSelected({});
+      setFilter("");
+      setScroll(0);
+      setError("");
+    }, [scope]);
+    useEffect(() => {
       void load();
       // `refreshToken` changes when a plan applies, so the table reflects the
       // import instead of the snapshot taken when the tab first opened.
     }, [load, refreshToken]);
+    useEffect(
+      () => () => {
+        sequence.current += 1;
+        active.current?.abort();
+        active.current = null;
+      },
+      [],
+    );
 
     const rows: AnyRecord[] = Array.isArray(data?.rows) ? data.rows : [];
     const query = filter.trim().toLowerCase();
@@ -106,20 +132,31 @@ export function createOsPanel(ui: Ui) {
         return next;
       });
 
+    const visibleImportable = filtered.filter(importable);
     const chooseVisible = () =>
-      setSelected(Object.fromEntries(filtered.filter(importable).map((row) => [row.key, true])));
+      setSelected(Object.fromEntries(visibleImportable.map((row) => [row.key, true])));
 
     const reveal = async () => {
+      const id = ++sequence.current;
+      active.current?.abort();
+      const controller = new AbortController();
+      active.current = controller;
       setLoading(true);
+      setError("");
       try {
         // The click is the human confirmation; store-level approval still
         // applies to model-initiated reveals.
-        const next = await callTool("env_os", {
-          action: "read",
-          scope,
-          reveal: true,
-          confirmReveal: true,
-        });
+        const next = await callTool(
+          "env_os",
+          {
+            action: "read",
+            scope,
+            reveal: true,
+            confirmReveal: true,
+          },
+          { signal: controller.signal },
+        );
+        if (controller.signal.aborted || id !== sequence.current) return;
         setData((current) =>
           current
             ? {
@@ -131,9 +168,12 @@ export function createOsPanel(ui: Ui) {
             : next,
         );
       } catch (reason) {
-        setError(errorText(reason));
+        if (!controller.signal.aborted && id === sequence.current) {
+          setError(errorText(reason));
+        }
       } finally {
-        setLoading(false);
+        if (active.current === controller) active.current = null;
+        if (id === sequence.current) setLoading(false);
       }
     };
 
@@ -192,7 +232,24 @@ export function createOsPanel(ui: Ui) {
           placeholder: t("os.filter"),
           value: filter,
           onChange: (event: React.ChangeEvent<HTMLInputElement>) => setFilter(event.target.value),
+          onKeyDown: (event: React.KeyboardEvent<HTMLInputElement>) => {
+            if (event.key === "Escape" && filter) {
+              event.preventDefault();
+              setFilter("");
+            }
+          },
         }),
+        filter
+          ? h(
+              "button",
+              {
+                className: "dsh-env-link",
+                type: "button",
+                onClick: () => setFilter(""),
+              },
+              t("os.clearFilter"),
+            )
+          : null,
         h(
           "button",
           { className: "dsh-env-btn", onClick: () => void load(true), disabled: loading },
@@ -207,7 +264,11 @@ export function createOsPanel(ui: Ui) {
         ),
         h(
           "button",
-          { className: "dsh-env-btn", onClick: chooseVisible, disabled: filtered.length === 0 },
+          {
+            className: "dsh-env-btn",
+            onClick: chooseVisible,
+            disabled: visibleImportable.length === 0,
+          },
           t("os.selectImportable"),
         ),
         h(
@@ -260,104 +321,124 @@ export function createOsPanel(ui: Ui) {
             }),
           )
         : null,
-      rows.length === 0 && !loading
-        ? h(
-            "div",
-            { className: "dsh-env-empty" },
-            h("div", null, t("os.empty")),
-            h(
-              "div",
-              { className: "dsh-env-muted", style: { marginTop: "6px" } },
-              t("os.emptyHint"),
-            ),
-          )
-        : h(
-            "div",
-            {
-              style: { maxHeight: `${viewport}px`, overflow: "auto" },
-              onScroll: (event: React.UIEvent<HTMLDivElement>) =>
-                setScroll(event.currentTarget.scrollTop),
-            },
-            h(
-              "table",
-              { className: "dsh-env-table" },
-              h(
-                "thead",
-                { style: { position: "sticky", top: 0, zIndex: 2 } },
+      rows.length === 0
+        ? loading || (!data && !error)
+          ? h("div", { className: "dsh-env-empty" }, t("os.loading"))
+          : error
+            ? null
+            : h(
+                "div",
+                { className: "dsh-env-empty" },
+                h("div", null, t("os.empty")),
                 h(
-                  "tr",
-                  null,
-                  h("th", { style: { width: "34px" } }, ""),
-                  h("th", null, t("os.columnKey")),
-                  h("th", null, t("os.columnStatus")),
-                  h("th", null, t("os.columnPlugin")),
-                  h("th", null, t("os.columnOs")),
-                  h("th", null, t("os.columnDomains")),
+                  "div",
+                  { className: "dsh-env-muted", style: { marginTop: "6px" } },
+                  t("os.emptyHint"),
                 ),
-              ),
+              )
+        : filtered.length === 0
+          ? h(
+              "div",
+              { className: "dsh-env-empty" },
+              t("os.filterEmpty"),
               h(
-                "tbody",
-                null,
-                window.start > 0 ? spacer(window.top, 6, "os-top") : null,
-                filtered.slice(window.start, window.end).map((row) =>
+                "button",
+                {
+                  className: "dsh-env-link",
+                  type: "button",
+                  style: { marginLeft: "6px" },
+                  onClick: () => setFilter(""),
+                },
+                t("os.clearFilter"),
+              ),
+            )
+          : h(
+              "div",
+              {
+                style: { maxHeight: `${viewport}px`, overflow: "auto" },
+                onScroll: (event: React.UIEvent<HTMLDivElement>) =>
+                  setScroll(event.currentTarget.scrollTop),
+              },
+              h(
+                "table",
+                { className: "dsh-env-table" },
+                h(
+                  "thead",
+                  { style: { position: "sticky", top: 0, zIndex: 2 } },
                   h(
                     "tr",
-                    { key: row.key },
+                    null,
+                    h("th", { style: { width: "34px" } }, ""),
+                    h("th", null, t("os.columnKey")),
+                    h("th", null, t("os.columnStatus")),
+                    h("th", null, t("os.columnPlugin")),
+                    h("th", null, t("os.columnOs")),
+                    h("th", null, t("os.columnDomains")),
+                  ),
+                ),
+                h(
+                  "tbody",
+                  null,
+                  window.start > 0 ? spacer(window.top, 6, "os-top") : null,
+                  filtered.slice(window.start, window.end).map((row) =>
                     h(
-                      "td",
-                      null,
-                      importable(row)
-                        ? h("input", {
-                            type: "checkbox",
-                            "aria-label": `${t("os.importOne")} ${row.key}`,
-                            checked: Boolean(selected[row.key]),
-                            onChange: () => toggle(row.key),
-                          })
-                        : null,
-                    ),
-                    h("td", { className: "dsh-env-key" }, row.key),
-                    h("td", null, statusBadge(ui, String(row.status))),
-                    h(
-                      "td",
-                      {
-                        className: "dsh-env-value",
-                        title: row.plugin?.masked ? t("os.masked") : row.plugin?.value,
-                      },
-                      row.plugin
-                        ? String(row.plugin.value)
-                        : h("span", { className: "dsh-env-muted" }, "—"),
-                    ),
-                    h(
-                      "td",
-                      {
-                        className: "dsh-env-value",
-                        title: row.os?.masked ? t("os.masked") : row.os?.value,
-                      },
-                      row.os
-                        ? String(row.os.value)
-                        : h("span", { className: "dsh-env-muted" }, "—"),
-                    ),
-                    h(
-                      "td",
-                      null,
+                      "tr",
+                      { key: row.key },
                       h(
-                        "div",
-                        { className: "dsh-env-sourcechain" },
-                        (row.os?.domains || []).map((id: string) =>
-                          h(
-                            "span",
-                            { key: id, className: "dsh-env-badge path" },
-                            osDomainLabel(id),
+                        "td",
+                        null,
+                        importable(row)
+                          ? h("input", {
+                              type: "checkbox",
+                              "aria-label": `${t("os.importOne")} ${row.key}`,
+                              checked: Boolean(selected[row.key]),
+                              onChange: () => toggle(row.key),
+                            })
+                          : null,
+                      ),
+                      h("td", { className: "dsh-env-key" }, row.key),
+                      h("td", null, statusBadge(ui, String(row.status))),
+                      h(
+                        "td",
+                        {
+                          className: "dsh-env-value",
+                          title: row.plugin?.masked ? t("os.masked") : row.plugin?.value,
+                        },
+                        row.plugin
+                          ? String(row.plugin.value)
+                          : h("span", { className: "dsh-env-muted" }, "—"),
+                      ),
+                      h(
+                        "td",
+                        {
+                          className: "dsh-env-value",
+                          title: row.os?.masked ? t("os.masked") : row.os?.value,
+                        },
+                        row.os
+                          ? String(row.os.value)
+                          : h("span", { className: "dsh-env-muted" }, "—"),
+                      ),
+                      h(
+                        "td",
+                        null,
+                        h(
+                          "div",
+                          { className: "dsh-env-sourcechain" },
+                          (row.os?.domains || []).map((id: string) =>
+                            h(
+                              "span",
+                              { key: id, className: "dsh-env-badge path" },
+                              osDomainLabel(id),
+                            ),
                           ),
                         ),
                       ),
                     ),
                   ),
+                  window.end < filtered.length ? spacer(window.bottom, 6, "os-bottom") : null,
                 ),
-                window.end < filtered.length ? spacer(window.bottom, 6, "os-bottom") : null,
               ),
             ),
-          ),
       h("div", { className: "dsh-env-muted", style: { marginTop: "8px" } }, t("os.footnote")),
     );
   };
