@@ -9570,6 +9570,9 @@
         "os.snapshots.restore": "恢复",
         "os.snapshots.previewing": "正在生成预览…",
         "os.snapshots.preview": "将设置 {set} 项、删除 {unset} 项；跳过脱敏 {skipped} 项",
+        "os.snapshots.previewSet": "将设置：{keys}",
+        "os.snapshots.previewUnset": "将删除：{keys}",
+        "os.snapshots.moreKeys": "{keys} 等另 {count} 项",
         "os.snapshots.previewEmpty": "当前值已与该快照一致，无需恢复",
         "os.snapshots.confirmHint": "确认后将先保存当前快照再写入",
         "os.snapshots.warnings": "提示：{detail}",
@@ -9864,6 +9867,9 @@
         "os.snapshots.restore": "Restore",
         "os.snapshots.previewing": "Preparing preview…",
         "os.snapshots.preview": "Would set {set}, remove {unset}, skip {skipped} redacted",
+        "os.snapshots.previewSet": "Will set: {keys}",
+        "os.snapshots.previewUnset": "Will remove: {keys}",
+        "os.snapshots.moreKeys": "{keys} (+{count} more)",
         "os.snapshots.previewEmpty":
           "The current scope already matches this snapshot; nothing to restore",
         "os.snapshots.confirmHint": "Confirming saves a pre-restore snapshot before writing",
@@ -13584,12 +13590,23 @@
                   const preview = isTarget ? snapshotPreview : null;
                   const previewChanges =
                     preview?.changes && typeof preview.changes === "object" ? preview.changes : {};
-                  const previewSet = Array.isArray(previewChanges.set)
-                    ? previewChanges.set.length
-                    : 0;
-                  const previewUnset = Array.isArray(previewChanges.unset)
-                    ? previewChanges.unset.length
-                    : 0;
+                  const previewSetKeys = Array.isArray(previewChanges.set)
+                    ? previewChanges.set.map(String)
+                    : [];
+                  const previewUnsetKeys = Array.isArray(previewChanges.unset)
+                    ? previewChanges.unset.map(String)
+                    : [];
+                  const previewSet = previewSetKeys.length;
+                  const previewUnset = previewUnsetKeys.length;
+                  const previewKeyText = (keys) => {
+                    const shown = keys.slice(0, 8).join(", ");
+                    return keys.length > 8
+                      ? t("os.snapshots.moreKeys", {
+                          keys: shown,
+                          count: keys.length - 8,
+                        })
+                      : shown;
+                  };
                   const previewSkipped = Array.isArray(preview?.skippedRedacted)
                     ? preview.skippedRedacted.length
                     : 0;
@@ -13676,6 +13693,32 @@
                                   skipped: previewSkipped,
                                 }),
                           ),
+                          previewEmpty
+                            ? null
+                            : previewSetKeys.length > 0
+                              ? h(
+                                  "div",
+                                  {
+                                    "data-testid": `os-snapshot-preview-set-${restoreScope}-${revision}`,
+                                  },
+                                  t("os.snapshots.previewSet", {
+                                    keys: previewKeyText(previewSetKeys),
+                                  }),
+                                )
+                              : null,
+                          previewEmpty
+                            ? null
+                            : previewUnsetKeys.length > 0
+                              ? h(
+                                  "div",
+                                  {
+                                    "data-testid": `os-snapshot-preview-unset-${restoreScope}-${revision}`,
+                                  },
+                                  t("os.snapshots.previewUnset", {
+                                    keys: previewKeyText(previewUnsetKeys),
+                                  }),
+                                )
+                              : null,
                           previewWarnings.length > 0
                             ? h(
                                 "div",

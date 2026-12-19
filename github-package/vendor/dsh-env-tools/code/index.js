@@ -929,7 +929,7 @@ function envTools(ctx, options, shellEnv) {
 		}),
 		defineTool({
 			name: "env_os",
-			description: "Read the operating-system environment domains (process, user, sys, volatile, shell) without writing, compare them with one plugin scope, and stage a plan that imports selected OS values. The safety action reports the write guard's protected keys and a values-free PATH risk scan. The snapshots action lists retained encrypted pre-write OS snapshots (values-free metadata); restore previews or applies one snapshot back through the guard, scope lock and a pre-restore snapshot; pass dryRun=true to preview the set/unset keys without writing. Volatile and shell domains are read-only; import writes through the normal plan/apply path.",
+			description: "Read the operating-system environment domains (process, user, sys, volatile, shell) without writing, compare them with one plugin scope, and stage a plan that imports selected OS values. The safety action reports the write guard's protected keys and a values-free PATH risk scan; extraUserDirs adds caller-supplied user-writable roots for that scan. The snapshots action lists retained encrypted pre-write OS snapshots (values-free metadata); restore previews or applies one snapshot back through the guard, scope lock and a pre-restore snapshot; pass dryRun=true to preview the set/unset keys without writing. Volatile and shell domains are read-only; import writes through the normal plan/apply path.",
 			parameters: {
 				action: {
 					type: "string",
@@ -969,6 +969,11 @@ function envTools(ctx, options, shellEnv) {
 				revision: {
 					type: "number",
 					description: "Positive snapshot revision for the restore action (see action=snapshots). Required by restore."
+				},
+				extraUserDirs: {
+					type: "array",
+					items: { type: "string" },
+					description: "Additional user-writable roots checked by action=safety (combined with configured roots and environment roots)."
 				}
 			},
 			output: {
@@ -982,6 +987,11 @@ function envTools(ctx, options, shellEnv) {
 				if (action === "safety") {
 					const system = systemOf(ctx);
 					if (!system?.safetyReport) throw new EnvError(ErrorCode.providerFailed, "the host does not expose the environment write guard");
+					const rawUserDirs = args.extraUserDirs;
+					if (rawUserDirs !== void 0) {
+						if (!Array.isArray(rawUserDirs) || !rawUserDirs.every((item) => typeof item === "string")) throw new EnvError(ErrorCode.valueInvalid, "extraUserDirs must be an array of strings");
+						return asJson(await system.safetyReport({ extraUserDirs: rawUserDirs }));
+					}
 					return asJson(await system.safetyReport());
 				}
 				if (action === "snapshots") {

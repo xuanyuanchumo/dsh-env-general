@@ -22,7 +22,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { mkdir, open, readFile, rm, stat, unlink } from "node:fs/promises";
+import { link, lstat, mkdir, open, readFile, rename, stat, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { EnvError, ErrorCode } from "dsh-env-core";
 
@@ -51,7 +51,8 @@ const INVALID_LOCK_GRACE_MS = 5_000;
 /** A crashed reclaimer's token is cleared after this long. */
 const RECLAIM_STALE_MS = 30_000;
 
-interface LockPayload {
+/** Payload persisted in a `.lock` or `.reclaim` token file. */
+export interface LockPayload {
   pid: number;
   at: number;
   nonce: string;
@@ -77,18 +78,22 @@ function isAlive(pid: number): boolean {
   }
 }
 
-type Observation =
+/** One filesystem observation of a lock or reclaim token. */
+export type ScopeLockObservation =
   | { kind: "missing" }
-  | { kind: "invalid"; ageMs: number }
-  | { kind: "payload"; payload: LockPayload };
+  | { kind: "invalid"; ageMs: number; raw: string }
+  | { kind: "payload"; payload: LockPayload; raw: string };
 
-async function observe(path: string): Promise<Observation> {
+/** Outcome of attempting to evict an abandoned lock or reclaim token. */
+export type ScopeLockEviction = "missing" | "busy" | "evicted";
+
+async function observe(path: string): Promise<ScopeLockObservation> {
   let text: string;
   try {
     text = await readFile(path, "utf8");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { kind: "missing" };
-    return { kind: "invalid", ageMs: Number.POSITIVE_INFINITY };
+    return { kind: "invalid", ageMs: Number.POSITIVE_INFINITY, raw: "" };
   }
   try {
     const parsed = JSON.parse(text) as Partial<LockPayload>;
@@ -100,20 +105,142 @@ async function observe(path: string): Promise<Observation> {
       typeof parsed.nonce === "string" &&
       parsed.nonce.length > 0
     ) {
-      return { kind: "payload", payload: parsed as LockPayload };
+      return { kind: "payload", payload: parsed as LockPayload, raw: text };
     }
   } catch {
     // Fall through to the mtime grace check.
   }
   try {
     const info = await stat(path);
-    return { kind: "invalid", ageMs: Math.max(0, Date.now() - info.mtimeMs) };
+    return { kind: "invalid", ageMs: Math.max(0, Date.now() - info.mtimeMs), raw: text };
   } catch {
     return { kind: "missing" };
   }
 }
 
-function isStaleObservation(observation: Observation, staleMs: number): boolean {
+function sameEntry(left: ScopeLockObservation, right: ScopeLockObservation): boolean {
+  if (left.kind === "payload" && right.kind === "payload") {
+    return (
+      left.payload.nonce === right.payload.nonce &&
+      left.payload.pid === right.payload.pid &&
+      left.payload.at === right.payload.at
+    );
+  }
+  if (left.kind === "invalid" && right.kind === "invalid") return left.raw === right.raw;
+  return false;
+}
+
+/**
+ * Put a quarantined token back after a race was detected, without overwriting
+ * a token another process created in the meantime. Hard links are exclusive;
+ * a `wx` copy is the fallback for filesystems without hard links.
+ */
+async function restoreQuarantined(quarantine: string, path: string, raw: string): Promise<void> {
+  try {
+    await link(quarantine, path);
+    return;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") return;
+  }
+  try {
+    const handle = await open(path, "wx", 0o600);
+    try {
+      await handle.writeFile(raw, "utf8");
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    // The path is occupied by a newer token, or this filesystem rejected the
+    // fallback; the displaced token is dropped rather than overwriting a live one.
+  }
+}
+
+/**
+ * Conditionally evict an abandoned lock-like entry.
+ *
+ * The entry is first observed, then atomically renamed to a unique quarantine
+ * path and re-read. Only when the moved bytes still describe the entry that
+ * the caller judged abandoned is it deleted; if a fresh token replaced it in
+ * between, the fresh token is restored (unless a newer token already took the
+ * path) and the call reports `busy`. Unlike a direct `unlink`, a fresh token is
+ * never destroyed by a stale observation.
+ */
+export async function evictAbandonedFile(
+  path: string,
+  isAbandoned: (observation: ScopeLockObservation) => boolean | Promise<boolean>,
+): Promise<ScopeLockEviction> {
+  const observed = await observe(path);
+  if (observed.kind === "missing") return "missing";
+  try {
+    // Never quarantine directories, symlinks or other non-regular objects even
+    // when reading them failed; only a regular token file can be evicted.
+    const info = await lstat(path);
+    if (!info.isFile()) return "busy";
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "busy";
+  }
+  if (!(await isAbandoned(observed))) return "busy";
+  const quarantine = `${path}.${randomUUID()}.evict`;
+  try {
+    await rename(path, quarantine);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" ? "missing" : "busy";
+  }
+  const moved = await observe(quarantine);
+  if (sameEntry(observed, moved)) {
+    try {
+      await unlink(quarantine);
+    } catch {
+      // Best-effort cleanup; the unique quarantine name is no longer a lock.
+    }
+    return "evicted";
+  }
+  await restoreQuarantined(quarantine, path, moved.kind === "missing" ? observed.raw : moved.raw);
+  try {
+    await unlink(quarantine);
+  } catch {
+    // Best-effort cleanup of the quarantine copy.
+  }
+  return "busy";
+}
+
+/**
+ * Release a lock/token only when `path` still carries `nonce`.
+ *
+ * The entry is moved to a unique quarantine name and re-read before deletion,
+ * so a token another process created after our observation is restored instead
+ * of being unlinked.
+ */
+export async function releaseOwnedFile(path: string, nonce: string): Promise<boolean> {
+  const observed = await observe(path);
+  if (observed.kind !== "payload" || observed.payload.nonce !== nonce) return false;
+  const quarantine = `${path}.${randomUUID()}.release`;
+  try {
+    await rename(path, quarantine);
+  } catch {
+    return false;
+  }
+  const moved = await observe(quarantine);
+  if (moved.kind === "payload" && moved.payload.nonce === nonce) {
+    try {
+      await unlink(quarantine);
+    } catch {
+      // Best-effort cleanup; a unique quarantine copy is harmless to waiters.
+    }
+    return true;
+  }
+  await restoreQuarantined(quarantine, path, moved.kind === "missing" ? observed.raw : moved.raw);
+  try {
+    await unlink(quarantine);
+  } catch {
+    // Best-effort cleanup of the quarantine copy.
+  }
+  return false;
+}
+
+function isStaleObservation(observation: ScopeLockObservation, staleMs: number): boolean {
   if (observation.kind === "missing") return true;
   if (observation.kind === "invalid") {
     return observation.ageMs > Math.min(staleMs, INVALID_LOCK_GRACE_MS);
@@ -126,6 +253,17 @@ function isStaleObservation(observation: Observation, staleMs: number): boolean 
 
 async function isStale(path: string, staleMs: number): Promise<boolean> {
   return isStaleObservation(await observe(path), staleMs);
+}
+
+function isAbandonedReclaim(observation: ScopeLockObservation): boolean {
+  if (observation.kind === "missing") return false;
+  if (observation.kind === "invalid") {
+    return observation.ageMs > Math.min(RECLAIM_STALE_MS, INVALID_LOCK_GRACE_MS);
+  }
+  return (
+    (observation.payload.pid !== process.pid && !isAlive(observation.payload.pid)) ||
+    Date.now() - observation.payload.at > RECLAIM_STALE_MS
+  );
 }
 
 async function tryAcquireReclaim(path: string): Promise<string | undefined> {
@@ -144,33 +282,23 @@ async function tryAcquireReclaim(path: string): Promise<string | undefined> {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
   }
-  // A reclaimer that crashed mid-reclaim must not block reclaim forever.
+  // A reclaimer that crashed mid-reclaim must not block reclaim forever. The
+  // eviction is conditional: if a fresh token replaced the abandoned one after
+  // our observation, it is restored instead of removed.
   const observation = await observe(reclaim);
-  if (observation.kind === "missing") return undefined;
-  const abandoned =
-    observation.kind === "invalid"
-      ? observation.ageMs > Math.min(RECLAIM_STALE_MS, INVALID_LOCK_GRACE_MS)
-      : (observation.payload.pid !== process.pid && !isAlive(observation.payload.pid)) ||
-        Date.now() - observation.payload.at > RECLAIM_STALE_MS;
-  if (abandoned) {
-    try {
-      await rm(reclaim, { force: true });
-    } catch {
-      // Another process may have released or replaced it first.
-    }
+  if (observation.kind !== "missing" && isAbandonedReclaim(observation)) {
+    await evictAbandonedFile(reclaim, isAbandonedReclaim);
   }
   return undefined;
 }
 
+async function reclaimHeld(path: string, nonce: string): Promise<boolean> {
+  const observation = await observe(`${path}.reclaim`);
+  return observation.kind === "payload" && observation.payload.nonce === nonce;
+}
+
 async function releaseReclaim(path: string, nonce: string): Promise<void> {
-  const reclaim = `${path}.reclaim`;
-  const observation = await observe(reclaim);
-  if (observation.kind === "payload" && observation.payload.nonce !== nonce) return;
-  try {
-    await unlink(reclaim);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
+  await releaseOwnedFile(`${path}.reclaim`, nonce);
 }
 
 function delay(ms: number): Promise<void> {
@@ -208,17 +336,14 @@ async function acquireFileLock(path: string, options: Required<ScopeLockOptions>
         let removed = false;
         let missing = false;
         try {
-          const current = await observe(path);
-          missing = current.kind === "missing";
-          if (!missing && isStaleObservation(current, options.staleMs)) {
-            try {
-              await unlink(path);
-              removed = true;
-            } catch (error) {
-              if ((error as NodeJS.ErrnoException).code === "ENOENT") missing = true;
-              // A stale lock we cannot delete falls through to the bounded
-              // wait below so the loop still respects the timeout.
-            }
+          // Re-verify ownership of the reclaim token immediately before the
+          // destructive step: if our token was displaced, let the new holder win.
+          if (await reclaimHeld(path, reclaimNonce)) {
+            const outcome = await evictAbandonedFile(path, (observation) =>
+              isStaleObservation(observation, options.staleMs),
+            );
+            removed = outcome === "evicted";
+            missing = outcome === "missing";
           }
         } finally {
           await releaseReclaim(path, reclaimNonce).catch(() => undefined);
@@ -240,13 +365,7 @@ async function acquireFileLock(path: string, options: Required<ScopeLockOptions>
 }
 
 async function releaseFileLock(path: string, nonce: string): Promise<void> {
-  const observation = await observe(path);
-  if (observation.kind === "payload" && observation.payload.nonce !== nonce) return;
-  try {
-    await unlink(path);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
+  await releaseOwnedFile(path, nonce);
 }
 
 const queues = new Map<string, Promise<unknown>>();

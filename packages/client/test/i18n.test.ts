@@ -29,6 +29,12 @@ describe("panel i18n", () => {
     expect(translate("en", "terminal.error.probe", { message: "boom" })).toContain("boom");
     expect(translate("zh", "terminal.sampling.unsupportedHint")).toContain("固定采样");
     expect(translate("en", "terminal.sampling.unsupportedHint")).toContain("fixed sampling");
+    expect(translate("zh", "os.snapshots.previewSet", { keys: "FOO" })).toBe("将设置：FOO");
+    expect(translate("en", "os.snapshots.previewUnset", { keys: "OLD" })).toBe("Will remove: OLD");
+    expect(translate("zh", "os.snapshots.moreKeys", { keys: "A, B", count: 2 })).toContain("2");
+    expect(translate("en", "os.snapshots.moreKeys", { keys: "A, B", count: 2 })).toBe(
+      "A, B (+2 more)",
+    );
   });
 
   it("switches, persists and toggles the locale", () => {

@@ -3,6 +3,7 @@ import {
   chmod,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   rename,
   rm,
@@ -18,6 +19,8 @@ import { Context } from "@deepseek-ai/cordis";
 import { ErrorCode } from "dsh-env-core";
 import {
   EnvSystemService,
+  MAX_SNAPSHOT_BYTES,
+  evictAbandonedFile,
   guardSystemWrite,
   inspectPathValue,
   listOsSnapshots,
@@ -30,6 +33,7 @@ import {
   readLatestOsSnapshot,
   readOsSnapshot,
   readPosix,
+  releaseOwnedFile,
   scopeLockPath,
   scopeReclaimPath,
   snapshotDir,
@@ -1578,5 +1582,148 @@ describe("R17 expanded and user-directory PATH inspection", () => {
     expect(codes).toContain("expandable-segment");
     expect(codes).not.toContain("user-directory");
     expect(codes).not.toContain("hijack-order");
+  });
+
+  it("R22 appends extraUserDirs on top of environment-derived roots", async () => {
+    const report = await inspectPathValue("win32", "D:\\Tools\\bin;C:\\Windows\\system32", {
+      statPath: async () => ({ isDirectory: () => true, mode: 0o755 }),
+      homeDir: "C:\\Users\\alice",
+      env: { TEMP: "C:\\Users\\alice\\AppData\\Local\\Temp" },
+      extraUserDirs: ["D:\\Tools", "", "D:\\Tools"],
+    });
+    expect(report.risk).toBe("high");
+    expect(report.findings.map((item) => item.code)).toEqual(
+      expect.arrayContaining(["user-directory", "hijack-order"]),
+    );
+  });
+
+  it("R22 service combines configured and per-call extra user roots", async () => {
+    const dataDir = await tempDir("dsh-env-r22-");
+    const deps = writeDeps(dataDir, {
+      readWindows: vi.fn(async () => ({ Path: "D:\\Tools\\bin;C:\\Windows\\system32" })),
+    });
+    const configured = new EnvSystemService(
+      new Context(),
+      { ...config, pathUserDirs: ["D:\\Tools"] },
+      deps,
+    );
+    const fromConfig = await configured.safetyReport();
+    expect(fromConfig.risk).toBe("high");
+    expect(fromConfig.paths[0]!.findings.map((item) => item.code)).toContain("user-directory");
+
+    const plain = new EnvSystemService(new Context(), config, deps);
+    expect((await plain.safetyReport()).risk).toBe("ok");
+    const perCall = await plain.safetyReport({
+      extraUserDirs: [" ", "D:\\Tools", "D:\\Tools", 7 as unknown as string],
+    });
+    expect(perCall.risk).toBe("high");
+    expect(perCall.paths[0]!.findings.map((item) => item.code)).toContain("user-directory");
+  });
+});
+
+describe("R19 conditional lock release and reclaim eviction", () => {
+  it("releases only a token whose nonce still matches", async () => {
+    const dataDir = await tempDir("dsh-env-r19-release-");
+    const path = join(dataDir, "token.lock");
+    await writeFile(path, JSON.stringify({ pid: process.pid, at: Date.now(), nonce: "mine" }));
+    await expect(releaseOwnedFile(path, "other")).resolves.toBe(false);
+    expect(existsSync(path)).toBe(true);
+    await expect(releaseOwnedFile(path, "mine")).resolves.toBe(true);
+    expect(existsSync(path)).toBe(false);
+    await expect(releaseOwnedFile(path, "mine")).resolves.toBe(false);
+  });
+
+  it("restores a fresh token when replacement races with stale eviction", async () => {
+    const dataDir = await tempDir("dsh-env-r19-race-");
+    const path = join(dataDir, "scope.lock");
+    const stale = JSON.stringify({ pid: 2_147_483_647, at: Date.now() - 60_000, nonce: "stale" });
+    const fresh = JSON.stringify({ pid: process.pid, at: Date.now(), nonce: "fresh" });
+    await writeFile(path, stale);
+    const outcome = await evictAbandonedFile(path, async (observation) => {
+      if (observation.kind === "payload" && observation.payload.nonce === "stale") {
+        // Simulate a new writer replacing the stale lock after it was observed.
+        await writeFile(path, fresh);
+        return true;
+      }
+      return false;
+    });
+    expect(outcome).toBe("busy");
+    expect(JSON.parse(await readFile(path, "utf8")).nonce).toBe("fresh");
+    expect((await readdir(dataDir)).filter((name) => name.includes(".evict"))).toEqual([]);
+  });
+
+  it("evicts a truly abandoned token without leaving quarantine files behind", async () => {
+    const dataDir = await tempDir("dsh-env-r19-evict-");
+    const path = scopeLockPath(dataDir, "user");
+    const reclaim = scopeReclaimPath(dataDir, "user");
+    await mkdir(join(dataDir, "os-locks"), { recursive: true });
+    await writeFile(path, JSON.stringify({ pid: 2_147_483_647, at: Date.now(), nonce: "dead" }));
+    await writeFile(reclaim, "{truncated");
+    const old = new Date(Date.now() - 60_000);
+    await utimes(reclaim, old, old);
+    await expect(
+      withScopeLock(dataDir, "user", async () => "recovered", { timeoutMs: 400, retryMs: 10 }),
+    ).resolves.toBe("recovered");
+    expect(await readdir(join(dataDir, "os-locks"))).toEqual([]);
+  });
+});
+
+describe("R20 snapshot record read hardening", () => {
+  it("tightens an existing permissive snapshot directory on POSIX", async () => {
+    if (process.platform === "win32") return;
+    const dataDir = await tempDir("dsh-env-r20-dir-");
+    const dir = snapshotDir(dataDir);
+    await mkdir(dir, { recursive: true, mode: 0o755 });
+    await chmod(dir, 0o755);
+    await loadOrCreateSnapshotKey(dataDir);
+    expect((await stat(dir)).mode & 0o077).toBe(0);
+  });
+
+  it("rejects an oversized snapshot key file", async () => {
+    const dataDir = await tempDir("dsh-env-r20-key-");
+    await mkdir(snapshotDir(dataDir), { recursive: true });
+    await writeFile(snapshotKeyPath(dataDir), "x".repeat(5_000));
+    await expect(loadOrCreateSnapshotKey(dataDir)).rejects.toThrow(/snapshot key file is corrupt/);
+  });
+
+  it("ignores oversized and non-regular snapshot records", async () => {
+    const dataDir = await tempDir("dsh-env-r20-record-");
+    await writeOsSnapshot(dataDir, {
+      scope: "user",
+      platform: "win32",
+      before: { FOO: "1" },
+      changes: { set: ["FOO"], unset: [] },
+    });
+    const record = join(snapshotDir(dataDir), snapshotFileName("user", 1));
+    await writeFile(record, "x".repeat(MAX_SNAPSHOT_BYTES + 1));
+    expect(await listOsSnapshots(dataDir, "user")).toEqual([]);
+    expect(await readOsSnapshot(dataDir, "user", 1)).toBeUndefined();
+    await rm(record, { force: true });
+    await mkdir(record, { recursive: true });
+    expect(await listOsSnapshots(dataDir, "user")).toEqual([]);
+    expect(await readOsSnapshot(dataDir, "user", 1)).toBeUndefined();
+  });
+
+  it("rejects symlinked snapshot files and snapshot directories on POSIX", async () => {
+    if (process.platform === "win32") return;
+    const dataDir = await tempDir("dsh-env-r20-link-");
+    await writeOsSnapshot(dataDir, {
+      scope: "user",
+      platform: "linux",
+      before: { FOO: "1" },
+      changes: { set: ["FOO"], unset: [] },
+    });
+    const dir = snapshotDir(dataDir);
+    const record = join(dir, snapshotFileName("user", 1));
+    const outside = join(dataDir, "outside.json");
+    await rename(record, outside);
+    await symlink(outside, record);
+    expect(await listOsSnapshots(dataDir, "user")).toEqual([]);
+    expect(await readOsSnapshot(dataDir, "user", 1)).toBeUndefined();
+
+    const linkedData = await tempDir("dsh-env-r20-dirlink-");
+    await symlink(dir, snapshotDir(linkedData));
+    expect(await listOsSnapshots(linkedData, "user")).toEqual([]);
+    expect(await readOsSnapshot(linkedData, "user", 1)).toBeUndefined();
   });
 });

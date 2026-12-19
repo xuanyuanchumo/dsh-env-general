@@ -412,3 +412,35 @@ v0.9.71 把“安全管理环境变量与 PATH”从**约定**变成**可执行�
 - 面板与 i18n：新增 `os.snapshots.{refresh,loadFailed,previewing,preview,previewEmpty,confirmHint,warnings,skipped}` 8 组中英键；快照加载失败可刷新重试，预览/恢复告警可见；预览未完成或计划为空时确认按钮禁用，取消/刷新清理预览。
 - 测试：`pnpm test:coverage` **1200 测试 / 87 文件**（core 276、system 248（Windows 243 passed / 5 skipped：5 例 POSIX 专属 `skipIf(win32)`）、runtime 385、tools 123、client 168）；覆盖率 core 95.28/88.77/95.84/96.86、system 93.82/87.00/96.21/96.36、runtime 95.39/90.45/94.83/96.46、tools 97.79/88.40/96.51/99.11、client 96.37/88.04/96.47/98.22（语句/分支/函数/行）。新增 system R14–R17 12 例（含 3 例 POSIX 专属 skip）、tools dryRun 1 例；沙箱断言扩展至 91/91。
 - 仍接受的边界（v0.9.74 更新）：R5 管理员/内核绕过、同用户密钥可读（R14 防链接替换与宽松权限，不防同用户恶意进程同时读取密钥与密文）、Windows ACL 尽力、跨主机共享盘并发、`dataDir` 不可用降级、恢复时内存明文；**v1 明文保留期已由 R14 迁移收敛，不再作为接受项**；PATH 启发式不会自动判定与用户根无关的自建普通绝对目录（可用显式 `userDirs` 扩展）。此外 `scope-lock.ts` 的 `.reclaim` 陈旧清理仍为“观察→rm”，若另一进程恰好在两次系统调用间删除旧令牌并建立新令牌，观察者可能误删新令牌；因持令牌回收还需主锁二次观察且陈旧令牌有 30 s/5 s 宽限、实际触发需同 scope 多进程同时回收，本轮继续登记为已接受边界，后续可改为带条件的所有权校验回收。
+
+## 15. v0.9.75 锁令牌条件回收、快照读取加固与可配置 PATH 用户根（R19–R22）
+
+### 15.1 R19 锁令牌条件释放与隔离校验回收（`system/scope-lock.ts`）
+
+- 新增导出 `evictAbandonedFile(path, isAbandoned)` 与 `releaseOwnedFile(path, nonce)`：陈旧令牌/锁不再直接 `unlink`，而是先 `lstat` 确认为普通文件（目录、符号链接等非普通对象一律 `busy`，不会移动或删除），再原子 `rename` 到唯一隔离路径并重新读取；仅当移动后的内容与判定为陈旧时观察到的 `nonce/pid/at`（或无效原文）一致时才删除并返回 `evicted`，否则用独占硬链接（回退 `wx` 复制）把新令牌恢复到原位并返回 `busy`。
+- 释放主锁与 `.reclaim` 同样走隔离校验：只删除仍带自己 `nonce` 的令牌；若已被替换，保留新令牌并返回 `false`，消除“观察到 missing/旧值后 unlink 误删新令牌”的释放竞态。
+- 回收陈旧主锁前先重新确认 `.reclaim` 仍由自己的 `nonce` 持有；若令牌被移走/替换则放弃破坏性步骤，由新持有者继续。陈旧 `.reclaim` 自身的清理也通过 `evictAbandonedFile`，不再直接 `rm`。
+- 残余说明：极端三重重叠窗口（隔离期间路径又被第三个新令牌占据）下，被移出的旧令牌不覆盖新令牌且其持有者会在删除主锁前校验 reclaim 所有权；不再存在直接 `observe → unlink` 误删新令牌的代码路径。
+
+### 15.2 R20 快照记录读取加固与目录权限收紧（`system/snapshot.ts`）
+
+- 新增 `MAX_SNAPSHOT_BYTES = 4 MiB` 与 `MAX_SNAPSHOT_KEY_BYTES = 4096`；`ensureSnapshotDir` 对已有 POSIX 快照目录若权限宽于 `0700` 尽力 `chmod 0700`。
+- 新增 `readSnapshotFileText(dir, name)`：父目录 `lstat` 拒绝符号链接（读取返回空/跳过），记录文件 `lstat` 拒绝符号链接/非普通文件/超过 4 MiB，POSIX 以 `O_RDONLY | O_NOFOLLOW` 打开并在句柄 `stat` 上二次校验类型与上限；`hasEncryptedSnapshots`、`migrateLegacySnapshots`、`loadRecord` 全部复用该读取器，`listOsSnapshots`/`readOsSnapshot`/`readLatestOsSnapshot` 不再跟随链接读取任意文件。写入/迁移路径仍由 `ensureSnapshotDir` 拒绝符号链接目录；快照根为普通文件（非目录）时 `snapshotNames` 继续抛错以便调用方发现配置错误。
+- 密钥读取在已有 `lstat` + `O_NOFOLLOW` 基础上增加 4096 字节上限；超限密钥直接报 `snapshot key file is corrupt`。
+
+### 15.3 R21 面板预览键名与无障碍 testid（`client/os-panel.ts` / `i18n.ts`）
+
+- 快照 dry-run 预览除计数外展示将要设置/删除的具体键名（最多 8 个，超出以 `os.snapshots.moreKeys` 显示剩余数量），不展示任何值；新增 `os-snapshot-preview-set-<scope>-<rev>` 与 `os-snapshot-preview-unset-<scope>-<rev>` testid。
+- i18n 中英同步新增 `os.snapshots.{previewSet,previewUnset,moreKeys}` 3 组键；预览为空时不渲染键名块，仍保留原有确认/取消/告警语义。
+
+### 15.4 R22 可配置 PATH 用户可写根（`system/{safety,service,sync}.ts`、`tools/env-tools.ts`）
+
+- `inspectPathValue` 选项新增 `extraUserDirs?: readonly string[]`，在默认环境派生根（或显式 `userDirs`）之后追加并做归一化去重；`userDirs` 原有“替代环境派生根”语义保持不变。
+- `Config` 新增 `pathUserDirs?: string[]`（schema 默认 `[]`，最多 32 条、每条去首尾空白且长度不超过 4096，忽略非字符串/空项/重复项）；`EnvSystemService.safetyReport(options?: SafetyReportOptions)` 合并配置根与单次 `extraUserDirs`，将该限制用于真实 `safetyReport` 而不是仅停留在底层 API。
+- `SystemTarget.safetyReport?` 签名接受可选 `SafetyReportOptions`（旧实现无参方法仍兼容）；`env_os action=safety` 新增 `extraUserDirs` 数组参数（宿主 schema 与 execute 双重校验，非法类型报 `E_VALUE_INVALID`），未传时保持无参调用；工具总数仍 44（环境 19）。
+- 该能力把“家目录外自建普通绝对目录需用户评估”的边界变为可配置：配置 `pathUserDirs` 或调用时传 `extraUserDirs` 后，这些根之下的 PATH 段会按 `user-directory` + `hijack-order` 风险报告；未声明的目录仍需用户自行评估。
+
+### 15.5 R19–R22 测试、回执与仍接受边界
+
+- `pnpm test:coverage`：**1210 测试 / 87 文件**（core 276、system 257（Windows 252 passed / 5 skipped：5 例 POSIX 专属）、runtime 385、tools 124、client 168）；覆盖率 core 95.28/88.77/95.84/96.86、system 93.02/86.39/96.34/95.55、runtime 95.39/90.45/94.83/96.46、tools 97.70/88.37/96.53/99.00、client 96.37/88.04/96.47/98.22（语句/分支/函数/行）。新增 system R19 3 例、R20 4 例（其中 2 例 POSIX 专属条件返回）、R22 2 例及 tools R22 1 例。
+- 仍接受的边界（v0.9.75 更新）：管理员/内核级绕过、同用户可读取 `snapshot.key`、Windows ACL 仅尽力、跨主机/共享盘并发、`dataDir` 不可用降级且恢复报错、恢复期间内存明文、PATH 启发式只识别已声明/环境派生的用户根（未配置的自建普通绝对目录仍需用户评估），以及极端并发下隔离期间再被第三个令牌占位的极窄窗口（不覆盖新令牌且回收前二次校验所有权）。v0.9.74 登记的 `.reclaim` 观察→删除 TOCTOU 已由 R19 的条件隔离校验回收收敛并从接受项移除。

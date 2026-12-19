@@ -1,5 +1,5 @@
 import type { SettingsWriteResult } from "dsh-env-core";
-import type { SystemRestoreOptions, SystemRestoreReport, SystemWrite, SystemWriteReport, TerminalReportView, TerminalSampleSummary } from "./service.js";
+import type { SafetyReportOptions, SystemRestoreOptions, SystemRestoreReport, SystemWrite, SystemWriteReport, TerminalReportView, TerminalSampleSummary } from "./service.js";
 import type { SystemSafetyReport } from "./safety.js";
 import type { OsSnapshotMeta } from "./snapshot.js";
 /** Structural view of one OS environment domain. */
@@ -47,7 +47,7 @@ export interface SystemTarget {
         mode?: "clean" | "login";
     }): Promise<SettingsWriteResult>;
     /** Optional read-only safety posture (protected keys, PATH risk). */
-    safetyReport?(): Promise<SystemSafetyReport>;
+    safetyReport?(options?: SafetyReportOptions): Promise<SystemSafetyReport>;
     /** Optional values-free metadata of retained OS snapshots (R9). */
     osSnapshots?(scope?: "user" | "sys"): Promise<OsSnapshotMeta[]>;
     /** Optional guarded restore of one retained OS snapshot (R9). */

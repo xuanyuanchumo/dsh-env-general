@@ -7,6 +7,7 @@ export { Config, EnvSystemService } from "./service.js";
 export type {
   ElevationDeps,
   EnvSystemDeps,
+  SafetyReportOptions,
   SystemRestoreChanges,
   SystemRestoreOptions,
   SystemRestoreReport,
@@ -35,6 +36,8 @@ export {
   LEGACY_OS_SNAPSHOT_VERSION,
   DEFAULT_SNAPSHOT_KEEP,
   MAX_SNAPSHOT_KEEP,
+  MAX_SNAPSHOT_BYTES,
+  MAX_SNAPSHOT_KEY_BYTES,
   snapshotDir,
   snapshotKeyPath,
   snapshotFileName,
@@ -61,11 +64,13 @@ export type {
 export {
   OS_LOCK_DIR,
   DEFAULT_SCOPE_LOCK_OPTIONS,
+  evictAbandonedFile,
+  releaseOwnedFile,
   scopeLockPath,
   scopeReclaimPath,
   withScopeLock,
 } from "./scope-lock.js";
-export type { ScopeLockOptions } from "./scope-lock.js";
+export type { ScopeLockEviction, ScopeLockObservation, ScopeLockOptions } from "./scope-lock.js";
 export {
   countPathSegments,
   detectTerminalShells,

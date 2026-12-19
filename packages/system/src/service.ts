@@ -61,6 +61,22 @@ import {
 } from "./snapshot.js";
 import { withScopeLock, type ScopeLockOptions } from "./scope-lock.js";
 
+/** Keep only bounded, non-empty string roots from config and per-call input. */
+function normalizeExtraUserDirs(configured: unknown, requested: unknown): string[] {
+  const roots: string[] = [];
+  for (const source of [configured, requested]) {
+    if (!Array.isArray(source)) continue;
+    for (const value of source) {
+      if (typeof value !== "string") continue;
+      const trimmed = value.trim();
+      if (!trimmed || trimmed.length > 4_096) continue;
+      if (!roots.includes(trimmed)) roots.push(trimmed);
+      if (roots.length >= 32) return roots;
+    }
+  }
+  return roots;
+}
+
 /** Plugin configuration for system providers. */
 export interface Config {
   /**
@@ -98,6 +114,17 @@ export interface Config {
    * latest snapshot. Credential-like values are stored as digests.
    */
   snapshotKeep?: number;
+  /**
+   * R22: extra user-writable roots (for example `D:\\Tools`) checked by the
+   * PATH risk report in addition to the home directory and environment roots.
+   */
+  pathUserDirs?: string[];
+}
+
+/** Optional read-only safety report inputs that never mutate configuration. */
+export interface SafetyReportOptions {
+  /** Extra user-writable roots for this report only (combined with config). */
+  extraUserDirs?: readonly string[];
 }
 
 /** Schemastery schema of {@link Config}. */
@@ -127,6 +154,9 @@ export const Config: Schema<Config> = Schema.object({
   snapshotKeep: Schema.natural()
     .default(DEFAULT_SNAPSHOT_KEEP)
     .description("Pre-write OS snapshots kept per scope (1-50)"),
+  pathUserDirs: Schema.array(Schema.string())
+    .default([])
+    .description("Extra user-writable roots checked by the PATH risk report"),
 }) as unknown as Schema<Config>;
 
 /** Write request accepted by the provider. */
@@ -868,9 +898,10 @@ export class EnvSystemService extends Service {
    * The report never returns a full PATH value; findings name the segment that
    * triggered them, which is enough to act on in the panel.
    */
-  async safetyReport(): Promise<SystemSafetyReport> {
+  async safetyReport(options: SafetyReportOptions = {}): Promise<SystemSafetyReport> {
     const platform = this.deps.platform;
     const windows = platform === "win32";
+    const extraUserDirs = normalizeExtraUserDirs(this.config.pathUserDirs, options.extraUserDirs);
     const scopes: readonly ("user" | "sys")[] = windows ? ["user", "sys"] : ["user"];
     const paths: ScopePathReport[] = [];
     for (const scope of scopes) {
@@ -891,6 +922,7 @@ export class EnvSystemService extends Service {
         const inspection = await inspectPathValue(platform, values[key]!, {
           limits: DEFAULT_SAFETY_LIMITS,
           ...(this.statPath ? { statPath: this.statPath } : {}),
+          ...(extraUserDirs.length > 0 ? { extraUserDirs } : {}),
         });
         paths.push({ scope, present: true, ...inspection });
       } catch {

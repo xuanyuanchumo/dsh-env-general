@@ -629,6 +629,8 @@ function collectUserRoots(
   options: {
     homeDir?: string;
     userDirs?: readonly string[];
+    /** R22: roots appended in addition to the default or explicit roots. */
+    extraUserDirs?: readonly string[];
     env?: Readonly<Record<string, string | undefined>>;
   },
   windows: boolean,
@@ -657,6 +659,7 @@ function collectUserRoots(
       readEnvValue(env, "DSH_HOME", false),
     );
   }
+  if (options.extraUserDirs !== undefined) raw.push(...options.extraUserDirs);
   const seen = new Set<string>();
   const roots: string[] = [];
   for (const value of raw) {
@@ -700,6 +703,8 @@ export async function inspectPathValue(
     homeDir?: string;
     /** Additional user-writable roots; replaces environment-derived roots. */
     userDirs?: readonly string[];
+    /** R22: user-writable roots added after the default or explicit roots. */
+    extraUserDirs?: readonly string[];
     /** Environment used to expand variable references; defaults to process.env. */
     env?: Readonly<Record<string, string | undefined>>;
   } = {},

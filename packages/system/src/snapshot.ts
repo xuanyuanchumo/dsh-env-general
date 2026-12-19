@@ -28,18 +28,7 @@
 
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import {
-  chmod,
-  link,
-  lstat,
-  mkdir,
-  open,
-  readFile,
-  readdir,
-  rename,
-  rm,
-  unlink,
-} from "node:fs/promises";
+import { chmod, link, lstat, mkdir, open, readdir, rename, rm, unlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { isPathKey } from "dsh-env-core";
 import { isSecretName } from "./sanitize.js";
@@ -60,6 +49,12 @@ export const LEGACY_OS_SNAPSHOT_VERSION = 1;
 /** Revisions kept per scope by default and the hard upper bound. */
 export const DEFAULT_SNAPSHOT_KEEP = 5;
 export const MAX_SNAPSHOT_KEEP = 50;
+
+/** Upper bound for one snapshot record read from disk (4 MiB). */
+export const MAX_SNAPSHOT_BYTES = 4 * 1024 * 1024;
+
+/** Upper bound for the tiny JSON key file. */
+export const MAX_SNAPSHOT_KEY_BYTES = 4_096;
 
 const KEY_VERSION = 1;
 const KEY_BYTES = 32;
@@ -300,6 +295,12 @@ function parseSnapshotKey(text: string): Buffer {
 
 async function snapshotNames(dir: string): Promise<string[]> {
   try {
+    const info = await lstat(dir);
+    // Fail closed on a symlinked snapshot root: reads must never be redirected
+    // outside the plugin data directory. A regular file at the snapshot path is
+    // a real misconfiguration and keeps rejecting so callers can surface it.
+    if (info.isSymbolicLink()) return [];
+    if (!info.isDirectory()) throw new Error("snapshot directory is not a directory");
     return await readdir(dir);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
@@ -307,11 +308,45 @@ async function snapshotNames(dir: string): Promise<string[]> {
   }
 }
 
+async function readSnapshotFileText(dir: string, name: string): Promise<string | undefined> {
+  try {
+    const dirInfo = await lstat(dir);
+    if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) return undefined;
+    const path = join(dir, name);
+    const info = await lstat(path);
+    if (info.isSymbolicLink() || !info.isFile() || info.size > MAX_SNAPSHOT_BYTES) {
+      return undefined;
+    }
+    const flags =
+      process.platform === "win32"
+        ? constants.O_RDONLY
+        : constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
+    let handle;
+    try {
+      handle = await open(path, flags);
+    } catch {
+      return undefined;
+    }
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.size > MAX_SNAPSHOT_BYTES) return undefined;
+      const text = await handle.readFile("utf8");
+      return Buffer.byteLength(text, "utf8") > MAX_SNAPSHOT_BYTES ? undefined : text;
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return undefined;
+  }
+}
+
 async function hasEncryptedSnapshots(dir: string): Promise<boolean> {
   for (const name of await snapshotNames(dir)) {
     if (!name.endsWith(".json")) continue;
     try {
-      const parsed = JSON.parse(await readFile(join(dir, name), "utf8")) as { version?: unknown };
+      const text = await readSnapshotFileText(dir, name);
+      if (text === undefined) continue;
+      const parsed = JSON.parse(text) as { version?: unknown };
       if (parsed?.version === OS_SNAPSHOT_VERSION) return true;
     } catch {
       // A corrupt or partial file cannot be decrypted either way; ignore it.
@@ -320,11 +355,31 @@ async function hasEncryptedSnapshots(dir: string): Promise<boolean> {
   return false;
 }
 
+async function snapshotDirInfo(dir: string) {
+  try {
+    const info = await lstat(dir);
+    if (info.isSymbolicLink()) throw new Error("snapshot directory must not be a symlink");
+    if (!info.isDirectory()) throw new Error("snapshot directory is not a directory");
+    return info;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
 async function ensureSnapshotDir(dir: string): Promise<void> {
   await mkdir(dir, { recursive: true, mode: 0o700 });
-  const info = await lstat(dir);
-  if (info.isSymbolicLink()) throw new Error("snapshot directory must not be a symlink");
-  if (!info.isDirectory()) throw new Error("snapshot directory is not a directory");
+  const info = await snapshotDirInfo(dir);
+  if (info === undefined) throw new Error("snapshot directory is not a directory");
+  // Tighten an existing permissive directory on POSIX, mirroring the key file
+  // hardening in R14. Windows inherits ACLs from the private data directory.
+  if (process.platform !== "win32" && (info.mode & 0o077) !== 0) {
+    try {
+      await chmod(dir, 0o700);
+    } catch {
+      // Best-effort tightening; the private data directory remains the boundary.
+    }
+  }
 }
 
 /**
@@ -368,7 +423,9 @@ async function readSnapshotKeyMaterial(dataDir: string): Promise<Buffer | undefi
   }
   try {
     const opened = await handle.stat();
-    if (!opened.isFile()) throw new Error("snapshot key file is corrupt");
+    if (!opened.isFile() || opened.size > MAX_SNAPSHOT_KEY_BYTES) {
+      throw new Error("snapshot key file is corrupt");
+    }
     return parseSnapshotKey(await handle.readFile("utf8"));
   } finally {
     await handle.close();
@@ -629,10 +686,13 @@ export async function migrateLegacySnapshots(
   const key = existingKey ?? (await loadOrCreateSnapshotKey(dataDir));
   let migrated = 0;
   for (const revision of await existingRevisions(dir, scope)) {
-    const file = join(dir, snapshotFileName(scope, revision));
+    const fileName = snapshotFileName(scope, revision);
+    const file = join(dir, fileName);
+    const text = await readSnapshotFileText(dir, fileName);
+    if (text === undefined) continue;
     let parsed: unknown;
     try {
-      parsed = JSON.parse(await readFile(file, "utf8"));
+      parsed = JSON.parse(text);
     } catch {
       continue;
     }
@@ -770,12 +830,8 @@ async function loadRecord(
   file: string,
   cache: KeyCache,
 ): Promise<{ record: OsSnapshotRecord; bytes: number } | undefined> {
-  let text: string;
-  try {
-    text = await readFile(join(dir, file), "utf8");
-  } catch {
-    return undefined;
-  }
+  const text = await readSnapshotFileText(dir, file);
+  if (text === undefined) return undefined;
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);

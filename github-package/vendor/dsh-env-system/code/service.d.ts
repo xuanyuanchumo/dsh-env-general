@@ -48,6 +48,16 @@ export interface Config {
      * latest snapshot. Credential-like values are stored as digests.
      */
     snapshotKeep?: number;
+    /**
+     * R22: extra user-writable roots (for example `D:\\Tools`) checked by the
+     * PATH risk report in addition to the home directory and environment roots.
+     */
+    pathUserDirs?: string[];
+}
+/** Optional read-only safety report inputs that never mutate configuration. */
+export interface SafetyReportOptions {
+    /** Extra user-writable roots for this report only (combined with config). */
+    extraUserDirs?: readonly string[];
 }
 /** Schemastery schema of {@link Config}. */
 export declare const Config: Schema<Config>;
@@ -292,5 +302,5 @@ export declare class EnvSystemService extends Service {
      * The report never returns a full PATH value; findings name the segment that
      * triggered them, which is enough to act on in the panel.
      */
-    safetyReport(): Promise<SystemSafetyReport>;
+    safetyReport(options?: SafetyReportOptions): Promise<SystemSafetyReport>;
 }

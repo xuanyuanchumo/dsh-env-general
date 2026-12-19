@@ -36,6 +36,10 @@ export declare const LEGACY_OS_SNAPSHOT_VERSION = 1;
 /** Revisions kept per scope by default and the hard upper bound. */
 export declare const DEFAULT_SNAPSHOT_KEEP = 5;
 export declare const MAX_SNAPSHOT_KEEP = 50;
+/** Upper bound for one snapshot record read from disk (4 MiB). */
+export declare const MAX_SNAPSHOT_BYTES: number;
+/** Upper bound for the tiny JSON key file. */
+export declare const MAX_SNAPSHOT_KEY_BYTES = 4096;
 /** Scope names a snapshot can describe. */
 export type OsSnapshotScope = "user" | "sys";
 /** Keys touched by one write; values live only in `before`. */

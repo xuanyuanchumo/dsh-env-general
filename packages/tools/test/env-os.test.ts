@@ -65,6 +65,7 @@ async function harness(input: HarnessOptions = {}) {
     };
   });
   const invalidate = vi.fn();
+  const safetyCalls: Array<{ extraUserDirs?: readonly string[] } | undefined> = [];
   const ctx = new Context();
   const core = new EnvService(
     ctx,
@@ -104,25 +105,28 @@ async function harness(input: HarnessOptions = {}) {
       total: rows.length,
       entries: rows.reduce((total, row) => total + Object.keys(row.values).length, 0),
     }),
-    safetyReport: async () => ({
-      platform,
-      guard: "strict" as const,
-      protectedKeys: platform === "win32" ? ["SystemRoot"] : ["HOME"],
-      limits: { maxValueBytes: 32_767, maxPathBytes: 32_767, warnPathBytes: 8_191 },
-      machineWritable: false,
-      elevated: false,
-      risk: "ok" as const,
-      paths: [
-        {
-          scope: "user" as const,
-          present: true,
-          segments: 2,
-          bytes: 24,
-          risk: "ok" as const,
-          findings: [],
-        },
-      ],
-    }),
+    safetyReport: async (reportOptions?: { extraUserDirs?: readonly string[] }) => {
+      safetyCalls.push(reportOptions);
+      return {
+        platform,
+        guard: "strict" as const,
+        protectedKeys: platform === "win32" ? ["SystemRoot"] : ["HOME"],
+        limits: { maxValueBytes: 32_767, maxPathBytes: 32_767, warnPathBytes: 8_191 },
+        machineWritable: false,
+        elevated: false,
+        risk: "ok" as const,
+        paths: [
+          {
+            scope: "user" as const,
+            present: true,
+            segments: 2,
+            bytes: 24,
+            risk: "ok" as const,
+            findings: [],
+          },
+        ],
+      };
+    },
     osSnapshots: async (scope?: "user" | "sys") => {
       const all = [
         {
@@ -175,7 +179,7 @@ async function harness(input: HarnessOptions = {}) {
   const tool = envTools(ctx, options).find((row) => row.name === "env_os");
   const run = (args: Record<string, unknown>, exec: unknown = {}) =>
     tool!.execute!(args, exec as never) as Promise<Record<string, any>>;
-  return { ctx, core, run, inventory, invalidate };
+  return { ctx, core, run, inventory, invalidate, safetyCalls };
 }
 
 describe("env_os read", () => {
@@ -495,6 +499,17 @@ describe("env_os safety", () => {
     expect(result).toMatchObject({ guard: "strict", risk: "ok", machineWritable: false });
     expect(result.protectedKeys).toContain("SystemRoot");
     expect(result.paths[0]).toMatchObject({ scope: "user", present: true });
+    expect(inventory).not.toHaveBeenCalled();
+  });
+
+  it("R22 forwards validated extraUserDirs to the safety report", async () => {
+    const { run, safetyCalls, inventory } = await harness();
+    await run({ action: "safety", extraUserDirs: ["D:\\Tools", "D:\\Shared"] });
+    expect(safetyCalls.at(-1)).toEqual({ extraUserDirs: ["D:\\Tools", "D:\\Shared"] });
+    await run({ action: "safety" });
+    expect(safetyCalls.at(-1)).toBeUndefined();
+    await expect(run({ action: "safety", extraUserDirs: ["D:\\Tools", 7] })).rejects.toThrow();
+    await expect(run({ action: "safety", extraUserDirs: "D:\\Tools" })).rejects.toThrow();
     expect(inventory).not.toHaveBeenCalled();
   });
 

@@ -106,6 +106,8 @@ export declare function inspectPathValue(platform: NodeJS.Platform, value: strin
     homeDir?: string;
     /** Additional user-writable roots; replaces environment-derived roots. */
     userDirs?: readonly string[];
+    /** R22: user-writable roots added after the default or explicit roots. */
+    extraUserDirs?: readonly string[];
     /** Environment used to expand variable references; defaults to process.env. */
     env?: Readonly<Record<string, string | undefined>>;
 }): Promise<PathInspection>;

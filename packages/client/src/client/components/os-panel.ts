@@ -560,10 +560,20 @@ export function createOsPanel(ui: Ui) {
                 preview?.changes && typeof preview.changes === "object"
                   ? (preview.changes as AnyRecord)
                   : {};
-              const previewSet = Array.isArray(previewChanges.set) ? previewChanges.set.length : 0;
-              const previewUnset = Array.isArray(previewChanges.unset)
-                ? previewChanges.unset.length
-                : 0;
+              const previewSetKeys: string[] = Array.isArray(previewChanges.set)
+                ? previewChanges.set.map(String)
+                : [];
+              const previewUnsetKeys: string[] = Array.isArray(previewChanges.unset)
+                ? previewChanges.unset.map(String)
+                : [];
+              const previewSet = previewSetKeys.length;
+              const previewUnset = previewUnsetKeys.length;
+              const previewKeyText = (keys: string[]): string => {
+                const shown = keys.slice(0, 8).join(", ");
+                return keys.length > 8
+                  ? t("os.snapshots.moreKeys", { keys: shown, count: keys.length - 8 })
+                  : shown;
+              };
               const previewSkipped = Array.isArray(preview?.skippedRedacted)
                 ? preview.skippedRedacted.length
                 : 0;
@@ -644,6 +654,32 @@ export function createOsPanel(ui: Ui) {
                               skipped: previewSkipped,
                             }),
                       ),
+                      previewEmpty
+                        ? null
+                        : previewSetKeys.length > 0
+                          ? h(
+                              "div",
+                              {
+                                "data-testid": `os-snapshot-preview-set-${restoreScope}-${revision}`,
+                              },
+                              t("os.snapshots.previewSet", {
+                                keys: previewKeyText(previewSetKeys),
+                              }),
+                            )
+                          : null,
+                      previewEmpty
+                        ? null
+                        : previewUnsetKeys.length > 0
+                          ? h(
+                              "div",
+                              {
+                                "data-testid": `os-snapshot-preview-unset-${restoreScope}-${revision}`,
+                              },
+                              t("os.snapshots.previewUnset", {
+                                keys: previewKeyText(previewUnsetKeys),
+                              }),
+                            )
+                          : null,
                       previewWarnings.length > 0
                         ? h(
                             "div",

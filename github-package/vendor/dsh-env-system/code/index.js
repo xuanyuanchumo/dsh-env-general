@@ -834,6 +834,7 @@ function collectUserRoots(options, windows, env) {
 		const homePath = readEnvValue(env, "HOMEPATH", true);
 		if (drive && homePath) raw.push(`${drive}${homePath}`);
 	} else raw.push(readEnvValue(env, "HOME", false), readEnvValue(env, "TMPDIR", false), readEnvValue(env, "XDG_DATA_HOME", false), readEnvValue(env, "XDG_CONFIG_HOME", false), readEnvValue(env, "DSH_HOME", false));
+	if (options.extraUserDirs !== void 0) raw.push(...options.extraUserDirs);
 	const seen = /* @__PURE__ */ new Set();
 	const roots = [];
 	for (const value of raw) {
@@ -2593,6 +2594,10 @@ const LEGACY_OS_SNAPSHOT_VERSION = 1;
 /** Revisions kept per scope by default and the hard upper bound. */
 const DEFAULT_SNAPSHOT_KEEP = 5;
 const MAX_SNAPSHOT_KEEP = 50;
+/** Upper bound for one snapshot record read from disk (4 MiB). */
+const MAX_SNAPSHOT_BYTES = 4194304;
+/** Upper bound for the tiny JSON key file. */
+const MAX_SNAPSHOT_KEY_BYTES = 4096;
 const KEY_VERSION = 1;
 const KEY_BYTES = 32;
 const IV_BYTES = 12;
@@ -2686,29 +2691,73 @@ function parseSnapshotKey(text) {
 }
 async function snapshotNames(dir) {
 	try {
+		const info = await lstat(dir);
+		if (info.isSymbolicLink()) return [];
+		if (!info.isDirectory()) throw new Error("snapshot directory is not a directory");
 		return await readdir(dir);
 	} catch (error) {
 		if (error.code === "ENOENT") return [];
 		throw error;
 	}
 }
+async function readSnapshotFileText(dir, name) {
+	try {
+		const dirInfo = await lstat(dir);
+		if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) return void 0;
+		const path = join(dir, name);
+		const info = await lstat(path);
+		if (info.isSymbolicLink() || !info.isFile() || info.size > 4194304) return;
+		const flags = process.platform === "win32" ? constants.O_RDONLY : constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
+		let handle;
+		try {
+			handle = await open(path, flags);
+		} catch {
+			return;
+		}
+		try {
+			const stat = await handle.stat();
+			if (!stat.isFile() || stat.size > 4194304) return void 0;
+			const text = await handle.readFile("utf8");
+			return Buffer.byteLength(text, "utf8") > 4194304 ? void 0 : text;
+		} finally {
+			await handle.close();
+		}
+	} catch {
+		return;
+	}
+}
 async function hasEncryptedSnapshots(dir) {
 	for (const name of await snapshotNames(dir)) {
 		if (!name.endsWith(".json")) continue;
 		try {
-			if (JSON.parse(await readFile(join(dir, name), "utf8"))?.version === 2) return true;
+			const text = await readSnapshotFileText(dir, name);
+			if (text === void 0) continue;
+			if (JSON.parse(text)?.version === 2) return true;
 		} catch {}
 	}
 	return false;
+}
+async function snapshotDirInfo(dir) {
+	try {
+		const info = await lstat(dir);
+		if (info.isSymbolicLink()) throw new Error("snapshot directory must not be a symlink");
+		if (!info.isDirectory()) throw new Error("snapshot directory is not a directory");
+		return info;
+	} catch (error) {
+		if (error.code === "ENOENT") return void 0;
+		throw error;
+	}
 }
 async function ensureSnapshotDir(dir) {
 	await mkdir(dir, {
 		recursive: true,
 		mode: 448
 	});
-	const info = await lstat(dir);
-	if (info.isSymbolicLink()) throw new Error("snapshot directory must not be a symlink");
-	if (!info.isDirectory()) throw new Error("snapshot directory is not a directory");
+	const info = await snapshotDirInfo(dir);
+	if (info === void 0) throw new Error("snapshot directory is not a directory");
+	if (process.platform !== "win32" && (info.mode & 63) !== 0) try {
+		await chmod(dir, 448);
+	} catch {}
 }
 /**
 * Read the key file without following links and tighten POSIX permissions.
@@ -2741,7 +2790,8 @@ async function readSnapshotKeyMaterial(dataDir) {
 		throw error;
 	}
 	try {
-		if (!(await handle.stat()).isFile()) throw new Error("snapshot key file is corrupt");
+		const opened = await handle.stat();
+		if (!opened.isFile() || opened.size > 4096) throw new Error("snapshot key file is corrupt");
 		return parseSnapshotKey(await handle.readFile("utf8"));
 	} finally {
 		await handle.close();
@@ -2949,10 +2999,13 @@ async function migrateLegacySnapshots(dataDir, scopeInput, existingKey) {
 	const key = existingKey ?? await loadOrCreateSnapshotKey(dataDir);
 	let migrated = 0;
 	for (const revision of await existingRevisions(dir, scope)) {
-		const file = join(dir, snapshotFileName(scope, revision));
+		const fileName = snapshotFileName(scope, revision);
+		const file = join(dir, fileName);
+		const text = await readSnapshotFileText(dir, fileName);
+		if (text === void 0) continue;
 		let parsed;
 		try {
-			parsed = JSON.parse(await readFile(file, "utf8"));
+			parsed = JSON.parse(text);
 		} catch {
 			continue;
 		}
@@ -3058,12 +3111,8 @@ async function pruneOsSnapshots(dataDir, scopeInput, keep = 5) {
 	return removed;
 }
 async function loadRecord(dataDir, dir, file, cache) {
-	let text;
-	try {
-		text = await readFile(join(dir, file), "utf8");
-	} catch {
-		return;
-	}
+	const text = await readSnapshotFileText(dir, file);
+	if (text === void 0) return void 0;
 	let parsed;
 	try {
 		parsed = JSON.parse(text);
@@ -3242,25 +3291,122 @@ async function observe(path) {
 		if (error.code === "ENOENT") return { kind: "missing" };
 		return {
 			kind: "invalid",
-			ageMs: Number.POSITIVE_INFINITY
+			ageMs: Number.POSITIVE_INFINITY,
+			raw: ""
 		};
 	}
 	try {
 		const parsed = JSON.parse(text);
 		if (typeof parsed.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0 && typeof parsed.at === "number" && typeof parsed.nonce === "string" && parsed.nonce.length > 0) return {
 			kind: "payload",
-			payload: parsed
+			payload: parsed,
+			raw: text
 		};
 	} catch {}
 	try {
 		const info = await stat(path);
 		return {
 			kind: "invalid",
-			ageMs: Math.max(0, Date.now() - info.mtimeMs)
+			ageMs: Math.max(0, Date.now() - info.mtimeMs),
+			raw: text
 		};
 	} catch {
 		return { kind: "missing" };
 	}
+}
+function sameEntry(left, right) {
+	if (left.kind === "payload" && right.kind === "payload") return left.payload.nonce === right.payload.nonce && left.payload.pid === right.payload.pid && left.payload.at === right.payload.at;
+	if (left.kind === "invalid" && right.kind === "invalid") return left.raw === right.raw;
+	return false;
+}
+/**
+* Put a quarantined token back after a race was detected, without overwriting
+* a token another process created in the meantime. Hard links are exclusive;
+* a `wx` copy is the fallback for filesystems without hard links.
+*/
+async function restoreQuarantined(quarantine, path, raw) {
+	try {
+		await link(quarantine, path);
+		return;
+	} catch (error) {
+		if (error.code === "EEXIST") return;
+	}
+	try {
+		const handle = await open(path, "wx", 384);
+		try {
+			await handle.writeFile(raw, "utf8");
+			await handle.sync();
+		} finally {
+			await handle.close();
+		}
+	} catch {}
+}
+/**
+* Conditionally evict an abandoned lock-like entry.
+*
+* The entry is first observed, then atomically renamed to a unique quarantine
+* path and re-read. Only when the moved bytes still describe the entry that
+* the caller judged abandoned is it deleted; if a fresh token replaced it in
+* between, the fresh token is restored (unless a newer token already took the
+* path) and the call reports `busy`. Unlike a direct `unlink`, a fresh token is
+* never destroyed by a stale observation.
+*/
+async function evictAbandonedFile(path, isAbandoned) {
+	const observed = await observe(path);
+	if (observed.kind === "missing") return "missing";
+	try {
+		if (!(await lstat(path)).isFile()) return "busy";
+	} catch (error) {
+		return error.code === "ENOENT" ? "missing" : "busy";
+	}
+	if (!await isAbandoned(observed)) return "busy";
+	const quarantine = `${path}.${randomUUID()}.evict`;
+	try {
+		await rename(path, quarantine);
+	} catch (error) {
+		return error.code === "ENOENT" ? "missing" : "busy";
+	}
+	const moved = await observe(quarantine);
+	if (sameEntry(observed, moved)) {
+		try {
+			await unlink(quarantine);
+		} catch {}
+		return "evicted";
+	}
+	await restoreQuarantined(quarantine, path, moved.kind === "missing" ? observed.raw : moved.raw);
+	try {
+		await unlink(quarantine);
+	} catch {}
+	return "busy";
+}
+/**
+* Release a lock/token only when `path` still carries `nonce`.
+*
+* The entry is moved to a unique quarantine name and re-read before deletion,
+* so a token another process created after our observation is restored instead
+* of being unlinked.
+*/
+async function releaseOwnedFile(path, nonce) {
+	const observed = await observe(path);
+	if (observed.kind !== "payload" || observed.payload.nonce !== nonce) return false;
+	const quarantine = `${path}.${randomUUID()}.release`;
+	try {
+		await rename(path, quarantine);
+	} catch {
+		return false;
+	}
+	const moved = await observe(quarantine);
+	if (moved.kind === "payload" && moved.payload.nonce === nonce) {
+		try {
+			await unlink(quarantine);
+		} catch {}
+		return true;
+	}
+	await restoreQuarantined(quarantine, path, moved.kind === "missing" ? observed.raw : moved.raw);
+	try {
+		await unlink(quarantine);
+	} catch {}
+	return false;
 }
 function isStaleObservation(observation, staleMs) {
 	if (observation.kind === "missing") return true;
@@ -3269,6 +3415,11 @@ function isStaleObservation(observation, staleMs) {
 }
 async function isStale(path, staleMs) {
 	return isStaleObservation(await observe(path), staleMs);
+}
+function isAbandonedReclaim(observation) {
+	if (observation.kind === "missing") return false;
+	if (observation.kind === "invalid") return observation.ageMs > Math.min(RECLAIM_STALE_MS, INVALID_LOCK_GRACE_MS);
+	return observation.payload.pid !== process.pid && !isAlive(observation.payload.pid) || Date.now() - observation.payload.at > RECLAIM_STALE_MS;
 }
 async function tryAcquireReclaim(path) {
 	const reclaim = `${path}.reclaim`;
@@ -3291,20 +3442,14 @@ async function tryAcquireReclaim(path) {
 		if (error.code !== "EEXIST") throw error;
 	}
 	const observation = await observe(reclaim);
-	if (observation.kind === "missing") return void 0;
-	if (observation.kind === "invalid" ? observation.ageMs > Math.min(RECLAIM_STALE_MS, INVALID_LOCK_GRACE_MS) : observation.payload.pid !== process.pid && !isAlive(observation.payload.pid) || Date.now() - observation.payload.at > RECLAIM_STALE_MS) try {
-		await rm(reclaim, { force: true });
-	} catch {}
+	if (observation.kind !== "missing" && isAbandonedReclaim(observation)) await evictAbandonedFile(reclaim, isAbandonedReclaim);
+}
+async function reclaimHeld(path, nonce) {
+	const observation = await observe(`${path}.reclaim`);
+	return observation.kind === "payload" && observation.payload.nonce === nonce;
 }
 async function releaseReclaim(path, nonce) {
-	const reclaim = `${path}.reclaim`;
-	const observation = await observe(reclaim);
-	if (observation.kind === "payload" && observation.payload.nonce !== nonce) return;
-	try {
-		await unlink(reclaim);
-	} catch (error) {
-		if (error.code !== "ENOENT") throw error;
-	}
+	await releaseOwnedFile(`${path}.reclaim`, nonce);
 }
 function delay(ms) {
 	return new Promise((resolveDelay) => {
@@ -3342,13 +3487,10 @@ async function acquireFileLock(path, options) {
 				let removed = false;
 				let missing = false;
 				try {
-					const current = await observe(path);
-					missing = current.kind === "missing";
-					if (!missing && isStaleObservation(current, options.staleMs)) try {
-						await unlink(path);
-						removed = true;
-					} catch (error) {
-						if (error.code === "ENOENT") missing = true;
+					if (await reclaimHeld(path, reclaimNonce)) {
+						const outcome = await evictAbandonedFile(path, (observation) => isStaleObservation(observation, options.staleMs));
+						removed = outcome === "evicted";
+						missing = outcome === "missing";
 					}
 				} finally {
 					await releaseReclaim(path, reclaimNonce).catch(() => void 0);
@@ -3365,13 +3507,7 @@ async function acquireFileLock(path, options) {
 	}
 }
 async function releaseFileLock(path, nonce) {
-	const observation = await observe(path);
-	if (observation.kind === "payload" && observation.payload.nonce !== nonce) return;
-	try {
-		await unlink(path);
-	} catch (error) {
-		if (error.code !== "ENOENT") throw error;
-	}
+	await releaseOwnedFile(path, nonce);
 }
 const queues = /* @__PURE__ */ new Map();
 /**
@@ -3407,6 +3543,21 @@ async function withScopeLock(dataDir, scope, task, options = {}) {
 	}
 }
 // src/service.ts
+/** Keep only bounded, non-empty string roots from config and per-call input. */
+function normalizeExtraUserDirs(configured, requested) {
+	const roots = [];
+	for (const source of [configured, requested]) {
+		if (!Array.isArray(source)) continue;
+		for (const value of source) {
+			if (typeof value !== "string") continue;
+			const trimmed = value.trim();
+			if (!trimmed || trimmed.length > 4096) continue;
+			if (!roots.includes(trimmed)) roots.push(trimmed);
+			if (roots.length >= 32) return roots;
+		}
+	}
+	return roots;
+}
 /** Schemastery schema of {@link Config}. */
 const Config = Schema.object({
 	allowSystemWrite: Schema.boolean().default(false),
@@ -3417,7 +3568,8 @@ const Config = Schema.object({
 	shellSampleMode: Schema.union(["clean", "login"]).default("clean").volatile().description("clean skips user rc files; login runs the shell's login startup files"),
 	inventoryWarmup: Schema.boolean().default(true),
 	inventoryCacheMs: Schema.natural().default(3e4).volatile().description("Reuse a completed inventory for this many milliseconds"),
-	snapshotKeep: Schema.natural().default(5).description("Pre-write OS snapshots kept per scope (1-50)")
+	snapshotKeep: Schema.natural().default(5).description("Pre-write OS snapshots kept per scope (1-50)"),
+	pathUserDirs: Schema.array(Schema.string()).default([]).description("Extra user-writable roots checked by the PATH risk report")
 });
 /**
 * Invert a failed write against the pre-write snapshot. Keys that existed
@@ -3887,9 +4039,10 @@ var EnvSystemService = class extends Service {
 	* The report never returns a full PATH value; findings name the segment that
 	* triggered them, which is enough to act on in the panel.
 	*/
-	async safetyReport() {
+	async safetyReport(options = {}) {
 		const platform = this.deps.platform;
 		const windows = platform === "win32";
+		const extraUserDirs = normalizeExtraUserDirs(this.config.pathUserDirs, options.extraUserDirs);
 		const scopes = windows ? ["user", "sys"] : ["user"];
 		const paths = [];
 		for (const scope of scopes) try {
@@ -3908,7 +4061,8 @@ var EnvSystemService = class extends Service {
 			}
 			const inspection = await inspectPathValue(platform, values[key], {
 				limits: DEFAULT_SAFETY_LIMITS,
-				...this.statPath ? { statPath: this.statPath } : {}
+				...this.statPath ? { statPath: this.statPath } : {},
+				...extraUserDirs.length > 0 ? { extraUserDirs } : {}
 			});
 			paths.push({
 				scope,
@@ -4065,4 +4219,4 @@ function apply(ctx, config) {
 	const service = new EnvSystemService(ctx, config, { writeWindows: writeWindowsWithBroadcast });
 	ctx.effect(() => service.start(), "dsh-env-system: inventory warmup");
 }
-export { Config, DEFAULT_SAFETY_LIMITS, DEFAULT_SCOPE_LOCK_OPTIONS, DEFAULT_SNAPSHOT_KEEP, ENVIRONMENT_BROADCAST_CHANNEL, EnvSystemService, LEGACY_OS_SNAPSHOT_VERSION, MAX_OS_VALUE_BYTES, MAX_PATH_BYTES, MAX_SNAPSHOT_KEEP, OS_DOMAINS, OS_LOCK_DIR, OS_MERGE_ORDER, OS_SNAPSHOT_DIR, OS_SNAPSHOT_KEY_FILE, OS_SNAPSHOT_VERSION, OsInventoryCache, POSIX_PROFILE_CANDIDATES, POWERSHELL_SAMPLE_COMMAND, REGISTRY_PATHS, SHELL_SAMPLE_CANDIDATES, SHELL_SAMPLE_COMMAND, SHELL_SAMPLE_DEFAULTS, WARN_PATH_BYTES, WINDOWS_EXPANDABLE_KEYS, apply, broadcastWindowsEnvironment, classifyRegistryError, countPathSegments, describeElevation, detectTerminalShells, guardSystemWrite, inspectManagedBlock, inspectPathValue, inspectTerminalProfiles, isElevatedWindows, isExpandableWindowsKey, isProtectedKey, isSecretName, listOsSnapshots, loadOrCreateSnapshotKey, mergeDomains, migrateLegacySnapshots, name, parseOsSnapshot, parsePowerShellProfile, parseRegQuery, parseRegQueryEntries, parseShellProfile, parseShellSample, planOsRestore, posixProfilePath, posixProfileTargets, powershellProfileFiles, protectedKeys, pruneOsSnapshots, readLatestOsSnapshot, readOsDomains, readOsSnapshot, readPosix, readPosixProfiles, readShellProfiles, readWindows, readWindowsShellProfiles, redactSnapshotBefore, registryValueType, runShellCommand, sampleShellCandidates, sampleShellEnvironment, sanitizeEnv, scopeLockPath, scopeReclaimPath, shellProfileFiles, shellSampleArgs, shellSampleChildEnv, snapshotDir, snapshotFileName, snapshotKeyPath, syncSystemScope, syncUserScope, terminalInventory, windowsShellSampleCandidates, withScopeLock, writeOsSnapshot, writePosix, writePosixProfiles, writeWindows, writeWindowsWithBroadcast };
+export { Config, DEFAULT_SAFETY_LIMITS, DEFAULT_SCOPE_LOCK_OPTIONS, DEFAULT_SNAPSHOT_KEEP, ENVIRONMENT_BROADCAST_CHANNEL, EnvSystemService, LEGACY_OS_SNAPSHOT_VERSION, MAX_OS_VALUE_BYTES, MAX_PATH_BYTES, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_KEEP, MAX_SNAPSHOT_KEY_BYTES, OS_DOMAINS, OS_LOCK_DIR, OS_MERGE_ORDER, OS_SNAPSHOT_DIR, OS_SNAPSHOT_KEY_FILE, OS_SNAPSHOT_VERSION, OsInventoryCache, POSIX_PROFILE_CANDIDATES, POWERSHELL_SAMPLE_COMMAND, REGISTRY_PATHS, SHELL_SAMPLE_CANDIDATES, SHELL_SAMPLE_COMMAND, SHELL_SAMPLE_DEFAULTS, WARN_PATH_BYTES, WINDOWS_EXPANDABLE_KEYS, apply, broadcastWindowsEnvironment, classifyRegistryError, countPathSegments, describeElevation, detectTerminalShells, evictAbandonedFile, guardSystemWrite, inspectManagedBlock, inspectPathValue, inspectTerminalProfiles, isElevatedWindows, isExpandableWindowsKey, isProtectedKey, isSecretName, listOsSnapshots, loadOrCreateSnapshotKey, mergeDomains, migrateLegacySnapshots, name, parseOsSnapshot, parsePowerShellProfile, parseRegQuery, parseRegQueryEntries, parseShellProfile, parseShellSample, planOsRestore, posixProfilePath, posixProfileTargets, powershellProfileFiles, protectedKeys, pruneOsSnapshots, readLatestOsSnapshot, readOsDomains, readOsSnapshot, readPosix, readPosixProfiles, readShellProfiles, readWindows, readWindowsShellProfiles, redactSnapshotBefore, registryValueType, releaseOwnedFile, runShellCommand, sampleShellCandidates, sampleShellEnvironment, sanitizeEnv, scopeLockPath, scopeReclaimPath, shellProfileFiles, shellSampleArgs, shellSampleChildEnv, snapshotDir, snapshotFileName, snapshotKeyPath, syncSystemScope, syncUserScope, terminalInventory, windowsShellSampleCandidates, withScopeLock, writeOsSnapshot, writePosix, writePosixProfiles, writeWindows, writeWindowsWithBroadcast };

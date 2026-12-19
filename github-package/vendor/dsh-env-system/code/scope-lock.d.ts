@@ -32,10 +32,49 @@ export interface ScopeLockOptions {
     retryMs?: number;
 }
 export declare const DEFAULT_SCOPE_LOCK_OPTIONS: Required<ScopeLockOptions>;
+/** Payload persisted in a `.lock` or `.reclaim` token file. */
+export interface LockPayload {
+    pid: number;
+    at: number;
+    nonce: string;
+}
 /** Path of the lock file for one scope. */
 export declare function scopeLockPath(dataDir: string, scope: "user" | "sys"): string;
 /** Path of the short-lived token that serializes stale-lock reclaimers. */
 export declare function scopeReclaimPath(dataDir: string, scope: "user" | "sys"): string;
+/** One filesystem observation of a lock or reclaim token. */
+export type ScopeLockObservation = {
+    kind: "missing";
+} | {
+    kind: "invalid";
+    ageMs: number;
+    raw: string;
+} | {
+    kind: "payload";
+    payload: LockPayload;
+    raw: string;
+};
+/** Outcome of attempting to evict an abandoned lock or reclaim token. */
+export type ScopeLockEviction = "missing" | "busy" | "evicted";
+/**
+ * Conditionally evict an abandoned lock-like entry.
+ *
+ * The entry is first observed, then atomically renamed to a unique quarantine
+ * path and re-read. Only when the moved bytes still describe the entry that
+ * the caller judged abandoned is it deleted; if a fresh token replaced it in
+ * between, the fresh token is restored (unless a newer token already took the
+ * path) and the call reports `busy`. Unlike a direct `unlink`, a fresh token is
+ * never destroyed by a stale observation.
+ */
+export declare function evictAbandonedFile(path: string, isAbandoned: (observation: ScopeLockObservation) => boolean | Promise<boolean>): Promise<ScopeLockEviction>;
+/**
+ * Release a lock/token only when `path` still carries `nonce`.
+ *
+ * The entry is moved to a unique quarantine name and re-read before deletion,
+ * so a token another process created after our observation is restored instead
+ * of being unlinked.
+ */
+export declare function releaseOwnedFile(path: string, nonce: string): Promise<boolean>;
 /**
  * Run `task` while holding the per-scope lock for this process and any other
  * host that shares `dataDir`. Same-process callers are serialized by a promise

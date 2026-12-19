@@ -1,5 +1,6 @@
 import type { SettingsWriteResult } from "dsh-env-core";
 import type {
+  SafetyReportOptions,
   SystemRestoreOptions,
   SystemRestoreReport,
   SystemWrite,
@@ -49,7 +50,7 @@ export interface SystemTarget {
     mode?: "clean" | "login";
   }): Promise<SettingsWriteResult>;
   /** Optional read-only safety posture (protected keys, PATH risk). */
-  safetyReport?(): Promise<SystemSafetyReport>;
+  safetyReport?(options?: SafetyReportOptions): Promise<SystemSafetyReport>;
   /** Optional values-free metadata of retained OS snapshots (R9). */
   osSnapshots?(scope?: "user" | "sys"): Promise<OsSnapshotMeta[]>;
   /** Optional guarded restore of one retained OS snapshot (R9). */
