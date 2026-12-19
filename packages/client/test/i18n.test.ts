@@ -35,6 +35,17 @@ describe("panel i18n", () => {
     expect(translate("en", "os.snapshots.moreKeys", { keys: "A, B", count: 2 })).toBe(
       "A, B (+2 more)",
     );
+    expect(translate("en", "edit.pathScopeHint", { scope: "user" })).toContain("user");
+    expect(
+      translate("en", "variables.osWriteTargetHint", {
+        scope: "User",
+        sys: "System",
+        user: "User",
+      }),
+    ).toContain("System");
+    expect(
+      translate("zh", "runtimes.confirm.sys", { envKey: "JAVA_HOME", version: "21" }),
+    ).toContain("合并保留");
   });
 
   it("switches, persists and toggles the locale", () => {

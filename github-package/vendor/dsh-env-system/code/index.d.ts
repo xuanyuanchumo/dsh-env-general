@@ -22,8 +22,8 @@ export type { GuardOptions, GuardedWrite, HardeningLayers, PathFinding, PathFind
 export { OS_DOMAINS, OS_MERGE_ORDER, mergeDomains, parsePowerShellProfile, parseShellProfile, powershellProfileFiles, readOsDomains, readShellProfiles, readWindowsShellProfiles, shellProfileFiles, } from "./domains.js";
 export type { OsDomain, OsDomainDeps, OsDomainRead, ShellProfileRead } from "./domains.js";
 export { OsInventoryCache, type OsInventory, type OsInventoryDeps, type OsInventoryOptions, type OsScanDomainView, type OsScanState, type OsScanTrigger, type OsScanView, } from "./inventory.js";
-export { syncSystemScope, syncUserScope } from "./sync.js";
-export type { ScopeChange, ScopeSyncResult, SystemDomainRead, SystemScope, SystemTarget, } from "./sync.js";
+export { mergeScopePath, syncSystemScope, syncUserScope } from "./sync.js";
+export type { PathMergeInput, PathMergeResult, ScopeChange, ScopePathStrategy, ScopeSyncResult, SystemDomainRead, SystemScope, SystemTarget, } from "./sync.js";
 /** Plugin name used in logs. */
 export declare const name = "dsh-env-system";
 /**

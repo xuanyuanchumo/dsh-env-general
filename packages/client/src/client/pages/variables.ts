@@ -105,7 +105,11 @@ export function createVariablesPage(ui: Ui) {
       h(
         "div",
         { className: "dsh-env-toolbar" },
-        h("div", { className: "dsh-env-section-title" }, `${scopeLabel}变量`),
+        h(
+          "div",
+          { className: "dsh-env-section-title" },
+          variableMode === "system" ? t("variables.systemTitle") : `${scopeLabel}变量`,
+        ),
         h(
           "div",
           { className: "dsh-env-segment", role: "group", "aria-label": "变量视图" },
@@ -176,87 +180,98 @@ export function createVariablesPage(ui: Ui) {
         ),
         h("span", { className: "dsh-env-muted" }, `revision ${data?.revision ?? 0}`),
         h("span", { style: { flex: 1 } }),
-        h(
-          "div",
-          { style: { position: "relative" } },
-          h(
-            "span",
-            { style: { position: "absolute", left: "8px", top: "6px", opacity: 0.55 } },
-            icon("search", 13),
-          ),
-          h("input", {
-            className: "dsh-env-input",
-            "aria-label": "筛选变量",
-            style: { paddingLeft: "26px", width: "170px" },
-            placeholder: variableMode === "effective" ? "筛选键或来源" : "筛选变量",
-            value: filter,
-            onChange: (event: React.ChangeEvent<HTMLInputElement>) => setFilter(event.target.value),
-            onKeyDown: (event: React.KeyboardEvent<HTMLInputElement>) => {
-              if (event.key === "Escape" && filter) {
-                event.preventDefault();
-                setFilter("");
-              }
-            },
-          }),
-        ),
-        h(
-          "select",
-          {
-            className: "dsh-env-input",
-            "aria-label": "筛选类型",
-            value: kindFilter,
-            onChange: (event: React.ChangeEvent<HTMLSelectElement>) =>
-              setKindFilter(event.target.value),
-          },
-          h("option", { value: "all" }, "全部类型"),
-          h("option", { value: "secret" }, "密钥"),
-          h("option", { value: "ref" }, "Vault 引用"),
-          h("option", { value: "path" }, "PATH"),
-          variableMode === "owned" ? h("option", { value: "mask" }, "mask 屏蔽") : null,
-        ),
-        filtering
+        variableMode === "system"
           ? h(
-              "button",
-              {
-                className: "dsh-env-btn ghost",
-                type: "button",
-                onClick: () => {
-                  setFilter("");
-                  setKindFilter("all");
-                },
-                title: "清空筛选",
-              },
-              "清空筛选",
+              "span",
+              { className: "dsh-env-muted", "data-testid": "os-scope-hint" },
+              t("variables.osScopeHint", { scope: scopeLabel }),
             )
-          : null,
-        h(
-          "button",
-          {
-            className: "dsh-env-btn",
-            onClick: openImport,
-            disabled: scopeReadOnly,
-            title: scopeReadOnly ? "系统作用域只读" : "导入 .env",
-          },
-          icon("upload", 13),
-          "导入",
-        ),
-        h(
-          "button",
-          { className: "dsh-env-btn", onClick: openExport },
-          icon("download", 13),
-          "导出",
-        ),
-        h(
-          "button",
-          {
-            className: "dsh-env-btn primary",
-            onClick: openAdd,
-            disabled: scopeReadOnly,
-            title: scopeReadOnly ? "系统作用域只读" : "新增变量",
-          },
-          icon("plus", 14),
-          "新增",
-        ),
+          : h(
+              React.Fragment,
+              null,
+              h(
+                "div",
+                { style: { position: "relative" } },
+                h(
+                  "span",
+                  { style: { position: "absolute", left: "8px", top: "6px", opacity: 0.55 } },
+                  icon("search", 13),
+                ),
+                h("input", {
+                  className: "dsh-env-input",
+                  "aria-label": "筛选变量",
+                  style: { paddingLeft: "26px", width: "170px" },
+                  placeholder: variableMode === "effective" ? "筛选键或来源" : "筛选变量",
+                  value: filter,
+                  onChange: (event: React.ChangeEvent<HTMLInputElement>) =>
+                    setFilter(event.target.value),
+                  onKeyDown: (event: React.KeyboardEvent<HTMLInputElement>) => {
+                    if (event.key === "Escape" && filter) {
+                      event.preventDefault();
+                      setFilter("");
+                    }
+                  },
+                }),
+              ),
+              h(
+                "select",
+                {
+                  className: "dsh-env-input",
+                  "aria-label": "筛选类型",
+                  value: kindFilter,
+                  onChange: (event: React.ChangeEvent<HTMLSelectElement>) =>
+                    setKindFilter(event.target.value),
+                },
+                h("option", { value: "all" }, "全部类型"),
+                h("option", { value: "secret" }, "密钥"),
+                h("option", { value: "ref" }, "Vault 引用"),
+                h("option", { value: "path" }, "PATH"),
+                variableMode === "owned" ? h("option", { value: "mask" }, "mask 屏蔽") : null,
+              ),
+              filtering
+                ? h(
+                    "button",
+                    {
+                      className: "dsh-env-btn ghost",
+                      type: "button",
+                      onClick: () => {
+                        setFilter("");
+                        setKindFilter("all");
+                      },
+                      title: "清空筛选",
+                    },
+                    "清空筛选",
+                  )
+                : null,
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn",
+                  onClick: openImport,
+                  disabled: scopeReadOnly,
+                  title: scopeReadOnly ? "系统作用域只读" : `导入到 ${scopeLabel}`,
+                },
+                icon("upload", 13),
+                "导入",
+              ),
+              h(
+                "button",
+                { className: "dsh-env-btn", onClick: openExport },
+                icon("download", 13),
+                "导出",
+              ),
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn primary",
+                  onClick: openAdd,
+                  disabled: scopeReadOnly,
+                  title: scopeReadOnly ? "系统作用域只读" : `新增到 ${scopeLabel}`,
+                },
+                icon("plus", 14),
+                "新增",
+              ),
+            ),
       ),
       variableMode === "owned" &&
         !data?.partial &&
@@ -312,6 +327,17 @@ export function createVariablesPage(ui: Ui) {
                 "系统作用域是只读的；请切换到用户、Profile 或项目作用域编辑。",
               )
             : null,
+      variableMode === "system"
+        ? h(
+            "div",
+            { className: "dsh-env-banner info", "data-testid": "os-write-target-hint" },
+            t("variables.osWriteTargetHint", {
+              scope: scopeLabel,
+              sys: scopeLabelOf("sys"),
+              user: scopeLabelOf("user"),
+            }),
+          )
+        : null,
       variableMode === "system"
         ? h(OsPanel, { key: scope, scope, callTool, openPlan, refreshToken })
         : variableMode === "owned"

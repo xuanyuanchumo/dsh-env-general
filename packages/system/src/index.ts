@@ -170,9 +170,12 @@ export {
   type OsScanTrigger,
   type OsScanView,
 } from "./inventory.js";
-export { syncSystemScope, syncUserScope } from "./sync.js";
+export { mergeScopePath, syncSystemScope, syncUserScope } from "./sync.js";
 export type {
+  PathMergeInput,
+  PathMergeResult,
   ScopeChange,
+  ScopePathStrategy,
   ScopeSyncResult,
   SystemDomainRead,
   SystemScope,

@@ -266,8 +266,11 @@ export declare class EnvRuntimeService extends Service {
     binaryPath(spec: RuntimeSpec, version: string): Promise<string>;
     /** Version encoded in a managed segment, or its parent for `bin` folders. */
     private versionOfSegment;
-    /** Active version recorded in a scope ledger, if any. */
-    active(spec: RuntimeSpec): Promise<string | undefined>;
+    /** Active version: live OS environment first, then recorded scope ledgers. */
+    active(spec: RuntimeSpec, preloaded?: {
+        sys?: Record<string, string>;
+        user?: Record<string, string>;
+    }): Promise<string | undefined>;
     /** Merge installed versions with remote index rows. */
     versions(id: string, options?: {
         prerelease?: boolean;
@@ -469,6 +472,23 @@ export declare class EnvRuntimeService extends Service {
         removeRoot?: string;
     }): Promise<PathScanSettings>;
     private systemTarget;
+    /** Read one writable OS domain without caching; undefined when unavailable. */
+    private readOsScopeValues;
+    /** Live OS PATH of one scope, when the host exposes the system provider. */
+    private readScopeOsPath;
+    /**
+     * Union a plugin PATH with the live OS PATH. Plugin order stays first so
+     * runtime ordering still works, while OS-only entries are appended once.
+     */
+    private mergePathBaseline;
+    /**
+     * Infer a runtime version from real OS environment values: the family env
+     * key first, then PATH entries under a configured runtime root or named after
+     * the family. This is what makes the panel report the version the system
+     * environment actually exposes instead of a stale plugin ledger.
+     */
+    private versionFromEnvValues;
+    private readOsVersion;
     /** Read the chosen PATH scopes without writing anything. */
     private readPathScopes;
     /**
@@ -495,8 +515,12 @@ export declare class EnvRuntimeService extends Service {
         path: string;
         raw: string;
     } | undefined>;
-    /** Current version of a scope: ledger first, then the env key. */
+    /** Current version of a scope: live OS env for user/sys, then ledger/env key. */
+    private currentWithOs;
+    /** Current version of a scope: live OS env for user/sys, then ledger/env key. */
     current(id: string, scope: string): Promise<string | undefined>;
+    /** Resolve several runtime ids in one scope while reading the OS env once. */
+    currentMany(ids: readonly string[], scope: string): Promise<Record<string, string | undefined>>;
     /** Pin one runtime to an installed version; pass null to unlock. */
     lockVersion(id: string, version: string | null): Promise<{
         runtimeId: string;

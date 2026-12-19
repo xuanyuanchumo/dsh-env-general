@@ -4359,6 +4359,11 @@ var EnvRuntimeService = class extends Service {
 	async list() {
 		await this.loaded;
 		const rows = [];
+		const [sysValues, userValues] = await Promise.all([this.readOsScopeValues("sys"), this.readOsScopeValues("user")]);
+		const osValues = {
+			sys: sysValues,
+			user: userValues
+		};
 		for (const base of this.allSpecs()) {
 			const spec = this.spec(base.id);
 			const installed = await this.installedVersions(spec);
@@ -4383,7 +4388,7 @@ var EnvRuntimeService = class extends Service {
 				envKeyOverride: this.doc.envKeyOverrides?.[spec.id],
 				extraRoots: this.doc.extraRoots?.[spec.id] ?? [],
 				installed,
-				active: await this.active(spec),
+				active: await this.active(spec, osValues),
 				locked: this.doc.locks?.[spec.id],
 				selected: this.isSelected(spec.id),
 				custom: (this.doc.custom ?? []).some((item) => item.id === spec.id),
@@ -4935,14 +4940,26 @@ var EnvRuntimeService = class extends Service {
 		const parent = parts.pop();
 		return parseVersion(base) ?? (parent ? parseVersion(parent) : void 0) ?? base;
 	}
-	/** Active version recorded in a scope ledger, if any. */
-	async active(spec) {
+	/** Active version: live OS environment first, then recorded scope ledgers. */
+	async active(spec, preloaded) {
+		if (preloaded) for (const osScope of ["sys", "user"]) {
+			const values = preloaded[osScope];
+			if (values) {
+				const fromOs = await this.versionFromEnvValues(spec, values);
+				if (fromOs) return fromOs;
+			}
+		}
+		else for (const osScope of ["sys", "user"]) {
+			const fromOs = await this.readOsVersion(spec, osScope);
+			if (fromOs) return fromOs;
+		}
 		const core = this.core();
 		for (const scope of [
 			"project",
 			"session",
 			"profile",
 			"dshGlobal",
+			"sys",
 			"user"
 		]) try {
 			const managed = (await core.ledger(scope)).managed[spec.id];
@@ -5781,8 +5798,11 @@ var EnvRuntimeService = class extends Service {
 	*/
 	async activate(spec, scope, options) {
 		const core = this.core();
+		const scopeKind = scope.split(":", 1)[0];
+		const osScope = scopeKind === "user" || scopeKind === "sys" ? scopeKind : void 0;
+		const osPathBefore = osScope ? await this.readScopeOsPath(osScope) : void 0;
 		const resolved = await core.resolve(scope);
-		const currentPath = resolved.values[keyId("PATH")]?.value ?? "";
+		const currentPath = this.mergePathBaseline(resolved.values[keyId("PATH")]?.value ?? "", osPathBefore);
 		const ledger = await core.ledger(scope);
 		const extra = options.extra;
 		const env = this.activationEnv(resolved.values, ledger.managed, spec, options.home, extra);
@@ -5821,10 +5841,10 @@ var EnvRuntimeService = class extends Service {
 		const before = await this.snapshotRefs(scope);
 		const result = await core.apply(plan.id, options.actor);
 		try {
-			const sync = await this.syncScopeKeys(scope, keys);
+			const sync = await this.syncScopeKeys(scope, keys, { allowPathShrink: false });
 			if (sync && sync.written === false && sync.reason) warnings.push(`系统环境未写入：${sync.reason}`);
 		} catch (error) {
-			const notes = await this.undoActivation(scope, before, keys);
+			const notes = await this.undoActivation(scope, before, keys, osPathBefore);
 			throw this.withNotes(error, notes);
 		}
 		let reported;
@@ -5837,7 +5857,7 @@ var EnvRuntimeService = class extends Service {
 			reported = verification.reported;
 			warnings.push(...verification.warnings);
 		} catch (error) {
-			const notes = await this.undoActivation(scope, before, keys);
+			const notes = await this.undoActivation(scope, before, keys, osPathBefore);
 			throw this.withNotes(error, notes);
 		}
 		return {
@@ -5858,7 +5878,7 @@ var EnvRuntimeService = class extends Service {
 		return error;
 	}
 	/** Best-effort rollback and OS resync; every failure becomes a visible note. */
-	async undoActivation(scope, before, keys) {
+	async undoActivation(scope, before, keys, osPathBefore) {
 		const core = this.core();
 		const notes = [];
 		const ref = await this.newestSnapshot(scope, before);
@@ -5872,9 +5892,20 @@ var EnvRuntimeService = class extends Service {
 		} catch (error) {
 			notes.push(`回滚到 ${ref} 失败：${error.message}`);
 		}
-		await this.syncScopeKeys(scope, keys).catch((error) => {
+		await this.syncScopeKeys(scope, keys, { allowPathShrink: false }).catch((error) => {
 			notes.push(`回滚后同步系统环境失败：${error.message}`);
 		});
+		const scopeKind = scope.split(":", 1)[0];
+		if ((scopeKind === "user" || scopeKind === "sys") && osPathBefore !== void 0) try {
+			if ((await syncSystemScope(this.systemTarget(), scope, [{
+				key: "PATH",
+				value: osPathBefore,
+				strategy: "replace",
+				allowPathShrink: true
+			}]))?.written) notes.push("已恢复操作前的操作系统 PATH");
+		} catch (error) {
+			notes.push(`恢复操作前系统 PATH 失败：${error.message}`);
+		}
 		return notes;
 	}
 	/**
@@ -6076,7 +6107,7 @@ var EnvRuntimeService = class extends Service {
 		};
 	}
 	/** Push changed keys of a user or sys scope into the operating system. */
-	async syncScopeKeys(scope, keys) {
+	async syncScopeKeys(scope, keys, syncOptions = {}) {
 		const kindOfScope = scope.split(":", 1)[0];
 		if (kindOfScope !== "user" && kindOfScope !== "sys") return void 0;
 		const system = this.systemTarget();
@@ -6085,10 +6116,14 @@ var EnvRuntimeService = class extends Service {
 		const byKey = new Map(Object.values(raw).map((entry) => [keyId(entry.key), entry]));
 		const changes = keys.map((key) => {
 			const entry = byKey.get(keyId(key));
-			return entry ? {
+			if (!entry) return { key };
+			const strategy = entry.strategy === "prepend" || entry.strategy === "append" || entry.strategy === "mask" ? entry.strategy : "replace";
+			return {
 				key: entry.key,
-				value: entry.value
-			} : { key };
+				value: entry.value,
+				strategy,
+				...keyId(key) === "PATH" && strategy === "replace" && syncOptions.allowPathShrink === true ? { allowPathShrink: true } : {}
+			};
 		});
 		return syncSystemScope(system, scope, changes);
 	}
@@ -6274,6 +6309,84 @@ var EnvRuntimeService = class extends Service {
 	}
 	systemTarget() {
 		return this.ctx.get?.("envSystem");
+	}
+	/** Read one writable OS domain without caching; undefined when unavailable. */
+	async readOsScopeValues(scope) {
+		const system = this.systemTarget();
+		if (!system) return void 0;
+		if (scope === "sys" && !WINDOWS) return void 0;
+		const capabilities = system.capabilities?.();
+		if (capabilities?.reads && !capabilities.reads.includes(scope)) return void 0;
+		try {
+			return await system.read(scope);
+		} catch {
+			return;
+		}
+	}
+	/** Live OS PATH of one scope, when the host exposes the system provider. */
+	async readScopeOsPath(scope) {
+		const values = await this.readOsScopeValues(scope);
+		if (!values) return void 0;
+		const key = Object.keys(values).find((name) => keyId(name, WINDOWS) === keyId("PATH", WINDOWS));
+		return key === void 0 ? void 0 : values[key];
+	}
+	/**
+	* Union a plugin PATH with the live OS PATH. Plugin order stays first so
+	* runtime ordering still works, while OS-only entries are appended once.
+	*/
+	mergePathBaseline(pluginPath, osPath) {
+		if (!osPath) return pluginPath;
+		if (!pluginPath) return osPath;
+		const merged = splitPath(pluginPath, WINDOWS);
+		const seen = new Set(merged.map((segment) => normalizeSegment(segment, WINDOWS)));
+		for (const segment of splitPath(osPath, WINDOWS)) {
+			const id = normalizeSegment(segment, WINDOWS);
+			if (!id || seen.has(id)) continue;
+			seen.add(id);
+			merged.push(segment);
+		}
+		return joinPath(merged, WINDOWS);
+	}
+	/**
+	* Infer a runtime version from real OS environment values: the family env
+	* key first, then PATH entries under a configured runtime root or named after
+	* the family. This is what makes the panel report the version the system
+	* environment actually exposes instead of a stale plugin ledger.
+	*/
+	async versionFromEnvValues(spec, values) {
+		const envEntry = Object.entries(values).find(([key]) => keyId(key, WINDOWS) === keyId(spec.envKey, WINDOWS));
+		if (envEntry) {
+			const raw = envEntry[1].trim();
+			const base = raw.split(/[\\/]/).filter(Boolean).pop() ?? "";
+			const parsed = parseVersion(raw) ?? parseVersionName(base, spec.id) ?? parseVersion(this.versionOfSegment(raw));
+			if (parsed) return parsed;
+		}
+		const pathEntry = Object.entries(values).find(([key]) => keyId(key, WINDOWS) === keyId("PATH", WINDOWS));
+		if (!pathEntry) return void 0;
+		const roots = [];
+		for (const root of [spec.root, ...spec.installRoots ?? []]) if (root) roots.push(normalizeSegment(resolve(root), WINDOWS));
+		try {
+			roots.push(normalizeSegment(resolve(await this.root(spec)), WINDOWS));
+		} catch {}
+		const family = new RegExp(`^(?:${spec.id}|jdk|java|python|py|node|go|rust|cargo|maven|gradle|nvm|fnm|volta|pyenv|rustup|sdkman)`, "i");
+		for (const rawSegment of splitPath(pathEntry[1], WINDOWS)) {
+			const segment = expandPathValue(rawSegment, values, WINDOWS);
+			if (!segment) continue;
+			const parts = segment.split(/[\\/]/).filter(Boolean);
+			const base = parts.pop() ?? "";
+			const parent = parts.pop() ?? "";
+			const version = parseVersion(base) ?? parseVersionName(base, spec.id) ?? (parent ? parseVersion(parent) ?? parseVersionName(parent, spec.id) : void 0);
+			if (!version) continue;
+			const normalized = normalizeSegment(segment, WINDOWS);
+			const underRoot = roots.some((root) => normalized === root || normalized.startsWith(`${root}${WINDOWS ? "\\" : "/"}`));
+			const named = [base, parent].some((part) => family.test(part));
+			if (underRoot || named) return version;
+		}
+	}
+	async readOsVersion(spec, scope) {
+		const values = await this.readOsScopeValues(scope);
+		if (!values) return void 0;
+		return this.versionFromEnvValues(spec, values);
 	}
 	/** Read the chosen PATH scopes without writing anything. */
 	async readPathScopes(sources, scope) {
@@ -6597,14 +6710,34 @@ var EnvRuntimeService = class extends Service {
 			};
 		}
 	}
-	/** Current version of a scope: ledger first, then the env key. */
-	async current(id, scope) {
+	/** Current version of a scope: live OS env for user/sys, then ledger/env key. */
+	async currentWithOs(id, scope, preloaded) {
 		const spec = this.spec(id);
+		const scopeKind = scope.split(":", 1)[0];
+		if (scopeKind === "user" || scopeKind === "sys") {
+			const values = preloaded ?? await this.readOsScopeValues(scopeKind);
+			if (values) {
+				const fromOs = await this.versionFromEnvValues(spec, values);
+				if (fromOs) return fromOs;
+			}
+		}
 		const core = this.core();
 		const managed = (await core.ledger(scope)).managed[id];
 		if (managed) return this.versionOfSegment(managed);
 		const value = (await core.resolve(scope)).values[keyId(spec.envKey)]?.value;
 		return value ? parseVersion(value) ?? value : void 0;
+	}
+	/** Current version of a scope: live OS env for user/sys, then ledger/env key. */
+	async current(id, scope) {
+		return this.currentWithOs(id, scope);
+	}
+	/** Resolve several runtime ids in one scope while reading the OS env once. */
+	async currentMany(ids, scope) {
+		const scopeKind = scope.split(":", 1)[0];
+		const preloaded = scopeKind === "user" || scopeKind === "sys" ? await this.readOsScopeValues(scopeKind) : void 0;
+		const values = {};
+		for (const id of ids) values[id] = await this.currentWithOs(id, scope, preloaded);
+		return values;
 	}
 	/** Pin one runtime to an installed version; pass null to unlock. */
 	async lockVersion(id, version) {

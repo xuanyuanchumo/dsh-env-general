@@ -1,9 +1,9 @@
 import Schema from "@deepseek-ai/schemastery";
-import { EnvError, ErrorCode, configureSettings, createEntry, defaultDataDir, diffScopeWithOs, formatEnvExport, keyId, liveConfig, runWithSession, toDotenv, updateOwnVolatileSettings, validateKey } from "dsh-env-core";
+import { EnvError, ErrorCode, configureSettings, createEntry, defaultDataDir, diffScopeWithOs, formatEnvExport, isPathKey, keyId, liveConfig, runWithSession, toDotenv, updateOwnVolatileSettings, validateKey } from "dsh-env-core";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { defineTool } from "@deepseek-ai/dsh-tools";
-import { OS_DOMAINS, isSecretName, mergeDomains, readOsDomains, syncSystemScope } from "dsh-env-system";
+import { OS_DOMAINS, isSecretName, mergeDomains, mergeScopePath, readOsDomains, syncSystemScope } from "dsh-env-system";
 // src/present.ts
 function record(raw) {
 	return typeof raw === "object" && raw !== null && !Array.isArray(raw) ? raw : {};
@@ -659,16 +659,24 @@ async function syncEnabled(ctx, scope, options) {
 	if (kind === "sys") return coreOf(ctx).machineWriteAllowed() === true;
 	return kind === "user" && options.syncUserScope;
 }
-async function syncScope(ctx, core, scope, keys, options, removals = []) {
+async function syncScope(ctx, core, scope, keys, options, removals = [], syncOptions = {}) {
 	if (!await syncEnabled(ctx, scope, options)) return void 0;
 	const system = systemOf(ctx);
 	if (!system) return void 0;
-	const { values, warnings } = await materializeEntries(ctx, await core.rawEntries(scope), keys);
+	const raw = await core.rawEntries(scope);
+	const byKey = new Map(Object.values(raw).map((entry) => [keyId(entry.key), entry]));
+	const { values, warnings } = await materializeEntries(ctx, raw, keys);
+	const windows = process.platform === "win32";
 	const changes = [...keys.flatMap((key) => {
 		const value = values.get(key);
-		return value === void 0 ? [] : [{
+		if (value === void 0) return [];
+		const entry = byKey.get(keyId(key));
+		const strategy = entry?.strategy === "prepend" || entry?.strategy === "append" || entry?.strategy === "mask" ? entry.strategy : "replace";
+		return [{
 			key,
-			value
+			value,
+			strategy,
+			...isPathKey(key, windows) && strategy === "replace" && syncOptions.allowPathShrink === true ? { allowPathShrink: true } : {}
 		}];
 	}), ...removals.map((key) => ({ key }))];
 	const result = await syncSystemScope(system, scope, changes);
@@ -748,7 +756,7 @@ async function applyPlan(ctx, core, planId, actor, options) {
 	const keys = plan.diff.filter((row) => row.action !== "remove").map((row) => row.key);
 	const removals = plan.diff.filter((row) => row.action === "remove").map((row) => row.key);
 	try {
-		const mirror = await syncScope(ctx, core, plan.scope, keys, options, removals);
+		const mirror = await syncScope(ctx, core, plan.scope, keys, options, removals, { allowPathShrink: true });
 		return mirror ? {
 			...result,
 			system: mirror
@@ -1265,13 +1273,37 @@ function envTools(ctx, options, shellEnv) {
 			},
 			async execute(args) {
 				const core = coreOf(ctx);
+				const windows = process.platform === "win32";
+				const scopeKind = args.scope.split(":", 1)[0];
+				let strategy = args.strategy;
+				let value = args.value;
+				if (isPathKey(args.key, windows) && (scopeKind === "user" || scopeKind === "sys") && await syncEnabled(ctx, args.scope, options)) {
+					const system = systemOf(ctx);
+					if (system) {
+						const requested = strategy ?? "replace";
+						if (requested === "mask") throw new EnvError(ErrorCode.strategyInvalid, "PATH cannot be masked in an OS-synced scope; use replace, prepend, or append");
+						if (requested === "prepend" || requested === "append") {
+							const osWindows = ((system.capabilities?.())?.platform ?? process.platform) === "win32";
+							const values = await system.read(scopeKind);
+							const merged = mergeScopePath({
+								current: findOsValue(values, args.key, osWindows),
+								value: args.value,
+								strategy: requested,
+								windows: osWindows
+							});
+							if (merged.value === void 0) throw new EnvError(ErrorCode.valueInvalid, merged.warning ?? "PATH value is empty");
+							value = merged.value;
+							strategy = "replace";
+						} else strategy = "replace";
+					}
+				}
 				const setOptions = {
-					strategy: args.strategy,
+					strategy,
 					priority: args.priority,
 					kind: args.secret === true ? "secret" : void 0,
 					actor: "tool:env_set"
 				};
-				const plan = await core.planSet(args.scope, args.key, args.value, setOptions);
+				const plan = await core.planSet(args.scope, args.key, value, setOptions);
 				if (args.dryRun ?? options.dryRunByDefault) return asJson({
 					planId: plan.id,
 					scope: plan.scope,
@@ -1427,7 +1459,7 @@ function envTools(ctx, options, shellEnv) {
 					keys: snapshot.keyCount ?? (snapshot.entries ? Object.keys(snapshot.entries).length : 0)
 				})) });
 				const result = await core.rollback(args.snapshotRef);
-				const mirror = await syncEnabled(ctx, result.scope, options) ? await syncScope(ctx, core, result.scope, result.diff.filter((row) => row.action !== "unchanged" && row.action !== "remove").map((row) => row.key), options, result.diff.filter((row) => row.action === "remove").map((row) => row.key)) : void 0;
+				const mirror = await syncEnabled(ctx, result.scope, options) ? await syncScope(ctx, core, result.scope, result.diff.filter((row) => row.action !== "unchanged" && row.action !== "remove").map((row) => row.key), options, result.diff.filter((row) => row.action === "remove").map((row) => row.key), { allowPathShrink: true }) : void 0;
 				return asJson(mirror ? {
 					...result,
 					system: mirror
@@ -2015,9 +2047,10 @@ function runtimeTools(ctx) {
 			async execute(args) {
 				const runtime = runtimeOf(ctx);
 				const rows = await runtime.list();
+				const scoped = args.scope ? typeof runtime.currentMany === "function" ? await runtime.currentMany(rows.map((row) => row.id), args.scope) : void 0 : void 0;
 				return asJson({ runtimes: args.scope ? await Promise.all(rows.map(async (row) => ({
 					...row,
-					scopeVersion: await runtime.current(row.id, args.scope)
+					scopeVersion: scoped ? scoped[row.id] : await runtime.current(row.id, args.scope)
 				}))) : rows });
 			}
 		}),

@@ -32,7 +32,7 @@ const BROADCAST_SCRIPT = [
   "Add-Type -Namespace DshEnvBroadcast -Name Native -MemberDefinition $sig",
   "$channel=$env:DSH_ENV_BROADCAST_CHANNEL; if(-not $channel){$channel='Environment'}",
   "$result=[UIntPtr]::Zero",
-  "[void][DshEnvBroadcast.Native]::SendMessageTimeout([IntPtr]0xffff,0x001A,[UIntPtr]::Zero,$channel,2,5000,[ref]$result)",
+  "[void][DshEnvBroadcast.Native]::SendMessageTimeout([IntPtr]0xffff,0x001A,[UIntPtr]::Zero,$channel,2,100,[ref]$result)",
 ].join("; ");
 
 /**
@@ -51,7 +51,10 @@ export async function broadcastWindowsEnvironment(
     ["-NoProfile", "-NonInteractive", "-Command", BROADCAST_SCRIPT],
     {
       env: { ...cleanEnv(), DSH_ENV_BROADCAST_CHANNEL: channel },
-      timeout: 8_000,
+      // The timeout parameter is applied per top-level window; a desktop with many
+      // hung windows multiplies it several-fold. Keep the wait short (best-effort)
+      // while leaving enough time for cold Add-Type compilation.
+      timeout: 10_000,
       windowsHide: true,
     },
   );

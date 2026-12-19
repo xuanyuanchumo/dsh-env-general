@@ -145,12 +145,20 @@ function byteLength(value: string): number {
 export interface GuardedWrite {
   set: Record<string, string>;
   unset: readonly string[];
+  /**
+   * Explicit opt-in for an intentional large PATH shrink (snapshot restore or
+   * user-confirmed replace). Runtime activation and merged syncs leave it
+   * unset so a broken merge can never truncate the OS PATH silently.
+   */
+  allowPathShrink?: boolean;
 }
 
 /** Options accepted by {@link guardSystemWrite}. */
 export interface GuardOptions {
   limits?: SafetyLimits;
   protectCriticalKeys?: boolean;
+  /** See {@link GuardedWrite.allowPathShrink}. */
+  allowPathShrink?: boolean;
 }
 
 /**
@@ -267,7 +275,11 @@ export function guardSystemWrite(
 
   const pathKey = Object.keys(changes.set).find((key) => isPathKey(key, windows));
   if (pathKey !== undefined) {
-    warnings.push(...guardPathTransition(platform, before, changes.set[pathKey]!, limits));
+    warnings.push(
+      ...guardPathTransition(platform, before, changes.set[pathKey]!, limits, {
+        allowPathShrink: options.allowPathShrink === true || changes.allowPathShrink === true,
+      }),
+    );
   }
 
   return warnings;
@@ -344,6 +356,7 @@ function guardPathTransition(
   before: Readonly<Record<string, string>>,
   nextValue: string,
   limits: SafetyLimits,
+  options: { allowPathShrink?: boolean } = {},
 ): string[] {
   const windows = windowsOf(platform);
   const warnings: string[] = [];
@@ -366,6 +379,7 @@ function guardPathTransition(
   }
 
   const beforeValue = findPathValue(before, windows) ?? "";
+  const beforeList = splitPath(beforeValue, windows);
   const beforeSegments = segmentSet(beforeValue, windows);
   const nextSegments = splitPath(nextValue, windows);
 
@@ -428,6 +442,28 @@ function guardPathTransition(
         details: { reason: "path-critical-segment", segment },
       });
     }
+  }
+
+  // R23: a PATH rewrite must not collapse most of the existing entries. This
+  // catches a raw prepend/append value or a composition baseline bug before it
+  // reaches the registry. Explicit replace/restore flows opt in.
+  if (
+    options.allowPathShrink !== true &&
+    beforeList.length >= 2 &&
+    nextSegments.length < beforeList.length &&
+    (nextSegments.length <= 1 || nextSegments.length * 3 <= beforeList.length)
+  ) {
+    throw new EnvError(
+      ErrorCode.unsafeWrite,
+      `refusing to shrink PATH from ${beforeList.length} to ${nextSegments.length} segments; write the merged value or opt in explicitly`,
+      {
+        details: {
+          reason: "path-shrink",
+          before: beforeList.length,
+          after: nextSegments.length,
+        },
+      },
+    );
   }
 
   // R16: surface risky segments that stay ahead of the first system directory

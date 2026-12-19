@@ -2201,10 +2201,12 @@
     }
     // src/client/components/edit-modal.ts
     function createEditModal(ui) {
-      const { React, h, useState, callTool, Modal, t } = ui;
+      const { React, h, useState, callTool, Modal, t, scopeLabelOf } = ui;
       function EditModal(props) {
         const { scope, initial, title, onClose, onPlan } = props;
         const maskedInitial = initial?.masked === true;
+        const scopeKind = String(scope).split(":", 1)[0];
+        const osScope = scopeKind === "user" || scopeKind === "sys";
         const [key, setKey] = useState(initial?.key || "");
         const [value, setValue] = useState(maskedInitial ? "" : initial?.value || "");
         const [secret, setSecret] = useState(initial?.kind === "secret");
@@ -2278,7 +2280,7 @@
             "div",
             { className: "dsh-env-field" },
             h("label", null, "作用域"),
-            h("div", { className: "dsh-env-code" }, scope),
+            h("div", { className: "dsh-env-code" }, `${scopeLabelOf(scope)} · ${scope}`),
           ),
           initial?.inherited
             ? h(
@@ -2301,10 +2303,17 @@
               disabled: Boolean(initial),
               onChange: (event) => {
                 const nextKey = String(event.target.value);
-                setKey(nextKey);
+                const wasPath = key.trim().toUpperCase() === "PATH";
                 const nextIsPath = nextKey.trim().toUpperCase() === "PATH";
+                setKey(nextKey);
                 setStrategy((current) => {
-                  if (nextIsPath) return current;
+                  if (nextIsPath) {
+                    if (!wasPath && !initial) return "append";
+                    if (osScope && current === "mask") return "append";
+                    return ["replace", "prepend", "append", "mask"].includes(current)
+                      ? current
+                      : "append";
+                  }
                   return current === "replace" || current === "mask" ? current : "replace";
                 });
               },
@@ -2324,10 +2333,10 @@
               },
               (isPathKey
                 ? [
-                    ["replace", "replace · 整体替换"],
-                    ["prepend", "prepend · 前置于下层"],
-                    ["append", "append · 追加到下层之后"],
-                    ["mask", "mask · 屏蔽下层全部 PATH"],
+                    ...(osScope ? [] : [["mask", "mask · 屏蔽下层全部 PATH"]]),
+                    ["replace", t("edit.pathModeReplace")],
+                    ["prepend", t("edit.pathModePrepend")],
+                    ["append", t("edit.pathModeAppend")],
                   ]
                 : [
                     ["replace", "replace · 覆盖上层值"],
@@ -2349,6 +2358,28 @@
                   "div",
                   { className: "dsh-env-muted" },
                   "mask 是显式墓碑：下层同名变量不会生效；更上层仍可重新定义。",
+                )
+              : null,
+            isPathKey && osScope
+              ? h(
+                  "div",
+                  {
+                    className: "dsh-env-banner",
+                    "data-testid": "edit-path-scope-hint",
+                    style: { marginTop: "8px" },
+                  },
+                  t("edit.pathScopeHint", { scope: scopeLabelOf(scope) }),
+                )
+              : null,
+            isPathKey && osScope && strategy === "replace"
+              ? h(
+                  "div",
+                  {
+                    className: "dsh-env-banner",
+                    "data-testid": "edit-path-replace-warning",
+                    style: { marginTop: "8px" },
+                  },
+                  t("edit.pathReplaceWarning"),
                 )
               : null,
           ),
@@ -9639,6 +9670,29 @@
         "edit.maskedRequired": "请输入新的密钥值（当前值已掩码，不会沿用旧值）。",
         "edit.maskedPlaceholder": "当前密钥已掩码；请输入新值",
         "edit.maskedHint": "当前值不会回显；保存会用这里输入的新值替换旧密钥，留空不会保留旧值。",
+        "edit.pathModeReplace": "replace · 整体替换（移除未包含的现有项）",
+        "edit.pathModePrepend": "prepend · 前置到现有 PATH（保留现有项）",
+        "edit.pathModeAppend": "append · 追加到现有 PATH（保留现有项）",
+        "edit.pathScopeHint":
+          "PATH 会同步到操作系统{scope}环境变量。append / prepend 会读取当前 PATH 并保留现有项；replace 才会整体替换。",
+        "edit.pathReplaceWarning":
+          "整体替换会移除未包含的现有 PATH 段。建议改用 append 或 prepend；生成计划后请核对完整 PATH 再确认。",
+        "variables.systemTitle": "系统值（操作系统环境）",
+        "variables.osScopeHint": "插件对照作用域：{scope}（此页不直接写入插件作用域）",
+        "variables.osWriteTargetHint":
+          "此处显示操作系统实际环境并与「{scope}」对照，不直接写入插件作用域。要修改系统环境变量或系统 PATH，请在顶部切换到「{sys}」作用域（需在概览开启机器级写入并以管理员运行 DSH）；要修改当前用户环境，请切换到「{user}」作用域后新增或编辑变量。",
+        "runtimes.confirm.user":
+          "将用户作用域的 PATH 与 {envKey} 指向 {version}；PATH 会合并保留现有用户 PATH 并同步到用户环境变量。",
+        "runtimes.confirm.sys":
+          "将系统作用域的 PATH 与 {envKey} 指向 {version}；PATH 会合并保留现有系统项，需要已开启机器级写入并以管理员运行 DSH。",
+        "runtimes.confirm.scope":
+          "将 {scope} 的 PATH 与 {envKey} 指向 {version}（仅影响插件内该作用域）。",
+        "runtimes.source.sys": "来自操作系统系统环境变量",
+        "runtimes.source.user": "来自操作系统用户环境变量",
+        "runtimes.source.scope": "来自当前插件作用域",
+        "runtimes.active": "当前生效",
+        "runtimes.activeSuffix.sys": " · 系统环境",
+        "runtimes.activeSuffix.user": " · 用户环境",
         "variables.effectiveShown": "已加载 {shown} / {total} 条生效变量。",
         "variables.loadMore": "加载更多",
         "variables.hide": "隐藏",
@@ -9942,6 +9996,30 @@
         "edit.maskedPlaceholder": "Current secret is masked; enter a new value",
         "edit.maskedHint":
           "The current value is not echoed. Saving replaces the old secret with the value entered here; leaving it blank does not keep the old value.",
+        "edit.pathModeReplace": "replace · Replace the whole value (drops entries not included)",
+        "edit.pathModePrepend": "prepend · Prepend to the existing PATH (keeps existing entries)",
+        "edit.pathModeAppend": "append · Append to the existing PATH (keeps existing entries)",
+        "edit.pathScopeHint":
+          "PATH is mirrored to the operating system {scope} environment. append / prepend read the current PATH and keep existing entries; only replace swaps the whole value.",
+        "edit.pathReplaceWarning":
+          "Replacing removes existing PATH entries not included above. Prefer append or prepend; review the full PATH in the generated plan before confirming.",
+        "variables.systemTitle": "System values (OS environment)",
+        "variables.osScopeHint":
+          "Plugin comparison scope: {scope} (edits here never write the plugin scope)",
+        "variables.osWriteTargetHint":
+          "This view shows the live OS environment next to the “{scope}” scope and never writes the plugin scope. To change system variables or system PATH, switch to the “{sys}” scope above (enable machine-level writes in Overview and run DSH as administrator); to change the current user environment, switch to the “{user}” scope and add or edit variables.",
+        "runtimes.confirm.user":
+          "Point the user-scope PATH and {envKey} to {version}; PATH is merged with the existing user PATH and mirrored to the user environment.",
+        "runtimes.confirm.sys":
+          "Point the system-scope PATH and {envKey} to {version}; PATH is merged with existing system entries and requires machine-level writes enabled and DSH running as administrator.",
+        "runtimes.confirm.scope":
+          "Point the {scope} scope PATH and {envKey} to {version} (plugin scope only).",
+        "runtimes.source.sys": "From the operating system environment",
+        "runtimes.source.user": "From the operating system user environment",
+        "runtimes.source.scope": "From the current plugin scope",
+        "runtimes.active": "Active now",
+        "runtimes.activeSuffix.sys": " · system environment",
+        "runtimes.activeSuffix.user": " · user environment",
         "variables.effectiveShown": "Loaded {shown} of {total} effective variables.",
         "variables.loadMore": "Load more",
         "variables.hide": "Hide",
@@ -11447,7 +11525,7 @@
     var OVERVIEW_ALL_SECTIONS = ["runtimes", "projects", "jobs", "diagnostics", "journal"];
     // src/client/pages/runtimes.ts
     function createRuntimePage(ui) {
-      const { React, h, icon, badge, useState } = ui;
+      const { React, h, icon, badge, useState, t } = ui;
       return function RuntimePage(props) {
         const {
           data,
@@ -12004,7 +12082,21 @@
                                         message:
                                           row.locked && row.locked !== version
                                             ? `${row.id} 已锁定到 ${row.locked}。切换将显式覆盖锁定，请确认。`
-                                            : `将 ${scope} 的 PATH 与 ${row.envKey} 指向 ${version}；user 作用域会同步到操作系统。`,
+                                            : scope.split(":", 1)[0] === "sys"
+                                              ? t("runtimes.confirm.sys", {
+                                                  envKey: row.envKey,
+                                                  version,
+                                                })
+                                              : scope.split(":", 1)[0] === "user"
+                                                ? t("runtimes.confirm.user", {
+                                                    envKey: row.envKey,
+                                                    version,
+                                                  })
+                                                : t("runtimes.confirm.scope", {
+                                                    scope,
+                                                    envKey: row.envKey,
+                                                    version,
+                                                  }),
                                         confirmLabel:
                                           row.locked && row.locked !== version
                                             ? "覆盖并切换"
@@ -12048,8 +12140,21 @@
                         row.scopeVersion || row.active
                           ? h(
                               "span",
-                              { className: "dsh-env-muted" },
-                              `当前生效 ${row.scopeVersion || row.active}`,
+                              {
+                                className: "dsh-env-muted",
+                                title:
+                                  scope.split(":", 1)[0] === "sys"
+                                    ? t("runtimes.source.sys")
+                                    : scope.split(":", 1)[0] === "user"
+                                      ? t("runtimes.source.user")
+                                      : t("runtimes.source.scope"),
+                              },
+                              `${t("runtimes.active")} ${row.scopeVersion || row.active}` +
+                                (scope.split(":", 1)[0] === "sys"
+                                  ? t("runtimes.activeSuffix.sys")
+                                  : scope.split(":", 1)[0] === "user"
+                                    ? t("runtimes.activeSuffix.user")
+                                    : ""),
                             )
                           : h("span", { className: "dsh-env-muted" }, "尚未激活"),
                         h(
@@ -14028,7 +14133,11 @@
           h(
             "div",
             { className: "dsh-env-toolbar" },
-            h("div", { className: "dsh-env-section-title" }, `${scopeLabel}变量`),
+            h(
+              "div",
+              { className: "dsh-env-section-title" },
+              variableMode === "system" ? t("variables.systemTitle") : `${scopeLabel}变量`,
+            ),
             h(
               "div",
               {
@@ -14102,99 +14211,112 @@
             ),
             h("span", { className: "dsh-env-muted" }, `revision ${data?.revision ?? 0}`),
             h("span", { style: { flex: 1 } }),
-            h(
-              "div",
-              { style: { position: "relative" } },
-              h(
-                "span",
-                {
-                  style: {
-                    position: "absolute",
-                    left: "8px",
-                    top: "6px",
-                    opacity: 0.55,
-                  },
-                },
-                icon("search", 13),
-              ),
-              h("input", {
-                className: "dsh-env-input",
-                "aria-label": "筛选变量",
-                style: {
-                  paddingLeft: "26px",
-                  width: "170px",
-                },
-                placeholder: variableMode === "effective" ? "筛选键或来源" : "筛选变量",
-                value: filter,
-                onChange: (event) => setFilter(event.target.value),
-                onKeyDown: (event) => {
-                  if (event.key === "Escape" && filter) {
-                    event.preventDefault();
-                    setFilter("");
-                  }
-                },
-              }),
-            ),
-            h(
-              "select",
-              {
-                className: "dsh-env-input",
-                "aria-label": "筛选类型",
-                value: kindFilter,
-                onChange: (event) => setKindFilter(event.target.value),
-              },
-              h("option", { value: "all" }, "全部类型"),
-              h("option", { value: "secret" }, "密钥"),
-              h("option", { value: "ref" }, "Vault 引用"),
-              h("option", { value: "path" }, "PATH"),
-              variableMode === "owned" ? h("option", { value: "mask" }, "mask 屏蔽") : null,
-            ),
-            filtering
+            variableMode === "system"
               ? h(
-                  "button",
+                  "span",
                   {
-                    className: "dsh-env-btn ghost",
-                    type: "button",
-                    onClick: () => {
-                      setFilter("");
-                      setKindFilter("all");
-                    },
-                    title: "清空筛选",
+                    className: "dsh-env-muted",
+                    "data-testid": "os-scope-hint",
                   },
-                  "清空筛选",
+                  t("variables.osScopeHint", { scope: scopeLabel }),
                 )
-              : null,
-            h(
-              "button",
-              {
-                className: "dsh-env-btn",
-                onClick: openImport,
-                disabled: scopeReadOnly,
-                title: scopeReadOnly ? "系统作用域只读" : "导入 .env",
-              },
-              icon("upload", 13),
-              "导入",
-            ),
-            h(
-              "button",
-              {
-                className: "dsh-env-btn",
-                onClick: openExport,
-              },
-              icon("download", 13),
-              "导出",
-            ),
-            h(
-              "button",
-              {
-                className: "dsh-env-btn primary",
-                onClick: openAdd,
-                disabled: scopeReadOnly,
-                title: scopeReadOnly ? "系统作用域只读" : "新增变量",
-              },
-              icon("plus", 14),
-              "新增",
-            ),
+              : h(
+                  React.Fragment,
+                  null,
+                  h(
+                    "div",
+                    { style: { position: "relative" } },
+                    h(
+                      "span",
+                      {
+                        style: {
+                          position: "absolute",
+                          left: "8px",
+                          top: "6px",
+                          opacity: 0.55,
+                        },
+                      },
+                      icon("search", 13),
+                    ),
+                    h("input", {
+                      className: "dsh-env-input",
+                      "aria-label": "筛选变量",
+                      style: {
+                        paddingLeft: "26px",
+                        width: "170px",
+                      },
+                      placeholder: variableMode === "effective" ? "筛选键或来源" : "筛选变量",
+                      value: filter,
+                      onChange: (event) => setFilter(event.target.value),
+                      onKeyDown: (event) => {
+                        if (event.key === "Escape" && filter) {
+                          event.preventDefault();
+                          setFilter("");
+                        }
+                      },
+                    }),
+                  ),
+                  h(
+                    "select",
+                    {
+                      className: "dsh-env-input",
+                      "aria-label": "筛选类型",
+                      value: kindFilter,
+                      onChange: (event) => setKindFilter(event.target.value),
+                    },
+                    h("option", { value: "all" }, "全部类型"),
+                    h("option", { value: "secret" }, "密钥"),
+                    h("option", { value: "ref" }, "Vault 引用"),
+                    h("option", { value: "path" }, "PATH"),
+                    variableMode === "owned" ? h("option", { value: "mask" }, "mask 屏蔽") : null,
+                  ),
+                  filtering
+                    ? h(
+                        "button",
+                        {
+                          className: "dsh-env-btn ghost",
+                          type: "button",
+                          onClick: () => {
+                            setFilter("");
+                            setKindFilter("all");
+                          },
+                          title: "清空筛选",
+                        },
+                        "清空筛选",
+                      )
+                    : null,
+                  h(
+                    "button",
+                    {
+                      className: "dsh-env-btn",
+                      onClick: openImport,
+                      disabled: scopeReadOnly,
+                      title: scopeReadOnly ? "系统作用域只读" : `导入到 ${scopeLabel}`,
+                    },
+                    icon("upload", 13),
+                    "导入",
+                  ),
+                  h(
+                    "button",
+                    {
+                      className: "dsh-env-btn",
+                      onClick: openExport,
+                    },
+                    icon("download", 13),
+                    "导出",
+                  ),
+                  h(
+                    "button",
+                    {
+                      className: "dsh-env-btn primary",
+                      onClick: openAdd,
+                      disabled: scopeReadOnly,
+                      title: scopeReadOnly ? "系统作用域只读" : `新增到 ${scopeLabel}`,
+                    },
+                    icon("plus", 14),
+                    "新增",
+                  ),
+                ),
           ),
           variableMode === "owned" &&
             !data?.partial &&
@@ -14250,6 +14372,20 @@
                     "系统作用域是只读的；请切换到用户、Profile 或项目作用域编辑。",
                   )
                 : null,
+          variableMode === "system"
+            ? h(
+                "div",
+                {
+                  className: "dsh-env-banner info",
+                  "data-testid": "os-write-target-hint",
+                },
+                t("variables.osWriteTargetHint", {
+                  scope: scopeLabel,
+                  sys: scopeLabelOf("sys"),
+                  user: scopeLabelOf("user"),
+                }),
+              )
+            : null,
           variableMode === "system"
             ? h(OsPanel, {
                 key: scope,

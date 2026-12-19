@@ -35,11 +35,19 @@ export function runtimeTools(ctx: Context): ToolDefinition[] {
       async execute(args) {
         const runtime = runtimeOf(ctx);
         const rows = await runtime.list();
+        const scoped = args.scope
+          ? typeof runtime.currentMany === "function"
+            ? await runtime.currentMany(
+                rows.map((row) => row.id),
+                args.scope,
+              )
+            : undefined
+          : undefined;
         const withScope = args.scope
           ? await Promise.all(
               rows.map(async (row) => ({
                 ...row,
-                scopeVersion: await runtime.current(row.id, args.scope!),
+                scopeVersion: scoped ? scoped[row.id] : await runtime.current(row.id, args.scope!),
               })),
             )
           : rows;

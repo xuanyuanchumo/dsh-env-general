@@ -65,6 +65,8 @@ export declare const Config: Schema<Config>;
 export interface SystemWrite {
     set: Record<string, string>;
     unset: readonly string[];
+    /** Explicit opt-in for a large intentional PATH shrink (restore/replace). */
+    allowPathShrink?: boolean;
 }
 /** Injectable OS adapters, primarily for hermetic tests. */
 export interface EnvSystemDeps {

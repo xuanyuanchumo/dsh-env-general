@@ -185,6 +185,23 @@ describe("runtime tool surface", () => {
     )) as { runtimes: Array<{ scopeVersion?: string }> };
     expect(scoped.runtimes[0]?.scopeVersion).toBe("22.22.1");
     expect(calls.map((call) => call.method)).toEqual(["list", "list", "current"]);
+
+    const batchedCalls: Call[] = [];
+    const batchedCtx = new Context();
+    batchedCtx.provide("envRuntime", {
+      list: async () => [{ id: "node" }, { id: "python" }],
+      current: async () => "fallback",
+      currentMany: async (ids: string[], scope: string) => {
+        batchedCalls.push({ method: "currentMany", args: [ids, scope] });
+        return { node: "22.22.1", python: "3.12.0" };
+      },
+    } as never);
+    const batched = (await tool(batchedCtx, "runtime_list").execute!(
+      { scope: "user" },
+      {} as never,
+    )) as { runtimes: Array<{ scopeVersion?: string }> };
+    expect(batched.runtimes.map((row) => row.scopeVersion)).toEqual(["22.22.1", "3.12.0"]);
+    expect(batchedCalls).toEqual([{ method: "currentMany", args: [["node", "python"], "user"] }]);
   });
 
   it("previews ecosystem version files and resolves the project scope", async () => {

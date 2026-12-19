@@ -444,3 +444,33 @@ v0.9.71 把“安全管理环境变量与 PATH”从**约定**变成**可执行�
 
 - `pnpm test:coverage`：**1210 测试 / 87 文件**（core 276、system 257（Windows 252 passed / 5 skipped：5 例 POSIX 专属）、runtime 385、tools 124、client 168）；覆盖率 core 95.28/88.77/95.84/96.86、system 93.02/86.39/96.34/95.55、runtime 95.39/90.45/94.83/96.46、tools 97.70/88.37/96.53/99.00、client 96.37/88.04/96.47/98.22（语句/分支/函数/行）。新增 system R19 3 例、R20 4 例（其中 2 例 POSIX 专属条件返回）、R22 2 例及 tools R22 1 例。
 - 仍接受的边界（v0.9.75 更新）：管理员/内核级绕过、同用户可读取 `snapshot.key`、Windows ACL 仅尽力、跨主机/共享盘并发、`dataDir` 不可用降级且恢复报错、恢复期间内存明文、PATH 启发式只识别已声明/环境派生的用户根（未配置的自建普通绝对目录仍需用户评估），以及极端并发下隔离期间再被第三个令牌占位的极窄窗口（不覆盖新令牌且回收前二次校验所有权）。v0.9.74 登记的 `.reclaim` 观察→删除 TOCTOU 已由 R19 的条件隔离校验回收收敛并从接受项移除。
+
+## 16. v0.9.76 系统/用户 PATH 同步语义与收缩防护（R23）
+
+### 16.1 真机取证与风险链
+
+- 2026-12-19 只读取证本机注册表：`HKCU:\Environment\Path` 仅 1 段（`D:\JetBrains\nodejs\26.15.1`），而 `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment\Path` 仍有 56 段 / 1860 字符（含 `D:\JetBrains\nvm\node_global`、`D:\JetBrains\nodejs\26.15.1` 等）；`C:\Users\86156\.dsh\env\audit\2026-12.ndjson` 历史同步记录均为 `scope=user`，说明单段值来自插件写回而非系统镜像。
+- 根因链：①`tools` 的 `syncScope` 把插件 PATH 条目的 raw 值（`prepend/append` 时只是新增的“一段”）直接传给 `syncSystemScope`；②`syncSystemScope` 对 `changes.set` 按整值写入 OS PATH；③`runtime activate` 首次在插件无 PATH 时从空基线组合，仅写入运行时目录；④`guardPathTransition` 只校验当前 PATH 中已出现的关键系统目录是否保留，1 段的新值若仍含某个关键目录即可通过，无法识别 56→1 的灾难性收缩；⑤`active()`/`current()` 只读插件账本，面板显示旧版本；⑥变量页“系统值”视图仍显示“新增”，实际写入插件 `user` scope（不是 HKLM/HKCU）。这条链可在用户未显式 `replace` 时把完整用户 PATH 收缩成单段，属于高风险可用性与安全边界缺陷。
+
+### 16.2 R23 安全语义设计（OS 层）
+
+- **OS 层合并基线**：`mergeScopePath({ current, value, strategy, windows })` 规定：`prepend`/`append` 以真实 OS PATH 为基线（保留所有未受管段，按平台规范化去重并移动已有重复段），`replace` 才整值替换；`mask`/空值不写入 OS 并返回警告；`syncSystemScope` 在移除 PATH 时只从插件 detach、不 `unset` OS PATH。这样插件内 `append "D:\new"` 永远不会把 OS PATH 缩成单段。
+- **收缩守卫（纵深冗余）**：`guardPathTransition` 新增 `path-shrink` 硬拒绝：当原 PATH ≥2 段、目标段数更少且（目标 ≤1 段 或 目标段数×3 ≤ 原段数）时阻断，除非调用方显式 `allowPathShrink:true`。该检查位于关键系统目录检查之后，保持既有 `path-critical-segment` 错误原因优先。用户确认的插件计划（`applyPlan`/`env_rollback` 同步）与系统快照恢复显式放行；`runtime activate` 不放开守卫，任何组合结果异常收缩都会被拦截。
+- **工具层预合并**：`env_set` 在 OS 同步域（`user`/`sys` 且同步开启且存在 `envSystem`）对 PATH 的 `prepend/append` 先读 OS 当前值并调用 `mergeScopePath` 生成完整合并值，再以 `replace` 写入插件计划（保持账本可回滚且同步为完整值）；OS-synced PATH 的 `mask` 直接报 `E_STRATEGY_INVALID`；`env_unset PATH` 只 detach。`env_bundle` 的 raw 条目由 OS 层合并兜底，运行时激活会把 OS-only 段并入组合基线。
+- **运行时激活与失败恢复**：`activate` 在组合 PATH 前读取 live OS PATH，`mergePathBaseline` 将 OS-only 段并入组合基线；`syncScopeKeys` 支持 options 且激活写入 `allowPathShrink:false`；`undoActivation` 捕获操作前 `osPathBefore`，失败或回滚后显式以 `replace` + `allowPathShrink:true` 恢复原 OS PATH。
+- **真实环境版本显示**：`active()` 先读 OS 系统环境版本，再读用户环境，最后回退插件账本；`current(id, "user"|"sys")` 先读对应 OS 环境值（`envKey` 或 PATH 版本推断），再回退旧账本/envKey；`versionFromEnvValues` 同时识别 `envKey` 值与 PATH 中包含 `spec.root` 的版本段。版本显示不再滞后于真实系统 PATH。性能上 `list()` 并行预读 OS `sys`/`user` 一次并由 `active(spec, preloaded)` 复用（9 族 18 次读→2 次），`runtime_list` 在作用域查询时使用 `currentMany(ids, scope)` 只读一次 OS 环境再批量解析。
+
+### 16.3 前端写入目标与提示
+
+- 编辑弹窗展示 `scopeLabelOf(scope) · scope`，新 PATH 条目默认策略由 `replace` 改为 `append`；OS 作用域隐藏 `mask` 并展示同步提示与 `replace` 警告（`edit-path-scope-hint`/`edit-path-replace-warning`），提示用户 `append/prepend` 保留现有项、`replace` 才整体替换。
+- 变量页“系统值”视图标题改为“系统值（操作系统环境）”，隐藏搜索/筛选/导入/导出/新增按钮（避免误写插件 `user` scope），显示 `os-scope-hint` 与 `os-write-target-hint`：系统值视图只对照 OS 实际环境，要修改系统环境/系统 PATH 请切到 `sys` 作用域（需开启机器级写入并以管理员运行 DSH），要修改当前用户环境请切到 `user` 作用域。
+- 运行时页更新 `user`/`sys`/`project` 激活确认文案，并在“当前生效”后标注“系统环境”/“用户环境”来源；新增中英 17 组 i18n 键。
+
+### 16.4 Windows 广播超时鲁棒性
+
+- `system/windows.ts` 的 `SendMessageTimeout` 返回超时从 5000 ms 降为 100 ms：该参数按顶层窗口逐个累加，桌面挂起窗口多时实测可达 ~9.6 s，导致写后广播与测试超时；`execFile` 总超时从 8000 ms 调到 10000 ms 以覆盖广播与回读。修复后本机实测广播耗时约 0.86 s，`windows-posix.test.ts` 28/28 通过。
+
+### 16.5 R23 测试、回执与仍接受边界
+
+- `pnpm test:coverage`：**1231 测试 / 90 文件**（core 276、system 269（Windows 264 passed / 5 skipped：5 例 POSIX 专属条件返回）、runtime 389、tools 129、client 168）；覆盖率 core 95.28/88.77/95.84/96.86、system 93.11/86.57/96.42/95.59、runtime 95.03/89.94/94.78/96.23、tools 97.57/88.42/96.56/98.93、client 96.37/88.04/96.47/98.22（语句/分支/函数/行）。新增 system `path-sync-r23.test.ts` 12 例、tools `env-path-sync-r23.test.ts` 5 例、runtime `path-environment-r23.test.ts` 4 例；`i18n:check` 646/646、静态 0/0、模板 147/147。
+- 仍接受的边界（v0.9.76 更新）：真实 `HKCU:\Environment\Path` 已被历史写入损坏为 1 段，原始值无法可靠推断，插件不自动还原；仅保证后续 OS 同步 `prepend/append` 以当前 OS PATH 为基线合并并受收缩守卫保护，用户可手动补回历史条目或经系统快照/环境配置恢复。`env_bundle` PATH raw 条目由 OS 层与 runtime 基线兜底；通用 `env_rollback` 对“此前插件无 PATH 条目”的快照只 detach，不自动恢复 OS PATH（runtime 激活失败路径 `undoActivation` 已显式恢复）；系统值页不提供直接编辑 HKLM/HKCU 的独立表单，统一指引切到 `sys`/`user` 作用域。其余继续接受边界同 §15.5（管理员/内核级绕过、同用户可读 `snapshot.key`、Windows ACL 仅尽力、跨主机共享盘并发、`dataDir` 降级、恢复时内存明文、未声明自建用户根、隔离期间再被第三令牌占位的极窄窗口）。宿主 `engines.dsh` 仍只声明下限 `>=0.2.3-alpha.2`、不限制上界，旧宿主缺 `envSystem`/新方法时按能力探测与既有降级路径处理。

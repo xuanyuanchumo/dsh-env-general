@@ -1,3 +1,4 @@
+import { isPathKey, joinPath, keyId, normalizeSegment, splitPath } from "dsh-env-core";
 import type { SettingsWriteResult } from "dsh-env-core";
 import type {
   SafetyReportOptions,
@@ -61,10 +62,22 @@ export interface SystemTarget {
   ): Promise<SystemRestoreReport>;
 }
 
-/** One value that a scope wants the OS to carry. A missing value means remove. */
+/** Strategy attached to a PATH change when it is mirrored to the OS. */
+export type ScopePathStrategy = "replace" | "prepend" | "append" | "mask";
+
+/**
+ * One value that a scope wants the OS to carry. A missing value means remove.
+ *
+ * `strategy` lets the OS layer merge `prepend`/`append` PATH entries instead of
+ * treating their raw value as the complete PATH. `allowPathShrink` is reserved
+ * for explicit user-confirmed replace/restore flows; runtime activation and
+ * merged syncs must leave it unset so the guard stays armed.
+ */
 export interface ScopeChange {
   key: string;
   value?: string;
+  strategy?: ScopePathStrategy;
+  allowPathShrink?: boolean;
 }
 
 /** Scope kinds the OS can carry. */
@@ -80,8 +93,20 @@ export interface ScopeSyncResult {
   warnings?: string[];
 }
 
-function normalizeKey(key: string): string {
-  return process.platform === "win32" ? key.toLowerCase() : key;
+/** Input for {@link mergeScopePath}. */
+export interface PathMergeInput {
+  /** Current OS PATH value, if any. */
+  current?: string;
+  /** Incoming plugin value (one or more segments). */
+  value: string;
+  strategy: Exclude<ScopePathStrategy, "mask"> | ScopePathStrategy;
+  windows: boolean;
+}
+
+/** Result of merging one PATH change against the current OS value. */
+export interface PathMergeResult {
+  value?: string;
+  warning?: string;
 }
 
 function scopeKind(scope: string): SystemScope | undefined {
@@ -90,8 +115,70 @@ function scopeKind(scope: string): SystemScope | undefined {
 }
 
 /**
+ * Compute the complete OS PATH value for a scoped change (R23).
+ *
+ * - `replace` returns the value verbatim; an explicit whole-value write.
+ * - `prepend`/`append` keep every current OS segment and add the incoming
+ *   segments in the requested position, moving a segment instead of duplicating
+ *   it. This removes the historical failure mode where a raw one-segment
+ *   `PATH` entry overwrote the entire HKCU/HKLM PATH.
+ * - `mask` never writes PATH; the caller receives a warning instead.
+ */
+export function mergeScopePath(input: PathMergeInput): PathMergeResult {
+  const { windows, value } = input;
+  if (input.strategy === "mask") {
+    return { warning: "PATH mask is not mirrored to the OS; the existing PATH is kept" };
+  }
+  if (input.strategy === "replace") {
+    return value.trim().length > 0
+      ? { value }
+      : { warning: "empty PATH replacement was skipped; the existing PATH is kept" };
+  }
+
+  const incoming = splitPath(value, windows);
+  if (incoming.length === 0) {
+    return { warning: "empty PATH addition was skipped; the existing PATH is kept" };
+  }
+  const base = splitPath(input.current ?? "", windows);
+  const incomingIds = new Set(incoming.map((segment) => normalizeSegment(segment, windows)));
+  const merged =
+    input.strategy === "prepend"
+      ? [
+          ...incoming.filter(
+            (segment, index) =>
+              incoming.findIndex(
+                (item) => normalizeSegment(item, windows) === normalizeSegment(segment, windows),
+              ) === index,
+          ),
+          ...base.filter((segment) => !incomingIds.has(normalizeSegment(segment, windows))),
+        ]
+      : [
+          ...base,
+          ...incoming.filter((segment) => {
+            const id = normalizeSegment(segment, windows);
+            if (base.some((item) => normalizeSegment(item, windows) === id)) return false;
+            if (
+              incoming.findIndex((item) => normalizeSegment(item, windows) === id) !==
+              incoming.indexOf(segment)
+            )
+              return false;
+            return true;
+          }),
+        ];
+  if (merged.length === 0) {
+    return { warning: "PATH merge produced no segments; the existing PATH is kept" };
+  }
+  return { value: joinPath(merged, windows) };
+}
+
+/**
  * Push changed keys of a user or system scope into the OS environment.
  * Project, session and profile scopes stay inside the plugin state.
+ *
+ * R23: PATH changes are reconciled against the live OS value, never written
+ * from a raw one-segment append/prepend entry. Removing a plugin PATH entry
+ * only detaches it from the plugin; the OS PATH is left intact because the
+ * guard forbids deleting PATH.
  */
 export async function syncSystemScope(
   system: SystemTarget,
@@ -100,7 +187,9 @@ export async function syncSystemScope(
 ): Promise<ScopeSyncResult | undefined> {
   const kind = scopeKind(scope);
   if (!kind) return undefined;
-  if (system.capabilities && !system.capabilities().writes.includes(kind)) {
+  const capabilities = system.capabilities?.();
+  const windows = (capabilities?.platform ?? process.platform) === "win32";
+  if (capabilities && !capabilities.writes.includes(kind)) {
     return {
       scope: kind,
       written: false,
@@ -112,32 +201,71 @@ export async function syncSystemScope(
 
   const current = await system.read(kind);
   const actual = new Map<string, string>();
-  for (const key of Object.keys(current)) actual.set(normalizeKey(key), key);
+  for (const key of Object.keys(current)) actual.set(keyId(key, windows), key);
 
   const set: Record<string, string> = {};
   const unset = new Set<string>();
+  const warnings: string[] = [];
+  let allowPathShrink = false;
   for (const change of changes) {
-    const existing = actual.get(normalizeKey(change.key));
+    const existing = actual.get(keyId(change.key, windows));
+    const pathChange = isPathKey(change.key, windows);
     if (change.value === undefined) {
+      if (pathChange) {
+        warnings.push(`PATH 条目已从插件作用域移除，但未清空操作系统 ${kind} PATH（保留现有项）`);
+        continue;
+      }
       if (existing) unset.add(existing);
       delete set[existing ?? change.key];
       continue;
     }
     unset.delete(existing ?? change.key);
     const target = existing ?? change.key;
-    if (current[target] !== change.value) set[target] = change.value;
+    let nextValue = change.value;
+    if (pathChange) {
+      const merged = mergeScopePath({
+        current: existing ? current[existing] : undefined,
+        value: change.value,
+        strategy: change.strategy ?? "replace",
+        windows,
+      });
+      if (merged.warning) warnings.push(merged.warning);
+      if (merged.value === undefined) continue;
+      nextValue = merged.value;
+      if (
+        merged.value === change.value &&
+        change.strategy === "replace" &&
+        change.allowPathShrink === true
+      ) {
+        allowPathShrink = true;
+      }
+    }
+    if (current[target] !== nextValue) set[target] = nextValue;
   }
 
   const keys = Object.keys(set);
   if (keys.length === 0 && unset.size === 0) {
-    return { scope: kind, written: false, set: [], unset: [] };
+    return {
+      scope: kind,
+      written: false,
+      set: [],
+      unset: [],
+      ...(warnings.length > 0 ? { warnings } : {}),
+    };
   }
-  const warnings: string[] = [];
   if (system.writeReport) {
-    const report = await system.writeReport(kind, { set, unset: [...unset] });
+    const report = await system.writeReport(kind, {
+      set,
+      unset: [...unset],
+      ...(allowPathShrink ? { allowPathShrink: true } : {}),
+    });
     warnings.push(...report.warnings);
   } else {
-    await system.write(kind, { set, unset: [...unset] });
+    await system.write(kind, {
+      set,
+      unset: [...unset],
+      ...(allowPathShrink ? { allowPathShrink: true } : {}),
+    });
   }
   return {
     scope: kind,

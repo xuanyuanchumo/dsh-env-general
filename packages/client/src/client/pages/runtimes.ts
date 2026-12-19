@@ -6,7 +6,7 @@ import { moveListItem, normalizedRuntimeOrder, orderRuntimeRows } from "../ui-pr
 import type { RuntimePrefs } from "../ui-prefs.js";
 
 export function createRuntimePage(ui: Ui) {
-  const { React, h, icon, badge, useState } = ui;
+  const { React, h, icon, badge, useState, t } = ui;
   return function RuntimePage(props: RuntimePageProps) {
     const {
       data,
@@ -518,7 +518,21 @@ export function createRuntimePage(ui: Ui) {
                                     message:
                                       row.locked && row.locked !== version
                                         ? `${row.id} 已锁定到 ${row.locked}。切换将显式覆盖锁定，请确认。`
-                                        : `将 ${scope} 的 PATH 与 ${row.envKey} 指向 ${version}；user 作用域会同步到操作系统。`,
+                                        : scope.split(":", 1)[0] === "sys"
+                                          ? t("runtimes.confirm.sys", {
+                                              envKey: row.envKey,
+                                              version,
+                                            })
+                                          : scope.split(":", 1)[0] === "user"
+                                            ? t("runtimes.confirm.user", {
+                                                envKey: row.envKey,
+                                                version,
+                                              })
+                                            : t("runtimes.confirm.scope", {
+                                                scope,
+                                                envKey: row.envKey,
+                                                version,
+                                              }),
                                     confirmLabel:
                                       row.locked && row.locked !== version ? "覆盖并切换" : "切换",
                                     danger: Boolean(row.locked && row.locked !== version),
@@ -560,8 +574,21 @@ export function createRuntimePage(ui: Ui) {
                     row.scopeVersion || row.active
                       ? h(
                           "span",
-                          { className: "dsh-env-muted" },
-                          `当前生效 ${row.scopeVersion || row.active}`,
+                          {
+                            className: "dsh-env-muted",
+                            title:
+                              scope.split(":", 1)[0] === "sys"
+                                ? t("runtimes.source.sys")
+                                : scope.split(":", 1)[0] === "user"
+                                  ? t("runtimes.source.user")
+                                  : t("runtimes.source.scope"),
+                          },
+                          `${t("runtimes.active")} ${row.scopeVersion || row.active}` +
+                            (scope.split(":", 1)[0] === "sys"
+                              ? t("runtimes.activeSuffix.sys")
+                              : scope.split(":", 1)[0] === "user"
+                                ? t("runtimes.activeSuffix.user")
+                                : ""),
                         )
                       : h("span", { className: "dsh-env-muted" }, "尚未激活"),
                     h(

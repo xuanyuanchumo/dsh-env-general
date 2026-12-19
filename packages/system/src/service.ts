@@ -163,6 +163,8 @@ export const Config: Schema<Config> = Schema.object({
 export interface SystemWrite {
   set: Record<string, string>;
   unset: readonly string[];
+  /** Explicit opt-in for a large intentional PATH shrink (restore/replace). */
+  allowPathShrink?: boolean;
 }
 
 /**
@@ -662,7 +664,10 @@ export class EnvSystemService extends Service {
         "system scope is not supported on this platform",
       );
     }
-    const guardOptions = { protectCriticalKeys: this.config.protectCriticalKeys };
+    const guardOptions = {
+      protectCriticalKeys: this.config.protectCriticalKeys,
+      allowPathShrink: changes.allowPathShrink === true,
+    };
     const before = await this.read(scope);
     // One policy for every provider: critical variables, single-line values,
     // size limits, and PATH invariants. The guard reads `before` so an
@@ -749,7 +754,10 @@ export class EnvSystemService extends Service {
         "OS snapshot storage is unavailable on this host",
       );
     }
-    const guardOptions = { protectCriticalKeys: this.config.protectCriticalKeys };
+    const guardOptions = {
+      protectCriticalKeys: this.config.protectCriticalKeys,
+      allowPathShrink: true,
+    };
     const perform = async (): Promise<SystemRestoreReport> => {
       const record =
         revision === undefined
@@ -779,7 +787,11 @@ export class EnvSystemService extends Service {
       const base = await this.read(scope);
       const plan = planOsRestore(record, base, this.deps.platform);
       const warnings = [...plan.warnings];
-      const changes: SystemWrite = { set: plan.set, unset: plan.unset };
+      const changes: SystemWrite = {
+        set: plan.set,
+        unset: plan.unset,
+        allowPathShrink: true,
+      };
       const planned: SystemRestoreChanges = {
         set: Object.keys(changes.set).sort(),
         unset: [...changes.unset].sort(),

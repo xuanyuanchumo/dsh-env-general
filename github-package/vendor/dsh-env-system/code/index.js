@@ -1,4 +1,4 @@
-import { EnvError, ErrorCode, configureSettings, isPathKey, keyId, liveConfig, normalizeSegment, splitPath, updateOwnVolatileSettings } from "dsh-env-core";
+import { EnvError, ErrorCode, configureSettings, isPathKey, joinPath, keyId, liveConfig, normalizeSegment, splitPath, updateOwnVolatileSettings } from "dsh-env-core";
 import { Service } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
 import { access, chmod, link, lstat, mkdir, open, readFile, readdir, realpath, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
@@ -634,7 +634,7 @@ function guardSystemWrite(platform, changes, before = {}, options = {}) {
 		} });
 	}
 	const pathKey = Object.keys(changes.set).find((key) => isPathKey(key, windows));
-	if (pathKey !== void 0) warnings.push(...guardPathTransition(platform, before, changes.set[pathKey], limits));
+	if (pathKey !== void 0) warnings.push(...guardPathTransition(platform, before, changes.set[pathKey], limits, { allowPathShrink: options.allowPathShrink === true || changes.allowPathShrink === true }));
 	return warnings;
 }
 function lookup(values, key, windows) {
@@ -682,7 +682,7 @@ function isAbsolutePosix(segment) {
 function stripQuotes(segment) {
 	return segment.length > 1 && (segment.startsWith("\"") && segment.endsWith("\"") || segment.startsWith("'") && segment.endsWith("'")) ? segment.slice(1, -1) : segment;
 }
-function guardPathTransition(platform, before, nextValue, limits) {
+function guardPathTransition(platform, before, nextValue, limits, options = {}) {
 	const windows = windowsOf(platform);
 	const warnings = [];
 	if (nextValue.trim().length === 0) throw new EnvError(ErrorCode.unsafeWrite, "refusing to write an empty PATH", { details: { reason: "path-empty" } });
@@ -693,6 +693,7 @@ function guardPathTransition(platform, before, nextValue, limits) {
 	} });
 	if (size > limits.warnPathBytes) warnings.push(`PATH is ${size} bytes; tools that truncate near 8 KiB may lose entries`);
 	const beforeValue = findPathValue(before, windows) ?? "";
+	const beforeList = splitPath(beforeValue, windows);
 	const beforeSegments = segmentSet(beforeValue, windows);
 	const nextSegments = splitPath(nextValue, windows);
 	if (nextSegments.length === 0) throw new EnvError(ErrorCode.unsafeWrite, "refusing to write a PATH without segments", { details: { reason: "path-empty" } });
@@ -719,6 +720,11 @@ function guardPathTransition(platform, before, nextValue, limits) {
 			segment
 		} });
 	}
+	if (options.allowPathShrink !== true && beforeList.length >= 2 && nextSegments.length < beforeList.length && (nextSegments.length <= 1 || nextSegments.length * 3 <= beforeList.length)) throw new EnvError(ErrorCode.unsafeWrite, `refusing to shrink PATH from ${beforeList.length} to ${nextSegments.length} segments; write the merged value or opt in explicitly`, { details: {
+		reason: "path-shrink",
+		before: beforeList.length,
+		after: nextSegments.length
+	} });
 	const firstSystemIndex = nextSegments.findIndex((segment) => criticalIds.has(normalizeSegment(segment, windows)));
 	if (firstSystemIndex > 0) {
 		const systemSegment = nextSegments[firstSystemIndex];
@@ -1045,7 +1051,7 @@ const BROADCAST_SCRIPT = [
 	"Add-Type -Namespace DshEnvBroadcast -Name Native -MemberDefinition $sig",
 	"$channel=$env:DSH_ENV_BROADCAST_CHANNEL; if(-not $channel){$channel='Environment'}",
 	"$result=[UIntPtr]::Zero",
-	"[void][DshEnvBroadcast.Native]::SendMessageTimeout([IntPtr]0xffff,0x001A,[UIntPtr]::Zero,$channel,2,5000,[ref]$result)"
+	"[void][DshEnvBroadcast.Native]::SendMessageTimeout([IntPtr]0xffff,0x001A,[UIntPtr]::Zero,$channel,2,100,[ref]$result)"
 ].join("; ");
 /**
 * Broadcast `WM_SETTINGCHANGE` with the `Environment` channel. Without it,
@@ -1066,7 +1072,7 @@ async function broadcastWindowsEnvironment(channel = ENVIRONMENT_BROADCAST_CHANN
 			...cleanEnv(),
 			DSH_ENV_BROADCAST_CHANNEL: channel
 		},
-		timeout: 8e3,
+		timeout: 1e4,
 		windowsHide: true
 	});
 }
@@ -3868,7 +3874,10 @@ var EnvSystemService = class extends Service {
 	async writeReport(scope, changes) {
 		if (scope === "sys" && !this.machineAllowed()) throw new EnvError(ErrorCode.scopeNotWritable, "system scope is disabled; enable machine writes from the panel in an elevated DSH process");
 		if (this.deps.platform !== "win32" && scope === "sys") throw new EnvError(ErrorCode.scopeNotWritable, "system scope is not supported on this platform");
-		const guardOptions = { protectCriticalKeys: this.config.protectCriticalKeys };
+		const guardOptions = {
+			protectCriticalKeys: this.config.protectCriticalKeys,
+			allowPathShrink: changes.allowPathShrink === true
+		};
 		const before = await this.read(scope);
 		guardSystemWrite(this.deps.platform, changes, before, guardOptions);
 		const dataDir = this.dataDir();
@@ -3925,7 +3934,10 @@ var EnvSystemService = class extends Service {
 		} });
 		const dataDir = this.dataDir();
 		if (dataDir === void 0) throw new EnvError(ErrorCode.providerFailed, "OS snapshot storage is unavailable on this host");
-		const guardOptions = { protectCriticalKeys: this.config.protectCriticalKeys };
+		const guardOptions = {
+			protectCriticalKeys: this.config.protectCriticalKeys,
+			allowPathShrink: true
+		};
 		const perform = async () => {
 			const record = revision === void 0 ? await readLatestOsSnapshot(dataDir, scope) : await readOsSnapshot(dataDir, scope, revision);
 			if (record === void 0) throw new EnvError(ErrorCode.snapshotMissing, revision === void 0 ? `no OS snapshot is available for ${scope}` : `OS snapshot #${revision} for ${scope} was not found or could not be decrypted`);
@@ -3939,7 +3951,8 @@ var EnvSystemService = class extends Service {
 			const warnings = [...plan.warnings];
 			const changes = {
 				set: plan.set,
-				unset: plan.unset
+				unset: plan.unset,
+				allowPathShrink: true
 			};
 			const planned = {
 				set: Object.keys(changes.set).sort(),
@@ -4134,21 +4147,52 @@ var EnvSystemService = class extends Service {
 	}
 };
 // src/sync.ts
-function normalizeKey(key) {
-	return process.platform === "win32" ? key.toLowerCase() : key;
-}
 function scopeKind(scope) {
 	const kind = scope.split(":", 1)[0];
 	return kind === "user" || kind === "sys" ? kind : void 0;
 }
 /**
+* Compute the complete OS PATH value for a scoped change (R23).
+*
+* - `replace` returns the value verbatim; an explicit whole-value write.
+* - `prepend`/`append` keep every current OS segment and add the incoming
+*   segments in the requested position, moving a segment instead of duplicating
+*   it. This removes the historical failure mode where a raw one-segment
+*   `PATH` entry overwrote the entire HKCU/HKLM PATH.
+* - `mask` never writes PATH; the caller receives a warning instead.
+*/
+function mergeScopePath(input) {
+	const { windows, value } = input;
+	if (input.strategy === "mask") return { warning: "PATH mask is not mirrored to the OS; the existing PATH is kept" };
+	if (input.strategy === "replace") return value.trim().length > 0 ? { value } : { warning: "empty PATH replacement was skipped; the existing PATH is kept" };
+	const incoming = splitPath(value, windows);
+	if (incoming.length === 0) return { warning: "empty PATH addition was skipped; the existing PATH is kept" };
+	const base = splitPath(input.current ?? "", windows);
+	const incomingIds = new Set(incoming.map((segment) => normalizeSegment(segment, windows)));
+	const merged = input.strategy === "prepend" ? [...incoming.filter((segment, index) => incoming.findIndex((item) => normalizeSegment(item, windows) === normalizeSegment(segment, windows)) === index), ...base.filter((segment) => !incomingIds.has(normalizeSegment(segment, windows)))] : [...base, ...incoming.filter((segment) => {
+		const id = normalizeSegment(segment, windows);
+		if (base.some((item) => normalizeSegment(item, windows) === id)) return false;
+		if (incoming.findIndex((item) => normalizeSegment(item, windows) === id) !== incoming.indexOf(segment)) return false;
+		return true;
+	})];
+	if (merged.length === 0) return { warning: "PATH merge produced no segments; the existing PATH is kept" };
+	return { value: joinPath(merged, windows) };
+}
+/**
 * Push changed keys of a user or system scope into the OS environment.
 * Project, session and profile scopes stay inside the plugin state.
+*
+* R23: PATH changes are reconciled against the live OS value, never written
+* from a raw one-segment append/prepend entry. Removing a plugin PATH entry
+* only detaches it from the plugin; the OS PATH is left intact because the
+* guard forbids deleting PATH.
 */
 async function syncSystemScope(system, scope, changes) {
 	const kind = scopeKind(scope);
 	if (!kind) return void 0;
-	if (system.capabilities && !system.capabilities().writes.includes(kind)) return {
+	const capabilities = system.capabilities?.();
+	const windows = (capabilities?.platform ?? process.platform) === "win32";
+	if (capabilities && !capabilities.writes.includes(kind)) return {
 		scope: kind,
 		written: false,
 		set: [],
@@ -4157,37 +4201,59 @@ async function syncSystemScope(system, scope, changes) {
 	};
 	const current = await system.read(kind);
 	const actual = /* @__PURE__ */ new Map();
-	for (const key of Object.keys(current)) actual.set(normalizeKey(key), key);
+	for (const key of Object.keys(current)) actual.set(keyId(key, windows), key);
 	const set = {};
 	const unset = /* @__PURE__ */ new Set();
+	const warnings = [];
+	let allowPathShrink = false;
 	for (const change of changes) {
-		const existing = actual.get(normalizeKey(change.key));
+		const existing = actual.get(keyId(change.key, windows));
+		const pathChange = isPathKey(change.key, windows);
 		if (change.value === void 0) {
+			if (pathChange) {
+				warnings.push(`PATH 条目已从插件作用域移除，但未清空操作系统 ${kind} PATH（保留现有项）`);
+				continue;
+			}
 			if (existing) unset.add(existing);
 			delete set[existing ?? change.key];
 			continue;
 		}
 		unset.delete(existing ?? change.key);
 		const target = existing ?? change.key;
-		if (current[target] !== change.value) set[target] = change.value;
+		let nextValue = change.value;
+		if (pathChange) {
+			const merged = mergeScopePath({
+				current: existing ? current[existing] : void 0,
+				value: change.value,
+				strategy: change.strategy ?? "replace",
+				windows
+			});
+			if (merged.warning) warnings.push(merged.warning);
+			if (merged.value === void 0) continue;
+			nextValue = merged.value;
+			if (merged.value === change.value && change.strategy === "replace" && change.allowPathShrink === true) allowPathShrink = true;
+		}
+		if (current[target] !== nextValue) set[target] = nextValue;
 	}
 	const keys = Object.keys(set);
 	if (keys.length === 0 && unset.size === 0) return {
 		scope: kind,
 		written: false,
 		set: [],
-		unset: []
+		unset: [],
+		...warnings.length > 0 ? { warnings } : {}
 	};
-	const warnings = [];
 	if (system.writeReport) {
 		const report = await system.writeReport(kind, {
 			set,
-			unset: [...unset]
+			unset: [...unset],
+			...allowPathShrink ? { allowPathShrink: true } : {}
 		});
 		warnings.push(...report.warnings);
 	} else await system.write(kind, {
 		set,
-		unset: [...unset]
+		unset: [...unset],
+		...allowPathShrink ? { allowPathShrink: true } : {}
 	});
 	return {
 		scope: kind,
@@ -4219,4 +4285,4 @@ function apply(ctx, config) {
 	const service = new EnvSystemService(ctx, config, { writeWindows: writeWindowsWithBroadcast });
 	ctx.effect(() => service.start(), "dsh-env-system: inventory warmup");
 }
-export { Config, DEFAULT_SAFETY_LIMITS, DEFAULT_SCOPE_LOCK_OPTIONS, DEFAULT_SNAPSHOT_KEEP, ENVIRONMENT_BROADCAST_CHANNEL, EnvSystemService, LEGACY_OS_SNAPSHOT_VERSION, MAX_OS_VALUE_BYTES, MAX_PATH_BYTES, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_KEEP, MAX_SNAPSHOT_KEY_BYTES, OS_DOMAINS, OS_LOCK_DIR, OS_MERGE_ORDER, OS_SNAPSHOT_DIR, OS_SNAPSHOT_KEY_FILE, OS_SNAPSHOT_VERSION, OsInventoryCache, POSIX_PROFILE_CANDIDATES, POWERSHELL_SAMPLE_COMMAND, REGISTRY_PATHS, SHELL_SAMPLE_CANDIDATES, SHELL_SAMPLE_COMMAND, SHELL_SAMPLE_DEFAULTS, WARN_PATH_BYTES, WINDOWS_EXPANDABLE_KEYS, apply, broadcastWindowsEnvironment, classifyRegistryError, countPathSegments, describeElevation, detectTerminalShells, evictAbandonedFile, guardSystemWrite, inspectManagedBlock, inspectPathValue, inspectTerminalProfiles, isElevatedWindows, isExpandableWindowsKey, isProtectedKey, isSecretName, listOsSnapshots, loadOrCreateSnapshotKey, mergeDomains, migrateLegacySnapshots, name, parseOsSnapshot, parsePowerShellProfile, parseRegQuery, parseRegQueryEntries, parseShellProfile, parseShellSample, planOsRestore, posixProfilePath, posixProfileTargets, powershellProfileFiles, protectedKeys, pruneOsSnapshots, readLatestOsSnapshot, readOsDomains, readOsSnapshot, readPosix, readPosixProfiles, readShellProfiles, readWindows, readWindowsShellProfiles, redactSnapshotBefore, registryValueType, releaseOwnedFile, runShellCommand, sampleShellCandidates, sampleShellEnvironment, sanitizeEnv, scopeLockPath, scopeReclaimPath, shellProfileFiles, shellSampleArgs, shellSampleChildEnv, snapshotDir, snapshotFileName, snapshotKeyPath, syncSystemScope, syncUserScope, terminalInventory, windowsShellSampleCandidates, withScopeLock, writeOsSnapshot, writePosix, writePosixProfiles, writeWindows, writeWindowsWithBroadcast };
+export { Config, DEFAULT_SAFETY_LIMITS, DEFAULT_SCOPE_LOCK_OPTIONS, DEFAULT_SNAPSHOT_KEEP, ENVIRONMENT_BROADCAST_CHANNEL, EnvSystemService, LEGACY_OS_SNAPSHOT_VERSION, MAX_OS_VALUE_BYTES, MAX_PATH_BYTES, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_KEEP, MAX_SNAPSHOT_KEY_BYTES, OS_DOMAINS, OS_LOCK_DIR, OS_MERGE_ORDER, OS_SNAPSHOT_DIR, OS_SNAPSHOT_KEY_FILE, OS_SNAPSHOT_VERSION, OsInventoryCache, POSIX_PROFILE_CANDIDATES, POWERSHELL_SAMPLE_COMMAND, REGISTRY_PATHS, SHELL_SAMPLE_CANDIDATES, SHELL_SAMPLE_COMMAND, SHELL_SAMPLE_DEFAULTS, WARN_PATH_BYTES, WINDOWS_EXPANDABLE_KEYS, apply, broadcastWindowsEnvironment, classifyRegistryError, countPathSegments, describeElevation, detectTerminalShells, evictAbandonedFile, guardSystemWrite, inspectManagedBlock, inspectPathValue, inspectTerminalProfiles, isElevatedWindows, isExpandableWindowsKey, isProtectedKey, isSecretName, listOsSnapshots, loadOrCreateSnapshotKey, mergeDomains, mergeScopePath, migrateLegacySnapshots, name, parseOsSnapshot, parsePowerShellProfile, parseRegQuery, parseRegQueryEntries, parseShellProfile, parseShellSample, planOsRestore, posixProfilePath, posixProfileTargets, powershellProfileFiles, protectedKeys, pruneOsSnapshots, readLatestOsSnapshot, readOsDomains, readOsSnapshot, readPosix, readPosixProfiles, readShellProfiles, readWindows, readWindowsShellProfiles, redactSnapshotBefore, registryValueType, releaseOwnedFile, runShellCommand, sampleShellCandidates, sampleShellEnvironment, sanitizeEnv, scopeLockPath, scopeReclaimPath, shellProfileFiles, shellSampleArgs, shellSampleChildEnv, snapshotDir, snapshotFileName, snapshotKeyPath, syncSystemScope, syncUserScope, terminalInventory, windowsShellSampleCandidates, withScopeLock, writeOsSnapshot, writePosix, writePosixProfiles, writeWindows, writeWindowsWithBroadcast };

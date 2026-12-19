@@ -272,6 +272,29 @@ export const MESSAGES: Record<Locale, Record<string, string>> = {
     "edit.maskedRequired": "请输入新的密钥值（当前值已掩码，不会沿用旧值）。",
     "edit.maskedPlaceholder": "当前密钥已掩码；请输入新值",
     "edit.maskedHint": "当前值不会回显；保存会用这里输入的新值替换旧密钥，留空不会保留旧值。",
+    "edit.pathModeReplace": "replace · 整体替换（移除未包含的现有项）",
+    "edit.pathModePrepend": "prepend · 前置到现有 PATH（保留现有项）",
+    "edit.pathModeAppend": "append · 追加到现有 PATH（保留现有项）",
+    "edit.pathScopeHint":
+      "PATH 会同步到操作系统{scope}环境变量。append / prepend 会读取当前 PATH 并保留现有项；replace 才会整体替换。",
+    "edit.pathReplaceWarning":
+      "整体替换会移除未包含的现有 PATH 段。建议改用 append 或 prepend；生成计划后请核对完整 PATH 再确认。",
+    "variables.systemTitle": "系统值（操作系统环境）",
+    "variables.osScopeHint": "插件对照作用域：{scope}（此页不直接写入插件作用域）",
+    "variables.osWriteTargetHint":
+      "此处显示操作系统实际环境并与「{scope}」对照，不直接写入插件作用域。要修改系统环境变量或系统 PATH，请在顶部切换到「{sys}」作用域（需在概览开启机器级写入并以管理员运行 DSH）；要修改当前用户环境，请切换到「{user}」作用域后新增或编辑变量。",
+    "runtimes.confirm.user":
+      "将用户作用域的 PATH 与 {envKey} 指向 {version}；PATH 会合并保留现有用户 PATH 并同步到用户环境变量。",
+    "runtimes.confirm.sys":
+      "将系统作用域的 PATH 与 {envKey} 指向 {version}；PATH 会合并保留现有系统项，需要已开启机器级写入并以管理员运行 DSH。",
+    "runtimes.confirm.scope":
+      "将 {scope} 的 PATH 与 {envKey} 指向 {version}（仅影响插件内该作用域）。",
+    "runtimes.source.sys": "来自操作系统系统环境变量",
+    "runtimes.source.user": "来自操作系统用户环境变量",
+    "runtimes.source.scope": "来自当前插件作用域",
+    "runtimes.active": "当前生效",
+    "runtimes.activeSuffix.sys": " · 系统环境",
+    "runtimes.activeSuffix.user": " · 用户环境",
     "variables.effectiveShown": "已加载 {shown} / {total} 条生效变量。",
     "variables.loadMore": "加载更多",
     "variables.hide": "隐藏",
@@ -572,6 +595,30 @@ export const MESSAGES: Record<Locale, Record<string, string>> = {
     "edit.maskedPlaceholder": "Current secret is masked; enter a new value",
     "edit.maskedHint":
       "The current value is not echoed. Saving replaces the old secret with the value entered here; leaving it blank does not keep the old value.",
+    "edit.pathModeReplace": "replace · Replace the whole value (drops entries not included)",
+    "edit.pathModePrepend": "prepend · Prepend to the existing PATH (keeps existing entries)",
+    "edit.pathModeAppend": "append · Append to the existing PATH (keeps existing entries)",
+    "edit.pathScopeHint":
+      "PATH is mirrored to the operating system {scope} environment. append / prepend read the current PATH and keep existing entries; only replace swaps the whole value.",
+    "edit.pathReplaceWarning":
+      "Replacing removes existing PATH entries not included above. Prefer append or prepend; review the full PATH in the generated plan before confirming.",
+    "variables.systemTitle": "System values (OS environment)",
+    "variables.osScopeHint":
+      "Plugin comparison scope: {scope} (edits here never write the plugin scope)",
+    "variables.osWriteTargetHint":
+      "This view shows the live OS environment next to the “{scope}” scope and never writes the plugin scope. To change system variables or system PATH, switch to the “{sys}” scope above (enable machine-level writes in Overview and run DSH as administrator); to change the current user environment, switch to the “{user}” scope and add or edit variables.",
+    "runtimes.confirm.user":
+      "Point the user-scope PATH and {envKey} to {version}; PATH is merged with the existing user PATH and mirrored to the user environment.",
+    "runtimes.confirm.sys":
+      "Point the system-scope PATH and {envKey} to {version}; PATH is merged with existing system entries and requires machine-level writes enabled and DSH running as administrator.",
+    "runtimes.confirm.scope":
+      "Point the {scope} scope PATH and {envKey} to {version} (plugin scope only).",
+    "runtimes.source.sys": "From the operating system environment",
+    "runtimes.source.user": "From the operating system user environment",
+    "runtimes.source.scope": "From the current plugin scope",
+    "runtimes.active": "Active now",
+    "runtimes.activeSuffix.sys": " · system environment",
+    "runtimes.activeSuffix.user": " · user environment",
     "variables.effectiveShown": "Loaded {shown} of {total} effective variables.",
     "variables.loadMore": "Load more",
     "variables.hide": "Hide",

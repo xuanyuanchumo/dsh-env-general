@@ -2,11 +2,13 @@ import type { AnyProps, Ui } from "../types.js";
 import { errorText } from "../types.js";
 
 export function createEditModal(ui: Ui) {
-  const { React, h, useState, callTool, Modal, t } = ui;
+  const { React, h, useState, callTool, Modal, t, scopeLabelOf } = ui;
 
   function EditModal(props: AnyProps) {
     const { scope, initial, title, onClose, onPlan } = props;
     const maskedInitial = initial?.masked === true;
+    const scopeKind = String(scope).split(":", 1)[0];
+    const osScope = scopeKind === "user" || scopeKind === "sys";
     const [key, setKey] = useState(initial?.key || "");
     // A masked secret is never prefilled; blank means "not entered yet", not
     // "replace with an empty string".
@@ -70,7 +72,7 @@ export function createEditModal(ui: Ui) {
         "div",
         { className: "dsh-env-field" },
         h("label", null, "作用域"),
-        h("div", { className: "dsh-env-code" }, scope),
+        h("div", { className: "dsh-env-code" }, `${scopeLabelOf(scope)} · ${scope}`),
       ),
       initial?.inherited
         ? h(
@@ -90,10 +92,19 @@ export function createEditModal(ui: Ui) {
           disabled: Boolean(initial),
           onChange: (event: any) => {
             const nextKey = String(event.target.value);
-            setKey(nextKey);
+            const wasPath = key.trim().toUpperCase() === "PATH";
             const nextIsPath = nextKey.trim().toUpperCase() === "PATH";
+            setKey(nextKey);
             setStrategy((current: string) => {
-              if (nextIsPath) return current;
+              if (nextIsPath) {
+                // R23: a new PATH entry defaults to a merge strategy that keeps
+                // existing OS entries; replace must be an explicit choice.
+                if (!wasPath && !initial) return "append";
+                if (osScope && current === "mask") return "append";
+                return ["replace", "prepend", "append", "mask"].includes(current)
+                  ? current
+                  : "append";
+              }
               return current === "replace" || current === "mask" ? current : "replace";
             });
           },
@@ -113,10 +124,10 @@ export function createEditModal(ui: Ui) {
           },
           (isPathKey
             ? [
-                ["replace", "replace · 整体替换"],
-                ["prepend", "prepend · 前置于下层"],
-                ["append", "append · 追加到下层之后"],
-                ["mask", "mask · 屏蔽下层全部 PATH"],
+                ...(osScope ? [] : [["mask", "mask · 屏蔽下层全部 PATH"]]),
+                ["replace", t("edit.pathModeReplace")],
+                ["prepend", t("edit.pathModePrepend")],
+                ["append", t("edit.pathModeAppend")],
               ]
             : [
                 ["replace", "replace · 覆盖上层值"],
@@ -129,6 +140,28 @@ export function createEditModal(ui: Ui) {
               "div",
               { className: "dsh-env-muted" },
               "mask 是显式墓碑：下层同名变量不会生效；更上层仍可重新定义。",
+            )
+          : null,
+        isPathKey && osScope
+          ? h(
+              "div",
+              {
+                className: "dsh-env-banner",
+                "data-testid": "edit-path-scope-hint",
+                style: { marginTop: "8px" },
+              },
+              t("edit.pathScopeHint", { scope: scopeLabelOf(scope) }),
+            )
+          : null,
+        isPathKey && osScope && strategy === "replace"
+          ? h(
+              "div",
+              {
+                className: "dsh-env-banner",
+                "data-testid": "edit-path-replace-warning",
+                style: { marginTop: "8px" },
+              },
+              t("edit.pathReplaceWarning"),
             )
           : null,
       ),

@@ -40,11 +40,19 @@ export declare function isProtectedKey(platform: NodeJS.Platform, key: string): 
 export interface GuardedWrite {
     set: Record<string, string>;
     unset: readonly string[];
+    /**
+     * Explicit opt-in for an intentional large PATH shrink (snapshot restore or
+     * user-confirmed replace). Runtime activation and merged syncs leave it
+     * unset so a broken merge can never truncate the OS PATH silently.
+     */
+    allowPathShrink?: boolean;
 }
 /** Options accepted by {@link guardSystemWrite}. */
 export interface GuardOptions {
     limits?: SafetyLimits;
     protectCriticalKeys?: boolean;
+    /** See {@link GuardedWrite.allowPathShrink}. */
+    allowPathShrink?: boolean;
 }
 /**
  * Validate one OS write against the safety policy.
