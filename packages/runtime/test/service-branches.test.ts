@@ -904,7 +904,7 @@ describe("install, launcher and removal guards", () => {
     });
     await expect(service.testSources("go")).resolves.toEqual([
       { id: "a", ok: false, count: 0, error: "offline", stale: true },
-      { id: "b", ok: true, count: 0 },
+      { id: "b", ok: true, count: 0, latencyMs: expect.any(Number) },
     ]);
 
     const bare = new EnvRuntimeService(

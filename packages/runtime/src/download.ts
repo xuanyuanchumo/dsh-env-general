@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { createReadStream, createWriteStream } from "node:fs";
+import { createReadStream, createWriteStream, type WriteStream } from "node:fs";
 import { lstat, mkdir, readdir, readlink, rename, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { Readable, Transform } from "node:stream";
@@ -172,6 +172,82 @@ export async function download(
   throw lastError;
 }
 
+/**
+ * Pipe a response body into the target file while keeping every byte the
+ * client already accepted when the body fails mid-stream.
+ *
+ * `stream.pipeline` destroys the destination on the first error, which drops
+ * chunks that were handed to the write stream but not yet flushed to disk; the
+ * `.part` file then stays empty even though the transfer received data, so the
+ * next attempt has to download those bytes again. Here a source error ends the
+ * transform and waits for the write stream to finish flushing before the error
+ * is reported. A local failure (cap violation, disk error) still destroys the
+ * writer so a rejected file is never kept.
+ *
+ * @param source response body stream
+ * @param transform byte-counting transform between source and writer
+ * @param writer `.part` or target file write stream
+ * @returns resolves once the writer finished; rejects with the first error
+ *   after the bytes accepted so far have been flushed or discarded
+ */
+export function pipeResponseToFile(
+  source: Readable,
+  transform: Transform,
+  writer: WriteStream,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let failure: { error: unknown } | undefined;
+    let sourceEnded = false;
+
+    const settle = (error?: unknown): void => {
+      if (settled) return;
+      settled = true;
+      if (error === undefined) resolve();
+      else reject(error);
+    };
+
+    // The first failure picks the reported error. A network failure flushes
+    // the chunks already accepted by ending the transform; a local failure
+    // (byte cap, disk) drops them and waits for the write descriptor to close
+    // so the caller can remove or keep the partial file safely.
+    const fail = (error: unknown, flush: boolean): void => {
+      if (settled) return;
+      const first = failure === undefined;
+      if (first) {
+        failure = { error };
+        source.unpipe(transform);
+        source.destroy();
+      }
+      if (!flush) {
+        transform.destroy();
+        writer.destroy();
+      } else if (first && !transform.writableEnded) {
+        transform.end();
+      }
+    };
+
+    source.on("end", () => {
+      sourceEnded = true;
+    });
+    source.on("error", (error) => fail(error, true));
+    source.on("close", () => {
+      if (!sourceEnded && failure === undefined) {
+        fail(new Error("response stream closed before end"), true);
+      }
+    });
+    transform.on("error", (error) => fail(error, false));
+    writer.on("error", (error) => fail(error, false));
+    writer.on("finish", () => settle(failure?.error));
+    writer.on("close", () => {
+      if (failure !== undefined) settle(failure.error);
+      else if (!writer.writableFinished) settle(new Error("write stream closed before finish"));
+    });
+
+    source.pipe(transform).pipe(writer);
+  });
+}
+
 /** One attempt; the caller owns retry policy. */
 async function downloadOnce(
   url: string,
@@ -290,7 +366,11 @@ async function downloadOnce(
       },
     });
     try {
-      await pipeline(body, transform, createWriteStream(part, { flags: start > 0 ? "a" : "w" }));
+      await pipeResponseToFile(
+        body,
+        transform,
+        createWriteStream(part, { flags: start > 0 ? "a" : "w" }),
+      );
     } catch (error) {
       if (error instanceof DownloadTooLarge) {
         await removeFile(part);

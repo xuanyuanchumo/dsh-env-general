@@ -751,6 +751,65 @@ async function download(url, target, options) {
 	}
 	throw lastError;
 }
+/**
+* Pipe a response body into the target file while keeping every byte the
+* client already accepted when the body fails mid-stream.
+*
+* `stream.pipeline` destroys the destination on the first error, which drops
+* chunks that were handed to the write stream but not yet flushed to disk; the
+* `.part` file then stays empty even though the transfer received data, so the
+* next attempt has to download those bytes again. Here a source error ends the
+* transform and waits for the write stream to finish flushing before the error
+* is reported. A local failure (cap violation, disk error) still destroys the
+* writer so a rejected file is never kept.
+*
+* @param source response body stream
+* @param transform byte-counting transform between source and writer
+* @param writer `.part` or target file write stream
+* @returns resolves once the writer finished; rejects with the first error
+*   after the bytes accepted so far have been flushed or discarded
+*/
+function pipeResponseToFile(source, transform, writer) {
+	return new Promise((resolve, reject) => {
+		let settled = false;
+		let failure;
+		let sourceEnded = false;
+		const settle = (error) => {
+			if (settled) return;
+			settled = true;
+			if (error === void 0) resolve();
+			else reject(error);
+		};
+		const fail = (error, flush) => {
+			if (settled) return;
+			const first = failure === void 0;
+			if (first) {
+				failure = { error };
+				source.unpipe(transform);
+				source.destroy();
+			}
+			if (!flush) {
+				transform.destroy();
+				writer.destroy();
+			} else if (first && !transform.writableEnded) transform.end();
+		};
+		source.on("end", () => {
+			sourceEnded = true;
+		});
+		source.on("error", (error) => fail(error, true));
+		source.on("close", () => {
+			if (!sourceEnded && failure === void 0) fail(/* @__PURE__ */ new Error("response stream closed before end"), true);
+		});
+		transform.on("error", (error) => fail(error, false));
+		writer.on("error", (error) => fail(error, false));
+		writer.on("finish", () => settle(failure?.error));
+		writer.on("close", () => {
+			if (failure !== void 0) settle(failure.error);
+			else if (!writer.writableFinished) settle(/* @__PURE__ */ new Error("write stream closed before finish"));
+		});
+		source.pipe(transform).pipe(writer);
+	});
+}
 /** One attempt; the caller owns retry policy. */
 async function downloadOnce(url, target, options) {
 	const watchdog = idleTimeout(options.timeoutMs, options.signal);
@@ -821,7 +880,7 @@ async function downloadOnce(url, target, options) {
 			callback(null, chunk);
 		} });
 		try {
-			await pipeline(body, transform, createWriteStream(part, { flags: start > 0 ? "a" : "w" }));
+			await pipeResponseToFile(body, transform, createWriteStream(part, { flags: start > 0 ? "a" : "w" }));
 		} catch (error) {
 			if (error instanceof DownloadTooLarge) {
 				await removeFile(part);
@@ -4815,14 +4874,25 @@ var EnvRuntimeService = class extends Service {
 	* Health-aware source ordering. A failed index drops below an untested one,
 	* a stale cache sits between them, and `defaultMirror` breaks ties between
 	* official and custom sources. Priority remains an explicit multiplier so
-	* operators can still force a preference.
+	* operators can still force a preference. A latency probe adds a bounded
+	* bonus (full 5 points at or below 100 ms, fading linearly to 0 at 2 s) only
+	* after `source_test` measured it, so unprobed ordering is unchanged and
+	* priority (10 points per level) still dominates.
 	*/
 	sourceScore(source, health) {
 		const confidence = health?.confidence;
 		const availability = health ? health.stale ? 55 : health.ok ? confidence === void 0 ? 100 : 20 + 80 * confidence : 20 : 70;
 		const priority = Math.max(0, Math.min(100, source.priority ?? 0)) * 10;
 		const preferred = source.kind === "official" && this.config.defaultMirror === "official" || source.kind === "custom" && this.config.defaultMirror === "custom" ? 10 : 0;
-		return availability + priority + preferred;
+		const latency = health?.ok && !health.stale ? health.latencyMs : void 0;
+		const speed = latency === void 0 ? 0 : Math.round(Math.max(0, Math.min(1, (2e3 - latency) / 1900)) * 50) / 10;
+		return availability + priority + preferred + speed;
+	}
+	/** Exponential moving average of probe latencies, rounded to whole ms. */
+	nextLatency(key, sampleMs) {
+		const previous = this.sourceHealth.get(key)?.latencyMs;
+		if (previous === void 0) return sampleMs;
+		return Math.round(previous * .7 + sampleMs * .3);
 	}
 	/** Configured plus user-added sources of one runtime. */
 	/** Effective sources, with built-in rows marked read-only for callers. */
@@ -7158,29 +7228,46 @@ var EnvRuntimeService = class extends Service {
 			removed: true
 		};
 	}
-	/** Probe every source of one runtime. */
+	/**
+	* Probe every source of one runtime and record each successful index
+	* round-trip latency (EMA) for the latency-aware source score.
+	*/
 	async testSources(runtimeId, sourceId) {
 		await this.loaded;
 		const spec = this.spec(runtimeId);
 		const sources = this.sourcesFor(spec).filter((item) => !sourceId || item.id === sourceId);
 		const rows = [];
-		for (const source of sources) try {
-			const entries = await this.indexFor(runtimeId, source, void 0, true);
-			const health = this.sourceHealth.get(this.sourceKey(runtimeId, source));
-			rows.push({
-				id: source.id,
-				ok: health?.ok ?? true,
-				count: entries.length,
-				...health?.error ? { error: health.error } : {},
-				...health?.stale ? { stale: true } : {}
-			});
-		} catch (error) {
-			rows.push({
-				id: source.id,
-				ok: false,
-				count: 0,
-				error: error.message
-			});
+		for (const source of sources) {
+			const key = this.sourceKey(runtimeId, source);
+			try {
+				const started = Date.now();
+				const entries = await this.indexFor(runtimeId, source, void 0, true);
+				const sample = Math.max(1, Date.now() - started);
+				const health = this.sourceHealth.get(key) ?? {
+					ok: true,
+					at: Date.now()
+				};
+				const latencyMs = health.ok && !health.stale ? this.nextLatency(key, sample) : void 0;
+				if (latencyMs !== void 0) this.sourceHealth.set(key, {
+					...health,
+					latencyMs
+				});
+				rows.push({
+					id: source.id,
+					ok: health.ok,
+					count: entries.length,
+					...latencyMs !== void 0 ? { latencyMs } : {},
+					...health.error ? { error: health.error } : {},
+					...health.stale ? { stale: true } : {}
+				});
+			} catch (error) {
+				rows.push({
+					id: source.id,
+					ok: false,
+					count: 0,
+					error: error.message
+				});
+			}
 		}
 		return rows;
 	}
@@ -7213,4 +7300,4 @@ function apply(ctx, config) {
 	configureSettings(ctx, "dsh-env-runtime: settings page");
 	new EnvRuntimeService(ctx, config);
 }
-export { ADAPTER_IDS, ADAPTER_KINDS, Config, EnvRuntimeService, INDEX_MANIFEST_SCHEMA, INDEX_MANIFEST_VERSION, MANIFEST_MAX_VALIDITY_MS, MAX_HTML_INDEX_ANCHORS, MAX_SIGNATURE_KEYS, MAX_SOURCE_INDEX_BYTES, MAX_SOURCE_INDEX_ROWS, MAX_SOURCE_SIGNATURE_BYTES, METRIC_NAMES, PATH_SCOPES, REMOVE_RETRIES, REMOVE_RETRY_DELAY_MS, RUNTIME_LOCK_FILE, RUNTIME_LOCK_SCHEMA, RUNTIME_LOCK_VERSION, RuntimeJobs, SOURCE_FORMATS, SOURCE_SIGNATURE_ALGORITHMS, SOURCE_SIGNATURE_FORMATS, VERSION_FILE_FORMATS, VERSION_FILE_PREVIEW_BYTES, activeSignatureKeys, apply, assertContainedSymlinks, assertSafeEntryName, cleanPathSegment, compareVersions, download, exeDirOf, exeNames, exeSubdirOf, expandPathValue, extractArchive, fetchIndex, folderVersion, indexManifestMessage, inject, isSourceFormat, matchExecutables, metricsAuditRows, metricsSnapshot, name, parseIndex, parseRuntimeLock, parseSignaturePublicKey, parseVersion, parseVersionFile, parseVersionName, partialPath, probeDirectory, probePath, recordMetric, removeFile, removeTree, renderPathSegment, resetMetrics, runVersionCommand, scanVersionFiles, selectVersion, serializeRuntimeLock, sha256File, signatureKeyList, signatureUrlFor, sortVersions, sweepCache, sweepPartials, symlinkEscapes, verifySourceSignature, verifySourceSignatureBytes };
+export { ADAPTER_IDS, ADAPTER_KINDS, Config, EnvRuntimeService, INDEX_MANIFEST_SCHEMA, INDEX_MANIFEST_VERSION, MANIFEST_MAX_VALIDITY_MS, MAX_HTML_INDEX_ANCHORS, MAX_SIGNATURE_KEYS, MAX_SOURCE_INDEX_BYTES, MAX_SOURCE_INDEX_ROWS, MAX_SOURCE_SIGNATURE_BYTES, METRIC_NAMES, PATH_SCOPES, REMOVE_RETRIES, REMOVE_RETRY_DELAY_MS, RUNTIME_LOCK_FILE, RUNTIME_LOCK_SCHEMA, RUNTIME_LOCK_VERSION, RuntimeJobs, SOURCE_FORMATS, SOURCE_SIGNATURE_ALGORITHMS, SOURCE_SIGNATURE_FORMATS, VERSION_FILE_FORMATS, VERSION_FILE_PREVIEW_BYTES, activeSignatureKeys, apply, assertContainedSymlinks, assertSafeEntryName, cleanPathSegment, compareVersions, download, exeDirOf, exeNames, exeSubdirOf, expandPathValue, extractArchive, fetchIndex, folderVersion, indexManifestMessage, inject, isSourceFormat, matchExecutables, metricsAuditRows, metricsSnapshot, name, parseIndex, parseRuntimeLock, parseSignaturePublicKey, parseVersion, parseVersionFile, parseVersionName, partialPath, pipeResponseToFile, probeDirectory, probePath, recordMetric, removeFile, removeTree, renderPathSegment, resetMetrics, runVersionCommand, scanVersionFiles, selectVersion, serializeRuntimeLock, sha256File, signatureKeyList, signatureUrlFor, sortVersions, sweepCache, sweepPartials, symlinkEscapes, verifySourceSignature, verifySourceSignatureBytes };

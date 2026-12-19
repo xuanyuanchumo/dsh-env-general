@@ -28,7 +28,7 @@ const packages = ["core", "system", "runtime", "tools", "client", "bundle"];
 const FLOOR = "0.2.3-alpha.2";
 const expected = `>=${FLOOR}`;
 // Executed against a real host in CI or on a desktop.
-const tested = ["0.2.3-alpha.4", "0.3.0-rc.1", "0.3.0-rc.2"];
+const tested = ["0.2.3-alpha.4", "0.3.0-rc.1", "0.3.0-rc.2", "0.3.0-rc.4"];
 // Declared forward-compat lines, still only excluded at the floor.
 const forward = ["0.3.0", "0.3.1", "0.3.99"];
 // Every later release must install; the capability probe decides at runtime.

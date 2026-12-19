@@ -7160,7 +7160,11 @@
                           },
                           probes[row.id]
                             ? probes[row.id].ok
-                              ? h("span", null, `${probes[row.id].count} 条`)
+                              ? h(
+                                  "span",
+                                  null,
+                                  `${probes[row.id].count} 条${probes[row.id].latencyMs !== void 0 ? ` · ${Math.round(probes[row.id].latencyMs)} ms` : ""}`,
+                                )
                               : h(
                                   "span",
                                   {
@@ -7176,9 +7180,9 @@
                                     className: `dsh-env-badge ${row.health.ok ? "path" : "warn"}`,
                                     title:
                                       row.health.error ||
-                                      `最近探测 ${new Date(row.health.at).toLocaleString()}`,
+                                      `最近探测 ${new Date(row.health.at).toLocaleString()}${row.health.latencyMs !== void 0 ? ` · ${Math.round(row.health.latencyMs)} ms` : ""}`,
                                   },
-                                  row.health.ok ? "正常" : row.health.stale ? "缓存" : "失败",
+                                  `${row.health.ok ? `正常${row.health.latencyMs !== void 0 ? ` · ${Math.round(row.health.latencyMs)} ms` : ""}` : row.health.stale ? "缓存" : "失败"}`,
                                 )
                               : null,
                           h(

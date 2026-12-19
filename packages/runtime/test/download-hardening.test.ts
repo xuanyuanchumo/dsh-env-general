@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
+import { createWriteStream } from "node:fs";
 import { createServer, type Server } from "node:http";
-import { mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Readable, Transform } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
-import { download, partialPath, sweepCache } from "../src/index.js";
+import { download, partialPath, pipeResponseToFile, sweepCache } from "../src/index.js";
 import { ErrorCode } from "dsh-env-core";
 
 const temporary: string[] = [];
@@ -210,6 +212,116 @@ describe("bounded retries", () => {
       message: expect.stringContaining("download interrupted"),
     });
     expect(await readFile(partialPath(url, target), "utf8")).toBe(body.slice(0, 4));
+  });
+
+  it("flushes accepted bytes before reporting an interrupted body", async () => {
+    // Destroying the socket right after the first chunk reached the kernel
+    // exposes the flush race: an error path that destroys the write stream
+    // without ending it leaves the .part file empty even though bytes arrived.
+    for (let round = 0; round < 8; round += 1) {
+      const dir = await scratch("dsh-env-interrupted-flush-");
+      const body = "0123456789";
+      const url = await serve((_request, response) => {
+        response.setHeader("content-length", String(body.length));
+        response.write(body.slice(0, 4), () => response.destroy());
+      });
+      const target = join(dir, "archive.tar.gz");
+      await expect(
+        download(url, target, {
+          timeoutMs: 1_000,
+          retries: 0,
+          expectedSha256: createHash("sha256").update(body).digest("hex"),
+        }),
+      ).rejects.toMatchObject({
+        code: ErrorCode.network,
+        message: expect.stringContaining("download interrupted"),
+      });
+      expect(await readFile(partialPath(url, target), "utf8")).toBe(body.slice(0, 4));
+    }
+  });
+
+  it("resumes an interrupted body from the flushed bytes", async () => {
+    const dir = await scratch("dsh-env-interrupted-resume-");
+    const body = "0123456789";
+    const ranges: Array<string | undefined> = [];
+    let calls = 0;
+    const url = await serve((request, response) => {
+      calls += 1;
+      ranges.push(request.headers.range);
+      if (calls === 1) {
+        response.setHeader("content-length", String(body.length));
+        response.write(body.slice(0, 4), () => response.destroy());
+        return;
+      }
+      const start = Number(/bytes=(\d+)-/u.exec(request.headers.range ?? "")?.[1] ?? 0);
+      response.statusCode = start > 0 ? 206 : 200;
+      if (start > 0) {
+        response.setHeader("content-range", `bytes ${start}-${body.length - 1}/${body.length}`);
+      }
+      response.setHeader("content-length", String(body.length - start));
+      response.end(body.slice(start));
+    });
+    const target = join(dir, "archive.tar.gz");
+    const sha = createHash("sha256").update(body).digest("hex");
+    await expect(
+      download(url, target, { timeoutMs: 1_000, retries: 0, expectedSha256: sha }),
+    ).rejects.toMatchObject({ code: ErrorCode.network });
+    expect(await readFile(partialPath(url, target), "utf8")).toBe(body.slice(0, 4));
+    await expect(
+      download(url, target, { timeoutMs: 1_000, retries: 0, expectedSha256: sha }),
+    ).resolves.toBe(body.length);
+    expect(ranges).toEqual([undefined, "bytes=4-"]);
+    expect(await readFile(target, "utf8")).toBe(body);
+  });
+
+  it("flushes accepted chunks when the response stream closes without end or error", async () => {
+    const dir = await scratch("dsh-env-close-without-end-");
+    const source = new Readable({ read() {} });
+    const transform = new Transform({
+      transform(chunk, _encoding, done) {
+        done(null, chunk);
+      },
+    });
+    const writer = createWriteStream(join(dir, "out.bin"));
+    const pending = pipeResponseToFile(source, transform, writer);
+    source.push("ab");
+    source.once("data", () => {
+      // Premature close without `end` or `error`: a naive pipe would hang here.
+      source.destroy();
+    });
+    await expect(pending).rejects.toThrow("response stream closed before end");
+    expect(await readFile(join(dir, "out.bin"), "utf8")).toBe("ab");
+  });
+
+  it("surfaces a writer failure promptly instead of hanging", async () => {
+    const dir = await scratch("dsh-env-writer-error-");
+    const target = join(dir, "blocked");
+    await mkdir(target);
+    const source = Readable.from(["payload"]);
+    const transform = new Transform({
+      transform(chunk, _encoding, done) {
+        done(null, chunk);
+      },
+    });
+    // Opening a directory as a file stream fails with EISDIR (or the first
+    // write does on POSIX); either way the helper must settle with that error.
+    const writer = createWriteStream(target);
+    await expect(pipeResponseToFile(source, transform, writer)).rejects.toBeTruthy();
+  });
+
+  it("rejects when the writer closes before finishing without an error", async () => {
+    const dir = await scratch("dsh-env-writer-close-");
+    const source = new Readable({ read() {} });
+    const transform = new Transform({
+      transform(chunk, _encoding, done) {
+        done(null, chunk);
+      },
+    });
+    const writer = createWriteStream(join(dir, "out.bin"));
+    const pending = pipeResponseToFile(source, transform, writer);
+    writer.destroy();
+    await expect(pending).rejects.toThrow("write stream closed before finish");
+    source.destroy();
   });
 
   it("maps an external abort while waiting for headers to E_ABORTED", async () => {

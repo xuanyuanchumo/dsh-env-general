@@ -6,7 +6,7 @@
 
 DeepSeek Harness（DSH）的统一环境与运行时管理器。用一个插件管理六层作用域的环境变量，以及 Node、npm、pnpm、Python、Java、Maven、Go、Rust 等运行时的版本安装与切换。
 
-> 当前状态：**v0.9.76 系统/用户 PATH 同步语义修正、收缩守卫与真实环境版本显示（R23）**。操作系统环境同步的 PATH `prepend`/`append` 改为以真实 OS PATH 为基线合并（`mergeScopePath`），仅 `replace` 整体替换，移除 PATH 只 detach 不再清空 OS PATH；写入门禁新增 `path-shrink` 硬拒绝，阻止现有 PATH 被大幅收缩（用户确认的计划与快照恢复显式放行）；运行时激活读取 live OS PATH 合并、保持守卫武装并在写失败时恢复操作前 PATH；`active()`/`current()` 优先读取真实系统/用户环境显示当前生效版本；变量页“系统值”视图隐藏会误写插件作用域的新增/导入按钮并指引切到 `sys`/`user` 作用域，编辑弹窗新 PATH 默认 `append` 并在 OS 作用域隐藏 `mask`；Windows 环境广播超时从 5000 ms 降为 100 ms 修复桌面挂起窗口场景。宿主版本仍只声明下限 `>=0.2.3-alpha.2`、不限制上界并由能力探测兜底；本地 1231 个测试 / 90 文件通过（Windows 上 system 5 例 POSIX 专属跳过；详细门禁、沙箱/工具卡片/首屏/真机与发布结果见测试报告 §2.93）；已发布 npm `dsh-env-general@0.9.76` 与 GitHub Release `v0.9.76`；安全模型与残余风险见 [系统环境变量与PATH注入安全研究](./docs/research/10-系统环境变量与PATH注入安全研究.md)，修复回执见 [审计报告 §131](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
+> 当前状态：**v0.9.77 下载中断落盘加固、镜像测速评分闭环与宿主 0.3.0-rc.4 实测（R24）**。下载流水线以自管理的 `pipeResponseToFile` 取代 `stream.pipeline`：响应中断或提前关闭时先结束转换流并等写流 `finish` 落盘再带原错误拒绝，已接收字节不再因写流缓冲被销毁而丢失（探针 30% 空 `.part` → 0%，续传可准确从断点继续）；`SourceHealth`/`SourceProbe` 新增可选 `latencyMs`，`source_test` 对成功且新鲜的探测按 0.7/0.3 EMA 记录往返毫秒并在 `sourceScore` 中叠加 0–5 分有界延迟加成（≤100 ms 满分、≥2000 ms 为 0，priority 每级 10 分仍主导，未测速源得分不变），版本源面板显示 `· N ms`；`VERIFIED_HOSTS` 与 compat 门禁登记 0.3.0-rc.2/rc.4，装配脚本 `DSH_BIN` 同时驱动一次性 CLI 与后台 Web 服务并支持 `.cmd` 封装。宿主版本仍只声明下限 `>=0.2.3-alpha.2`、不限制上界并由能力探测兜底；本地 1240 个测试 / 91 文件通过（Windows 上 system 5 例 POSIX 专属跳过；详细门禁、沙箱/工具卡片/首屏/真机与装配结果见测试报告 §2.94）；本轮未发布 npm/GitHub Release（待发布决策）；安全模型与残余风险见 [系统环境变量与PATH注入安全研究](./docs/research/10-系统环境变量与PATH注入安全研究.md)，修复回执见 [审计报告 §132](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
 >
 > 历史 npm 包说明：`dsh-env-core/system/runtime/tools/client` 五个 0.9.4 实现层包与 `dsh-env-general@0.9.4` 已 `deprecate` 并指向 `dsh-env-general@latest`。npm 自服务 `unpublish` 对超过 72 小时且存在 dependents/周下载 >300 的包返回 422 `{"success":false}`；本轮已通过网页登录 + WebAuthn 2FA 实测确认该策略阻塞；2026-12-16 已由账号所有者通过 npm support 表单提交删除请求并收到受理提示，等待 npm 邮件回复（见审计报告 §117.3），不会绕过 registry 策略。
 
@@ -32,7 +32,7 @@ DSH 的 profile、项目与会话各自有环境需求，但环境变量和运�
 | 运行时   | 适配器模式：native / nvm / sdkman / pyenv / gvm / rustup，统一 `list / install / remove / use / detect`；一个主安装根加多个只读附加根、每版本安装路径可见，切换写 home + 辅助变量 + PATH，PATH 分段探测、版本识别与冲突标记、读回校验与自动回滚 |
 | 密钥     | `ref` 值只存 vault refId，明文由 `ctx.credentials` 在写入/导出/显示时短暂解析                                                                                                                                                                   |
 | 前端     | 左侧边栏「环境与运行时」入口；同源回环 API，只转发已注册工具；PATH 页签可勾选探测来源                                                                                                                                                           |
-| 测试     | 1231 个单元/集成测试 + 五包覆盖率阈值；真实 Chrome 首屏基准 + 沙箱 E2E + 真实 Web 工具卡片 E2E + 真机只读校验 + 打包产物装配                                                                                                                      |
+| 测试     | 1240 个单元/集成测试 + 五包覆盖率阈值；真实 Chrome 首屏基准 + 沙箱 E2E + 真实 Web 工具卡片 E2E + 真机只读校验 + 打包产物装配                                                                                                                      |
 | 版本     | 根目录 `VERSION` 单一来源，`pnpm version:check` 校验全部包                                                                                                                                                                                      |
 | 技术栈   | Vite+ 单链 + Node 24 + TypeScript 7 + Vitest 5                                                                                                                                                                                                  |
 
@@ -47,7 +47,7 @@ DSH 的 profile、项目与会话各自有环境需求，但环境变量和运�
 - [数据与存储设计](./docs/design/05-数据与存储设计.md)
 - [接口契约](./docs/design/06-接口契约.md)
 - [测试与验收](./docs/design/07-测试与验收.md) ｜ [实施计划](./docs/design/08-实施计划.md)
-- [实现说明（v0.9.71）](./docs/implementation/00-实现说明.md)
+- [实现说明（v0.9.77）](./docs/implementation/00-实现说明.md)
 - [终端环境与 Shell 兼容研究](./docs/research/09-终端环境与Shell兼容研究.md)
 - [一致性审计与优化建议](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)
 - 参考项目研究：[XuanSysEnv 研究](./docs/research/00-项目研究总览.md)
@@ -70,7 +70,7 @@ packages/
 
 | 项         | 版本                                                                                          |
 | ---------- | --------------------------------------------------------------------------------------------- |
-| DSH 桌面版 | `>=0.2.3-alpha.2`（不设上限；挂载时按能力探测决定可用性，0.2.3-alpha.4 与 0.3.0-rc.2 已实测） |
+| DSH 桌面版 | `>=0.2.3-alpha.2`（不设上限；挂载时按能力探测决定可用性，0.2.3-alpha.4 与 0.3.0-rc.1/rc.2/rc.4 已实测） |
 | Node       | `>=24.11.0`（宿主内置 24.22.3）                                                               |
 | pnpm       | 11.x（宿主随包 11.28.5）                                                                      |
 | TypeScript | 7.0.x                                                                                         |
@@ -82,8 +82,8 @@ packages/
 pnpm install
 pnpm engine:check     # Node >=24.11.0；gate 首步也会执行
 pnpm -r run check     # 每个包格式 + Lint + 类型
-pnpm -r run test      # 1231 个测试
-pnpm test:coverage    # 1231 个测试 + 分包含覆盖率阈值
+pnpm -r run test      # 1240 个测试
+pnpm test:coverage    # 1240 个测试 + 分包含覆盖率阈值
 pnpm eol:check        # 校验 LF；.bat/.cmd 允许 CRLF
 pnpm docs:check       # 对照覆盖率和测试数，校验文档硬数字
 pnpm -r run build     # vp pack + tsc 声明

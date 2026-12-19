@@ -138,6 +138,12 @@ export interface SourceHealth {
      * above an untested one once it has a track record.
      */
     confidence?: number;
+    /**
+     * Exponential moving average of explicit `source_test` index round-trips in
+     * milliseconds. Absent until a probe runs; a successful probe makes the
+     * source eligible for the bounded latency bonus in the source score.
+     */
+    latencyMs?: number;
 }
 /** Effective source row; built-in rows are read-only. */
 export interface SourceView extends SourceSpec {
@@ -380,6 +386,8 @@ export interface SourceProbe {
     id: string;
     ok: boolean;
     count: number;
+    /** Index round-trip latency measured by this probe, in milliseconds. */
+    latencyMs?: number;
     error?: string;
     /** Failed refresh, cached rows still available. */
     stale?: boolean;

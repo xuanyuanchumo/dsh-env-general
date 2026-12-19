@@ -1741,7 +1741,10 @@ export class EnvRuntimeService extends Service {
    * Health-aware source ordering. A failed index drops below an untested one,
    * a stale cache sits between them, and `defaultMirror` breaks ties between
    * official and custom sources. Priority remains an explicit multiplier so
-   * operators can still force a preference.
+   * operators can still force a preference. A latency probe adds a bounded
+   * bonus (full 5 points at or below 100 ms, fading linearly to 0 at 2 s) only
+   * after `source_test` measured it, so unprobed ordering is unchanged and
+   * priority (10 points per level) still dominates.
    */
   private sourceScore(source: SourceSpec, health?: SourceHealth): number {
     const confidence = health?.confidence;
@@ -1760,7 +1763,19 @@ export class EnvRuntimeService extends Service {
       (source.kind === "custom" && this.config.defaultMirror === "custom")
         ? 10
         : 0;
-    return availability + priority + preferred;
+    const latency = health?.ok && !health.stale ? health.latencyMs : undefined;
+    const speed =
+      latency === undefined
+        ? 0
+        : Math.round(Math.max(0, Math.min(1, (2000 - latency) / 1900)) * 50) / 10;
+    return availability + priority + preferred + speed;
+  }
+
+  /** Exponential moving average of probe latencies, rounded to whole ms. */
+  private nextLatency(key: string, sampleMs: number): number {
+    const previous = this.sourceHealth.get(key)?.latencyMs;
+    if (previous === undefined) return sampleMs;
+    return Math.round(previous * 0.7 + sampleMs * 0.3);
   }
 
   /** Configured plus user-added sources of one runtime. */
@@ -4906,22 +4921,33 @@ export class EnvRuntimeService extends Service {
     return { runtimeId, sourceId, removed: true };
   }
 
-  /** Probe every source of one runtime. */
+  /**
+   * Probe every source of one runtime and record each successful index
+   * round-trip latency (EMA) for the latency-aware source score.
+   */
   async testSources(runtimeId: string, sourceId?: string): Promise<SourceProbe[]> {
     await this.loaded;
     const spec = this.spec(runtimeId);
     const sources = this.sourcesFor(spec).filter((item) => !sourceId || item.id === sourceId);
     const rows: SourceProbe[] = [];
     for (const source of sources) {
+      const key = this.sourceKey(runtimeId, source);
       try {
+        const started = Date.now();
         const entries = await this.indexFor(runtimeId, source, undefined, true);
-        const health = this.sourceHealth.get(this.sourceKey(runtimeId, source));
+        const sample = Math.max(1, Date.now() - started);
+        const health = this.sourceHealth.get(key) ?? { ok: true, at: Date.now() };
+        // A stale or failed record can stay behind when a caller short-circuits
+        // indexFor; only a fresh successful probe earns a latency sample.
+        const latencyMs = health.ok && !health.stale ? this.nextLatency(key, sample) : undefined;
+        if (latencyMs !== undefined) this.sourceHealth.set(key, { ...health, latencyMs });
         rows.push({
           id: source.id,
-          ok: health?.ok ?? true,
+          ok: health.ok,
           count: entries.length,
-          ...(health?.error ? { error: health.error } : {}),
-          ...(health?.stale ? { stale: true } : {}),
+          ...(latencyMs !== undefined ? { latencyMs } : {}),
+          ...(health.error ? { error: health.error } : {}),
+          ...(health.stale ? { stale: true } : {}),
         });
       } catch (error) {
         rows.push({ id: source.id, ok: false, count: 0, error: (error as Error).message });

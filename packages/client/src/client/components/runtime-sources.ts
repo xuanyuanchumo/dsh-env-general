@@ -768,7 +768,15 @@ export function createRuntimeSources(ui: Ui) {
                       },
                       probes[row.id]
                         ? probes[row.id].ok
-                          ? h("span", null, `${probes[row.id].count} 条`)
+                          ? h(
+                              "span",
+                              null,
+                              `${probes[row.id].count} 条${
+                                probes[row.id].latencyMs !== undefined
+                                  ? ` · ${Math.round(probes[row.id].latencyMs)} ms`
+                                  : ""
+                              }`,
+                            )
                           : h(
                               "span",
                               {
@@ -784,9 +792,23 @@ export function createRuntimeSources(ui: Ui) {
                                 className: `dsh-env-badge ${row.health.ok ? "path" : "warn"}`,
                                 title:
                                   row.health.error ||
-                                  `最近探测 ${new Date(row.health.at).toLocaleString()}`,
+                                  `最近探测 ${new Date(row.health.at).toLocaleString()}${
+                                    row.health.latencyMs !== undefined
+                                      ? ` · ${Math.round(row.health.latencyMs)} ms`
+                                      : ""
+                                  }`,
                               },
-                              row.health.ok ? "正常" : row.health.stale ? "缓存" : "失败",
+                              `${
+                                row.health.ok
+                                  ? `正常${
+                                      row.health.latencyMs !== undefined
+                                        ? ` · ${Math.round(row.health.latencyMs)} ms`
+                                        : ""
+                                    }`
+                                  : row.health.stale
+                                    ? "缓存"
+                                    : "失败"
+                              }`,
                             )
                           : null,
                       h(

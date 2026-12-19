@@ -242,9 +242,14 @@ export declare class EnvRuntimeService extends Service {
      * Health-aware source ordering. A failed index drops below an untested one,
      * a stale cache sits between them, and `defaultMirror` breaks ties between
      * official and custom sources. Priority remains an explicit multiplier so
-     * operators can still force a preference.
+     * operators can still force a preference. A latency probe adds a bounded
+     * bonus (full 5 points at or below 100 ms, fading linearly to 0 at 2 s) only
+     * after `source_test` measured it, so unprobed ordering is unchanged and
+     * priority (10 points per level) still dominates.
      */
     private sourceScore;
+    /** Exponential moving average of probe latencies, rounded to whole ms. */
+    private nextLatency;
     /** Configured plus user-added sources of one runtime. */
     /** Effective sources, with built-in rows marked read-only for callers. */
     sources(runtimeId: string): Promise<SourceView[]>;
@@ -577,7 +582,10 @@ export declare class EnvRuntimeService extends Service {
         sourceId: string;
         removed: boolean;
     }>;
-    /** Probe every source of one runtime. */
+    /**
+     * Probe every source of one runtime and record each successful index
+     * round-trip latency (EMA) for the latency-aware source score.
+     */
     testSources(runtimeId: string, sourceId?: string): Promise<SourceProbe[]>;
     private core;
     private exists;

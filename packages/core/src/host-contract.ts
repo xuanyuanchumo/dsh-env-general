@@ -54,7 +54,7 @@ export interface HostContractReport {
 }
 
 /** Hosts this release executed against in CI or on a real desktop. */
-export const VERIFIED_HOSTS = ["0.2.3-alpha.4", "0.3.0-rc.1"] as const;
+export const VERIFIED_HOSTS = ["0.2.3-alpha.4", "0.3.0-rc.1", "0.3.0-rc.2", "0.3.0-rc.4"] as const;
 /** Host minor lines covered by the forward matrix without execution. */
 export const FORWARD_HOST_LINES: ReadonlyArray<{ major: number; minor: number }> = [
   { major: 0, minor: 3 },

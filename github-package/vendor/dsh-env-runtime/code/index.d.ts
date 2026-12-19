@@ -12,7 +12,7 @@ export type { VersionFileAction, VersionFileApplyResult, VersionFilePreview, Ver
 export { VERSION_FILE_FORMATS, VERSION_FILE_PREVIEW_BYTES, parseVersionFile, scanVersionFiles, } from "./version-files.js";
 export type { VersionFileFormat, VersionFileScan, VersionPin } from "./version-files.js";
 export { RUNTIME_LOCK_FILE, RUNTIME_LOCK_SCHEMA, RUNTIME_LOCK_VERSION, parseRuntimeLock, serializeRuntimeLock, } from "./lockfile.js";
-export { assertContainedSymlinks, assertSafeEntryName, download, extractArchive, partialPath, sha256File, sweepCache, sweepPartials, symlinkEscapes, } from "./download.js";
+export { assertContainedSymlinks, assertSafeEntryName, download, extractArchive, partialPath, pipeResponseToFile, sha256File, sweepCache, sweepPartials, symlinkEscapes, } from "./download.js";
 export type { CacheSweepResult } from "./download.js";
 export { REMOVE_RETRIES, REMOVE_RETRY_DELAY_MS, removeFile, removeTree, type Remover, } from "./fsx.js";
 export { INDEX_MANIFEST_SCHEMA, INDEX_MANIFEST_VERSION, indexManifestMessage, activeSignatureKeys, MANIFEST_MAX_VALIDITY_MS, MAX_SIGNATURE_KEYS, MAX_SOURCE_SIGNATURE_BYTES, parseSignaturePublicKey, signatureKeyList, signatureUrlFor, verifySourceSignature, verifySourceSignatureBytes, } from "./signature.js";

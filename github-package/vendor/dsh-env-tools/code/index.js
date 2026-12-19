@@ -3070,7 +3070,7 @@ function runtimeTools(ctx) {
 		}),
 		defineTool({
 			name: "source_test",
-			description: "Probe one or every source of a runtime and report entry counts.",
+			description: "Probe one or every source of a runtime, reporting entry counts and the measured index round-trip latency in milliseconds; successful probes feed the latency-aware source score.",
 			parameters: {
 				runtimeId: runtimeIdParam,
 				sourceId: {

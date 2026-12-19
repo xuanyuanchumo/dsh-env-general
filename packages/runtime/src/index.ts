@@ -41,6 +41,7 @@ export {
   download,
   extractArchive,
   partialPath,
+  pipeResponseToFile,
   sha256File,
   sweepCache,
   sweepPartials,

@@ -46,7 +46,7 @@ export interface HostContractReport {
     checkedAt: string;
 }
 /** Hosts this release executed against in CI or on a real desktop. */
-export declare const VERIFIED_HOSTS: readonly ["0.2.3-alpha.4", "0.3.0-rc.1"];
+export declare const VERIFIED_HOSTS: readonly ["0.2.3-alpha.4", "0.3.0-rc.1", "0.3.0-rc.2", "0.3.0-rc.4"];
 /** Host minor lines covered by the forward matrix without execution. */
 export declare const FORWARD_HOST_LINES: ReadonlyArray<{
     major: number;

@@ -236,7 +236,12 @@ function isEnvError(value) {
 * @module dsh-env-core/host-contract
 */
 /** Hosts this release executed against in CI or on a real desktop. */
-const VERIFIED_HOSTS = ["0.2.3-alpha.4", "0.3.0-rc.1"];
+const VERIFIED_HOSTS = [
+	"0.2.3-alpha.4",
+	"0.3.0-rc.1",
+	"0.3.0-rc.2",
+	"0.3.0-rc.4"
+];
 /** Host minor lines covered by the forward matrix without execution. */
 const FORWARD_HOST_LINES = [{
 	major: 0,

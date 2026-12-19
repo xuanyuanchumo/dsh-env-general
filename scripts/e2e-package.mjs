@@ -28,12 +28,24 @@ function check(name, ok, detail = "") {
 }
 
 const dshBin = process.env.DSH_BIN;
-const dshLabel = dshBin ? `${dshBin} (node ${process.version})` : "dsh (PATH)";
+const dshIsNodeScript = Boolean(dshBin && /\.[cm]?js$/iu.test(dshBin));
+const dshLabel = dshBin
+  ? `${dshBin} (${dshIsNodeScript ? `node ${process.version}` : "command"})`
+  : "dsh (PATH)";
+
+// DSH_BIN accepts either a Node entry script (run with this process's node)
+// or a CLI executable/wrapper such as the desktop bundle's dsh.cmd. Both the
+// one-shot CLI calls and the long-running web server must use the same host.
+function dshInvocation(args) {
+  if (!dshBin) return ["dsh", args, true];
+  if (dshIsNodeScript) return [process.execPath, [dshBin, ...args], false];
+  // Quote command paths so spaces in the installation directory survive the
+  // shell hop on Windows.
+  return [process.platform === "win32" ? `"${dshBin}"` : dshBin, args, true];
+}
 
 async function dsh(args, timeout = 300_000) {
-  const [file, argv, shell] = dshBin
-    ? [process.execPath, [dshBin, ...args], false]
-    : ["dsh", args, true];
+  const [file, argv, shell] = dshInvocation(args);
   const result = await execFileAsync(file, argv, {
     cwd: root,
     env,
@@ -85,10 +97,17 @@ try {
     300_000,
   );
   check("package installs into a fresh profile", true);
-  child = spawn("dsh", ["--profile", profile, "--no-open", "--port", "0"], {
+  const [serverFile, serverArgs, serverShell] = dshInvocation([
+    "--profile",
+    profile,
+    "--no-open",
+    "--port",
+    "0",
+  ]);
+  child = spawn(serverFile, serverArgs, {
     cwd: root,
     env,
-    shell: true,
+    shell: serverShell,
     stdio: ["ignore", "pipe", "pipe"],
   });
   const { url, base } = await waitForUrl();

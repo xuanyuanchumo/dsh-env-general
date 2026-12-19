@@ -798,13 +798,14 @@ describe("runtime service native lifecycle", () => {
     });
     expect(added.id).toBe("local");
     expect(await service.testSources("demo", "local")).toEqual([
-      { id: "local", ok: true, count: 1 },
+      { id: "local", ok: true, count: 1, latencyMs: expect.any(Number) },
     ]);
     const scored = await service.sources("demo");
     expect(scored.find((source) => source.id === "official")?.score).toBe(80);
     const local = scored.find((source) => source.id === "local");
     expect(local?.health?.confidence).toBe(0.65);
-    expect(local?.score).toBe(72);
+    expect(local?.health?.latencyMs).toBeGreaterThanOrEqual(1);
+    expect(local?.score).toBeGreaterThan(72);
     const customDefault = new EnvRuntimeService(
       new Context(),
       Config({ dataDir, runtimes: [spec], defaultMirror: "custom" }),

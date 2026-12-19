@@ -67,6 +67,7 @@ describe("host version discovery", () => {
 
   it("classifies exact versions into tiers that never gate behaviour", () => {
     for (const version of VERIFIED_HOSTS) expect(hostTierOf(version)).toBe("verified");
+    expect(VERIFIED_HOSTS).toContain("0.3.0-rc.4");
     expect(hostTierOf("0.3.0")).toBe("forward");
     expect(hostTierOf("0.3.99")).toBe("forward");
     expect(hostTierOf("0.4.0")).toBe("unverified");
