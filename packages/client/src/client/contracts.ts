@@ -365,12 +365,30 @@ export interface PathInjectionBoundaryView {
   [key: string]: any;
 }
 
+export interface LaunchEnvironmentKeyView {
+  key?: string;
+  found?: boolean;
+  source?: "process" | "project-env" | "user-env" | string;
+  path?: string;
+  reason?: string;
+  [key: string]: any;
+}
+
+export interface LaunchEnvironmentView {
+  available?: boolean;
+  reason?: string;
+  ssh?: boolean;
+  keys?: LaunchEnvironmentKeyView[];
+  [key: string]: any;
+}
+
 export interface TerminalReadData {
   action?: string;
   terminal?: TerminalHostReportView;
   hostShell?: {
     shellEnv?: ShellEnvReportView;
     pathInjection?: PathInjectionBoundaryView;
+    launchEnvironment?: LaunchEnvironmentView;
     [key: string]: any;
   };
   [key: string]: any;

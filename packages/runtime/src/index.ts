@@ -9,6 +9,7 @@ declare module "@deepseek-ai/cordis" {
 }
 
 export { Config, EnvRuntimeService } from "./service.js";
+export { ADAPTER_COMMAND_ENV_KEYS } from "./adapters.js";
 export type {
   ConfigConflictChoices,
   ConfigConflictDetails,

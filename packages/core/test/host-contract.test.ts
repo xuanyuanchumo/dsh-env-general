@@ -89,6 +89,7 @@ describe("capability probe", () => {
         approval: { request: () => {} },
         workingDirectory: { get: () => {} },
         tools: { register: () => {} },
+        launchEnvironment: { get: () => undefined, getFrom: () => undefined },
       }),
       { env: { DSH_VERSION: "0.3.0" }, resolve: resolveMissing, now: NOW },
     );
@@ -112,6 +113,7 @@ describe("capability probe", () => {
       "approval",
       "workingDirectory",
       "tools",
+      "launchEnvironment",
     ]);
     expect(report.notes.join(" ")).toContain("宿主版本不可见");
     expect(report.notes.join(" ")).toContain("可选能力缺失");

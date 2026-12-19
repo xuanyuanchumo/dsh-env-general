@@ -7,6 +7,8 @@ export type RunCommand = (command: string, args: string[], options: {
     stdout: string;
     stderr: string;
 }>;
+/** Environment keys that can override version-manager commands, in adapter order. */
+export declare const ADAPTER_COMMAND_ENV_KEYS: readonly string[];
 /** Reject ids that could escape a version directory or look like a flag. */
 export declare function isSafeVersion(version: string): boolean;
 /** Whether one version manager answers its version command. */

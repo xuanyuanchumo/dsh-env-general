@@ -126,5 +126,6 @@ export declare function assertContainedSymlinks(root: string): Promise<void>;
 /** Extract an archive into `target` and strip a single top-level directory. */
 export declare function extractArchive(archive: string, target: string, options?: {
     run?: typeof execFileAsync;
+    remove?: (path: string) => Promise<void>;
 }): Promise<void>;
 export {};

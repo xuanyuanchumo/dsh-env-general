@@ -258,7 +258,7 @@ const VERSION_ENV_KEYS = [
 ];
 /** Packages whose manifest version identifies the running host when resolvable. */
 const VERSION_PACKAGES = ["@deepseek-ai/dsh-app-boot/package.json", "@deepseek-ai/dsh/package.json"];
-function isRecord$1(value) {
+function isRecord$2(value) {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 /**
@@ -316,7 +316,7 @@ function serviceOf(host, name) {
 * @returns The report; never throws, so a probe can run on every call.
 */
 function probeHostContract(ctx, options = {}) {
-	const host = isRecord$1(ctx) ? ctx : {};
+	const host = isRecord$2(ctx) ? ctx : {};
 	const required = /* @__PURE__ */ new Set(["cordis", ...options.required ?? []]);
 	const version = readHostVersion(options.env, options.resolve);
 	const storage = serviceOf(host, "storage");
@@ -325,6 +325,7 @@ function probeHostContract(ctx, options = {}) {
 	const approval = serviceOf(host, "approval");
 	const directory = serviceOf(host, "workingDirectory");
 	const tools = serviceOf(host, "tools");
+	const launchEnvironment = serviceOf(host, "launchEnvironment");
 	const capabilities = [
 		{
 			id: "cordis",
@@ -367,6 +368,12 @@ function probeHostContract(ctx, options = {}) {
 			required: required.has("tools"),
 			ok: typeof tools?.register === "function",
 			detail: "ctx.tools.register(definition)"
+		},
+		{
+			id: "launchEnvironment",
+			required: required.has("launchEnvironment"),
+			ok: typeof launchEnvironment?.get === "function" || typeof launchEnvironment?.getFrom === "function",
+			detail: "ctx.launchEnvironment get/getFrom"
 		}
 	];
 	const missing = capabilities.filter((row) => row.required && !row.ok).map((row) => row.id);
@@ -1726,7 +1733,7 @@ var FileBlobStore = class {
 		}
 	}
 };
-function isRecord(value) {
+function isRecord$1(value) {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 /**
@@ -1736,7 +1743,7 @@ function isRecord(value) {
 * stays strict.
 */
 function sanitizeEntry(raw, fallbackKey) {
-	if (!isRecord(raw)) return void 0;
+	if (!isRecord$1(raw)) return void 0;
 	const key = isValidKey(raw.key) ? raw.key : isValidKey(fallbackKey) ? fallbackKey : void 0;
 	if (!key) return void 0;
 	let value;
@@ -1763,9 +1770,9 @@ function sanitizeEntry(raw, fallbackKey) {
 }
 function sanitizeEntries(raw, fallback) {
 	const result = { ...fallback };
-	if (!isRecord(raw)) return result;
+	if (!isRecord$1(raw)) return result;
 	for (const [scopeId, bucket] of Object.entries(raw)) {
-		if (!isRecord(bucket)) continue;
+		if (!isRecord$1(bucket)) continue;
 		const entries = {};
 		for (const [mapKey, value] of Object.entries(bucket)) {
 			const entry = sanitizeEntry(value, mapKey);
@@ -1805,7 +1812,7 @@ function defaultNode(id, nodes) {
 function sanitizeNode(id, raw, fallback, nodes) {
 	const base = fallback ?? defaultNode(id, nodes);
 	if (!base) return void 0;
-	if (!isRecord(raw)) return { ...base };
+	if (!isRecord$1(raw)) return { ...base };
 	const label = typeof raw.label === "string" && raw.label.length > 0 ? raw.label : base.label;
 	const parent = typeof raw.parent === "string" && raw.parent !== id ? raw.parent : base.parent;
 	const origin = typeof raw.origin === "string" ? raw.origin : base.origin;
@@ -1823,9 +1830,9 @@ function sanitizeNode(id, raw, fallback, nodes) {
 	};
 }
 function sanitizeLedger(raw, fallback) {
-	if (!isRecord(raw)) return fallback;
+	if (!isRecord$1(raw)) return fallback;
 	const managed = {};
-	if (isRecord(raw.managed)) {
+	if (isRecord$1(raw.managed)) {
 		for (const [id, segment] of Object.entries(raw.managed)) if (typeof segment === "string") managed[id] = segment;
 	}
 	return {
@@ -1834,12 +1841,12 @@ function sanitizeLedger(raw, fallback) {
 	};
 }
 function sanitizeSnapshot(raw) {
-	if (!isRecord(raw)) return void 0;
+	if (!isRecord$1(raw)) return void 0;
 	if (typeof raw.ref !== "string" || typeof raw.scope !== "string") return void 0;
 	if (typeof raw.createdAt !== "string") return void 0;
 	const revision = typeof raw.revision === "number" && Number.isSafeInteger(raw.revision) ? raw.revision : 0;
 	let entries;
-	if (isRecord(raw.entries)) {
+	if (isRecord$1(raw.entries)) {
 		entries = {};
 		for (const [key, value] of Object.entries(raw.entries)) {
 			const entry = sanitizeEntry(value, key);
@@ -1855,7 +1862,7 @@ function sanitizeSnapshot(raw) {
 		...typeof raw.digest === "string" ? { digest: raw.digest } : {},
 		...typeof raw.keyCount === "number" && Number.isSafeInteger(raw.keyCount) ? { keyCount: raw.keyCount } : {},
 		...entries === void 0 ? {} : { entries },
-		...isRecord(raw.ledger) ? { ledger: sanitizeLedger(raw.ledger, {
+		...isRecord$1(raw.ledger) ? { ledger: sanitizeLedger(raw.ledger, {
 			managed: {},
 			order: []
 		}) } : {},
@@ -1864,9 +1871,9 @@ function sanitizeSnapshot(raw) {
 }
 function sanitizeSegments(raw) {
 	const result = {};
-	if (!isRecord(raw)) return result;
+	if (!isRecord$1(raw)) return result;
 	for (const [id, value] of Object.entries(raw)) {
-		if (!isRecord(value)) continue;
+		if (!isRecord$1(value)) continue;
 		if (typeof value.from !== "number" || typeof value.to !== "number") continue;
 		result[id] = {
 			id: typeof value.id === "string" ? value.id : id,
@@ -1874,7 +1881,7 @@ function sanitizeSegments(raw) {
 			to: value.to,
 			...typeof value.count === "number" && Number.isSafeInteger(value.count) ? { count: value.count } : {},
 			...typeof value.file === "string" ? { file: value.file } : {},
-			...Array.isArray(value.records) ? { records: value.records.filter((row) => isRecord(row) && typeof row.seq === "number" && Number.isSafeInteger(row.seq)) } : {}
+			...Array.isArray(value.records) ? { records: value.records.filter((row) => isRecord$1(row) && typeof row.seq === "number" && Number.isSafeInteger(row.seq)) } : {}
 		};
 	}
 	return result;
@@ -1885,9 +1892,9 @@ function sanitizeSegments(raw) {
 */
 function sanitizePlans(raw) {
 	const result = {};
-	if (!isRecord(raw)) return result;
+	if (!isRecord$1(raw)) return result;
 	for (const [id, plan] of Object.entries(raw)) {
-		if (!isRecord(plan)) continue;
+		if (!isRecord$1(plan)) continue;
 		if (typeof plan.id !== "string" || typeof plan.scope !== "string" || typeof plan.createdAt !== "string" || typeof plan.expiresAt !== "string" || !Array.isArray(plan.ops) || !Array.isArray(plan.diff)) continue;
 		result[id] = {
 			...plan,
@@ -1909,7 +1916,7 @@ function normalizeState(raw) {
 	if (!raw || typeof raw !== "object") return base;
 	const input = raw;
 	const scopes = {};
-	const inputScopes = isRecord(input.scopes) ? input.scopes : {};
+	const inputScopes = isRecord$1(input.scopes) ? input.scopes : {};
 	for (const id of Object.keys({
 		...base.scopes,
 		...inputScopes
@@ -1917,7 +1924,7 @@ function normalizeState(raw) {
 		const sanitized = sanitizeNode(id, inputScopes[id], base.scopes[id], scopes);
 		if (sanitized) scopes[id] = sanitized;
 	}
-	const inputEntries = isRecord(input.entries) ? input.entries : {};
+	const inputEntries = isRecord$1(input.entries) ? input.entries : {};
 	for (const id of Object.keys(inputEntries)) if (!scopes[id]) {
 		const created = defaultNode(id, scopes);
 		if (created) scopes[id] = created;
@@ -1936,9 +1943,9 @@ function normalizeState(raw) {
 	};
 	const entries = sanitizeEntries(inputEntries, base.entries);
 	const revisions = { ...base.revisions };
-	if (isRecord(input.revisions)) for (const [id, revision] of Object.entries(input.revisions)) revisions[id] = typeof revision === "number" && Number.isSafeInteger(revision) && revision >= 0 ? revision : 0;
+	if (isRecord$1(input.revisions)) for (const [id, revision] of Object.entries(input.revisions)) revisions[id] = typeof revision === "number" && Number.isSafeInteger(revision) && revision >= 0 ? revision : 0;
 	const ledgers = { ...base.ledgers };
-	if (isRecord(input.ledgers)) for (const [id, ledger] of Object.entries(input.ledgers)) ledgers[id] = sanitizeLedger(ledger, {
+	if (isRecord$1(input.ledgers)) for (const [id, ledger] of Object.entries(input.ledgers)) ledgers[id] = sanitizeLedger(ledger, {
 		managed: {},
 		order: []
 	});
@@ -1962,12 +1969,12 @@ function normalizeState(raw) {
 		};
 	}
 	const snapshots = {};
-	if (isRecord(input.snapshots)) for (const [ref, snapshot] of Object.entries(input.snapshots)) {
+	if (isRecord$1(input.snapshots)) for (const [ref, snapshot] of Object.entries(input.snapshots)) {
 		const sanitized = sanitizeSnapshot(snapshot);
 		if (sanitized) snapshots[sanitized.ref || ref] = sanitized;
 	}
-	const journal = Array.isArray(input.journal) ? input.journal.filter(isRecord) : [];
-	const highestSeq = journal.reduce((max, record) => isRecord(record) && typeof record.seq === "number" && Number.isSafeInteger(record.seq) ? Math.max(max, record.seq) : max, 0);
+	const journal = Array.isArray(input.journal) ? input.journal.filter(isRecord$1) : [];
+	const highestSeq = journal.reduce((max, record) => isRecord$1(record) && typeof record.seq === "number" && Number.isSafeInteger(record.seq) ? Math.max(max, record.seq) : max, 0);
 	const seq = typeof input.seq === "number" && Number.isSafeInteger(input.seq) && input.seq >= highestSeq ? input.seq : highestSeq;
 	return {
 		version: 1,
@@ -4172,6 +4179,123 @@ var EnvService = class extends Service {
 		}
 	}
 };
+// src/launch-env.ts
+const LAUNCH_SOURCES = [
+	"process",
+	"project-env",
+	"user-env"
+];
+const MAX_QUERY_KEYS = 32;
+function isRecord(value) {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function snapshotOf(ctx) {
+	if (!isRecord(ctx)) return void 0;
+	const getter = ctx.get;
+	if (typeof getter === "function") try {
+		const value = getter.call(ctx, "launchEnvironment", false);
+		if (value !== void 0 && value !== null) return value;
+	} catch {}
+	try {
+		return ctx.launchEnvironment;
+	} catch {
+		return;
+	}
+}
+function isUsableSnapshot(value) {
+	if (!isRecord(value)) return false;
+	const face = value;
+	return typeof face.get === "function" || typeof face.getFrom === "function";
+}
+function normalizeKeys(keys, platform) {
+	const seen = /* @__PURE__ */ new Set();
+	const output = [];
+	for (const raw of keys) {
+		if (typeof raw !== "string") continue;
+		const key = raw.trim();
+		if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(key)) continue;
+		const id = platform === "win32" ? key.toUpperCase() : key;
+		if (seen.has(id)) continue;
+		seen.add(id);
+		output.push(key);
+		if (output.length >= MAX_QUERY_KEYS) break;
+	}
+	return output;
+}
+function isLaunchSource(value) {
+	return typeof value === "string" && LAUNCH_SOURCES.includes(value);
+}
+function entryView(key, raw) {
+	if (!isRecord(raw) || typeof raw.value !== "string" || !isLaunchSource(raw.source)) return {
+		key,
+		found: false
+	};
+	const path = raw.source !== "process" && typeof raw.path === "string" && raw.path.length > 0 ? raw.path : void 0;
+	return {
+		key,
+		found: true,
+		source: raw.source,
+		...path === void 0 ? {} : { path }
+	};
+}
+function readKey(snapshot, key) {
+	try {
+		return entryView(key, typeof snapshot.getFrom === "function" ? snapshot.getFrom(key, LAUNCH_SOURCES) : snapshot.get?.(key));
+	} catch {
+		return {
+			key,
+			found: false,
+			reason: "lookup_failed"
+		};
+	}
+}
+function processFlag(snapshot, key) {
+	if (typeof snapshot.getFrom !== "function") return void 0;
+	try {
+		const raw = snapshot.getFrom(key, ["process"]);
+		if (!isRecord(raw) || typeof raw.value !== "string") return false;
+		return raw.value.length > 0;
+	} catch {
+		return;
+	}
+}
+function readSsh(snapshot) {
+	const connection = processFlag(snapshot, "SSH_CONNECTION");
+	const tty = processFlag(snapshot, "SSH_TTY");
+	if (connection === void 0 && tty === void 0) return void 0;
+	return connection === true || tty === true;
+}
+/**
+* Query the optional host launch-environment snapshot for variable provenance.
+*
+* The function never returns values and never throws. Missing host slots,
+* malformed snapshots, and per-key lookup failures are represented in the
+* returned plain data so callers can display a truthful degraded state.
+*/
+function describeLaunchEnvironment(ctx, keys, options = {}) {
+	const raw = snapshotOf(ctx);
+	const snapshot = isUsableSnapshot(raw) ? raw : void 0;
+	if (!snapshot) return {
+		available: false,
+		reason: raw === void 0 || raw === null ? "host_unavailable" : "invalid_snapshot",
+		keys: []
+	};
+	try {
+		const normalized = normalizeKeys(keys, options.platform ?? process.platform);
+		const ssh = readSsh(snapshot);
+		return {
+			available: true,
+			...ssh === void 0 ? {} : { ssh },
+			keys: normalized.map((key) => readKey(snapshot, key))
+		};
+	} catch {
+		return {
+			available: false,
+			reason: "lookup_failed",
+			keys: []
+		};
+	}
+}
 // src/types.ts
 /** Canonical conflict codes shared by core diagnostics and PATH probes. */
 const DIAGNOSTIC_CODES = [
@@ -4375,4 +4499,4 @@ function apply(ctx, config) {
 	});
 	return service.ready();
 }
-export { CHANGE_MARKER, Config, DIAGNOSTIC_CODES, ENV_KINDS, EnvError, EnvService, ErrorCode, FORWARD_HOST_LINES, FileBlobStore, FileStateStore, HOST_FLOOR, KvStateStore, MemoryBlobStore, MemoryStateStore, SCOPE_ORDER, STRATEGIES, VERIFIED_HOSTS, apply, applyOps, assertHostContract, comparableValue, configureSettings, createEntry, createPlan, createState, currentSession, defaultDataDir, diagnoseAll, diagnoseScope, diffScopeWithOs, diffValues, discoverProjectFile, ensureScope, formatEnvExport, globToRegExp, hostContractSummary, hostTierOf, interpolateValues, isEnvError, isEnvKind, isPathKey, isStrategy, isValidKey, isValidValue, isWindowsPlatform, joinPath, keyId, liveConfig, matchProjectScope, mergeLayers, mountProjectAutoActivation, mountProjectDisposal, name, normalizeScopeId, normalizeSegment, normalizeState, openKvStore, ownSettingsNamespace, parseEnvFile, parseProjectFile, parseScopeId, previewPath, probeHostContract, projectMatches, readHostVersion, reconcilePath, resolveLayers, resolveScopeId, runWithSession, scopeChain, scopeRank, splitPath, toDotenv, toYaml, updateOwnVolatileSettings, validateKey, validateValue, watchProjectDirs };
+export { CHANGE_MARKER, Config, DIAGNOSTIC_CODES, ENV_KINDS, EnvError, EnvService, ErrorCode, FORWARD_HOST_LINES, FileBlobStore, FileStateStore, HOST_FLOOR, KvStateStore, MemoryBlobStore, MemoryStateStore, SCOPE_ORDER, STRATEGIES, VERIFIED_HOSTS, apply, applyOps, assertHostContract, comparableValue, configureSettings, createEntry, createPlan, createState, currentSession, defaultDataDir, describeLaunchEnvironment, diagnoseAll, diagnoseScope, diffScopeWithOs, diffValues, discoverProjectFile, ensureScope, formatEnvExport, globToRegExp, hostContractSummary, hostTierOf, interpolateValues, isEnvError, isEnvKind, isPathKey, isStrategy, isValidKey, isValidValue, isWindowsPlatform, joinPath, keyId, liveConfig, matchProjectScope, mergeLayers, mountProjectAutoActivation, mountProjectDisposal, name, normalizeScopeId, normalizeSegment, normalizeState, openKvStore, ownSettingsNamespace, parseEnvFile, parseProjectFile, parseScopeId, previewPath, probeHostContract, projectMatches, readHostVersion, reconcilePath, resolveLayers, resolveScopeId, runWithSession, scopeChain, scopeRank, splitPath, toDotenv, toYaml, updateOwnVolatileSettings, validateKey, validateValue, watchProjectDirs };

@@ -1,8 +1,9 @@
 import Schema from "@deepseek-ai/schemastery";
-import { EnvError, ErrorCode, configureSettings, createEntry, defaultDataDir, diffScopeWithOs, formatEnvExport, isPathKey, keyId, liveConfig, runWithSession, toDotenv, updateOwnVolatileSettings, validateKey } from "dsh-env-core";
+import { EnvError, ErrorCode, configureSettings, createEntry, defaultDataDir, describeLaunchEnvironment, diffScopeWithOs, formatEnvExport, isPathKey, keyId, liveConfig, runWithSession, toDotenv, updateOwnVolatileSettings, validateKey } from "dsh-env-core";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { defineTool } from "@deepseek-ai/dsh-tools";
+import { ADAPTER_COMMAND_ENV_KEYS } from "dsh-env-runtime";
 import { OS_DOMAINS, isSecretName, mergeDomains, mergeScopePath, readOsDomains, syncSystemScope } from "dsh-env-system";
 // src/present.ts
 function record(raw) {
@@ -1136,7 +1137,7 @@ function envTools(ctx, options, shellEnv) {
 		}),
 		defineTool({
 			name: "env_terminal",
-			description: "Inspect and configure the host terminal integration. action=read (default) returns detected local shells, startup-file metadata (never variable values), sampling state and the managed DSH_* runtime-home contributor, including why PATH cannot be injected. action=sample runs one fixed shell sample only when sampling is enabled and returns counts only. action=configure toggles samplingEnabled, samplingMode or shellEnvContribution through host settings when available.",
+			description: "Inspect and configure the host terminal integration. action=read (default) returns detected local shells, startup-file metadata (never variable values), sampling state, the managed DSH_* runtime-home contributor, why PATH cannot be injected, and read-only launch environment provenance (source layer and file path for DSH_HOME, PATH and DSH_ENV_*_BIN; values are never returned). action=sample runs one fixed shell sample only when sampling is enabled and returns counts only. action=configure toggles samplingEnabled, samplingMode or shellEnvContribution through host settings when available.",
 			parameters: {
 				action: {
 					type: "string",
@@ -1232,7 +1233,12 @@ function envTools(ctx, options, shellEnv) {
 					terminal: system?.terminalInfo ? await system.terminalInfo() : fallbackTerminalReport(system),
 					hostShell: {
 						shellEnv: shellEnv?.report() ?? shellEnvUnavailableReport(options.shellEnvContribution !== false),
-						pathInjection: PATH_INJECTION_BOUNDARY
+						pathInjection: PATH_INJECTION_BOUNDARY,
+						launchEnvironment: describeLaunchEnvironment(ctx, [
+							"DSH_HOME",
+							"PATH",
+							...ADAPTER_COMMAND_ENV_KEYS
+						])
 					}
 				});
 			}

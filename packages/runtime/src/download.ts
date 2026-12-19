@@ -749,9 +749,10 @@ export async function assertContainedSymlinks(root: string): Promise<void> {
 export async function extractArchive(
   archive: string,
   target: string,
-  options: { run?: typeof execFileAsync } = {},
+  options: { run?: typeof execFileAsync; remove?: (path: string) => Promise<void> } = {},
 ): Promise<void> {
   const run = options.run ?? execFileAsync;
+  const remove = options.remove ?? removeTree;
   const staging = `${target}.staging-${process.pid}-${Date.now()}`;
   await assertSafeArchive(archive, run);
   await mkdir(staging, { recursive: true });
@@ -771,21 +772,41 @@ export async function extractArchive(
       const info = await stat(inner);
       if (info.isDirectory()) {
         await rename(inner, target);
-        await removeTree(staging);
+        // The install is already published. A leftover empty staging
+        // directory must not turn a successful extraction into a failure.
+        await remove(staging).catch(() => undefined);
         return;
       }
     }
     await rename(staging, target);
   } catch (error) {
-    await removeTree(staging);
-    if (error instanceof EnvError) throw error;
+    let cleanupError: unknown;
+    try {
+      await remove(staging);
+    } catch (cleanup) {
+      cleanupError = cleanup;
+    }
+    const cleanupNote =
+      cleanupError === undefined
+        ? ""
+        : `; staging cleanup failed: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`;
+    if (error instanceof EnvError) {
+      if (cleanupNote === "") throw error;
+      throw new EnvError(error.code, `${error.message}${cleanupNote}`, {
+        ...(error.details === undefined ? {} : { details: error.details }),
+        cause: error,
+      });
+    }
     if (isDiskFullError(error)) {
       throw new EnvError(
         ErrorCode.diskFull,
-        `extract failed: no space left on device (${basename(archive)})`,
+        `extract failed: no space left on device (${basename(archive)})${cleanupNote}`,
         { cause: error instanceof Error ? error : undefined },
       );
     }
-    throw new EnvError(ErrorCode.providerFailed, `extract failed: ${(error as Error).message}`);
+    throw new EnvError(
+      ErrorCode.providerFailed,
+      `extract failed: ${(error as Error).message}${cleanupNote}`,
+    );
   }
 }

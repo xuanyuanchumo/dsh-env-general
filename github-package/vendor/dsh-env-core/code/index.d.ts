@@ -10,6 +10,8 @@ export { configureSettings, liveConfig, ownSettingsNamespace, updateOwnVolatileS
 export type { SettingsFace, SettingsMutationFace, SettingsWriteResult, VolatileValue, } from "./live-config.js";
 export { assertHostContract, FORWARD_HOST_LINES, HOST_FLOOR, hostContractSummary, hostTierOf, probeHostContract, readHostVersion, VERIFIED_HOSTS, } from "./host-contract.js";
 export type { HostCapability, HostContractReport, HostTier } from "./host-contract.js";
+export { describeLaunchEnvironment } from "./launch-env.js";
+export type { DescribeLaunchEnvironmentOptions, LaunchEnvironmentKeyView, LaunchEnvironmentSnapshotLike, LaunchEnvironmentSource, LaunchEnvironmentUnavailableReason, LaunchEnvironmentView, } from "./launch-env.js";
 export { currentSession, runWithSession } from "./session.js";
 export type { Config as EnvConfig, EnvServiceDeps, ProjectWatchView, ResolveView, } from "./service.js";
 export { EnvError, ErrorCode, isEnvError } from "./errors.js";

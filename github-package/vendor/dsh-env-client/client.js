@@ -9759,6 +9759,21 @@
         "terminal.sampling.enabledNotice": "已开启 Shell 采样",
         "terminal.sampling.disabledNotice": "已关闭 Shell 采样",
         "terminal.sampling.modeNotice": "采样模式已更新",
+        "terminal.launch.title": "启动环境来源",
+        "terminal.launch.ssh": "经 SSH 启动",
+        "terminal.launch.local": "本地启动",
+        "terminal.launch.unavailableShort": "快照不可用",
+        "terminal.launch.hint":
+          "仅显示来源层与文件路径，不显示变量值；优先级为进程环境 → 项目 .env → 用户 .env。",
+        "terminal.launch.absent": "宿主未返回启动环境快照；可能为旧版宿主，诊断仅显示不可用。",
+        "terminal.launch.unavailableDetail": "宿主未提供 launchEnvironment 快照（{reason}）。",
+        "terminal.launch.colKey": "变量名",
+        "terminal.launch.colSource": "来源层",
+        "terminal.launch.colFile": "文件",
+        "terminal.launch.sourceProcess": "进程环境",
+        "terminal.launch.sourceProject": "项目 .env",
+        "terminal.launch.sourceUser": "用户 .env",
+        "terminal.launch.missing": "未提供",
         "terminal.shells.title": "检测到的终端",
         "terminal.shells.count": "{count} 个 Shell",
         "terminal.shells.empty": "未在标准位置发现本机 Shell；可检查 PATH 或在系统值中导入。",
@@ -10083,6 +10098,23 @@
         "terminal.sampling.enabledNotice": "Shell sampling enabled",
         "terminal.sampling.disabledNotice": "Shell sampling disabled",
         "terminal.sampling.modeNotice": "Sampling mode updated",
+        "terminal.launch.title": "Launch environment sources",
+        "terminal.launch.ssh": "Launched over SSH",
+        "terminal.launch.local": "Local launch",
+        "terminal.launch.unavailableShort": "Snapshot unavailable",
+        "terminal.launch.hint":
+          "Shows only the source layer and file path, never values; precedence is process → project .env → user .env.",
+        "terminal.launch.absent":
+          "The host did not return a launch snapshot (likely an older host); diagnostics show unavailable.",
+        "terminal.launch.unavailableDetail":
+          "The host did not provide a launchEnvironment snapshot ({reason}).",
+        "terminal.launch.colKey": "Variable",
+        "terminal.launch.colSource": "Source layer",
+        "terminal.launch.colFile": "File",
+        "terminal.launch.sourceProcess": "Process environment",
+        "terminal.launch.sourceProject": "Project .env",
+        "terminal.launch.sourceUser": "User .env",
+        "terminal.launch.missing": "Not set",
         "terminal.shells.title": "Detected terminals",
         "terminal.shells.count": "{count} shells",
         "terminal.shells.empty":
@@ -12898,6 +12930,8 @@
         const terminal = data?.terminal || {};
         const shellEnv = data?.hostShell?.shellEnv || {};
         const boundary = data?.hostShell?.pathInjection || {};
+        const launch = data?.hostShell?.launchEnvironment;
+        const launchRows = Array.isArray(launch?.keys) ? launch.keys : [];
         const sampling = terminal.sampling || {};
         const shells = Array.isArray(terminal.shells) ? terminal.shells : [];
         const profiles = Array.isArray(terminal.profiles) ? terminal.profiles : [];
@@ -13084,6 +13118,91 @@
                     h("li", null, t("terminal.path.opt2")),
                     h("li", null, t("terminal.path.opt3")),
                   ),
+                ),
+                h(
+                  "section",
+                  {
+                    className: "dsh-env-terminal-card",
+                    "data-testid": "terminal-launch-environment",
+                    "aria-labelledby": "dsh-env-terminal-launch",
+                  },
+                  h(
+                    "div",
+                    { className: "dsh-env-terminal-card-head" },
+                    h("h3", { id: "dsh-env-terminal-launch" }, t("terminal.launch.title")),
+                    launch === void 0
+                      ? null
+                      : launch.available
+                        ? badge(
+                            launch.ssh === true
+                              ? t("terminal.launch.ssh")
+                              : t("terminal.launch.local"),
+                            launch.ssh === true ? "path" : "info",
+                          )
+                        : badge(t("terminal.launch.unavailableShort"), "warn"),
+                  ),
+                  h("div", { className: "dsh-env-terminal-note" }, t("terminal.launch.hint")),
+                  launch === void 0
+                    ? h("div", { className: "dsh-env-terminal-note" }, t("terminal.launch.absent"))
+                    : launch.available !== true
+                      ? h(
+                          "div",
+                          { className: "dsh-env-terminal-note warn" },
+                          t("terminal.launch.unavailableDetail", {
+                            reason: launch.reason || "host_unavailable",
+                          }),
+                        )
+                      : h(
+                          "div",
+                          { className: "dsh-env-terminal-table-wrap" },
+                          h(
+                            "table",
+                            { className: "dsh-env-table dsh-env-terminal-table" },
+                            h(
+                              "thead",
+                              null,
+                              h(
+                                "tr",
+                                null,
+                                h("th", null, t("terminal.launch.colKey")),
+                                h("th", null, t("terminal.launch.colSource")),
+                                h("th", null, t("terminal.launch.colFile")),
+                              ),
+                            ),
+                            h(
+                              "tbody",
+                              null,
+                              launchRows.map((row) =>
+                                h(
+                                  "tr",
+                                  { key: row.key },
+                                  h(
+                                    "td",
+                                    null,
+                                    h("code", { className: "dsh-env-code" }, row.key || "—"),
+                                  ),
+                                  h(
+                                    "td",
+                                    null,
+                                    row.found === true
+                                      ? badge(
+                                          t(launchSourceKey(row.source)),
+                                          row.source === "process" ? "info" : "path",
+                                        )
+                                      : badge(t("terminal.launch.missing"), ""),
+                                  ),
+                                  h(
+                                    "td",
+                                    { className: "dsh-env-terminal-path" },
+                                    row.path
+                                      ? h("code", { className: "dsh-env-code" }, row.path)
+                                      : h("span", { className: "dsh-env-muted" }, "—"),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
                 ),
                 h(
                   "div",
@@ -13545,6 +13664,11 @@
       if (source === "path") return "terminal.shells.sourcePath";
       if (source === "env-shell") return "terminal.shells.sourceEnv";
       return "terminal.shells.sourceKnown";
+    }
+    function launchSourceKey(source) {
+      if (source === "project-env") return "terminal.launch.sourceProject";
+      if (source === "user-env") return "terminal.launch.sourceUser";
+      return "terminal.launch.sourceProcess";
     }
     // src/client/virtual.ts
     /**

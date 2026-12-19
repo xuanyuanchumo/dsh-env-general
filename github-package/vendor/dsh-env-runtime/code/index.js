@@ -1158,6 +1158,7 @@ async function assertContainedSymlinks(root) {
 /** Extract an archive into `target` and strip a single top-level directory. */
 async function extractArchive(archive, target, options = {}) {
 	const run = options.run ?? execFileAsync$2;
+	const remove = options.remove ?? removeTree;
 	const staging = `${target}.staging-${process.pid}-${Date.now()}`;
 	await assertSafeArchive(archive, run);
 	await mkdir(staging, { recursive: true });
@@ -1183,16 +1184,28 @@ async function extractArchive(archive, target, options = {}) {
 			const inner = join(staging, entries[0]);
 			if ((await stat(inner)).isDirectory()) {
 				await rename(inner, target);
-				await removeTree(staging);
+				await remove(staging).catch(() => void 0);
 				return;
 			}
 		}
 		await rename(staging, target);
 	} catch (error) {
-		await removeTree(staging);
-		if (error instanceof EnvError) throw error;
-		if (isDiskFullError(error)) throw new EnvError(ErrorCode.diskFull, `extract failed: no space left on device (${basename(archive)})`, { cause: error instanceof Error ? error : void 0 });
-		throw new EnvError(ErrorCode.providerFailed, `extract failed: ${error.message}`);
+		let cleanupError;
+		try {
+			await remove(staging);
+		} catch (cleanup) {
+			cleanupError = cleanup;
+		}
+		const cleanupNote = cleanupError === void 0 ? "" : `; staging cleanup failed: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`;
+		if (error instanceof EnvError) {
+			if (cleanupNote === "") throw error;
+			throw new EnvError(error.code, `${error.message}${cleanupNote}`, {
+				...error.details === void 0 ? {} : { details: error.details },
+				cause: error
+			});
+		}
+		if (isDiskFullError(error)) throw new EnvError(ErrorCode.diskFull, `extract failed: no space left on device (${basename(archive)})${cleanupNote}`, { cause: error instanceof Error ? error : void 0 });
+		throw new EnvError(ErrorCode.providerFailed, `extract failed: ${error.message}${cleanupNote}`);
 	}
 }
 // src/adapters.ts
@@ -1216,6 +1229,8 @@ const COMMAND_ENV = {
 	gvm: "DSH_ENV_GVM_BIN",
 	rustup: "DSH_ENV_RUSTUP_BIN"
 };
+/** Environment keys that can override version-manager commands, in adapter order. */
+const ADAPTER_COMMAND_ENV_KEYS = Object.freeze(Object.values(COMMAND_ENV));
 function commandFor(kind) {
 	return process.env[COMMAND_ENV[kind]] ?? COMMANDS[kind];
 }
@@ -7529,4 +7544,4 @@ function apply(ctx, config) {
 	configureSettings(ctx, "dsh-env-runtime: settings page");
 	new EnvRuntimeService(ctx, config);
 }
-export { ADAPTER_IDS, ADAPTER_KINDS, Config, EnvRuntimeService, INDEX_MANIFEST_SCHEMA, INDEX_MANIFEST_VERSION, MANIFEST_MAX_VALIDITY_MS, MAX_HTML_INDEX_ANCHORS, MAX_SIGNATURE_KEYS, MAX_SOURCE_INDEX_BYTES, MAX_SOURCE_INDEX_ROWS, MAX_SOURCE_SIGNATURE_BYTES, METRIC_NAMES, PATH_SCOPES, REMOVE_RETRIES, REMOVE_RETRY_DELAY_MS, RUNTIME_LOCK_FILE, RUNTIME_LOCK_SCHEMA, RUNTIME_LOCK_VERSION, RuntimeJobs, SOURCE_FORMATS, SOURCE_SIGNATURE_ALGORITHMS, SOURCE_SIGNATURE_FORMATS, VERSION_FILE_FORMATS, VERSION_FILE_PREVIEW_BYTES, activeSignatureKeys, apply, assertContainedSymlinks, assertSafeEntryName, cleanPathSegment, compareVersions, download, exeDirOf, exeNames, exeSubdirOf, expandPathValue, extractArchive, fetchIndex, folderVersion, indexManifestMessage, inject, isDiskFullError, isFatalTransferError, isSourceFormat, localWriteError, matchExecutables, metricsAuditRows, metricsSnapshot, name, parseIndex, parseRuntimeLock, parseSignaturePublicKey, parseVersion, parseVersionFile, parseVersionName, partialPath, pipeResponseToFile, probeDirectory, probePath, publishPartial, recordMetric, removeFile, removeTree, renderPathSegment, resetMetrics, runVersionCommand, scanVersionFiles, selectVersion, serializeRuntimeLock, sha256File, signatureKeyList, signatureUrlFor, sortVersions, sweepCache, sweepPartials, symlinkEscapes, verifySourceSignature, verifySourceSignatureBytes };
+export { ADAPTER_COMMAND_ENV_KEYS, ADAPTER_IDS, ADAPTER_KINDS, Config, EnvRuntimeService, INDEX_MANIFEST_SCHEMA, INDEX_MANIFEST_VERSION, MANIFEST_MAX_VALIDITY_MS, MAX_HTML_INDEX_ANCHORS, MAX_SIGNATURE_KEYS, MAX_SOURCE_INDEX_BYTES, MAX_SOURCE_INDEX_ROWS, MAX_SOURCE_SIGNATURE_BYTES, METRIC_NAMES, PATH_SCOPES, REMOVE_RETRIES, REMOVE_RETRY_DELAY_MS, RUNTIME_LOCK_FILE, RUNTIME_LOCK_SCHEMA, RUNTIME_LOCK_VERSION, RuntimeJobs, SOURCE_FORMATS, SOURCE_SIGNATURE_ALGORITHMS, SOURCE_SIGNATURE_FORMATS, VERSION_FILE_FORMATS, VERSION_FILE_PREVIEW_BYTES, activeSignatureKeys, apply, assertContainedSymlinks, assertSafeEntryName, cleanPathSegment, compareVersions, download, exeDirOf, exeNames, exeSubdirOf, expandPathValue, extractArchive, fetchIndex, folderVersion, indexManifestMessage, inject, isDiskFullError, isFatalTransferError, isSourceFormat, localWriteError, matchExecutables, metricsAuditRows, metricsSnapshot, name, parseIndex, parseRuntimeLock, parseSignaturePublicKey, parseVersion, parseVersionFile, parseVersionName, partialPath, pipeResponseToFile, probeDirectory, probePath, publishPartial, recordMetric, removeFile, removeTree, renderPathSegment, resetMetrics, runVersionCommand, scanVersionFiles, selectVersion, serializeRuntimeLock, sha256File, signatureKeyList, signatureUrlFor, sortVersions, sweepCache, sweepPartials, symlinkEscapes, verifySourceSignature, verifySourceSignatureBytes };

@@ -1,4 +1,6 @@
 import type {
+  LaunchEnvironmentKeyView,
+  LaunchEnvironmentView,
   PathInjectionBoundaryView,
   ShellEnvReportView,
   TerminalConfigureData,
@@ -82,6 +84,8 @@ export function createTerminalPage(ui: Ui) {
     const terminal: TerminalHostReportView = data?.terminal || {};
     const shellEnv: ShellEnvReportView = data?.hostShell?.shellEnv || {};
     const boundary: PathInjectionBoundaryView = data?.hostShell?.pathInjection || {};
+    const launch: LaunchEnvironmentView | undefined = data?.hostShell?.launchEnvironment;
+    const launchRows: LaunchEnvironmentKeyView[] = Array.isArray(launch?.keys) ? launch.keys : [];
     const sampling: TerminalSamplingView = terminal.sampling || {};
     const shells: TerminalShellView[] = Array.isArray(terminal.shells) ? terminal.shells : [];
     const profiles: TerminalProfileView[] = Array.isArray(terminal.profiles)
@@ -271,6 +275,89 @@ export function createTerminalPage(ui: Ui) {
                 h("li", null, t("terminal.path.opt2")),
                 h("li", null, t("terminal.path.opt3")),
               ),
+            ),
+            h(
+              "section",
+              {
+                className: "dsh-env-terminal-card",
+                "data-testid": "terminal-launch-environment",
+                "aria-labelledby": "dsh-env-terminal-launch",
+              },
+              h(
+                "div",
+                { className: "dsh-env-terminal-card-head" },
+                h("h3", { id: "dsh-env-terminal-launch" }, t("terminal.launch.title")),
+                launch === undefined
+                  ? null
+                  : launch.available
+                    ? badge(
+                        launch.ssh === true ? t("terminal.launch.ssh") : t("terminal.launch.local"),
+                        launch.ssh === true ? "path" : "info",
+                      )
+                    : badge(t("terminal.launch.unavailableShort"), "warn"),
+              ),
+              h("div", { className: "dsh-env-terminal-note" }, t("terminal.launch.hint")),
+              launch === undefined
+                ? h("div", { className: "dsh-env-terminal-note" }, t("terminal.launch.absent"))
+                : launch.available !== true
+                  ? h(
+                      "div",
+                      { className: "dsh-env-terminal-note warn" },
+                      t("terminal.launch.unavailableDetail", {
+                        reason: launch.reason || "host_unavailable",
+                      }),
+                    )
+                  : h(
+                      "div",
+                      { className: "dsh-env-terminal-table-wrap" },
+                      h(
+                        "table",
+                        { className: "dsh-env-table dsh-env-terminal-table" },
+                        h(
+                          "thead",
+                          null,
+                          h(
+                            "tr",
+                            null,
+                            h("th", null, t("terminal.launch.colKey")),
+                            h("th", null, t("terminal.launch.colSource")),
+                            h("th", null, t("terminal.launch.colFile")),
+                          ),
+                        ),
+                        h(
+                          "tbody",
+                          null,
+                          launchRows.map((row) =>
+                            h(
+                              "tr",
+                              { key: row.key },
+                              h(
+                                "td",
+                                null,
+                                h("code", { className: "dsh-env-code" }, row.key || "—"),
+                              ),
+                              h(
+                                "td",
+                                null,
+                                row.found === true
+                                  ? badge(
+                                      t(launchSourceKey(row.source)),
+                                      row.source === "process" ? "info" : "path",
+                                    )
+                                  : badge(t("terminal.launch.missing"), ""),
+                              ),
+                              h(
+                                "td",
+                                { className: "dsh-env-terminal-path" },
+                                row.path
+                                  ? h("code", { className: "dsh-env-code" }, row.path)
+                                  : h("span", { className: "dsh-env-muted" }, "—"),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
             ),
             h(
               "div",
@@ -713,4 +800,10 @@ function sourceLabelKey(source: unknown): string {
   if (source === "path") return "terminal.shells.sourcePath";
   if (source === "env-shell") return "terminal.shells.sourceEnv";
   return "terminal.shells.sourceKnown";
+}
+
+function launchSourceKey(source: unknown): string {
+  if (source === "project-env") return "terminal.launch.sourceProject";
+  if (source === "user-env") return "terminal.launch.sourceUser";
+  return "terminal.launch.sourceProcess";
 }

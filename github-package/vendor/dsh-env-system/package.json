@@ -1,6 +1,6 @@
 {
   "name": "dsh-env-system",
-  "version": "0.9.80",
+  "version": "0.9.81",
   "private": true,
   "description": "System providers for dsh-env-general: Windows registry and POSIX shell rc.",
   "homepage": "https://github.com/xuanyuanchumo/dsh-env-general#readme",

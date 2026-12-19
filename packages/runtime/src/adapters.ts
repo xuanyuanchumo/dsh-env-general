@@ -33,6 +33,11 @@ const COMMAND_ENV: Record<Exclude<AdapterId, "native">, string> = {
   rustup: "DSH_ENV_RUSTUP_BIN",
 };
 
+/** Environment keys that can override version-manager commands, in adapter order. */
+export const ADAPTER_COMMAND_ENV_KEYS: readonly string[] = Object.freeze(
+  Object.values(COMMAND_ENV),
+);
+
 function commandFor(kind: Exclude<AdapterId, "native">): string {
   return process.env[COMMAND_ENV[kind]] ?? COMMANDS[kind];
 }

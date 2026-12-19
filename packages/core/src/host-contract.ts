@@ -111,6 +111,12 @@ interface ToolRegistryFace {
   register?: unknown;
 }
 
+/** Structural launch-environment snapshot face used by provenance diagnostics. */
+interface LaunchEnvironmentFace {
+  get?: unknown;
+  getFrom?: unknown;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -204,6 +210,7 @@ export function probeHostContract(
   const approval = serviceOf<ApprovalFace>(host, "approval");
   const directory = serviceOf<DirectoryFace>(host, "workingDirectory");
   const tools = serviceOf<ToolRegistryFace>(host, "tools");
+  const launchEnvironment = serviceOf<LaunchEnvironmentFace>(host, "launchEnvironment");
 
   const capabilities: HostCapability[] = [
     {
@@ -253,6 +260,14 @@ export function probeHostContract(
       required: required.has("tools"),
       ok: typeof tools?.register === "function",
       detail: "ctx.tools.register(definition)",
+    },
+    {
+      id: "launchEnvironment",
+      required: required.has("launchEnvironment"),
+      ok:
+        typeof launchEnvironment?.get === "function" ||
+        typeof launchEnvironment?.getFrom === "function",
+      detail: "ctx.launchEnvironment get/getFrom",
     },
   ];
 

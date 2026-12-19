@@ -496,6 +496,14 @@ async function main() {
         terminalBody.includes("终端启动文件"),
       terminalBody.slice(0, 240),
     );
+    const launchCard = page.locator('[data-testid="terminal-launch-environment"]');
+    await launchCard.waitFor({ state: "visible", timeout: 15_000 }).catch(() => {});
+    const launchCardText = (await launchCard.count()) ? await launchCard.innerText() : "";
+    check(
+      "terminal launch provenance card renders",
+      launchCardText.includes("启动环境来源") && launchCardText.includes("DSH_HOME"),
+      launchCardText.slice(0, 200),
+    );
   } else {
     check("terminal page boundary and sections render", false, "terminal tab not found");
   }
@@ -565,6 +573,16 @@ async function main() {
       terminalRead.body.data?.hostShell?.pathInjection?.namespace === "DSH_*" &&
       Array.isArray(terminalRead.body.data?.terminal?.shells) &&
       Array.isArray(terminalRead.body.data?.hostShell?.shellEnv?.declared),
+  );
+  const launchRead = terminalRead.body.data?.hostShell?.launchEnvironment;
+  const launchReadKeys = Array.isArray(launchRead?.keys) ? launchRead.keys : [];
+  check(
+    "env_terminal read reports launch provenance without values",
+    typeof launchRead?.available === "boolean" &&
+      (launchRead.available !== true ||
+        (launchReadKeys.some((row) => row?.key === "PATH") &&
+          launchReadKeys.some((row) => row?.key === "DSH_HOME") &&
+          launchReadKeys.every((row) => !("value" in row)))),
   );
   const terminalSample = await api("env_terminal", { action: "sample" });
   check(

@@ -7,6 +7,7 @@ import {
   ErrorCode,
   createEntry,
   defaultDataDir,
+  describeLaunchEnvironment,
   diffScopeWithOs,
   formatEnvExport,
   isPathKey,
@@ -21,7 +22,7 @@ import {
   type ScopeId,
   type SetOptions,
 } from "dsh-env-core";
-import type { EnvRuntimeService } from "dsh-env-runtime";
+import { ADAPTER_COMMAND_ENV_KEYS, type EnvRuntimeService } from "dsh-env-runtime";
 import { presentEnvCall } from "./present.js";
 import {
   OS_DOMAINS,
@@ -984,10 +985,12 @@ export function envTools(
       name: "env_terminal",
       description:
         "Inspect and configure the host terminal integration. action=read (default) returns detected " +
-        "local shells, startup-file metadata (never variable values), sampling state and the managed " +
-        "DSH_* runtime-home contributor, including why PATH cannot be injected. action=sample runs one " +
-        "fixed shell sample only when sampling is enabled and returns counts only. action=configure " +
-        "toggles samplingEnabled, samplingMode or shellEnvContribution through host settings when available.",
+        "local shells, startup-file metadata (never variable values), sampling state, the managed " +
+        "DSH_* runtime-home contributor, why PATH cannot be injected, and read-only launch " +
+        "environment provenance (source layer and file path for DSH_HOME, PATH and DSH_ENV_*_BIN; " +
+        "values are never returned). action=sample runs one fixed shell sample only when sampling " +
+        "is enabled and returns counts only. action=configure toggles samplingEnabled, samplingMode " +
+        "or shellEnvContribution through host settings when available.",
       parameters: {
         action: {
           type: "string",
@@ -1135,6 +1138,11 @@ export function envTools(
               shellEnv?.report() ??
               shellEnvUnavailableReport(options.shellEnvContribution !== false),
             pathInjection: PATH_INJECTION_BOUNDARY,
+            launchEnvironment: describeLaunchEnvironment(ctx, [
+              "DSH_HOME",
+              "PATH",
+              ...ADAPTER_COMMAND_ENV_KEYS,
+            ]),
           },
         });
       },

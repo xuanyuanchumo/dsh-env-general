@@ -34,6 +34,15 @@ export {
   VERIFIED_HOSTS,
 } from "./host-contract.js";
 export type { HostCapability, HostContractReport, HostTier } from "./host-contract.js";
+export { describeLaunchEnvironment } from "./launch-env.js";
+export type {
+  DescribeLaunchEnvironmentOptions,
+  LaunchEnvironmentKeyView,
+  LaunchEnvironmentSnapshotLike,
+  LaunchEnvironmentSource,
+  LaunchEnvironmentUnavailableReason,
+  LaunchEnvironmentView,
+} from "./launch-env.js";
 export { currentSession, runWithSession } from "./session.js";
 export type {
   Config as EnvConfig,

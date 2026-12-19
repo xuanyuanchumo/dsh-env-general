@@ -320,6 +320,64 @@ describe("env_terminal tool", () => {
     expect(out.terminal.shells).toEqual([]);
     expect(out.hostShell.shellEnv.reason).toBe("host_unavailable");
     expect(out.hostShell.pathInjection.allowed).toBe(false);
+    expect((out.hostShell as { launchEnvironment?: unknown }).launchEnvironment).toEqual({
+      available: false,
+      reason: "host_unavailable",
+      keys: [],
+    });
+  });
+
+  it("reports launch environment provenance without leaking values", async () => {
+    const secret = "TOP-SECRET-LAUNCH-VALUE";
+    const entries: Record<
+      string,
+      { value: string; source: "process" | "project-env" | "user-env"; path?: string }
+    > = {
+      DSH_HOME: { value: secret, source: "process" },
+      PATH: { value: secret, source: "project-env", path: "/repo/.env" },
+      DSH_ENV_NVM_BIN: { value: secret, source: "user-env", path: "/home/u/.dsh/.env" },
+      SSH_CONNECTION: { value: "10.0.0.1 1234 10.0.0.2 22", source: "process" },
+    };
+    const launch = {
+      get: (name: string) => entries[name.toUpperCase()],
+      getFrom: (name: string, sources: readonly string[]) => {
+        const entry = entries[name.toUpperCase()];
+        return entry && sources.includes(entry.source) ? entry : undefined;
+      },
+    };
+    const ctx = {
+      get: (name: string) => (name === "launchEnvironment" ? launch : undefined),
+    } as unknown as Context;
+    const tool = envTools(ctx, options).find((row) => row.name === "env_terminal")!;
+    const out = (await tool.execute!({ action: "read" }, exec)) as {
+      hostShell: {
+        launchEnvironment: {
+          available: boolean;
+          ssh?: boolean;
+          keys: Array<{ key: string; found: boolean; source?: string; path?: string }>;
+        };
+      };
+    };
+    expect(out.hostShell.launchEnvironment.available).toBe(true);
+    expect(out.hostShell.launchEnvironment.ssh).toBe(true);
+    const byKey = new Map(
+      out.hostShell.launchEnvironment.keys.map((row) => [row.key, row] as const),
+    );
+    expect(byKey.get("DSH_HOME")).toEqual({ key: "DSH_HOME", found: true, source: "process" });
+    expect(byKey.get("PATH")).toEqual({
+      key: "PATH",
+      found: true,
+      source: "project-env",
+      path: "/repo/.env",
+    });
+    expect(byKey.get("DSH_ENV_NVM_BIN")).toEqual({
+      key: "DSH_ENV_NVM_BIN",
+      found: true,
+      source: "user-env",
+      path: "/home/u/.dsh/.env",
+    });
+    expect(byKey.has("DSH_ENV_RUSTUP_BIN")).toBe(true);
+    expect(JSON.stringify(out)).not.toContain(secret);
   });
 
   it("reads live terminal and contributor reports through injected services", async () => {
