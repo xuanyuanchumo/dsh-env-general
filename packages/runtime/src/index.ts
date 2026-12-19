@@ -45,6 +45,7 @@ export {
   localWriteError,
   partialPath,
   pipeResponseToFile,
+  publishPartial,
   sha256File,
   sweepCache,
   sweepPartials,

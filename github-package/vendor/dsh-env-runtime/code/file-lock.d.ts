@@ -7,6 +7,9 @@
  * `dataDir` on one machine, which is exactly the multi-window case.
  * @module dsh-env-runtime/file-lock
  */
+import type { FileHandle } from "node:fs/promises";
+/** Handle shape needed to write and close a freshly claimed lock file. */
+type LockHandle = Pick<FileHandle, "writeFile" | "close">;
 /** Tuning for {@link acquireFileLock}. */
 export interface FileLockOptions {
     /** Total wait before giving up. */
@@ -15,6 +18,8 @@ export interface FileLockOptions {
     staleMs?: number;
     /** Poll interval while another owner holds the lock. */
     retryMs?: number;
+    /** Test seam overriding the exclusive create (`open(path, "wx", 0o600)`). */
+    openFile?: (path: string, flags: string, mode: number) => Promise<LockHandle>;
 }
 /** Handle that releases the lock; safe to call twice. */
 export interface FileLockHandle {
@@ -32,3 +37,4 @@ export declare function acquireFileLock(path: string, options?: FileLockOptions)
  * another process is not undone.
  */
 export declare function releaseFileLock(path: string, token?: string): Promise<void>;
+export {};

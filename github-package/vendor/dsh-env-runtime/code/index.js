@@ -793,6 +793,37 @@ function isFatalTransferError(error, aborted) {
 	if (!(error instanceof EnvError)) return false;
 	return error.code === ErrorCode.aborted || error.code === ErrorCode.diskFull || error.code === ErrorCode.fsWrite;
 }
+/**
+* Create the destination directory before a transfer starts. Pure local
+* failures are classified like write failures; anything else propagates
+* unchanged.
+*/
+async function ensureTargetDir(dir) {
+	try {
+		await mkdir(dir, { recursive: true });
+	} catch (error) {
+		const local = localWriteError(error);
+		if (local) throw local;
+		throw error;
+	}
+}
+/**
+* Move a finished `.part` file onto its final target, replacing an older file.
+* Failures from the local rename are classified like write failures (a missing
+* part file or a rename across volumes); an `E_FS_REMOVE_FAILED` raised while
+* clearing the old target already carries its own actionable contract and is
+* rethrown unchanged.
+*/
+async function publishPartial(part, target) {
+	try {
+		await removeFile(target);
+		await rename(part, target);
+	} catch (error) {
+		const local = localWriteError(error);
+		if (local) throw local;
+		throw error;
+	}
+}
 /** Free bytes available to the current user under `dir`, or `undefined` when unknown. */
 async function defaultDiskFree(dir) {
 	try {
@@ -894,7 +925,7 @@ async function downloadOnce(url, target, options) {
 	try {
 		const resume = options.resume !== false;
 		const part = resume ? partialPath(url, target) : target;
-		await mkdir(dirname(target), { recursive: true });
+		await ensureTargetDir(dirname(target));
 		let start = 0;
 		if (resume && !options.expectedSha256 && !options.expectedSha512) await removeFile(part);
 		else if (resume) try {
@@ -1001,10 +1032,7 @@ async function downloadOnce(url, target, options) {
 			await removeFile(part);
 			throw error;
 		}
-		if (part !== target) {
-			await removeFile(target);
-			await rename(part, target);
-		}
+		if (part !== target) await publishPartial(part, target);
 		return info.size;
 	} finally {
 		watchdog.dispose();
@@ -1096,7 +1124,8 @@ async function listArchiveEntries(archive, run = execFileAsync$2) {
 		});
 		return stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
 	} catch (error) {
-		throw new EnvError(ErrorCode.archiveUnsafe, `cannot list archive ${basename(archive)}: ${error.message}`);
+		if (error instanceof EnvError) throw error;
+		throw new EnvError(ErrorCode.providerFailed, `cannot list archive ${basename(archive)}: ${error.message}`, { cause: error });
 	}
 }
 async function assertSafeArchive(archive, run = execFileAsync$2) {
@@ -2450,22 +2479,31 @@ async function acquireFileLock(path, options = {}) {
 	const staleMs = options.staleMs ?? DEFAULTS.staleMs;
 	const retryMs = options.retryMs ?? DEFAULTS.retryMs;
 	const deadline = Date.now() + timeoutMs;
+	const openFile = options.openFile ?? open;
 	for (;;) {
+		let handle;
 		try {
-			const handle = await open(path, "wx", 384);
-			const nonce = randomUUID();
-			try {
-				await handle.writeFile(JSON.stringify({
-					pid: process.pid,
-					at: Date.now(),
-					nonce
-				}));
-			} finally {
-				await handle.close();
-			}
-			return { release: () => releaseFileLock(path, nonce) };
+			handle = await openFile(path, "wx", 384);
 		} catch (error) {
 			if (error.code !== "EEXIST") throw error;
+		}
+		if (handle !== void 0) {
+			const nonce = randomUUID();
+			try {
+				try {
+					await handle.writeFile(JSON.stringify({
+						pid: process.pid,
+						at: Date.now(),
+						nonce
+					}));
+				} finally {
+					await handle.close();
+				}
+			} catch (error) {
+				await unlink(path).catch(() => void 0);
+				throw error;
+			}
+			return { release: () => releaseFileLock(path, nonce) };
 		}
 		if (await isLockStale(path, staleMs)) try {
 			await unlink(path);
@@ -5521,7 +5559,10 @@ var EnvRuntimeService = class extends Service {
 	}
 	lock(key, task) {
 		const next = (this.locks.get(key) ?? Promise.resolve()).then(task, task);
-		this.locks.set(key, next.catch(() => void 0));
+		const settled = next.catch(() => void 0).finally(() => {
+			if (this.locks.get(key) === settled) this.locks.delete(key);
+		});
+		this.locks.set(key, settled);
 		return next;
 	}
 	/**
@@ -7389,4 +7430,4 @@ function apply(ctx, config) {
 	configureSettings(ctx, "dsh-env-runtime: settings page");
 	new EnvRuntimeService(ctx, config);
 }
-export { ADAPTER_IDS, ADAPTER_KINDS, Config, EnvRuntimeService, INDEX_MANIFEST_SCHEMA, INDEX_MANIFEST_VERSION, MANIFEST_MAX_VALIDITY_MS, MAX_HTML_INDEX_ANCHORS, MAX_SIGNATURE_KEYS, MAX_SOURCE_INDEX_BYTES, MAX_SOURCE_INDEX_ROWS, MAX_SOURCE_SIGNATURE_BYTES, METRIC_NAMES, PATH_SCOPES, REMOVE_RETRIES, REMOVE_RETRY_DELAY_MS, RUNTIME_LOCK_FILE, RUNTIME_LOCK_SCHEMA, RUNTIME_LOCK_VERSION, RuntimeJobs, SOURCE_FORMATS, SOURCE_SIGNATURE_ALGORITHMS, SOURCE_SIGNATURE_FORMATS, VERSION_FILE_FORMATS, VERSION_FILE_PREVIEW_BYTES, activeSignatureKeys, apply, assertContainedSymlinks, assertSafeEntryName, cleanPathSegment, compareVersions, download, exeDirOf, exeNames, exeSubdirOf, expandPathValue, extractArchive, fetchIndex, folderVersion, indexManifestMessage, inject, isDiskFullError, isFatalTransferError, isSourceFormat, localWriteError, matchExecutables, metricsAuditRows, metricsSnapshot, name, parseIndex, parseRuntimeLock, parseSignaturePublicKey, parseVersion, parseVersionFile, parseVersionName, partialPath, pipeResponseToFile, probeDirectory, probePath, recordMetric, removeFile, removeTree, renderPathSegment, resetMetrics, runVersionCommand, scanVersionFiles, selectVersion, serializeRuntimeLock, sha256File, signatureKeyList, signatureUrlFor, sortVersions, sweepCache, sweepPartials, symlinkEscapes, verifySourceSignature, verifySourceSignatureBytes };
+export { ADAPTER_IDS, ADAPTER_KINDS, Config, EnvRuntimeService, INDEX_MANIFEST_SCHEMA, INDEX_MANIFEST_VERSION, MANIFEST_MAX_VALIDITY_MS, MAX_HTML_INDEX_ANCHORS, MAX_SIGNATURE_KEYS, MAX_SOURCE_INDEX_BYTES, MAX_SOURCE_INDEX_ROWS, MAX_SOURCE_SIGNATURE_BYTES, METRIC_NAMES, PATH_SCOPES, REMOVE_RETRIES, REMOVE_RETRY_DELAY_MS, RUNTIME_LOCK_FILE, RUNTIME_LOCK_SCHEMA, RUNTIME_LOCK_VERSION, RuntimeJobs, SOURCE_FORMATS, SOURCE_SIGNATURE_ALGORITHMS, SOURCE_SIGNATURE_FORMATS, VERSION_FILE_FORMATS, VERSION_FILE_PREVIEW_BYTES, activeSignatureKeys, apply, assertContainedSymlinks, assertSafeEntryName, cleanPathSegment, compareVersions, download, exeDirOf, exeNames, exeSubdirOf, expandPathValue, extractArchive, fetchIndex, folderVersion, indexManifestMessage, inject, isDiskFullError, isFatalTransferError, isSourceFormat, localWriteError, matchExecutables, metricsAuditRows, metricsSnapshot, name, parseIndex, parseRuntimeLock, parseSignaturePublicKey, parseVersion, parseVersionFile, parseVersionName, partialPath, pipeResponseToFile, probeDirectory, probePath, publishPartial, recordMetric, removeFile, removeTree, renderPathSegment, resetMetrics, runVersionCommand, scanVersionFiles, selectVersion, serializeRuntimeLock, sha256File, signatureKeyList, signatureUrlFor, sortVersions, sweepCache, sweepPartials, symlinkEscapes, verifySourceSignature, verifySourceSignatureBytes };

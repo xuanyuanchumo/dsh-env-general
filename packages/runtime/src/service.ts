@@ -2455,10 +2455,14 @@ export class EnvRuntimeService extends Service {
   private lock<T>(key: string, task: () => Promise<T>): Promise<T> {
     const previous = this.locks.get(key) ?? Promise.resolve();
     const next = previous.then(task, task);
-    this.locks.set(
-      key,
-      next.catch(() => undefined),
-    );
+    const settled: Promise<unknown> = next
+      .catch(() => undefined)
+      .finally(() => {
+        // Drop the slot once the last queued task settles so a closed runtime id
+        // or version key cannot keep the map growing for the host's lifetime.
+        if (this.locks.get(key) === settled) this.locks.delete(key);
+      });
+    this.locks.set(key, settled);
     return next;
   }
 

@@ -315,6 +315,11 @@ export class OsInventoryCache {
       const attached = this.inflight.get(key) === promise;
       if (error || domains.length === 0) {
         const detail = error ?? "no OS domains were read";
+        if (this.disposed || !attached) {
+          // A scan detached by invalidate() or plugin teardown must not leave a
+          // stale failure behind or delete a newer snapshot published since.
+          return this.fatal(list, detail, startedAt, capturedAt, durationMs, trigger);
+        }
         this.entries.delete(key);
         this.failures.set(key, {
           startedAt,

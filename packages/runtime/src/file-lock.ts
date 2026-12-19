@@ -9,8 +9,12 @@
  */
 
 import { open, readFile, stat, unlink } from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { EnvError, ErrorCode } from "dsh-env-core";
+
+/** Handle shape needed to write and close a freshly claimed lock file. */
+type LockHandle = Pick<FileHandle, "writeFile" | "close">;
 
 /** Tuning for {@link acquireFileLock}. */
 export interface FileLockOptions {
@@ -20,6 +24,8 @@ export interface FileLockOptions {
   staleMs?: number;
   /** Poll interval while another owner holds the lock. */
   retryMs?: number;
+  /** Test seam overriding the exclusive create (`open(path, "wx", 0o600)`). */
+  openFile?: (path: string, flags: string, mode: number) => Promise<LockHandle>;
 }
 
 /** Handle that releases the lock; safe to call twice. */
@@ -105,20 +111,31 @@ export async function acquireFileLock(
   const staleMs = options.staleMs ?? DEFAULTS.staleMs;
   const retryMs = options.retryMs ?? DEFAULTS.retryMs;
   const deadline = Date.now() + timeoutMs;
+  const openFile = options.openFile ?? open;
   for (;;) {
+    let handle: LockHandle | undefined;
     try {
-      const handle = await open(path, "wx", 0o600);
+      handle = await openFile(path, "wx", 0o600);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    if (handle !== undefined) {
       const nonce = randomUUID();
       try {
-        await handle.writeFile(JSON.stringify({ pid: process.pid, at: Date.now(), nonce }));
-      } finally {
-        await handle.close();
+        try {
+          await handle.writeFile(JSON.stringify({ pid: process.pid, at: Date.now(), nonce }));
+        } finally {
+          await handle.close();
+        }
+      } catch (error) {
+        // We own the file we just created: remove the half-written lock so the
+        // next caller does not wait for `staleMs` on an unreadable owner record.
+        await unlink(path).catch(() => undefined);
+        throw error;
       }
       // The token keeps a late release from deleting a lock that another
       // process acquired after this one was considered stale.
       return { release: () => releaseFileLock(path, nonce) };
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     }
     if (await isLockStale(path, staleMs)) {
       try {

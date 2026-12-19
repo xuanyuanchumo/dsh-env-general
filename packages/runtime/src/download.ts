@@ -212,6 +212,39 @@ export function isFatalTransferError(error: unknown, aborted: boolean): boolean 
   );
 }
 
+/**
+ * Create the destination directory before a transfer starts. Pure local
+ * failures are classified like write failures; anything else propagates
+ * unchanged.
+ */
+async function ensureTargetDir(dir: string): Promise<void> {
+  try {
+    await mkdir(dir, { recursive: true });
+  } catch (error) {
+    const local = localWriteError(error);
+    if (local) throw local;
+    throw error;
+  }
+}
+
+/**
+ * Move a finished `.part` file onto its final target, replacing an older file.
+ * Failures from the local rename are classified like write failures (a missing
+ * part file or a rename across volumes); an `E_FS_REMOVE_FAILED` raised while
+ * clearing the old target already carries its own actionable contract and is
+ * rethrown unchanged.
+ */
+export async function publishPartial(part: string, target: string): Promise<void> {
+  try {
+    await removeFile(target);
+    await rename(part, target);
+  } catch (error) {
+    const local = localWriteError(error);
+    if (local) throw local;
+    throw error;
+  }
+}
+
 /** Free bytes available to the current user under `dir`, or `undefined` when unknown. */
 async function defaultDiskFree(dir: string): Promise<number | undefined> {
   try {
@@ -379,7 +412,7 @@ async function downloadOnce(
   try {
     const resume = options.resume !== false;
     const part = resume ? partialPath(url, target) : target;
-    await mkdir(dirname(target), { recursive: true });
+    await ensureTargetDir(dirname(target));
     let start = 0;
     if (resume && !options.expectedSha256 && !options.expectedSha512) {
       await removeFile(part);
@@ -550,10 +583,7 @@ async function downloadOnce(
         throw error;
       }
     }
-    if (part !== target) {
-      await removeFile(target);
-      await rename(part, target);
-    }
+    if (part !== target) await publishPartial(part, target);
     return info.size;
   } finally {
     watchdog.dispose();
@@ -665,9 +695,14 @@ async function listArchiveEntries(
       .map((line) => line.trim())
       .filter(Boolean);
   } catch (error) {
+    if (error instanceof EnvError) throw error;
+    // A missing tar, an unreadable or corrupt archive, or a timeout is a tool
+    // failure, not proof that the archive contains unsafe entries; only the
+    // entry-name and symlink checks raise `E_ARCHIVE_UNSAFE`.
     throw new EnvError(
-      ErrorCode.archiveUnsafe,
+      ErrorCode.providerFailed,
       `cannot list archive ${basename(archive)}: ${(error as Error).message}`,
+      { cause: error },
     );
   }
 }

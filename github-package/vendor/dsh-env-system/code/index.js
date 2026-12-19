@@ -1800,6 +1800,7 @@ var OsInventoryCache = class {
 			const attached = this.inflight.get(key) === promise;
 			if (error || domains.length === 0) {
 				const detail = error ?? "no OS domains were read";
+				if (this.disposed || !attached) return this.fatal(list, detail, startedAt, capturedAt, durationMs, trigger);
 				this.entries.delete(key);
 				this.failures.set(key, {
 					startedAt,

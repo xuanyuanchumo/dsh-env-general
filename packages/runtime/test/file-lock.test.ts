@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -108,5 +108,57 @@ describe("cross-process file lock", () => {
     await expect(releaseFileLock(path)).rejects.toMatchObject({
       code: expect.stringMatching(/^(EPERM|EISDIR|EBUSY)$/u),
     });
+  });
+
+  it("removes a half-written lock when writing the owner payload fails", async () => {
+    const path = await tempLock();
+    const openFile = async (file: string, flags: string, mode: number) => {
+      const handle = await open(file, flags, mode);
+      return {
+        writeFile: async () => {
+          throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+        },
+        close: () => handle.close(),
+      };
+    };
+    await expect(acquireFileLock(path, { openFile })).rejects.toMatchObject({ code: "ENOSPC" });
+    await expect(readFile(path, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+    // The path is free immediately: no stale window from the failed create.
+    const handle = await acquireFileLock(path, { timeoutMs: 200, retryMs: 5, staleMs: 60_000 });
+    await handle.release();
+  });
+
+  it("still reports the write failure when the half-written lock cannot be removed", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dsh-env-lock-"));
+    temporary.push(dir);
+    const path = join(dir, "occupied.lock");
+    const openFile = async () => {
+      await mkdir(path);
+      return {
+        writeFile: async () => {
+          throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+        },
+        close: async () => undefined,
+      };
+    };
+    await expect(
+      acquireFileLock(path, { openFile, timeoutMs: 50, retryMs: 5 }),
+    ).rejects.toMatchObject({ code: "ENOSPC" });
+  });
+
+  it("removes the lock when closing the handle fails", async () => {
+    const path = await tempLock();
+    const openFile = async (file: string, flags: string, mode: number) => {
+      const handle = await open(file, flags, mode);
+      return {
+        writeFile: (data: string) => handle.writeFile(data),
+        close: async () => {
+          await handle.close();
+          throw Object.assign(new Error("close failed"), { code: "EIO" });
+        },
+      };
+    };
+    await expect(acquireFileLock(path, { openFile })).rejects.toMatchObject({ code: "EIO" });
+    await expect(readFile(path, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
   });
 });

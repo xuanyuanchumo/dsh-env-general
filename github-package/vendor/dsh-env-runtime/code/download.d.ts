@@ -38,6 +38,14 @@ export declare function localWriteError(error: unknown): EnvError | undefined;
  */
 export declare function isFatalTransferError(error: unknown, aborted: boolean): boolean;
 /**
+ * Move a finished `.part` file onto its final target, replacing an older file.
+ * Failures from the local rename are classified like write failures (a missing
+ * part file or a rename across volumes); an `E_FS_REMOVE_FAILED` raised while
+ * clearing the old target already carries its own actionable contract and is
+ * rethrown unchanged.
+ */
+export declare function publishPartial(part: string, target: string): Promise<void>;
+/**
  * Download a URL to a file and return its size. Supports HTTP Range resume,
  * bounded retries with resume, and a streaming byte cap.
  *

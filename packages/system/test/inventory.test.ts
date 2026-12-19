@@ -255,4 +255,54 @@ describe("OsInventoryCache", () => {
     expect(result.scan).toMatchObject({ state: "error", error: "inventory disposed" });
     expect(read).not.toHaveBeenCalled();
   });
+
+  it("keeps a newer snapshot when an invalidated scan fails late", async () => {
+    let rejectStale!: (reason: Error) => void;
+    let resolveFresh!: (rows: OsDomainRead[]) => void;
+    const stale = new Promise<OsDomainRead[]>((_resolve, reject) => {
+      rejectStale = reject;
+    });
+    const fresh = new Promise<OsDomainRead[]>((resolve) => {
+      resolveFresh = resolve;
+    });
+    const read = vi.fn().mockReturnValueOnce(stale).mockReturnValueOnce(fresh);
+    const { cache } = cacheWith(read);
+    const staleScan = cache.get();
+    cache.invalidate();
+    const freshScan = cache.get();
+    resolveFresh([row("user", { A: "2" })]);
+    const published = await freshScan;
+    expect(published.scan.state).toBe("ready");
+    rejectStale(new Error("stale access denied"));
+    const failed = await staleScan;
+    expect(failed.scan).toMatchObject({ state: "error", error: "stale access denied" });
+    // The late failure neither deleted the newer entry nor poisoned failures.
+    expect(cache.status()).toMatchObject({
+      state: "ready",
+      stale: false,
+      revision: published.scan.revision,
+    });
+    const again = await cache.get();
+    expect(again.scan.revision).toBe(published.scan.revision);
+    expect(again.domains[0]?.values.A).toBe("2");
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not record a failure from a scan detached by dispose", async () => {
+    let rejectScan!: (reason: Error) => void;
+    const read = vi.fn(
+      () =>
+        new Promise<OsDomainRead[]>((_resolve, reject) => {
+          rejectScan = reject;
+        }),
+    );
+    const { cache } = cacheWith(read);
+    const pending = cache.get();
+    cache.dispose();
+    rejectScan(new Error("reader torn down"));
+    const result = await pending;
+    expect(result.scan).toMatchObject({ state: "error", error: "reader torn down" });
+    expect(cache.status()).toMatchObject({ state: "idle" });
+    expect(cache.status().error).toBeUndefined();
+  });
 });
