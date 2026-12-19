@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream, type WriteStream } from "node:fs";
-import { lstat, mkdir, readdir, readlink, rename, stat } from "node:fs/promises";
+import { lstat, mkdir, readdir, readlink, rename, stat, statfs } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -123,6 +123,106 @@ function pause(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+/** Message used when the destination stream closes before it finished flushing. */
+const WRITE_CLOSED_MESSAGE = "write stream closed before finish";
+
+/**
+ * Errno codes produced by local file operations while a transfer is written.
+ * Socket/DNS codes (ECONNRESET, ETIMEDOUT, ...) stay network failures; only
+ * codes a write stream or rename can raise appear here.
+ */
+const LOCAL_WRITE_CODES = new Set([
+  "ENOSPC",
+  "EDQUOT",
+  "EACCES",
+  "EPERM",
+  "EISDIR",
+  "EROFS",
+  "ENOENT",
+  "ENOTDIR",
+  "EEXIST",
+  "EIO",
+  "EMFILE",
+  "ENFILE",
+  "EFBIG",
+  "ENAMETOOLONG",
+  "ELOOP",
+  "EBADF",
+  "EINVAL",
+  "EXDEV",
+  "EBUSY",
+]);
+
+const DISK_FULL_PATTERN =
+  /no space left on device|not enough space on the disk|enospc|disk full|磁盘空间不足/iu;
+
+/**
+ * Whether an error reports exhausted storage, either as an errno code or as
+ * text printed by `tar` on stderr.
+ */
+export function isDiskFullError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  if (code === "ENOSPC" || code === "EDQUOT") return true;
+  const stderr = (error as { stderr?: unknown } | undefined)?.stderr;
+  const message = error instanceof Error ? error.message : "";
+  return DISK_FULL_PATTERN.test(`${message}\n${typeof stderr === "string" ? stderr : ""}`);
+}
+
+/**
+ * Classify a failure raised while writing or publishing the local target file.
+ *
+ * Returns `E_DISK_FULL` for exhausted storage, `E_FS_WRITE_FAILED` for other
+ * local write errors (permissions, a directory in the way, a writer closed
+ * before finish), and `undefined` for network/stream errors that must keep the
+ * retryable `E_NETWORK` meaning.
+ */
+export function localWriteError(error: unknown): EnvError | undefined {
+  if (error instanceof Error && error.message === WRITE_CLOSED_MESSAGE) {
+    return new EnvError(
+      ErrorCode.fsWrite,
+      `download could not write the local file: ${error.message}`,
+    );
+  }
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  if (typeof code !== "string" || !LOCAL_WRITE_CODES.has(code)) return undefined;
+  if (isDiskFullError(error)) {
+    return new EnvError(ErrorCode.diskFull, `download failed: no space left on device (${code})`, {
+      cause: error,
+    });
+  }
+  return new EnvError(
+    ErrorCode.fsWrite,
+    `download could not write the local file (${code}): ${(error as Error).message}`,
+    { cause: error },
+  );
+}
+
+/**
+ * Whether a failed source attempt ends the whole install instead of falling
+ * through to the next mirror: a cancelled caller, a full disk, or an unwritable
+ * local destination would fail identically for every remaining source.
+ */
+export function isFatalTransferError(error: unknown, aborted: boolean): boolean {
+  if (aborted) return true;
+  if (!(error instanceof EnvError)) return false;
+  return (
+    error.code === ErrorCode.aborted ||
+    error.code === ErrorCode.diskFull ||
+    error.code === ErrorCode.fsWrite
+  );
+}
+
+/** Free bytes available to the current user under `dir`, or `undefined` when unknown. */
+async function defaultDiskFree(dir: string): Promise<number | undefined> {
+  try {
+    const stats = await statfs(dir);
+    const free = Number(stats.bavail) * Number(stats.bsize);
+    return Number.isFinite(free) ? free : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Download a URL to a file and return its size. Supports HTTP Range resume,
  * bounded retries with resume, and a streaming byte cap.
@@ -153,6 +253,8 @@ export async function download(
     retries?: number;
     /** Backoff between attempts; tests shorten it. */
     retryDelayMs?: number;
+    /** Free-space probe for the destination directory; tests inject a fixed value. */
+    diskFree?: (dir: string) => Promise<number | undefined>;
     onProgress?: (received: number, total?: number) => void;
   },
 ): Promise<number> {
@@ -241,7 +343,7 @@ export function pipeResponseToFile(
     writer.on("finish", () => settle(failure?.error));
     writer.on("close", () => {
       if (failure !== undefined) settle(failure.error);
-      else if (!writer.writableFinished) settle(new Error("write stream closed before finish"));
+      else if (!writer.writableFinished) settle(new Error(WRITE_CLOSED_MESSAGE));
     });
 
     source.pipe(transform).pipe(writer);
@@ -262,6 +364,7 @@ async function downloadOnce(
     partialMaxAgeMs?: number;
     partialMaxBytes?: number;
     maxBytes?: number;
+    diskFree?: (dir: string) => Promise<number | undefined>;
     onProgress?: (received: number, total?: number) => void;
   },
 ): Promise<number> {
@@ -326,6 +429,15 @@ async function downloadOnce(
       return request(0);
     };
 
+    // Probe free space while the request is in flight. By the time headers
+    // arrive the probe has usually settled, so the check below adds no
+    // event-loop turn before body consumption starts; waiting on a thread-pool
+    // statfs after the headers could let an early socket close discard bytes
+    // the client already buffered.
+    const freeSpace = Promise.resolve()
+      .then(() => (options.diskFree ?? defaultDiskFree)(dirname(part)))
+      .catch(() => undefined);
+
     let response = await request(start);
     if (response.status === 416 && start > 0) response = await restart(response);
     if (!response.ok || !response.body) {
@@ -342,9 +454,24 @@ async function downloadOnce(
       start = 0;
     }
 
-    const body = Readable.fromWeb(response.body as Parameters<typeof Readable.fromWeb>[0]);
     const length = Number(response.headers.get("content-length") ?? "0") || undefined;
     const total = length === undefined ? undefined : start + length;
+    // Fail fast when the announced body cannot fit on the destination volume:
+    // a full disk is decided, not flaky, so it must not enter the retry loop or
+    // make every configured mirror repeat the same doomed transfer. Unknown
+    // length (chunked) and unknown free space fall through to the streaming
+    // ENOSPC mapping below.
+    if (length !== undefined) {
+      const free = await freeSpace;
+      if (free !== undefined && free < length) {
+        await response.body?.cancel();
+        throw new EnvError(
+          ErrorCode.diskFull,
+          `not enough disk space for ${basename(url)}: need ${length} bytes, ${Math.max(0, Math.floor(free))} free`,
+        );
+      }
+    }
+    const body = Readable.fromWeb(response.body as Parameters<typeof Readable.fromWeb>[0]);
     const cap =
       options.maxBytes !== undefined && options.maxBytes > 0 ? options.maxBytes : undefined;
     let received = start;
@@ -381,6 +508,11 @@ async function downloadOnce(
       }
       if (watchdog.timedOut()) throw stalled();
       if (options.signal?.aborted) throw new EnvError(ErrorCode.aborted, "download aborted");
+      // A local write failure (full disk, permissions, directory in the way)
+      // is not a network interruption: surface it with a decided error code so
+      // the retry loop and mirror fallback stop instead of repeating it.
+      const local = localWriteError(error);
+      if (local) throw local;
       // Keep the partial file so the next attempt can resume with a Range request.
       throw new EnvError(ErrorCode.network, `download interrupted: ${(error as Error).message}`);
     }
@@ -612,6 +744,13 @@ export async function extractArchive(
   } catch (error) {
     await removeTree(staging);
     if (error instanceof EnvError) throw error;
+    if (isDiskFullError(error)) {
+      throw new EnvError(
+        ErrorCode.diskFull,
+        `extract failed: no space left on device (${basename(archive)})`,
+        { cause: error instanceof Error ? error : undefined },
+      );
+    }
     throw new EnvError(ErrorCode.providerFailed, `extract failed: ${(error as Error).message}`);
   }
 }

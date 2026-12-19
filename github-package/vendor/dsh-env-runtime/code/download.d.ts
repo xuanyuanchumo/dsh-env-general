@@ -1,6 +1,7 @@
 import { type WriteStream } from "node:fs";
 import { Readable, Transform } from "node:stream";
 import { execFile } from "node:child_process";
+import { EnvError } from "dsh-env-core";
 import type { SourceSignatureSpec } from "./types.js";
 declare const execFileAsync: typeof execFile.__promisify__;
 /** Hash one file with SHA-256. */
@@ -16,6 +17,26 @@ export declare function sweepPartials(dir: string, options?: {
     maxAgeMs?: number;
     maxBytes?: number;
 }): Promise<number>;
+/**
+ * Whether an error reports exhausted storage, either as an errno code or as
+ * text printed by `tar` on stderr.
+ */
+export declare function isDiskFullError(error: unknown): boolean;
+/**
+ * Classify a failure raised while writing or publishing the local target file.
+ *
+ * Returns `E_DISK_FULL` for exhausted storage, `E_FS_WRITE_FAILED` for other
+ * local write errors (permissions, a directory in the way, a writer closed
+ * before finish), and `undefined` for network/stream errors that must keep the
+ * retryable `E_NETWORK` meaning.
+ */
+export declare function localWriteError(error: unknown): EnvError | undefined;
+/**
+ * Whether a failed source attempt ends the whole install instead of falling
+ * through to the next mirror: a cancelled caller, a full disk, or an unwritable
+ * local destination would fail identically for every remaining source.
+ */
+export declare function isFatalTransferError(error: unknown, aborted: boolean): boolean;
 /**
  * Download a URL to a file and return its size. Supports HTTP Range resume,
  * bounded retries with resume, and a streaming byte cap.
@@ -43,6 +64,8 @@ export declare function download(url: string, target: string, options: {
     retries?: number;
     /** Backoff between attempts; tests shorten it. */
     retryDelayMs?: number;
+    /** Free-space probe for the destination directory; tests inject a fixed value. */
+    diskFree?: (dir: string) => Promise<number | undefined>;
     onProgress?: (received: number, total?: number) => void;
 }): Promise<number>;
 /**

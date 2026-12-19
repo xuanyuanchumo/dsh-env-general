@@ -26,6 +26,7 @@ export declare const ErrorCode: {
     readonly stateLocked: "E_STATE_LOCKED";
     readonly snapshotMissing: "E_SNAPSHOT_MISSING";
     readonly fsRemoveFailed: "E_FS_REMOVE_FAILED";
+    readonly fsWrite: "E_FS_WRITE_FAILED";
     readonly hostIncompatible: "E_HOST_INCOMPATIBLE";
     readonly aborted: "E_ABORTED";
 };

@@ -1,6 +1,6 @@
 import { EnvError, ErrorCode, configureSettings, defaultDataDir, joinPath, keyId, liveConfig, normalizeSegment, splitPath } from "dsh-env-core";
 import { execFile } from "node:child_process";
-import { chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, rename, rm, stat, statfs, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
 import { promisify } from "node:util";
@@ -728,6 +728,81 @@ function pause(ms, signal) {
 		signal?.addEventListener("abort", onAbort, { once: true });
 	});
 }
+/** Message used when the destination stream closes before it finished flushing. */
+const WRITE_CLOSED_MESSAGE = "write stream closed before finish";
+/**
+* Errno codes produced by local file operations while a transfer is written.
+* Socket/DNS codes (ECONNRESET, ETIMEDOUT, ...) stay network failures; only
+* codes a write stream or rename can raise appear here.
+*/
+const LOCAL_WRITE_CODES = /* @__PURE__ */ new Set([
+	"ENOSPC",
+	"EDQUOT",
+	"EACCES",
+	"EPERM",
+	"EISDIR",
+	"EROFS",
+	"ENOENT",
+	"ENOTDIR",
+	"EEXIST",
+	"EIO",
+	"EMFILE",
+	"ENFILE",
+	"EFBIG",
+	"ENAMETOOLONG",
+	"ELOOP",
+	"EBADF",
+	"EINVAL",
+	"EXDEV",
+	"EBUSY"
+]);
+const DISK_FULL_PATTERN = /no space left on device|not enough space on the disk|enospc|disk full|磁盘空间不足/iu;
+/**
+* Whether an error reports exhausted storage, either as an errno code or as
+* text printed by `tar` on stderr.
+*/
+function isDiskFullError(error) {
+	const code = error?.code;
+	if (code === "ENOSPC" || code === "EDQUOT") return true;
+	const stderr = error?.stderr;
+	const message = error instanceof Error ? error.message : "";
+	return DISK_FULL_PATTERN.test(`${message}\n${typeof stderr === "string" ? stderr : ""}`);
+}
+/**
+* Classify a failure raised while writing or publishing the local target file.
+*
+* Returns `E_DISK_FULL` for exhausted storage, `E_FS_WRITE_FAILED` for other
+* local write errors (permissions, a directory in the way, a writer closed
+* before finish), and `undefined` for network/stream errors that must keep the
+* retryable `E_NETWORK` meaning.
+*/
+function localWriteError(error) {
+	if (error instanceof Error && error.message === WRITE_CLOSED_MESSAGE) return new EnvError(ErrorCode.fsWrite, `download could not write the local file: ${error.message}`);
+	const code = error?.code;
+	if (typeof code !== "string" || !LOCAL_WRITE_CODES.has(code)) return void 0;
+	if (isDiskFullError(error)) return new EnvError(ErrorCode.diskFull, `download failed: no space left on device (${code})`, { cause: error });
+	return new EnvError(ErrorCode.fsWrite, `download could not write the local file (${code}): ${error.message}`, { cause: error });
+}
+/**
+* Whether a failed source attempt ends the whole install instead of falling
+* through to the next mirror: a cancelled caller, a full disk, or an unwritable
+* local destination would fail identically for every remaining source.
+*/
+function isFatalTransferError(error, aborted) {
+	if (aborted) return true;
+	if (!(error instanceof EnvError)) return false;
+	return error.code === ErrorCode.aborted || error.code === ErrorCode.diskFull || error.code === ErrorCode.fsWrite;
+}
+/** Free bytes available to the current user under `dir`, or `undefined` when unknown. */
+async function defaultDiskFree(dir) {
+	try {
+		const stats = await statfs(dir);
+		const free = Number(stats.bavail) * Number(stats.bsize);
+		return Number.isFinite(free) ? free : void 0;
+	} catch {
+		return;
+	}
+}
 /**
 * Download a URL to a file and return its size. Supports HTTP Range resume,
 * bounded retries with resume, and a streaming byte cap.
@@ -805,7 +880,7 @@ function pipeResponseToFile(source, transform, writer) {
 		writer.on("finish", () => settle(failure?.error));
 		writer.on("close", () => {
 			if (failure !== void 0) settle(failure.error);
-			else if (!writer.writableFinished) settle(/* @__PURE__ */ new Error("write stream closed before finish"));
+			else if (!writer.writableFinished) settle(/* @__PURE__ */ new Error(WRITE_CLOSED_MESSAGE));
 		});
 		source.pipe(transform).pipe(writer);
 	});
@@ -852,6 +927,7 @@ async function downloadOnce(url, target, options) {
 			await removeFile(part);
 			return request(0);
 		};
+		const freeSpace = Promise.resolve().then(() => (options.diskFree ?? defaultDiskFree)(dirname(part))).catch(() => void 0);
 		let response = await request(start);
 		if (response.status === 416 && start > 0) response = await restart(response);
 		if (!response.ok || !response.body) throw new EnvError(ErrorCode.network, `download failed: HTTP ${response.status}`, { details: { status: response.status } });
@@ -859,9 +935,16 @@ async function downloadOnce(url, target, options) {
 			const match = /^bytes (\d+)-(\d+)\/(\d+|\*)$/u.exec(response.headers.get("content-range") ?? "");
 			if (!match || Number(match[1]) !== start) response = await restart(response);
 		} else if (response.status === 200 && start > 0) start = 0;
-		const body = Readable.fromWeb(response.body);
 		const length = Number(response.headers.get("content-length") ?? "0") || void 0;
 		const total = length === void 0 ? void 0 : start + length;
+		if (length !== void 0) {
+			const free = await freeSpace;
+			if (free !== void 0 && free < length) {
+				await response.body?.cancel();
+				throw new EnvError(ErrorCode.diskFull, `not enough disk space for ${basename(url)}: need ${length} bytes, ${Math.max(0, Math.floor(free))} free`);
+			}
+		}
+		const body = Readable.fromWeb(response.body);
 		const cap = options.maxBytes !== void 0 && options.maxBytes > 0 ? options.maxBytes : void 0;
 		let received = start;
 		let lastReport = 0;
@@ -888,6 +971,8 @@ async function downloadOnce(url, target, options) {
 			}
 			if (watchdog.timedOut()) throw stalled();
 			if (options.signal?.aborted) throw new EnvError(ErrorCode.aborted, "download aborted");
+			const local = localWriteError(error);
+			if (local) throw local;
 			throw new EnvError(ErrorCode.network, `download interrupted: ${error.message}`);
 		}
 		watchdog.dispose();
@@ -1077,6 +1162,7 @@ async function extractArchive(archive, target, options = {}) {
 	} catch (error) {
 		await removeTree(staging);
 		if (error instanceof EnvError) throw error;
+		if (isDiskFullError(error)) throw new EnvError(ErrorCode.diskFull, `extract failed: no space left on device (${basename(archive)})`, { cause: error instanceof Error ? error : void 0 });
 		throw new EnvError(ErrorCode.providerFailed, `extract failed: ${error.message}`);
 	}
 }
@@ -5667,8 +5753,11 @@ var EnvRuntimeService = class extends Service {
 				} catch (error) {
 					lastError = error;
 					failures.push(`${source.id}: ${error.message}`);
-					await removeFile(archive);
+					await removeFile(archive).catch((cleanup) => {
+						failures.push(`${source.id}: 清理归档失败：${cleanup.message}`);
+					});
 					if (within(nativeRoot, existing)) await removeTree(existing);
+					if (isFatalTransferError(error, signal?.aborted === true)) break;
 					onProgress?.(`源 ${source.id} 失败，尝试下一个源`);
 				}
 			}
@@ -7300,4 +7389,4 @@ function apply(ctx, config) {
 	configureSettings(ctx, "dsh-env-runtime: settings page");
 	new EnvRuntimeService(ctx, config);
 }
-export { ADAPTER_IDS, ADAPTER_KINDS, Config, EnvRuntimeService, INDEX_MANIFEST_SCHEMA, INDEX_MANIFEST_VERSION, MANIFEST_MAX_VALIDITY_MS, MAX_HTML_INDEX_ANCHORS, MAX_SIGNATURE_KEYS, MAX_SOURCE_INDEX_BYTES, MAX_SOURCE_INDEX_ROWS, MAX_SOURCE_SIGNATURE_BYTES, METRIC_NAMES, PATH_SCOPES, REMOVE_RETRIES, REMOVE_RETRY_DELAY_MS, RUNTIME_LOCK_FILE, RUNTIME_LOCK_SCHEMA, RUNTIME_LOCK_VERSION, RuntimeJobs, SOURCE_FORMATS, SOURCE_SIGNATURE_ALGORITHMS, SOURCE_SIGNATURE_FORMATS, VERSION_FILE_FORMATS, VERSION_FILE_PREVIEW_BYTES, activeSignatureKeys, apply, assertContainedSymlinks, assertSafeEntryName, cleanPathSegment, compareVersions, download, exeDirOf, exeNames, exeSubdirOf, expandPathValue, extractArchive, fetchIndex, folderVersion, indexManifestMessage, inject, isSourceFormat, matchExecutables, metricsAuditRows, metricsSnapshot, name, parseIndex, parseRuntimeLock, parseSignaturePublicKey, parseVersion, parseVersionFile, parseVersionName, partialPath, pipeResponseToFile, probeDirectory, probePath, recordMetric, removeFile, removeTree, renderPathSegment, resetMetrics, runVersionCommand, scanVersionFiles, selectVersion, serializeRuntimeLock, sha256File, signatureKeyList, signatureUrlFor, sortVersions, sweepCache, sweepPartials, symlinkEscapes, verifySourceSignature, verifySourceSignatureBytes };
+export { ADAPTER_IDS, ADAPTER_KINDS, Config, EnvRuntimeService, INDEX_MANIFEST_SCHEMA, INDEX_MANIFEST_VERSION, MANIFEST_MAX_VALIDITY_MS, MAX_HTML_INDEX_ANCHORS, MAX_SIGNATURE_KEYS, MAX_SOURCE_INDEX_BYTES, MAX_SOURCE_INDEX_ROWS, MAX_SOURCE_SIGNATURE_BYTES, METRIC_NAMES, PATH_SCOPES, REMOVE_RETRIES, REMOVE_RETRY_DELAY_MS, RUNTIME_LOCK_FILE, RUNTIME_LOCK_SCHEMA, RUNTIME_LOCK_VERSION, RuntimeJobs, SOURCE_FORMATS, SOURCE_SIGNATURE_ALGORITHMS, SOURCE_SIGNATURE_FORMATS, VERSION_FILE_FORMATS, VERSION_FILE_PREVIEW_BYTES, activeSignatureKeys, apply, assertContainedSymlinks, assertSafeEntryName, cleanPathSegment, compareVersions, download, exeDirOf, exeNames, exeSubdirOf, expandPathValue, extractArchive, fetchIndex, folderVersion, indexManifestMessage, inject, isDiskFullError, isFatalTransferError, isSourceFormat, localWriteError, matchExecutables, metricsAuditRows, metricsSnapshot, name, parseIndex, parseRuntimeLock, parseSignaturePublicKey, parseVersion, parseVersionFile, parseVersionName, partialPath, pipeResponseToFile, probeDirectory, probePath, recordMetric, removeFile, removeTree, renderPathSegment, resetMetrics, runVersionCommand, scanVersionFiles, selectVersion, serializeRuntimeLock, sha256File, signatureKeyList, signatureUrlFor, sortVersions, sweepCache, sweepPartials, symlinkEscapes, verifySourceSignature, verifySourceSignatureBytes };

@@ -24,7 +24,13 @@ import {
   type ScopeSyncResult,
   type SystemTarget,
 } from "dsh-env-system";
-import { archiveNameFor, download, extractArchive, sweepCache } from "./download.js";
+import {
+  archiveNameFor,
+  download,
+  extractArchive,
+  isFatalTransferError,
+  sweepCache,
+} from "./download.js";
 import {
   adapterAvailable,
   adapterBinSubdir,
@@ -2813,8 +2819,15 @@ export class EnvRuntimeService extends Service {
         } catch (error) {
           lastError = error;
           failures.push(`${source.id}: ${(error as Error).message}`);
-          await removeFile(archive);
+          await removeFile(archive).catch((cleanup: Error) => {
+            failures.push(`${source.id}: 清理归档失败：${cleanup.message}`);
+          });
           if (within(nativeRoot, existing)) await removeTree(existing);
+          // R25: cancellation, a full disk or an unwritable destination would
+          // fail the same way on every remaining source; stop immediately so
+          // the user's cancel takes effect and a decided local error is not
+          // buried under one "tried next source" line per mirror.
+          if (isFatalTransferError(error, signal?.aborted === true)) break;
           onProgress?.(`源 ${source.id} 失败，尝试下一个源`);
         }
       }

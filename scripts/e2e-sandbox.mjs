@@ -502,12 +502,23 @@ async function main() {
   const variablesTabSafety = page.getByText("变量", { exact: true }).first();
   if (await variablesTabSafety.count()) {
     await variablesTabSafety.click({ force: true });
-    await page.waitForTimeout(600);
+    await page
+      .getByText("系统值", { exact: true })
+      .first()
+      .waitFor({ state: "visible", timeout: 10_000 })
+      .catch(() => undefined);
+    await page.waitForTimeout(300);
   }
   const osTab = page.getByText("系统值", { exact: true }).first();
   if (await osTab.count()) {
     await osTab.click({ force: true });
-    await page.waitForTimeout(1200);
+    // The system-values view loads OS safety/snapshot status asynchronously;
+    // wait for the bar instead of sampling after a fixed delay.
+    await page
+      .locator('[data-testid="os-safety"]')
+      .first()
+      .waitFor({ state: "visible", timeout: 15_000 })
+      .catch(() => undefined);
     const safetyBar = page.locator('[data-testid="os-safety"]');
     const safetyText = (await safetyBar.count()) ? await safetyBar.first().innerText() : "";
     check(
@@ -764,6 +775,15 @@ async function main() {
       badgeAction ? "report and badge action shown" : "report or badge action missing",
     );
   }
+  // The panel paints the summary payload first (no runtime rows) and swaps in
+  // the full payload after the backend probes every runtime family; wait for
+  // rows before typing a filter so the search is not sampled against the
+  // summary placeholder while the full response is still in flight.
+  await page
+    .locator(".dsh-env-runtime")
+    .first()
+    .waitFor({ state: "visible", timeout: 15_000 })
+    .catch(() => undefined);
   const runtimeSearch = page.getByPlaceholder("搜索 id / 名称 / 适配器").first();
   if (await runtimeSearch.count()) {
     await runtimeSearch.fill("rust");
@@ -1190,11 +1210,23 @@ async function main() {
     const osMode = page.getByText("系统值", { exact: true }).first();
     if (await osMode.count()) {
       await osMode.click({ force: true });
-      await page.waitForTimeout(800);
+      // The filter input exists in the toolbar before the system inventory
+      // finishes loading; wait for the loaded panel so the empty-state check
+      // is not sampled against the loading placeholder.
+      await page
+        .locator('[data-testid="os-safety"]')
+        .first()
+        .waitFor({ state: "visible", timeout: 15_000 })
+        .catch(() => undefined);
+      await page.waitForTimeout(200);
       const osFilter = page.getByPlaceholder("筛选键或域").first();
       if (await osFilter.count()) {
         await osFilter.fill("zzzz-no-such-system-variable");
-        await page.waitForTimeout(250);
+        await page
+          .getByText("没有匹配的系统变量。", { exact: true })
+          .first()
+          .waitFor({ state: "visible", timeout: 5_000 })
+          .catch(() => undefined);
         const osText = await page.locator("body").innerText();
         const osClear = page.getByText("清空筛选", { exact: true }).last();
         const hasClear = (await osClear.count()) > 0;
