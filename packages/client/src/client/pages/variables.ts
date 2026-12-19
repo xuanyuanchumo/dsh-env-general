@@ -15,6 +15,7 @@ export function createVariablesPage(ui: Ui) {
       loadMoreEffective,
       scopeLabel,
       scope,
+      setScope,
       variableMode,
       setVariableMode,
       setFilter,
@@ -46,6 +47,26 @@ export function createVariablesPage(ui: Ui) {
     const rowHeight = 34;
     const viewport = 360;
     const filtering = Boolean(filter.trim()) || kindFilter !== "all";
+    const switchToUserScope = () => {
+      setScope?.("user");
+      setVariableMode("owned");
+      setFilter("");
+      setKindFilter("all");
+    };
+    const userScopeButton =
+      scope !== "user"
+        ? h(
+            "button",
+            {
+              className: "dsh-env-btn",
+              type: "button",
+              "data-testid": "os-switch-user-scope",
+              title: "无需管理员权限：写入当前用户环境（HKCU）与用户 PATH",
+              onClick: switchToUserScope,
+            },
+            "改用用户作用域（无需管理员）",
+          )
+        : null;
     const [ownedScroll, setOwnedScroll] = React.useState(0);
     const [effectiveScroll, setEffectiveScroll] = React.useState(0);
     React.useEffect(() => {
@@ -323,19 +344,33 @@ export function createVariablesPage(ui: Ui) {
           : scopeReadOnly
             ? h(
                 "div",
-                { className: "dsh-env-banner" },
-                "系统作用域是只读的；请切换到用户、Profile 或项目作用域编辑。",
+                { className: "dsh-env-banner dsh-env-banner-row" },
+                h("span", null, "系统作用域是只读的；请切换到用户、Profile 或项目作用域编辑。"),
+                userScopeButton
+                  ? h("div", { className: "dsh-env-banner-actions" }, userScopeButton)
+                  : null,
               )
             : null,
       variableMode === "system"
         ? h(
             "div",
             { className: "dsh-env-banner info", "data-testid": "os-write-target-hint" },
-            t("variables.osWriteTargetHint", {
-              scope: scopeLabel,
-              sys: scopeLabelOf("sys"),
-              user: scopeLabelOf("user"),
-            }),
+            h(
+              "div",
+              null,
+              t("variables.osWriteTargetHint", {
+                scope: scopeLabel,
+                sys: scopeLabelOf("sys"),
+                user: scopeLabelOf("user"),
+              }),
+            ),
+            userScopeButton
+              ? h(
+                  "div",
+                  { className: "dsh-env-banner-actions", style: { marginTop: "6px" } },
+                  userScopeButton,
+                )
+              : null,
           )
         : null,
       variableMode === "system"

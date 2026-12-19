@@ -76,7 +76,10 @@ export function classifyRegistryError(error: unknown): EnvError {
   const err = error as { code?: number; stderr?: string; message?: string };
   const text = `${err.stderr ?? ""} ${err.message ?? ""}`;
   if (/拒绝访问|Access is denied|access denied|0x5\b/i.test(text)) {
-    return new EnvError(ErrorCode.elevationRequired, "writing this scope requires elevation");
+    return new EnvError(
+      ErrorCode.elevationRequired,
+      "writing this scope requires elevation; use the user scope for HKCU without administrator rights",
+    );
   }
   return new EnvError(ErrorCode.providerFailed, `registry operation failed: ${text.trim()}`);
 }

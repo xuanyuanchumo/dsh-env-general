@@ -2291,7 +2291,7 @@ function runtimeTools(ctx) {
 		defineTool({
 			name: "runtime_use",
 			presentCall: (args) => presentRuntimeCall("runtime_use", args),
-			description: "Point a scope at an installed version by rewriting PATH and the runtime home variable.",
+			description: "Point a scope at an installed version by rewriting PATH and the runtime home variable. project, session, profile, dshGlobal and user scopes never require administrator rights; user writes the current-user environment (HKCU on Windows and user shell profiles on POSIX).",
 			parameters: {
 				runtimeId: runtimeIdParam,
 				version: {
@@ -2301,7 +2301,7 @@ function runtimeTools(ctx) {
 				},
 				scope: {
 					type: "string",
-					description: "Scope to change: project, session, profile, dshGlobal or user.",
+					description: "Scope to change: project, session, profile, dshGlobal or user (none requires administrator rights).",
 					required: true
 				},
 				force: {
@@ -2798,7 +2798,7 @@ function runtimeTools(ctx) {
 		}),
 		defineTool({
 			name: "runtime_set_root",
-			description: "Configure a built-in runtime family: set the primary install root (native adapter), add or remove an additional read-only scan root (any adapter), change the home environment variable (for example DSH_NODE_HOME to NODE_HOME), or switch the adapter mode (auto / native / a manager). Existing versions are not moved and changing the home variable does not rewrite previously activated variables until the next runtime_use.",
+			description: "Configure a built-in runtime family: set the primary install root (native adapter), add or remove an additional read-only scan root (any adapter), change the home environment variable (for example NODE_HOME to NODEJS_HOME), or switch the adapter mode (auto / native / a manager). Existing versions are not moved and changing the home variable does not rewrite previously activated variables until the next runtime_use.",
 			parameters: {
 				runtimeId: runtimeIdParam,
 				action: {

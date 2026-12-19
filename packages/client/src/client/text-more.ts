@@ -25,6 +25,57 @@ export const TEXT_EXTRA: Record<string, string> = {
     "No audit records yet. Apply a change and it appears here.",
   审计范围: "Audit scope",
   刷新: "Refresh",
+  "改用用户作用域（无需管理员）": "Use user scope (no administrator)",
+  "开启后 sys 作用域可写；重启 DSH 自动恢复关闭。仅面板可开启，Agent 工具无此入口。无需管理员权限时，可使用「用户」作用域写入当前用户环境（HKCU）。":
+    "When enabled, the sys scope becomes writable; restarting DSH resets it to off. Only the panel can enable it; Agent tools have no entry. Without administrator rights, use the user scope to write the current-user environment (HKCU).",
+  "默认关闭，仅由人手动开启；当前未提权，可在提示中复制管理员重启命令。无需管理员权限时，可使用「用户」作用域写入当前用户环境（HKCU）与用户 PATH。":
+    "Off by default and only enabled manually by a person; not elevated now, so copy the administrator relaunch command from the prompt. Without administrator rights, use the user scope to write the current-user environment (HKCU) and user PATH.",
+  "默认关闭，仅由人手动开启；需要管理员权限，请手动以管理员身份重启 DSH。无需管理员权限时，可使用「用户」作用域写入当前用户环境（HKCU）与用户 PATH。":
+    "Off by default and only enabled manually by a person; administrator rights are required, so relaunch DSH as administrator manually. Without administrator rights, use the user scope to write the current-user environment (HKCU) and user PATH.",
+  机器级写入不可用: "Machine-wide writes unavailable",
+  "无需管理员权限：切换到用户作用域，写入当前用户环境（HKCU）与用户 PATH":
+    "No administrator rights needed: switch to user scope to write the current-user environment (HKCU) and user PATH",
+  "无需管理员权限：关闭本提示后点击「改用用户作用域（无需管理员）」，即可在当前用户环境（HKCU）新增、修改或切换变量，并在 user 作用域切换运行时（项目 / 会话 / Profile / DSH 全局作用域也无需管理员）。":
+    "No administrator rights needed: close this notice and click “Use user scope (no administrator)” to add, edit or switch variables in the current-user environment (HKCU) and switch runtimes in the user scope (project / session / Profile / DSH global scopes also need no administrator).",
+  目标作用域: "Target scope",
+  当前状态: "Current status",
+  筛选版本: "Filter versions",
+  筛选已安装版本: "Filter installed versions",
+  已安装版本: "Installed versions",
+  "尚未安装任何版本，请先安装。": "No versions are installed yet; install one first.",
+  "更改 Home 变量后，请重新切换一次版本以按新变量名写入环境变量与 PATH；旧变量不会自动删除，旧默认 DSH_*_HOME 路径段会在重新激活时自动清理。":
+    "After changing the Home variable, switch the version once more to write environment variables and PATH under the new name; old variables are not deleted automatically, and legacy default DSH_*_HOME PATH entries are cleaned up on reactivation.",
+  用户环境: "User environment",
+  "运行时安装根默认位于用户目录；project / session / profile / dshGlobal / user 作用域均无需管理员权限。仅 sys 作用域写入 HKLM 需要管理员权限与机器级写入开关。":
+    "Runtime install roots default to the user directory; project / session / profile / dshGlobal / user scopes all need no administrator rights. Only the sys scope writes HKLM and requires administrator rights plus the machine-wide write toggle.",
+  安装与切换无需管理员权限: "Installation and switching need no administrator rights",
+  "当前切换目标为系统作用域（sys）：写入 HKLM 需要管理员权限并开启机器级写入。无需管理员权限时，可改用用户作用域（仅当前用户）或项目 / 会话 / Profile / DSH 全局作用域。":
+    "The target is the system scope (sys): writing HKLM requires administrator rights and machine-wide writes enabled. Without administrator rights, switch to the user scope (current user only) or project / session / Profile / DSH global scopes.",
+  "用户作用域写入当前用户环境（HKCU）与用户 PATH，无需管理员权限。":
+    "User scope writes the current-user environment (HKCU) and user PATH; no administrator rights required.",
+  "运行时 ID": "Runtime ID",
+  根: "Root",
+  回退: "Fallback",
+  "激活时写入的 Home 环境变量": "Home environment variable written on activation",
+  激活时同时写入的附加变量: "Additional variables written on activation",
+  附加: "Extra",
+  安装后生成的命令入口: "Command entry generated after installation",
+  命令: "Command",
+  "受管 PATH 顺序权重": "Managed PATH priority weight",
+  "PATH 优先": "PATH priority",
+  远端版本索引源数量: "Number of remote version index sources",
+  版本源: "Version sources",
+  无远端: "None",
+  当前版本: "Current version",
+  选择并切换版本: "Choose and switch version",
+  请先安装版本: "Install a version first",
+  点击版本可直接切换: "Click a version to switch directly",
+  "已锁定版本，点击使用此版本": "Version locked; click to use this version",
+  点击使用此版本: "Click to use this version",
+  尚未安装任何版本: "No versions installed yet",
+  安装版本: "Install version",
+  "无需管理员权限：写入当前用户环境（HKCU）与用户 PATH":
+    "No administrator rights needed: writes the current-user environment (HKCU) and user PATH",
 };
 
 export const TEXT_MORE_PATTERNS: Array<[RegExp, string]> = [

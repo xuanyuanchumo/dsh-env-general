@@ -655,7 +655,7 @@ export class EnvSystemService extends Service {
     if (scope === "sys" && !this.machineAllowed()) {
       throw new EnvError(
         ErrorCode.scopeNotWritable,
-        "system scope is disabled; enable machine writes from the panel in an elevated DSH process",
+        "system scope is disabled; enable machine writes from the panel in an elevated DSH process (or use the user scope to edit the current-user environment without administrator rights)",
       );
     }
     if (this.deps.platform !== "win32" && scope === "sys") {
@@ -733,7 +733,7 @@ export class EnvSystemService extends Service {
     if (scope === "sys" && !this.machineAllowed()) {
       throw new EnvError(
         ErrorCode.scopeNotWritable,
-        "system scope is disabled; enable machine writes from the panel in an elevated DSH process",
+        "system scope is disabled; enable machine writes from the panel in an elevated DSH process (or use the user scope to edit the current-user environment without administrator rights)",
       );
     }
     if (this.deps.platform !== "win32" && scope === "sys") {

@@ -3824,7 +3824,7 @@ function defaultRuntimes(dataDir) {
 			id: "node",
 			displayName: "Node.js",
 			adapter: "auto",
-			envKey: "DSH_NODE_HOME",
+			envKey: "NODE_HOME",
 			root: join(home, "runtimes", "node"),
 			binSubdir: WINDOWS ? "" : "bin",
 			exe: `node${EXE}`,
@@ -3840,7 +3840,7 @@ function defaultRuntimes(dataDir) {
 			id: "npm",
 			displayName: "npm",
 			adapter: "native",
-			envKey: "DSH_NPM_HOME",
+			envKey: "NPM_HOME",
 			root: join(home, "runtimes", "npm"),
 			binSubdir: "",
 			exe: WINDOWS ? "npm.cmd" : "npm",
@@ -3864,7 +3864,7 @@ function defaultRuntimes(dataDir) {
 			id: "pnpm",
 			displayName: "pnpm",
 			adapter: "native",
-			envKey: "DSH_PNPM_HOME",
+			envKey: "PNPM_HOME",
 			root: join(home, "runtimes", "pnpm"),
 			binSubdir: "",
 			exe: WINDOWS ? "pnpm.cmd" : "pnpm",
@@ -3899,7 +3899,7 @@ function defaultRuntimes(dataDir) {
 			id: "python",
 			displayName: "Python",
 			adapter: "auto",
-			envKey: "DSH_PYTHON_HOME",
+			envKey: "PYTHON_HOME",
 			root: join(home, "runtimes", "python"),
 			binSubdir: WINDOWS ? "" : "bin",
 			exe: WINDOWS ? "python.exe" : "python3",
@@ -3970,7 +3970,7 @@ function defaultRuntimes(dataDir) {
 			id: "go",
 			displayName: "Go",
 			adapter: "auto",
-			envKey: "DSH_GO_HOME",
+			envKey: "GO_HOME",
 			root: join(home, "runtimes", "go"),
 			binSubdir: "bin",
 			exe: `go${EXE}`,
@@ -3991,7 +3991,7 @@ function defaultRuntimes(dataDir) {
 			id: "rust",
 			displayName: "Rust",
 			adapter: "auto",
-			envKey: "DSH_RUST_HOME",
+			envKey: "RUST_HOME",
 			root: join(home, "runtimes", "rust"),
 			binSubdir: "bin",
 			exe: `rustc${EXE}`,
@@ -4000,6 +4000,77 @@ function defaultRuntimes(dataDir) {
 			sources: []
 		}
 	];
+}
+/**
+* Default `<TOOL>_HOME` variables used before R27. They stay in the removable
+* PATH set so re-activating a runtime clears `%DSH_NODE_HOME%\bin`-style
+* segments left by earlier releases without touching user-owned variables.
+*/
+const LEGACY_DEFAULT_ENV_KEYS = {
+	node: "DSH_NODE_HOME",
+	npm: "DSH_NPM_HOME",
+	pnpm: "DSH_PNPM_HOME",
+	python: "DSH_PYTHON_HOME",
+	go: "DSH_GO_HOME",
+	rust: "DSH_RUST_HOME"
+};
+/**
+* Family aliases allowed to name a PATH directory segment for each built-in
+* runtime. Keeping the list per family prevents a Node/nvm directory on PATH
+* from being reported as the active version of npm, Python, Maven or any other
+* runtime (R27).
+*/
+const RUNTIME_FAMILY_ALIASES = {
+	node: [
+		"node",
+		"nodejs",
+		"nvm",
+		"fnm",
+		"volta"
+	],
+	npm: ["npm"],
+	pnpm: ["pnpm"],
+	python: [
+		"python",
+		"python3",
+		"cpython",
+		"pyenv",
+		"py"
+	],
+	java: [
+		"java",
+		"jdk",
+		"jre",
+		"temurin",
+		"corretto",
+		"zulu",
+		"sdkman",
+		"graalvm"
+	],
+	maven: [
+		"maven",
+		"apache-maven",
+		"m2"
+	],
+	gradle: ["gradle"],
+	go: ["go", "golang"],
+	rust: [
+		"rust",
+		"rustup",
+		"rustc",
+		"cargo"
+	]
+};
+function escapeRegExp(value) {
+	return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+function legacyEnvKeys(spec) {
+	const legacy = LEGACY_DEFAULT_ENV_KEYS[spec.id];
+	return legacy && legacy !== spec.envKey ? [legacy] : [];
+}
+function runtimeFamilyPattern(spec) {
+	const body = (RUNTIME_FAMILY_ALIASES[spec.id.toLowerCase()] ?? [spec.id]).map((alias) => escapeRegExp(alias)).join("|");
+	return new RegExp(`^(?:${body})(?:$|[-_.\\d])`, "i");
 }
 const SignatureKeySchema = Schema.object({
 	id: Schema.string(),
@@ -4301,14 +4372,31 @@ var EnvRuntimeService = class extends Service {
 		} });
 		this.loaded = this.loadDoc();
 	}
+	/**
+	* Normalize a parsed document the same way for load, disk merge and save.
+	* Persisted `envKeyOverrides` that now equal the built-in default are
+	* leftovers from an earlier default suggestion (for example an override to
+	* `NODE_HOME` from v0.9.64–v0.9.79); dropping them prevents a stale
+	* "variable overridden" badge after the R27 default rename.
+	*/
+	normalizeDoc(parsed) {
+		const doc = {
+			...parsed,
+			locks: parsed.locks ?? {}
+		};
+		const overrides = doc.envKeyOverrides;
+		if (overrides) {
+			const kept = Object.entries(overrides).filter(([id, key]) => this.specs.find((spec) => spec.id === id)?.envKey !== key);
+			if (kept.length === 0) delete doc.envKeyOverrides;
+			else doc.envKeyOverrides = Object.fromEntries(kept);
+		}
+		return doc;
+	}
 	async loadDoc() {
 		try {
 			const text = await readFile(this.docPath, "utf8");
 			const parsed = JSON.parse(text);
-			if (parsed && parsed.version === 1 && parsed.sources) this.doc = {
-				...parsed,
-				locks: parsed.locks ?? {}
-			};
+			if (parsed && parsed.version === 1 && parsed.sources) this.doc = this.normalizeDoc(parsed);
 		} catch (error) {
 			if (error.code !== "ENOENT") throw error;
 		}
@@ -4452,10 +4540,7 @@ var EnvRuntimeService = class extends Service {
 		try {
 			const parsed = JSON.parse(await readFile(this.docPath, "utf8"));
 			if (!parsed || parsed.version !== 1 || !parsed.sources) return void 0;
-			return {
-				...parsed,
-				locks: parsed.locks ?? {}
-			};
+			return this.normalizeDoc(parsed);
 		} catch {
 			return;
 		}
@@ -6120,15 +6205,29 @@ var EnvRuntimeService = class extends Service {
 			if (!spec) return [segment];
 			const kind = spec.adapter && spec.adapter !== "auto" ? spec.adapter : "native";
 			const sub = exeSubdirOf(spec, kind === "native" ? "" : adapterBinSubdir(kind));
-			const rendered = (spec.pathSegments && spec.pathSegments.length > 0 ? spec.pathSegments : [spec.pathTemplate ?? ""]).map((template) => renderPathSegment(spec.envKey, sub, WINDOWS, template));
+			const templates = spec.pathSegments && spec.pathSegments.length > 0 ? spec.pathSegments : [spec.pathTemplate ?? ""];
+			const rendered = templates.map((template) => renderPathSegment(spec.envKey, sub, WINDOWS, template));
 			const legacy = spec.pathTemplate ? [renderPathSegment(spec.envKey, sub, WINDOWS, spec.pathTemplate)] : [];
+			const legacyDefault = legacyEnvKeys(spec).flatMap((key) => {
+				const refs = templates.map((template) => renderPathSegment(key, sub, WINDOWS, template));
+				if (spec.pathTemplate) refs.push(renderPathSegment(key, sub, WINDOWS, spec.pathTemplate));
+				return [
+					...refs,
+					...refs.map((reference) => expandPathValue(reference, env, WINDOWS)),
+					...refs.map((reference) => expandPathValue(reference, {
+						...env,
+						[key]: segment
+					}, WINDOWS))
+				];
+			});
 			return [
 				segment,
 				exeDirOf(segment, sub),
 				...rendered,
 				...legacy,
 				...rendered.map((reference) => expandPathValue(reference, env, WINDOWS)),
-				...legacy.map((reference) => expandPathValue(reference, env, WINDOWS))
+				...legacy.map((reference) => expandPathValue(reference, env, WINDOWS)),
+				...legacyDefault
 			];
 		});
 	}
@@ -6568,7 +6667,7 @@ var EnvRuntimeService = class extends Service {
 		try {
 			roots.push(normalizeSegment(resolve(await this.root(spec)), WINDOWS));
 		} catch {}
-		const family = new RegExp(`^(?:${spec.id}|jdk|java|python|py|node|go|rust|cargo|maven|gradle|nvm|fnm|volta|pyenv|rustup|sdkman)`, "i");
+		const family = runtimeFamilyPattern(spec);
 		for (const rawSegment of splitPath(pathEntry[1], WINDOWS)) {
 			const segment = expandPathValue(rawSegment, values, WINDOWS);
 			if (!segment) continue;

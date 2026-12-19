@@ -270,6 +270,16 @@ export function createApp(ui: Ui, parts: ClientParts) {
       setRevealed({});
       setKindFilter("all");
     };
+    /** No-admin path: stay on the current tab and target the current-user scope. */
+    const switchToUserScope = () => {
+      setScope("user");
+      if (tab === "variables" && variableMode === "system") {
+        setVariableMode("owned");
+        setFilter("");
+        setKindFilter("all");
+      }
+      setError("");
+    };
     const openAdd = () => setModal({ kind: "edit", scope });
     const openEdit = (entry: EnvEntryView) => setModal({ kind: "edit", scope, initial: entry });
     const openImport = () => setModal({ kind: "import", scope });
@@ -379,7 +389,14 @@ export function createApp(ui: Ui, parts: ClientParts) {
         versions: row.installed || [],
         locked: row.locked,
         scope,
+        scopeLabel,
         initial,
+        active: row.scopeVersion || row.active,
+        envKey: row.envKey,
+        defaultEnvKey: row.defaultEnvKey,
+        envKeyOverride: row.envKeyOverride,
+        builtinVersions: row.adapter !== "native" ? row.nativeInstalled || [] : [],
+        root: row.root,
       });
     const openLock = (row: RuntimeView) =>
       setModal({
@@ -647,6 +664,7 @@ export function createApp(ui: Ui, parts: ClientParts) {
       resetOverviewPrefs,
       resetRuntimePrefs,
       setModal,
+      setScope,
       setTab,
       setFilter,
       setKindFilter,
@@ -978,7 +996,11 @@ export function createApp(ui: Ui, parts: ClientParts) {
               ),
             )
           : null,
-        h(MachineModeBar, { notify, onChanged: reload }),
+        h(MachineModeBar, {
+          notify,
+          onChanged: reload,
+          onOpenUserScope: switchToUserScope,
+        }),
         scopeChips,
         !data && !error ? h("div", { className: "dsh-env-empty" }, t("app.loading")) : renderPage(),
       ),
@@ -1055,8 +1077,15 @@ export function createApp(ui: Ui, parts: ClientParts) {
             runtimeId: modal.runtimeId,
             versions: modal.versions,
             scope: modal.scope,
+            scopeLabel: modal.scopeLabel,
             locked: modal.locked,
             initial: modal.initial,
+            active: modal.active,
+            envKey: modal.envKey,
+            defaultEnvKey: modal.defaultEnvKey,
+            envKeyOverride: modal.envKeyOverride,
+            builtinVersions: modal.builtinVersions,
+            root: modal.root,
             onClose: () => setModal(null),
             onDone: planDone,
           })

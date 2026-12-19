@@ -474,3 +474,23 @@ v0.9.71 把“安全管理环境变量与 PATH”从**约定**变成**可执行�
 
 - `pnpm test:coverage`：**1231 测试 / 90 文件**（core 276、system 269（Windows 264 passed / 5 skipped：5 例 POSIX 专属条件返回）、runtime 389、tools 129、client 168）；覆盖率 core 95.28/88.77/95.84/96.86、system 93.11/86.57/96.42/95.59、runtime 95.03/89.94/94.78/96.23、tools 97.57/88.42/96.56/98.93、client 96.37/88.04/96.47/98.22（语句/分支/函数/行）。新增 system `path-sync-r23.test.ts` 12 例、tools `env-path-sync-r23.test.ts` 5 例、runtime `path-environment-r23.test.ts` 4 例；`i18n:check` 646/646、静态 0/0、模板 147/147。
 - 仍接受的边界（v0.9.76 更新）：真实 `HKCU:\Environment\Path` 已被历史写入损坏为 1 段，原始值无法可靠推断，插件不自动还原；仅保证后续 OS 同步 `prepend/append` 以当前 OS PATH 为基线合并并受收缩守卫保护，用户可手动补回历史条目或经系统快照/环境配置恢复。`env_bundle` PATH raw 条目由 OS 层与 runtime 基线兜底；通用 `env_rollback` 对“此前插件无 PATH 条目”的快照只 detach，不自动恢复 OS PATH（runtime 激活失败路径 `undoActivation` 已显式恢复）；系统值页不提供直接编辑 HKLM/HKCU 的独立表单，统一指引切到 `sys`/`user` 作用域。其余继续接受边界同 §15.5（管理员/内核级绕过、同用户可读 `snapshot.key`、Windows ACL 仅尽力、跨主机共享盘并发、`dataDir` 降级、恢复时内存明文、未声明自建用户根、隔离期间再被第三令牌占位的极窄窗口）。宿主 `engines.dsh` 仍只声明下限 `>=0.2.3-alpha.2`、不限制上界，旧宿主缺 `envSystem`/新方法时按能力探测与既有降级路径处理。
+
+## 17. v0.9.80 用户作用域无管理员路径与默认 Home 命名安全边界（R27）
+
+### 17.1 权限边界研究结论
+
+- **运行时安装与切换**：内置运行时默认安装根位于插件用户数据目录（`<dataDir>/runtimes` 或用户目录下的等价位置），适配器只扫描配置根与额外只读根；`runtime_use` 的 `project`/`session`/`profile`/`dshGlobal`/`user` 作用域均不需要管理员权限——其中 `user` 作用域在 Windows 写入 `HKCU\Environment`（`reg.exe` 当前用户注册表，无需提权）与用户 PATH，在 POSIX 写用户 shell 受管块（`~/.profile` 等），只影响当前用户。
+- **Windows 机器级（`sys`）不可绕过**：`HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment` 的写入受 Windows ACL/UAC 约束，普通权限进程不能修改；插件保持“机器级写入默认关闭、管理员进程中显式开启才可写”的既有安全边界，不静默提权、不绕过 UAC。真机只读测试在普通权限下确认 `writable=false`，`sys` 写入被拒并提示改用用户作用域。
+- **POSIX 用户级**：用户 shell 受管块写入家目录文件，无需 root；系统级 rc 目录不可写时走既有只读/降级路径，不改变权限。
+- **非管理员体验闭环**：`MachineModeBar` 始终提供“改用用户作用域（无需管理员）”（`data-testid="machine-user-scope"` 与 `machine-user-scope-hint`）；运行时页对 `sys` 作用域显示横幅并可一键切到 `user`（`runtime-sys-scope-hint`），`user` 作用域显示说明（`runtime-user-scope-hint`）；变量页系统值/只读提示提供 `os-switch-user-scope`（切回 `user`、`owned` 视图并清筛选）；`system` 的 sys 禁用、同步不可写 reason 与 Windows 提权错误补充 user scope 无管理员提示；`runtime_use` 工具描述明确五个作用域均不需要管理员权限。
+
+### 17.2 默认 Home 命名与迁移的安全/兼容边界
+
+- 默认 Home 变量改为 `工具名_HOME`（`NODE_HOME`/`NPM_HOME`/`PNPM_HOME`/`PYTHON_HOME`/`GO_HOME`/`RUST_HOME`）后，OS 写入只操作当前 `spec.envKey` 与受管 PATH 段；旧 `DSH_*_HOME` 变量值本身不自动删除（避免误删用户自有配置），重新 `runtime_use` 时 `managedSegments()` 识别旧变量渲染的 PATH 段（原样/按 env 展开/按受管段展开）并从受管 PATH 中移除，防止旧路径残留造成版本错乱。`runtime.json` 读取（`loadDoc` 与并发合并前的 `readDiskDoc`）剪除等于当前内置默认值的 `envKeyOverrides`，保留真正自定义覆盖，防止旧版“改用 NODE_HOME”建议在升级后显示假覆盖或复活；`normalizeDoc` 不触碰其他字段与历史变量。
+- `ctx.shellEnv` 受管桥保持固定 9 个 `DSH_*` 键（宿主 `dsh-shell-env` 只允许 `DSH_*`），只贡献当前活动内置运行时的安装根、跳过 secret/ref/空值；标准 `工具名_HOME` 不会直接进入宿主贡献者，符合宿主命名空间约束。项目 `.env` 不再因默认 `DSH_*_HOME` 名称触发 `dsh-app-boot` 的 `DSH_` bootstrap 拒绝（其他 `BOOTSTRAP_NAMES`/`BOOTSTRAP_PREFIXES` 限制仍有效）。
+- 版本推断安全：族别名表带段边界并大小写不敏感，避免 `PyCharm` 等目录名被 `py` 误匹配；`underRoot` 仅使用当前 spec 的 `root`/`installRoots`/适配器解析根，不扩大可命中根范围；版本来源变化只影响展示与 `current` 结果，不改变 PATH 写入与权限边界。
+
+### 17.3 R27 验证与仍接受边界
+
+- `pnpm test:coverage`：**1269 测试 / 95 文件**（core 276、system 271（Windows 266 passed / 5 skipped）、runtime 425、tools 129、client 168）；覆盖率 core 95.28/88.77/95.84/96.86、system 93.12/86.67/96.42/95.59、runtime 95.24/90.29/95.06/96.32、tools 97.57/88.42/96.56/98.93、client 96.37/88.04/96.47/98.22（语句/分支/函数/行）；`i18n:check` 687/687、静态 0/0、模板 138/147。E2E：沙箱 95/95、工具卡片 17/17、真机只读 24/24、真实配置 11/11、宿主 rc.4 与 npm 单包装配各 4/4。
+- 仍接受边界（v0.9.80 更新）：Windows `sys`（HKLM）写入仍需管理员与机器级写入开关（安全边界，不绕过）；旧 `DSH_*_HOME` 变量值保留不自动删除；`runtime.json` 冗余 `envKeyOverrides` 静默剪除；§16.5 已登记的真实 `HKCU` PATH 历史损坏不自动还原等接受项继续有效；`engines.dsh` 仍只声明下限 `>=0.2.3-alpha.2`、不限制上界，无新增宿主 API 依赖。

@@ -105,6 +105,7 @@ export interface PanelModel {
   resetOverviewPrefs: Handler;
   resetRuntimePrefs: Handler;
   setModal: (value: ModalState | null) => void;
+  setScope: (value: string) => void;
   setTab: (value: string) => void;
   openScope: (value: string) => void;
   setFilter: (value: string) => void;
@@ -192,6 +193,7 @@ export type VariablesPageProps = Pick<
   | "loadMoreEffective"
   | "refreshToken"
   | "scope"
+  | "setScope"
   | "scopeLabel"
   | "variableMode"
   | "setVariableMode"
@@ -243,6 +245,7 @@ export type RuntimePageProps = Pick<
   | "openLock"
   | "planDone"
   | "scope"
+  | "setScope"
   | "callTool"
   | "openUse"
   | "notify"

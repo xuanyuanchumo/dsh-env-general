@@ -3,7 +3,7 @@ import { errorText } from "../types.js";
 import { translateText } from "../text.js";
 
 export function createRuntimeEditor(ui: Ui) {
-  const { React, h, useState, callTool, Modal, getLocale } = ui;
+  const { React, h, useState, callTool, Modal, getLocale, t } = ui;
 
   function RuntimeSelectModal(props: AnyProps) {
     const { runtimes, onClose, onDone } = props;
@@ -707,16 +707,16 @@ export function createRuntimeEditor(ui: Ui) {
             placeholder: defaultEnvKey || "例如 NODE_HOME",
             onChange: (event: any) => setEnvKey(event.target.value),
           }),
-          defaultEnvKey === "DSH_NODE_HOME" && envKey.trim() !== "NODE_HOME"
+          defaultEnvKey && envKey.trim() && envKey.trim() !== defaultEnvKey
             ? h(
                 "button",
                 {
                   className: "dsh-env-btn",
                   type: "button",
                   disabled: busy,
-                  onClick: () => setEnvKey("NODE_HOME"),
+                  onClick: () => setEnvKey(defaultEnvKey),
                 },
-                "改用 NODE_HOME",
+                t("runtimes.useOtherEnvKey", { envKey: defaultEnvKey }),
               )
             : null,
         ),
@@ -728,7 +728,7 @@ export function createRuntimeEditor(ui: Ui) {
         h(
           "div",
           { className: "dsh-env-muted" },
-          "更改 Home 变量后，请重新切换一次版本以按新变量名写入环境变量与 PATH；旧变量不会自动删除。",
+          "更改 Home 变量后，请重新切换一次版本以按新变量名写入环境变量与 PATH；旧变量不会自动删除，旧默认 DSH_*_HOME 路径段会在重新激活时自动清理。",
         ),
       ),
       h(

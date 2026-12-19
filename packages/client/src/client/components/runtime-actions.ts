@@ -4,7 +4,7 @@ import { runtimeUseArgs } from "../runtime-use.js";
 import { jobOutcomeError, waitForJob } from "../runtime-jobs.js";
 
 export function createRuntimeActions(ui: Ui) {
-  const { React, h, useEffect, useState, callTool, Modal } = ui;
+  const { React, h, useEffect, useState, callTool, Modal, scopeLabelOf, t } = ui;
 
   function InstallModal(props: AnyProps) {
     const { runtimeId, row, onClose, onDone } = props;
@@ -176,6 +176,26 @@ export function createRuntimeActions(ui: Ui) {
               h("option", { key: row.version, value: row.version }, row.display || row.version),
             ),
         ),
+        options.length
+          ? h(
+              "div",
+              { className: "dsh-env-chips dsh-env-install-candidates" },
+              options.slice(0, 12).map((row: AnyRecord) =>
+                h(
+                  "button",
+                  {
+                    key: row.version,
+                    type: "button",
+                    className: "dsh-env-chip" + (version.trim() === row.version ? " active" : ""),
+                    disabled: busy,
+                    title: row.display || row.version,
+                    onClick: () => setVersion(row.version),
+                  },
+                  row.version,
+                ),
+              ),
+            )
+          : null,
       ),
       adapter
         ? h(
@@ -320,14 +340,44 @@ export function createRuntimeActions(ui: Ui) {
   }
 
   function UseModal(props: AnyProps) {
-    const { runtimeId, versions, scope, locked, initial, onClose, onDone } = props;
-    const [version, setVersion] = useState(
-      versions.includes(initial) ? initial : versions[0] || "",
-    );
+    const {
+      runtimeId,
+      versions,
+      scope,
+      scopeLabel: scopeLabelProp,
+      locked,
+      initial,
+      active,
+      envKey,
+      defaultEnvKey,
+      envKeyOverride,
+      builtinVersions,
+      root,
+      onClose,
+      onDone,
+    } = props;
+    const list: string[] = Array.isArray(versions) ? versions : [];
+    const builtin: string[] = Array.isArray(builtinVersions) ? builtinVersions : [];
+    const [version, setVersion] = useState(list.includes(initial) ? initial : list[0] || "");
+    const [query, setQuery] = useState("");
     const [confirm, setConfirm] = useState(false);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState("");
     const needsForce = Boolean(locked) && version !== locked;
+    const scopeKind = String(scope || "").split(":", 1)[0];
+    const scopeLabel = scopeLabelProp || scopeLabelOf(scope);
+    const needle = query.trim().toLowerCase();
+    const shown = needle ? list.filter((item) => item.toLowerCase().includes(needle)) : list;
+    const targetText = version
+      ? scopeKind === "sys"
+        ? t("runtimes.confirm.sys", { envKey: envKey || "HOME", version })
+        : scopeKind === "user"
+          ? t("runtimes.confirm.user", { envKey: envKey || "HOME", version })
+          : t("runtimes.confirm.scope", { scope, envKey: envKey || "HOME", version })
+      : "";
+    useEffect(() => {
+      setConfirm(false);
+    }, [version]);
     const submit = async () => {
       if (needsForce && !confirm) {
         setError("该运行时已锁定，请勾选覆盖确认");
@@ -367,22 +417,109 @@ export function createRuntimeActions(ui: Ui) {
       },
       h(
         "div",
-        { className: "dsh-env-field" },
-        h("label", null, `目标作用域：${scope}`),
+        { className: "dsh-env-use-summary" },
         h(
-          "select",
-          {
-            className: "dsh-env-input",
-            value: version,
-            onChange: (event: any) => setVersion(event.target.value),
-          },
-          versions.map((item: string) => h("option", { key: item, value: item }, item)),
+          "div",
+          { className: "dsh-env-use-summary-row" },
+          h("span", { className: "dsh-env-use-summary-label" }, "目标作用域"),
+          h(
+            "span",
+            { className: "dsh-env-use-summary-value" },
+            scopeLabel,
+            scopeLabel !== scope ? ` · ${scope}` : "",
+          ),
         ),
+        h(
+          "div",
+          { className: "dsh-env-use-summary-row" },
+          h("span", { className: "dsh-env-use-summary-label" }, "Home 变量"),
+          h(
+            "span",
+            { className: "dsh-env-use-summary-value" },
+            h("code", { className: "dsh-env-code" }, envKey || "—"),
+            envKeyOverride && defaultEnvKey
+              ? t("runtimes.envOverrideDefault", { envKey: defaultEnvKey })
+              : "",
+          ),
+        ),
+        active || locked
+          ? h(
+              "div",
+              { className: "dsh-env-use-summary-row" },
+              h("span", { className: "dsh-env-use-summary-label" }, "当前状态"),
+              h(
+                "span",
+                { className: "dsh-env-use-summary-value" },
+                active ? t("runtimes.activeVersionValue", { version: active }) : "尚未激活",
+                locked ? t("runtimes.lockedStatus", { version: locked }) : "",
+              ),
+            )
+          : null,
+        root
+          ? h(
+              "div",
+              { className: "dsh-env-use-summary-row" },
+              h("span", { className: "dsh-env-use-summary-label" }, "安装根"),
+              h("code", { className: "dsh-env-code dsh-env-use-summary-path", title: root }, root),
+            )
+          : null,
       ),
+      list.length > 6
+        ? h(
+            "div",
+            { className: "dsh-env-field", style: { marginTop: "10px" } },
+            h("label", null, "筛选版本"),
+            h("input", {
+              className: "dsh-env-input",
+              value: query,
+              placeholder: t("runtimes.filterInstalled", { count: list.length }),
+              "aria-label": "筛选已安装版本",
+              onChange: (event: any) => setQuery(event.target.value),
+            }),
+          )
+        : null,
+      h(
+        "div",
+        { className: "dsh-env-field", style: { marginTop: "10px" } },
+        h("label", null, t("runtimes.chooseInstalled", { count: list.length })),
+        list.length
+          ? h(
+              "div",
+              { className: "dsh-env-use-options", role: "radiogroup", "aria-label": "已安装版本" },
+              shown.length
+                ? shown.map((item: string) =>
+                    h(
+                      "button",
+                      {
+                        key: item,
+                        type: "button",
+                        role: "radio",
+                        "aria-checked": item === version,
+                        className: "dsh-env-use-option" + (item === version ? " selected" : ""),
+                        onClick: () => setVersion(item),
+                      },
+                      h("span", { className: "dsh-env-radio-dot", "aria-hidden": true }),
+                      h("span", { className: "dsh-env-use-option-version" }, item),
+                      active === item
+                        ? h("span", { className: "dsh-env-chip-tag active" }, "当前")
+                        : null,
+                      builtin.includes(item)
+                        ? h("span", { className: "dsh-env-chip-tag" }, "内置")
+                        : null,
+                      locked === item ? h("span", { className: "dsh-env-chip-tag" }, "锁定") : null,
+                    ),
+                  )
+                : h("div", { className: "dsh-env-muted" }, "没有匹配的版本。"),
+            )
+          : h("div", { className: "dsh-env-muted" }, "尚未安装任何版本，请先安装。"),
+      ),
+      targetText
+        ? h("div", { className: "dsh-env-banner info", style: { marginTop: "10px" } }, targetText)
+        : null,
       locked
         ? h(
             "div",
-            { className: "dsh-env-banner" },
+            { className: "dsh-env-banner", style: { marginTop: "8px" } },
             `该运行时已锁定到 ${locked}；切换到其他版本需要显式覆盖。`,
           )
         : null,

@@ -784,6 +784,48 @@ async function main() {
     .first()
     .waitFor({ state: "visible", timeout: 15_000 })
     .catch(() => undefined);
+  const runtimeCardCount = await page.locator(".dsh-env-runtime").count();
+  const versionPanelCount = await page.locator(".dsh-env-runtime-version-panel").count();
+  check(
+    "runtime cards render dedicated version panels",
+    runtimeCardCount > 0 && versionPanelCount === runtimeCardCount,
+    `cards=${runtimeCardCount} panels=${versionPanelCount}`,
+  );
+  const firstVersionPanel = await page
+    .locator(".dsh-env-runtime-version-panel")
+    .first()
+    .innerText()
+    .catch(() => "");
+  check(
+    "runtime version panel highlights current version and action",
+    firstVersionPanel.includes("当前版本") && firstVersionPanel.includes("使用版本"),
+    firstVersionPanel.slice(0, 120),
+  );
+  const runtimeBody = await page.locator("body").innerText();
+  check(
+    "runtime page states the no-admin user scope path",
+    runtimeBody.includes("安装与切换无需管理员权限") &&
+      runtimeBody.includes("改用用户作用域（无需管理员）"),
+    runtimeBody.slice(0, 200),
+  );
+  const firstVersionChip = page.locator(".dsh-env-version-chip").first();
+  if (await firstVersionChip.count()) {
+    await firstVersionChip.click({ force: true });
+    await page.waitForTimeout(300);
+    const useBody = await page.locator("body").innerText();
+    check(
+      "version chip opens the version switcher",
+      useBody.includes("目标作用域") &&
+        useBody.includes("Home 变量") &&
+        useBody.includes("选择已安装版本"),
+      useBody.slice(0, 200),
+    );
+    const cancelUse = page.getByText("取消", { exact: true }).last();
+    if (await cancelUse.count()) await cancelUse.click({ force: true });
+    await page.waitForTimeout(200);
+  } else {
+    check("version chip opens the version switcher", false, "no installed version chip");
+  }
   const runtimeSearch = page.getByPlaceholder("搜索 id / 名称 / 适配器").first();
   if (await runtimeSearch.count()) {
     await runtimeSearch.fill("rust");
@@ -810,7 +852,8 @@ async function main() {
       modalText.includes("安装根与环境 ·") &&
         modalText.includes("安装方式") &&
         modalText.includes("Home 环境变量") &&
-        modalText.includes("改用 NODE_HOME") &&
+        modalText.includes("默认变量：NODE_HOME") &&
+        modalText.includes("改用用户作用域（无需管理员）") &&
         modalText.includes("附加只读扫描根"),
     );
     check(
@@ -873,16 +916,18 @@ async function main() {
       check("scan root removes without closing modal", false, "scan root input missing");
       check("scan root removed from config", false, "scan root input missing");
     }
-    const useNodeHome = page.getByText("改用 NODE_HOME", { exact: true }).first();
-    if (await useNodeHome.count()) {
-      await useNodeHome.click({ force: true });
+    const envInput = page.getByPlaceholder("NODE_HOME").first();
+    if (await envInput.count()) {
+      await envInput.fill("NODEJS_HOME");
       await page.getByText("保存配置", { exact: true }).first().click({ force: true });
       await page.waitForTimeout(1000);
       const changed = await api("runtime_list", {});
       const changedNode = (changed.body.data?.runtimes || []).find((row) => row.id === "node");
       check(
-        "node home env key switches to NODE_HOME",
-        changedNode?.envKey === "NODE_HOME" && changedNode?.envKeyOverride === "NODE_HOME",
+        "node home env key override saves",
+        changedNode?.envKey === "NODEJS_HOME" &&
+          changedNode?.envKeyOverride === "NODEJS_HOME" &&
+          changedNode?.defaultEnvKey === "NODE_HOME",
         `envKey=${changedNode?.envKey}`,
       );
       await page
@@ -891,30 +936,39 @@ async function main() {
         .first()
         .click({ force: true });
       await page.waitForTimeout(400);
-      const envInput = page.getByPlaceholder("DSH_NODE_HOME").first();
-      if (await envInput.count()) {
-        await envInput.fill("");
+      const restoreDefault = page.getByText("改用 NODE_HOME", { exact: true }).first();
+      if (await restoreDefault.count()) {
+        await restoreDefault.click({ force: true });
         await page.getByText("保存配置", { exact: true }).first().click({ force: true });
         await page.waitForTimeout(900);
+        const restored = await api("runtime_list", {});
+        const restoredNode = (restored.body.data?.runtimes || []).find(
+          (row) => row.id === "node",
+        );
+        check(
+          "node home env key restores default NODE_HOME",
+          restoredNode?.envKey === "NODE_HOME" &&
+            restoredNode?.defaultEnvKey === "NODE_HOME" &&
+            !restoredNode?.envKeyOverride,
+          `envKey=${restoredNode?.envKey}`,
+        );
       } else {
         await page.getByText("取消", { exact: true }).first().click({ force: true });
+        check(
+          "node home env key restores default NODE_HOME",
+          false,
+          "改用 NODE_HOME missing after override",
+        );
       }
-      const restored = await api("runtime_list", {});
-      const restoredNode = (restored.body.data?.runtimes || []).find((row) => row.id === "node");
-      check(
-        "node home env key restores DSH_NODE_HOME",
-        restoredNode?.envKey === "DSH_NODE_HOME" && !restoredNode?.envKeyOverride,
-        `envKey=${restoredNode?.envKey}`,
-      );
     } else {
       await page.getByText("取消", { exact: true }).first().click({ force: true });
-      check("node home env key switches to NODE_HOME", false, "改用 NODE_HOME missing");
-      check("node home env key restores DSH_NODE_HOME", false, "skipped");
+      check("node home env key override saves", false, "NODE_HOME input missing");
+      check("node home env key restores default NODE_HOME", false, "skipped");
     }
   } else {
     check("install root modal covers adapter, env key and scan roots", false, "no install root buttons");
-    check("node home env key switches to NODE_HOME", false, "no install root buttons");
-    check("node home env key restores DSH_NODE_HOME", false, "no install root buttons");
+    check("node home env key override saves", false, "no install root buttons");
+    check("node home env key restores default NODE_HOME", false, "no install root buttons");
   }
   const customizeRuntime = page.getByText("自定义界面", { exact: true }).first();
   if (await customizeRuntime.count()) {

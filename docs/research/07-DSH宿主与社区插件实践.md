@@ -221,3 +221,12 @@ v0.9.62 把三条“已声明但未闭环”的边界补成实现事实。其一
 - **`dsh-app-boot` 分层规则复核（与 R25 一致）**：`loadLayeredEnv`/`loadEnv` 使用 `process.loadEnvFile`；项目 `.env` 与 `$DSH_HOME/.env` 中 `BOOTSTRAP_NAMES`（PATH/HOME/NODE_OPTIONS/NODE_PATH/代理/SSL_CERT_FILE 等）与 `BOOTSTRAP_PREFIXES`（`DSH_`、`XDG_`、`DYLD_`、`BASH_FUNC_`）为 bootstrap-only，仅 home 层允许代理项与 `DEEPSEEK_BASE_URL`/`DEEPSEEK_SEARCH_BASE_URL`，否则拒绝启动；本插件写 `runtime.json` 与受管变量不触碰这些名称。
 - **`dsh-host-webserver`**：`auth` 默认 `"required"` 未变；插件 Web UI/工具卡片继续经宿主鉴权访问，无改动。
 - **兼容性结论**：R26 无新增宿主 API 依赖、无上界声明；`VERIFIED_HOSTS` 保持 `0.2.3-alpha.4`、`0.3.0-rc.1`、`0.3.0-rc.2`、`0.3.0-rc.4`；`engines.dsh` 仅 `>=0.2.3-alpha.2`，新宿主版本由运行时能力探测与契约测试兜底。
+
+## 11. 运行时版本归属、默认 Home 命名与无管理员边界复核（v0.9.80 / R27）
+
+- **复核对象**：桌面版 0.3.0-rc.4 的 `@deepseek-ai/dsh-shell-env`（命名空间与保留键）、`@deepseek-ai/dsh-host-webserver`（鉴权默认）、`@deepseek-ai/dsh-tools`（工具注册/schema 校验）、`@deepseek-ai/dsh-app-boot`（`.env` bootstrap 名单）与本机社区知识库 `dsh-plugin-dev-kb`（package 1.9.0，hostVersion 仍 0.3.0-alpha.1）。本轮无新破坏性变更需要适配，继续以宿主解包源码为权威依据。
+- **`dsh-shell-env` 命名空间与默认 HOME 命名**：宿主只接受全大写 `DSH_[A-Z0-9_]*` 键并拒绝 8 个保留键；因此内置族默认 Home 变量改为行业通用的 `NODE_HOME`/`NPM_HOME`/`PNPM_HOME`/`PYTHON_HOME`/`GO_HOME`/`RUST_HOME` 后，`ctx.shellEnv` 贡献者仍必须固定注册 9 个 `DSH_*` 键并以当前族 `envKey` 的值作为安装根（`pickRuntimeShellEnv` 优先取 envKey 值再回退 `DSH_*`），不能把标准键直接注册进宿主贡献者。两层命名各司其职：OS/终端/项目环境使用标准名，宿主模型 Shell 视图使用固定 `DSH_*` 镜像。
+- **宿主 `.env` bootstrap 与标准名**：`dsh-app-boot` 的 `BOOTSTRAP_PREFIXES` 包含 `DSH_`，此前项目 `.env` 写 `DSH_NODE_HOME` 会触发启动拒绝；默认名改为 `NODE_*_HOME`/`PYTHON_HOME` 等后不再落入 `DSH_` 前缀（仍需遵守 `BOOTSTRAP_NAMES` 对 `PATH`/`HOME`/`NODE_OPTIONS` 等的限制），用户 `.env` 的可用性更好。
+- **运行时版本归属**：`versionFromEnvValues` 的路径推断属于插件内部逻辑，不依赖宿主 API；改为按运行时族别名表匹配 PATH 目录名段并保留 `underRoot`（`root`/`installRoots`/适配器根），在不增加 OS 读取的前提下消除混合 PATH 下 npm/pnpm/java/maven/gradle 串报 Node 版本。`currentMany(ids, scope)`、`list()`、`runtime_list` 契约不变，宿主旧版本无需适配。
+- **无管理员路径与宿主权限边界**：DSH 桌面版单实例与 Electron job object 策略不变（见 §7），插件不自动提权、不绕过 UAC；运行时安装根默认在插件用户数据目录，`runtime_use` 的 project/session/profile/dshGlobal/user 作用域与配置写入均无需管理员；user 作用域经插件 `envSystem` 写 HKCU/用户 shell 受管块，sys（HKLM）继续要求管理员与机器级写入开关，受限时 UI 引导改用用户作用域。
+- **兼容性结论**：无新增宿主 API 依赖、无公开服务/工具 schema 变更、`engines.dsh` 保持下限-only `>=0.2.3-alpha.2` 不限制上界；`VERIFIED_HOSTS` 保持 0.2.3-alpha.4 / 0.3.0-rc.1 / 0.3.0-rc.2 / 0.3.0-rc.4。工具总数仍 44（环境 19、运行时 21、版本源 4）。

@@ -195,7 +195,10 @@ export async function syncSystemScope(
       written: false,
       set: [],
       unset: [],
-      reason: kind === "sys" ? "sys writes disabled or need elevation" : "user writes disabled",
+      reason:
+        kind === "sys"
+          ? "sys writes disabled or need elevation; use user scope for current-user env without admin"
+          : "user writes disabled",
     };
   }
 

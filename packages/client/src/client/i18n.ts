@@ -63,7 +63,7 @@ export const MESSAGES: Record<Locale, Record<string, string>> = {
     "terminal.shellEnv.colValue": "活动安装根",
     "terminal.shellEnv.emptyValue": "未设置",
     "terminal.shellEnv.hint":
-      "仅把 user 作用域中活动的内置运行时安装根映射到固定 DSH_* 键；JAVA_HOME 等标准键不会、也不能通过该通道注入。",
+      "仅把 user 作用域中活动的内置运行时安装根映射到固定 DSH_* 键；标准键（如 JAVA_HOME、NODE_HOME）不会、也不能直接通过该通道注入，只以固定 DSH_* 键提供同一安装根值。",
     "terminal.shellEnv.enabledNotice": "已启用 DSH_* 受管注入",
     "terminal.shellEnv.disabledNotice": "已关闭 DSH_* 受管注入",
     "terminal.sampling.title": "Shell 采样",
@@ -282,7 +282,7 @@ export const MESSAGES: Record<Locale, Record<string, string>> = {
     "variables.systemTitle": "系统值（操作系统环境）",
     "variables.osScopeHint": "插件对照作用域：{scope}（此页不直接写入插件作用域）",
     "variables.osWriteTargetHint":
-      "此处显示操作系统实际环境并与「{scope}」对照，不直接写入插件作用域。要修改系统环境变量或系统 PATH，请在顶部切换到「{sys}」作用域（需在概览开启机器级写入并以管理员运行 DSH）；要修改当前用户环境，请切换到「{user}」作用域后新增或编辑变量。",
+      "此处显示操作系统实际环境并与「{scope}」对照，不直接写入插件作用域。要修改系统环境变量或系统 PATH，请在顶部切换到「{sys}」作用域（需在概览开启机器级写入并以管理员运行 DSH）；要修改当前用户环境，请切换到「{user}」作用域后新增或编辑变量——用户作用域写入 HKCU 与用户 PATH，无需管理员权限。",
     "runtimes.confirm.user":
       "将用户作用域的 PATH 与 {envKey} 指向 {version}；PATH 会合并保留现有用户 PATH 并同步到用户环境变量。",
     "runtimes.confirm.sys":
@@ -295,6 +295,17 @@ export const MESSAGES: Record<Locale, Record<string, string>> = {
     "runtimes.active": "当前生效",
     "runtimes.activeSuffix.sys": " · 系统环境",
     "runtimes.activeSuffix.user": " · 用户环境",
+    "runtimes.envOverrideDefault": "（覆盖，默认 {envKey}）",
+    "runtimes.activeVersionValue": "当前 {version}",
+    "runtimes.lockedStatus": " · 锁定 {version}",
+    "runtimes.filterInstalled": "在 {count} 个已安装版本中筛选",
+    "runtimes.chooseInstalled": "选择已安装版本（{count}）",
+    "runtimes.nativeVersionCount": "{count} 个内置版本",
+    "runtimes.defaultEnvKeyNote": "默认 {envKey}",
+    "runtimes.activeChipTitle": "当前生效版本 {version}；点击重新选择",
+    "runtimes.unregisterWithInstalled":
+      "该族仍有 {count} 个已安装版本，注销只从插件账本移除，不会删除磁盘文件；确认继续？",
+    "runtimes.useOtherEnvKey": "改用 {envKey}",
     "variables.effectiveShown": "已加载 {shown} / {total} 条生效变量。",
     "variables.loadMore": "加载更多",
     "variables.hide": "隐藏",
@@ -371,7 +382,7 @@ export const MESSAGES: Record<Locale, Record<string, string>> = {
     "terminal.shellEnv.colValue": "Active home",
     "terminal.shellEnv.emptyValue": "Not set",
     "terminal.shellEnv.hint":
-      "Only active built-in runtime homes from the user scope map to fixed DSH_* keys; standard keys such as JAVA_HOME cannot and will not be injected through this channel.",
+      "Only active built-in runtime homes from the user scope map to fixed DSH_* keys; standard keys such as JAVA_HOME or NODE_HOME cannot be injected directly through this channel and are only exposed under the fixed DSH_* key with the same install-root value.",
     "terminal.shellEnv.enabledNotice": "DSH_* managed injection enabled",
     "terminal.shellEnv.disabledNotice": "DSH_* managed injection disabled",
     "terminal.sampling.title": "Shell sampling",
@@ -606,7 +617,7 @@ export const MESSAGES: Record<Locale, Record<string, string>> = {
     "variables.osScopeHint":
       "Plugin comparison scope: {scope} (edits here never write the plugin scope)",
     "variables.osWriteTargetHint":
-      "This view shows the live OS environment next to the “{scope}” scope and never writes the plugin scope. To change system variables or system PATH, switch to the “{sys}” scope above (enable machine-level writes in Overview and run DSH as administrator); to change the current user environment, switch to the “{user}” scope and add or edit variables.",
+      "This view shows the live OS environment next to the “{scope}” scope and never writes the plugin scope. To change system variables or system PATH, switch to the “{sys}” scope above (enable machine-level writes in Overview and run DSH as administrator); to change the current user environment without administrator rights, switch to the “{user}” scope and add or edit variables — user scope writes HKCU and user PATH.",
     "runtimes.confirm.user":
       "Point the user-scope PATH and {envKey} to {version}; PATH is merged with the existing user PATH and mirrored to the user environment.",
     "runtimes.confirm.sys":
@@ -619,6 +630,17 @@ export const MESSAGES: Record<Locale, Record<string, string>> = {
     "runtimes.active": "Active now",
     "runtimes.activeSuffix.sys": " · system environment",
     "runtimes.activeSuffix.user": " · user environment",
+    "runtimes.envOverrideDefault": " (override; default {envKey})",
+    "runtimes.activeVersionValue": "Active {version}",
+    "runtimes.lockedStatus": " · locked {version}",
+    "runtimes.filterInstalled": "Filter among {count} installed versions",
+    "runtimes.chooseInstalled": "Choose an installed version ({count})",
+    "runtimes.nativeVersionCount": "{count} built-in versions",
+    "runtimes.defaultEnvKeyNote": "Default {envKey}",
+    "runtimes.activeChipTitle": "Active version {version}; click to choose again",
+    "runtimes.unregisterWithInstalled":
+      "This family still has {count} installed versions. Unregistering only removes them from the plugin ledger and does not delete files on disk; continue?",
+    "runtimes.useOtherEnvKey": "Use {envKey}",
     "variables.effectiveShown": "Loaded {shown} of {total} effective variables.",
     "variables.loadMore": "Load more",
     "variables.hide": "Hide",

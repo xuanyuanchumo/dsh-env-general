@@ -1085,7 +1085,7 @@ function cleanEnv() {
 function classifyRegistryError(error) {
 	const err = error;
 	const text = `${err.stderr ?? ""} ${err.message ?? ""}`;
-	if (/拒绝访问|Access is denied|access denied|0x5\b/i.test(text)) return new EnvError(ErrorCode.elevationRequired, "writing this scope requires elevation");
+	if (/拒绝访问|Access is denied|access denied|0x5\b/i.test(text)) return new EnvError(ErrorCode.elevationRequired, "writing this scope requires elevation; use the user scope for HKCU without administrator rights");
 	return new EnvError(ErrorCode.providerFailed, `registry operation failed: ${text.trim()}`);
 }
 async function reg(args) {
@@ -3873,7 +3873,7 @@ var EnvSystemService = class extends Service {
 	* read-back → in-memory restore on failure.
 	*/
 	async writeReport(scope, changes) {
-		if (scope === "sys" && !this.machineAllowed()) throw new EnvError(ErrorCode.scopeNotWritable, "system scope is disabled; enable machine writes from the panel in an elevated DSH process");
+		if (scope === "sys" && !this.machineAllowed()) throw new EnvError(ErrorCode.scopeNotWritable, "system scope is disabled; enable machine writes from the panel in an elevated DSH process (or use the user scope to edit the current-user environment without administrator rights)");
 		if (this.deps.platform !== "win32" && scope === "sys") throw new EnvError(ErrorCode.scopeNotWritable, "system scope is not supported on this platform");
 		const guardOptions = {
 			protectCriticalKeys: this.config.protectCriticalKeys,
@@ -3927,7 +3927,7 @@ var EnvSystemService = class extends Service {
 	*/
 	async restoreOsSnapshot(scope, revision, options = {}) {
 		const dryRun = options.dryRun === true;
-		if (scope === "sys" && !this.machineAllowed()) throw new EnvError(ErrorCode.scopeNotWritable, "system scope is disabled; enable machine writes from the panel in an elevated DSH process");
+		if (scope === "sys" && !this.machineAllowed()) throw new EnvError(ErrorCode.scopeNotWritable, "system scope is disabled; enable machine writes from the panel in an elevated DSH process (or use the user scope to edit the current-user environment without administrator rights)");
 		if (this.deps.platform !== "win32" && scope === "sys") throw new EnvError(ErrorCode.scopeNotWritable, "system scope is not supported on this platform");
 		if (revision !== void 0 && (!Number.isInteger(revision) || revision <= 0)) throw new EnvError(ErrorCode.valueInvalid, "snapshot revision must be a positive integer", { details: {
 			reason: "invalid-revision",
@@ -4198,7 +4198,7 @@ async function syncSystemScope(system, scope, changes) {
 		written: false,
 		set: [],
 		unset: [],
-		reason: kind === "sys" ? "sys writes disabled or need elevation" : "user writes disabled"
+		reason: kind === "sys" ? "sys writes disabled or need elevation; use user scope for current-user env without admin" : "user writes disabled"
 	};
 	const current = await system.read(kind);
 	const actual = /* @__PURE__ */ new Map();

@@ -79,3 +79,9 @@
 - 工具：新增第 44 个工具 `env_terminal`（`action=read/sample/configure`）。`read` 返回 `{ action, terminal, hostShell:{ shellEnv, pathInjection } }`；`sample` 返回采样摘要与提示；`configure` 支持 `samplingEnabled`/`samplingMode`/`shellEnvContribution`，返回 `{ action, updated, results[], sampling, shellEnv }`，缺少配置项、非法 action 或 mode 抛 `E_VALUE_INVALID`。客户端 `callTool` 仅把 `action=configure` 视为写工具以清读缓存并唤醒订阅者。
 - 面板：新增「终端」页签（`app.tab.terminal`，位于 PATH 后），包含 PATH 边界说明卡、宿主模型 Shell 环境卡（贡献者/命名空间/活动变量表/开关/失效降级提示）、Shell 采样卡（目标 Shell/开关/clean-login 模式/立即采样仅在三层就绪时可用/结果与失败态）、检测到的终端表与终端启动文件表（分组/路径/存在与可读/受管块键数/Windows 只读标注），支持 `onOpenSystemValues` 跳转变量页系统值；错误与探测失败分 banner 提示，配置成功清除旧采样结果，全部文案中英双语。
 - 兼容与边界：宿主 `engines.dsh` 仍只声明下限 `>=0.2.3-alpha.2`，不限制上界；缺少 `ctx.shellEnv` 或 `ctx.settings` 时所有新能力降级为结构化原因且不影响其余 43 个既有工具与页面；Windows 终端启动文件保持只读；`PATH` 仍只能通过 OS 环境/POSIX 受管块后重启宿主生效。
+## 6. v0.9.80 默认 `工具名_HOME` 与 `ctx.shellEnv` 固定 `DSH_*` 桥的关系
+
+- 背景：R27 将内置族默认 Home 变量统一为 `工具名_HOME`（node `NODE_HOME`、npm `NPM_HOME`、pnpm `PNPM_HOME`、python `PYTHON_HOME`、go `GO_HOME`、rust `RUST_HOME`；java/maven/gradle 保持 `JAVA_HOME`/`MAVEN_HOME`/`GRADLE_HOME`），但宿主 `dsh-shell-env` 仍只允许 `DSH_*` 键（见 §5.1）。
+- 两层职责：① OS/终端/项目环境与运行时激活写入的 Home 变量使用标准 `工具名_HOME` 名称（`runtime_use` 写 `spec.envKey`、`managedSegments` 清理旧 `DSH_*_HOME` PATH 引用、`normalizeDoc` 剪除冗余覆盖），方便用户在普通终端与 `.env` 中识别；② 宿主模型 Shell 的 `ctx.shellEnv` 桥（`packages/tools/src/shell-env.ts`）仍注册固定 9 个 `DSH_*` 键，`pickRuntimeShellEnv` 优先读取当前族 `envKey` 的受管值，因此标准默认名生效后模型 Shell 仍能通过 `DSH_*` 快照看到同一安装根。
+- 终端行为不变：`dsh-pwsh-local`/`dsh-bash-local`/`dsh-terminal-bash` 仍是 profile-free 启动，不读取注册表/用户 profile；OS 写入仍需新开终端或重启宿主生效。标准 `NODE_HOME`/`PYTHON_HOME` 等不落入宿主 `BOOTSTRAP_PREFIXES`（`DSH_`/`XDG_`/`DYLD_`/`BASH_FUNC_`），项目 `.env` 使用这些名称不会触发 `.env` bootstrap 拒绝（`PATH`/`HOME`/`NODE_OPTIONS` 等 `BOOTSTRAP_NAMES` 仍受限制）。
+- `PATH` 仍不可经 `ctx.shellEnv` 注入，结论同 §5.1；无管理员路径与用户作用域边界见研究 10 §17。

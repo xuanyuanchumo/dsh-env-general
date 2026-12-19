@@ -6,7 +6,7 @@
 
 DeepSeek Harness（DSH）的统一环境与运行时管理器。用一个插件管理六层作用域的环境变量，以及 Node、npm、pnpm、Python、Java、Maven、Go、Rust 等运行时的版本安装与切换。
 
-> 当前状态：**v0.9.79 残余边界收敛：本地发布分类、归档清单错误语义与锁/缓存生命周期（R26）**。`download()` 在创建目标目录与发布 `.part`→目标时也按本地写失败分类（`ENOSPC`/`EDQUOT`→`E_DISK_FULL`，其余本地 errno→`E_FS_WRITE_FAILED`，`E_FS_REMOVE_FAILED` 原样上抛、未分类错误透传、不重试），新增导出 `publishPartial(part, target)`；归档清单 `tar` 执行失败不再误报 `E_ARCHIVE_UNSAFE` 而映射 `E_PROVIDER_FAILED`，`E_ARCHIVE_UNSAFE` 仅由条目名与逃逸符号链接检查抛出；`acquireFileLock` 在独占创建后写 owner/关闭失败时尽力删除半写锁文件并重抛原错（可选 `openFile` 测试注入）；`OsInventoryCache` 在 `invalidate()`/`dispose()` 后到达的失败扫描不再写入失败缓存或删除新快照；`EnvRuntimeService` 进程内串行锁在任务结算后释放 Map 槽位。宿主版本仍只声明下限 `>=0.2.3-alpha.2`、不限制上界并由能力探测兜底；本地 1265 个测试 / 94 文件通过（Windows 上 system 5 例 POSIX 专属跳过；详细门禁、沙箱/工具卡片/首屏/真机与装配结果见测试报告 §2.96）；本轮未发布 npm/GitHub Release（待发布决策）；安全模型与残余风险见 [系统环境变量与PATH注入安全研究](./docs/research/10-系统环境变量与PATH注入安全研究.md)，修复回执见 [审计报告 §134](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
+> 当前状态：**v0.9.80 运行时页体验、版本归属与工具名_HOME 默认命名（R27）**。`versionFromEnvValues` 改为按运行时族别名匹配 PATH 版本目录，Node/nvm 目录不再被 npm、pnpm、Java、Maven、Gradle 等族误报为当前版本；内置族默认 Home 变量统一为 `工具名_HOME`（`NODE_HOME`、`NPM_HOME`、`PNPM_HOME`、`PYTHON_HOME`、`GO_HOME`、`RUST_HOME`，`JAVA_HOME`/`MAVEN_HOME`/`GRADLE_HOME` 保持不变），旧 `DSH_*_HOME` 路径引用在重新激活时自动清理、冗余 `envKeyOverrides` 加载时剪除，宿主 `ctx.shellEnv` 固定 `DSH_*` 桥保留；运行时卡片重构为版本面板、当前徽章与点击 chip 直接打开切换弹窗，切换弹窗提供摘要、搜索过滤与作用域确认，安装弹窗提供远端候选；运行时/变量/机器模式条与系统错误文案明确用户作用域（HKCU/用户 shell profile）无需管理员并可一键切换。宿主版本仍只声明下限 `>=0.2.3-alpha.2`、不限制上界；本地 1269 个测试 / 95 文件通过（Windows 上 system 5 例 POSIX 专属跳过；详细门禁、沙箱 95/95、工具卡片/首屏/真机/配置与装配见测试报告 §2.97）；本轮未发布 npm/GitHub Release（待发布决策）；安全模型与残余风险见 [系统环境变量与PATH注入安全研究](./docs/research/10-系统环境变量与PATH注入安全研究.md)，修复回执见 [审计报告 §135](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
 >
 > 历史 npm 包说明：`dsh-env-core/system/runtime/tools/client` 五个 0.9.4 实现层包与 `dsh-env-general@0.9.4` 已 `deprecate` 并指向 `dsh-env-general@latest`。npm 自服务 `unpublish` 对超过 72 小时且存在 dependents/周下载 >300 的包返回 422 `{"success":false}`；本轮已通过网页登录 + WebAuthn 2FA 实测确认该策略阻塞；2026-12-16 已由账号所有者通过 npm support 表单提交删除请求并收到受理提示，等待 npm 邮件回复（见审计报告 §117.3），不会绕过 registry 策略。
 
@@ -32,7 +32,7 @@ DSH 的 profile、项目与会话各自有环境需求，但环境变量和运�
 | 运行时   | 适配器模式：native / nvm / sdkman / pyenv / gvm / rustup，统一 `list / install / remove / use / detect`；一个主安装根加多个只读附加根、每版本安装路径可见，切换写 home + 辅助变量 + PATH，PATH 分段探测、版本识别与冲突标记、读回校验与自动回滚 |
 | 密钥     | `ref` 值只存 vault refId，明文由 `ctx.credentials` 在写入/导出/显示时短暂解析                                                                                                                                                                   |
 | 前端     | 左侧边栏「环境与运行时」入口；同源回环 API，只转发已注册工具；PATH 页签可勾选探测来源                                                                                                                                                           |
-| 测试     | 1265 个单元/集成测试 + 五包覆盖率阈值；真实 Chrome 首屏基准 + 沙箱 E2E + 真实 Web 工具卡片 E2E + 真机只读校验 + 打包产物装配                                                                                                                      |
+| 测试     | 1269 个单元/集成测试 + 五包覆盖率阈值；真实 Chrome 首屏基准 + 沙箱 E2E + 真实 Web 工具卡片 E2E + 真机只读校验 + 打包产物装配                                                                                                                      |
 | 版本     | 根目录 `VERSION` 单一来源，`pnpm version:check` 校验全部包                                                                                                                                                                                      |
 | 技术栈   | Vite+ 单链 + Node 24 + TypeScript 7 + Vitest 5                                                                                                                                                                                                  |
 
@@ -47,7 +47,7 @@ DSH 的 profile、项目与会话各自有环境需求，但环境变量和运�
 - [数据与存储设计](./docs/design/05-数据与存储设计.md)
 - [接口契约](./docs/design/06-接口契约.md)
 - [测试与验收](./docs/design/07-测试与验收.md) ｜ [实施计划](./docs/design/08-实施计划.md)
-- [实现说明（v0.9.79）](./docs/implementation/00-实现说明.md)
+- [实现说明（v0.9.80）](./docs/implementation/00-实现说明.md)
 - [终端环境与 Shell 兼容研究](./docs/research/09-终端环境与Shell兼容研究.md)
 - [一致性审计与优化建议](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)
 - 参考项目研究：[XuanSysEnv 研究](./docs/research/00-项目研究总览.md)
@@ -82,8 +82,8 @@ packages/
 pnpm install
 pnpm engine:check     # Node >=24.11.0；gate 首步也会执行
 pnpm -r run check     # 每个包格式 + Lint + 类型
-pnpm -r run test      # 1265 个测试
-pnpm test:coverage    # 1265 个测试 + 分包含覆盖率阈值
+pnpm -r run test      # 1269 个测试
+pnpm test:coverage    # 1269 个测试 + 分包含覆盖率阈值
 pnpm eol:check        # 校验 LF；.bat/.cmd 允许 CRLF
 pnpm docs:check       # 对照覆盖率和测试数，校验文档硬数字
 pnpm -r run build     # vp pack + tsc 声明
@@ -179,7 +179,7 @@ dsh plugin --profile desktop add file:./github-package
 
 - 总览：六层作用域计数、运行时与已安装版本、后台安装任务、项目绑定（项目列表可直接查看变量、激活、重新应用或取消激活；`project:<name>` 可单独寻址）、诊断、快照摘要与最近变更。
 - 变量：切换「本作用域 / 生效值」，按类型筛选（含 Vault 引用），查看跨层覆盖来源、复制/显示值、新增/编辑/删除、mask 屏蔽、明文密钥一键转入 Vault；支持 `.env` 导入与 `.env`/JSON/YAML 导出（明文需二次确认）。写操作先生成 diff 计划，再确认应用。
-- 运行时：查看 adapter、根目录与已安装版本，后台安装并实时显示进度/取消，预发布开关、切换、锁定、探测；新增/编辑/注销自定义族（含 `pathSegments`、`probeHidden`），运行时族与版本可搜索过滤，支持批量检查更新，按族维护版本源（新增、覆盖、编辑、探测、删除、JSON 导入/导出，可为单源配置 Ed25519 归档签名；索引签名可选 `raw` 或带有效期/序号的 `manifest` 清单）；锁定版本不可静默切换或删除，user/sys 作用域会同步 OS。
+- 运行时：查看 adapter、根目录与已安装版本（版本面板高亮当前版本与来源，点击版本 chip 直接打开切换弹窗，含搜索过滤、作用域摘要与确认），后台安装并实时显示进度/取消，预发布开关、锁定、探测；新增/编辑/注销自定义族（含 `pathSegments`、`probeHidden`），运行时族与版本可搜索过滤，支持批量检查更新，按族维护版本源（新增、覆盖、编辑、探测、删除、JSON 导入/导出，可为单源配置 Ed25519 归档签名；索引签名可选 `raw` 或带有效期/序号的 `manifest` 清单）；锁定版本不可静默切换或删除，user/sys 作用域会同步 OS。
 - PATH：一键复制当前探测 PATH，勾选探测来源（进程 / 用户 / 系统），手动加入额外目录，逐段显示存在性、重复段、运行时命中版本与被遮蔽段；多版本冲突单独提示；点「设为当前」即把该目录切换为生效版本，写入后自动读回校验，失败回滚。
 - 快照与体检：回滚历史 revision，一键修复大小写重复与悬空 PATH。
 - 审计：按作用域查看操作人、时间、revision、键与掩码 diff，并可下载 JSON 或 CSV。

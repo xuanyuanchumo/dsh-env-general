@@ -127,6 +127,14 @@ export declare class EnvRuntimeService extends Service {
      */
     get dataDir(): string;
     constructor(ctx: Context, config: Config);
+    /**
+     * Normalize a parsed document the same way for load, disk merge and save.
+     * Persisted `envKeyOverrides` that now equal the built-in default are
+     * leftovers from an earlier default suggestion (for example an override to
+     * `NODE_HOME` from v0.9.64–v0.9.79); dropping them prevents a stale
+     * "variable overridden" badge after the R27 default rename.
+     */
+    private normalizeDoc;
     private loadDoc;
     private saveDoc;
     /**
