@@ -208,6 +208,18 @@ export interface SystemWriteReport {
   warnings: string[];
 }
 
+/** Keys touched by a restore plan, without values. */
+export interface SystemRestoreChanges {
+  set: string[];
+  unset: string[];
+}
+
+/** Options for {@link EnvSystemService.restoreOsSnapshot}. */
+export interface SystemRestoreOptions {
+  /** Return the restore preview without writing the OS or a snapshot. */
+  dryRun?: boolean;
+}
+
 /** Report returned by {@link EnvSystemService.restoreOsSnapshot}. */
 export interface SystemRestoreReport {
   scope: "user" | "sys";
@@ -215,6 +227,10 @@ export interface SystemRestoreReport {
   restored: boolean;
   /** Snapshot revision the restore plan was computed from. */
   restoredFrom: number;
+  /** True when this report is a preview and nothing was written. */
+  dryRun?: boolean;
+  /** Keys the plan sets or unsets, without values. */
+  changes?: SystemRestoreChanges;
   /** Revision of the pre-restore snapshot written before applying changes. */
   snapshot?: { revision: number; createdAt: string };
   /** Warnings from the guard, skipped keys and non-fatal hardening notes. */
@@ -663,15 +679,22 @@ export class EnvSystemService extends Service {
   }
 
   /**
-   * Restore one retained snapshot over the current scope (R9).
+   * Restore one retained snapshot over the current scope (R9/R15).
    *
    * The restore is a normal guarded write: the plan is computed from the
    * decrypted snapshot and the locked current read, then passed through
    * `guardSystemWrite`, preceded by a `restore:<rev>` snapshot, and rolled back
    * on failure. Redacted credential values cannot be reconstructed and are
    * skipped; protected variables that drifted are skipped with a warning.
+   * Snapshots recorded on another platform are refused. With `dryRun: true`
+   * the same validation and guard run, but no OS value or snapshot is written.
    */
-  async restoreOsSnapshot(scope: "user" | "sys", revision?: number): Promise<SystemRestoreReport> {
+  async restoreOsSnapshot(
+    scope: "user" | "sys",
+    revision?: number,
+    options: SystemRestoreOptions = {},
+  ): Promise<SystemRestoreReport> {
+    const dryRun = options.dryRun === true;
     if (scope === "sys" && !this.machineAllowed()) {
       throw new EnvError(
         ErrorCode.scopeNotWritable,
@@ -710,20 +733,50 @@ export class EnvSystemService extends Service {
             : `OS snapshot #${revision} for ${scope} was not found or could not be decrypted`,
         );
       }
+      if (record.platform !== this.deps.platform) {
+        throw new EnvError(
+          ErrorCode.valueInvalid,
+          `OS snapshot #${record.revision} was recorded on ${record.platform} and cannot be restored on ${this.deps.platform}`,
+          {
+            details: {
+              reason: "snapshot-platform",
+              snapshot: record.platform,
+              platform: this.deps.platform,
+            },
+          },
+        );
+      }
       const base = await this.read(scope);
       const plan = planOsRestore(record, base, this.deps.platform);
       const warnings = [...plan.warnings];
       const changes: SystemWrite = { set: plan.set, unset: plan.unset };
-      if (Object.keys(changes.set).length === 0 && changes.unset.length === 0) {
+      const planned: SystemRestoreChanges = {
+        set: Object.keys(changes.set).sort(),
+        unset: [...changes.unset].sort(),
+      };
+      if (planned.set.length === 0 && planned.unset.length === 0) {
         return {
           scope,
           restored: false,
           restoredFrom: record.revision,
+          ...(dryRun ? { dryRun: true } : {}),
+          changes: planned,
           warnings,
           skippedRedacted: plan.skippedRedacted,
         };
       }
       warnings.push(...guardSystemWrite(this.deps.platform, changes, base, guardOptions));
+      if (dryRun) {
+        return {
+          scope,
+          restored: false,
+          restoredFrom: record.revision,
+          dryRun: true,
+          changes: planned,
+          warnings,
+          skippedRedacted: plan.skippedRedacted,
+        };
+      }
       let snapshot: SystemRestoreReport["snapshot"];
       try {
         const pre = await writeOsSnapshot(
@@ -747,6 +800,7 @@ export class EnvSystemService extends Service {
         restored: true,
         restoredFrom: record.revision,
         ...(snapshot !== undefined ? { snapshot } : {}),
+        changes: planned,
         warnings,
         skippedRedacted: plan.skippedRedacted,
       };

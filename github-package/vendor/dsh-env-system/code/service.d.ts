@@ -102,6 +102,16 @@ export interface SystemWriteReport {
     /** Guard warnings and non-fatal hardening notes for the caller to surface. */
     warnings: string[];
 }
+/** Keys touched by a restore plan, without values. */
+export interface SystemRestoreChanges {
+    set: string[];
+    unset: string[];
+}
+/** Options for {@link EnvSystemService.restoreOsSnapshot}. */
+export interface SystemRestoreOptions {
+    /** Return the restore preview without writing the OS or a snapshot. */
+    dryRun?: boolean;
+}
 /** Report returned by {@link EnvSystemService.restoreOsSnapshot}. */
 export interface SystemRestoreReport {
     scope: "user" | "sys";
@@ -109,6 +119,10 @@ export interface SystemRestoreReport {
     restored: boolean;
     /** Snapshot revision the restore plan was computed from. */
     restoredFrom: number;
+    /** True when this report is a preview and nothing was written. */
+    dryRun?: boolean;
+    /** Keys the plan sets or unsets, without values. */
+    changes?: SystemRestoreChanges;
     /** Revision of the pre-restore snapshot written before applying changes. */
     snapshot?: {
         revision: number;
@@ -253,15 +267,17 @@ export declare class EnvSystemService extends Service {
      */
     writeReport(scope: "user" | "sys", changes: SystemWrite): Promise<SystemWriteReport>;
     /**
-     * Restore one retained snapshot over the current scope (R9).
+     * Restore one retained snapshot over the current scope (R9/R15).
      *
      * The restore is a normal guarded write: the plan is computed from the
      * decrypted snapshot and the locked current read, then passed through
      * `guardSystemWrite`, preceded by a `restore:<rev>` snapshot, and rolled back
      * on failure. Redacted credential values cannot be reconstructed and are
      * skipped; protected variables that drifted are skipped with a warning.
+     * Snapshots recorded on another platform are refused. With `dryRun: true`
+     * the same validation and guard run, but no OS value or snapshot is written.
      */
-    restoreOsSnapshot(scope: "user" | "sys", revision?: number): Promise<SystemRestoreReport>;
+    restoreOsSnapshot(scope: "user" | "sys", revision?: number, options?: SystemRestoreOptions): Promise<SystemRestoreReport>;
     /** Values-free metadata of retained OS snapshots (optionally one scope). */
     osSnapshots(scope?: "user" | "sys"): Promise<OsSnapshotMeta[]>;
     /** Provider write with read-back verification and in-memory rollback. */

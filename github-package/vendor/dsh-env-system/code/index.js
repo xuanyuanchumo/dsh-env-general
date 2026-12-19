@@ -576,6 +576,31 @@ function guardSystemWrite(platform, changes, before = {}, options = {}) {
 	const protect = options.protectCriticalKeys !== false;
 	const windows = windowsOf(platform);
 	const warnings = [];
+	const setIds = /* @__PURE__ */ new Map();
+	for (const key of Object.keys(changes.set)) {
+		const id = keyId(key, windows);
+		const previous = setIds.get(id);
+		if (previous !== void 0) throw new EnvError(ErrorCode.unsafeWrite, `refusing to write duplicate key ${previous} and ${key} in the same write`, { details: {
+			reason: "duplicate-key",
+			keys: [previous, key]
+		} });
+		setIds.set(id, key);
+	}
+	const unsetIds = /* @__PURE__ */ new Map();
+	for (const key of changes.unset) {
+		const id = keyId(key, windows);
+		const previous = unsetIds.get(id);
+		if (previous !== void 0) throw new EnvError(ErrorCode.unsafeWrite, `refusing to unset duplicate key ${previous} and ${key} in the same write`, { details: {
+			reason: "duplicate-key",
+			keys: [previous, key]
+		} });
+		const setKey = setIds.get(id);
+		if (setKey !== void 0) throw new EnvError(ErrorCode.unsafeWrite, `refusing to set and unset ${setKey} in the same write`, { details: {
+			reason: "conflicting-key",
+			key: setKey
+		} });
+		unsetIds.set(id, key);
+	}
 	for (const key of Object.keys(changes.set)) {
 		assertSafeKey(key);
 		const value = changes.set[key];
@@ -653,6 +678,10 @@ function isAbsolutePosix(segment) {
 	if (segment.startsWith("/")) return true;
 	return /^\$(?:\{HOME\}|HOME|DSH_[A-Z0-9_]+)[/\\]/.test(segment);
 }
+/** Remove one matching pair of surrounding quotes from a PATH segment. */
+function stripQuotes(segment) {
+	return segment.length > 1 && (segment.startsWith("\"") && segment.endsWith("\"") || segment.startsWith("'") && segment.endsWith("'")) ? segment.slice(1, -1) : segment;
+}
 function guardPathTransition(platform, before, nextValue, limits) {
 	const windows = windowsOf(platform);
 	const warnings = [];
@@ -681,6 +710,7 @@ function guardPathTransition(platform, before, nextValue, limits) {
 		if (!windows && (segment.includes("$(") || segment.includes("`"))) throw new EnvError(ErrorCode.unsafeWrite, "refusing to add a PATH segment with command substitution", { details });
 	}
 	const critical = windows ? WINDOWS_CRITICAL_SEGMENTS : POSIX_CRITICAL_SEGMENTS;
+	const criticalIds = new Set(critical.map((segment) => normalizeSegment(segment, windows)));
 	const nextIds = new Set(nextSegments.map((segment) => normalizeSegment(segment, windows)));
 	for (const segment of critical) {
 		const id = normalizeSegment(segment, windows);
@@ -688,6 +718,17 @@ function guardPathTransition(platform, before, nextValue, limits) {
 			reason: "path-critical-segment",
 			segment
 		} });
+	}
+	const firstSystemIndex = nextSegments.findIndex((segment) => criticalIds.has(normalizeSegment(segment, windows)));
+	if (firstSystemIndex > 0) {
+		const systemSegment = nextSegments[firstSystemIndex];
+		const home = homedir();
+		for (const segment of nextSegments.slice(0, firstSystemIndex)) {
+			const bare = stripQuotes(segment);
+			if (isStaging(bare, windows)) warnings.push(`PATH entry ${segment} is a shared staging directory ahead of ${systemSegment}`);
+			else if (relativeKind(bare, windows)) warnings.push(`PATH entry ${segment} is relative and precedes ${systemSegment}`);
+			else if (home && isWithinDirectory(bare, home, windows)) warnings.push(`PATH entry ${segment} is user-controlled and precedes ${systemSegment}`);
+		}
 	}
 	const beforeDuplicates = duplicateCount(beforeValue, windows);
 	const nextDuplicates = duplicateCount(nextValue, windows);
@@ -742,6 +783,69 @@ async function defaultStatPath(path) {
 function criticalSegmentIds(windows) {
 	return new Set((windows ? WINDOWS_CRITICAL_SEGMENTS : POSIX_CRITICAL_SEGMENTS).map((segment) => normalizeSegment(segment, windows)));
 }
+function readEnvValue(env, name, windows) {
+	if (Object.prototype.hasOwnProperty.call(env, name)) return env[name];
+	if (!windows) return void 0;
+	const lower = name.toLowerCase();
+	for (const key of Object.keys(env)) if (key.toLowerCase() === lower) return env[key];
+}
+/**
+* Expand `%VAR%` (Windows) or `$VAR`/`${VAR}` (POSIX) references for analysis
+* only. Returns `undefined` when any reference is unresolved, so callers never
+* classify a partially expanded path.
+*/
+function expandForInspection(segment, windows, env) {
+	if (windows) {
+		if (!segment.includes("%")) return segment;
+		let unresolved = false;
+		const expanded = segment.replace(/%([^%]+)%/g, (match, name) => {
+			const value = readEnvValue(env, name, true);
+			if (value === void 0) {
+				unresolved = true;
+				return match;
+			}
+			return value;
+		});
+		return unresolved ? void 0 : expanded;
+	}
+	if (!segment.includes("$")) return segment;
+	let unresolved = false;
+	const expanded = segment.replace(/\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/g, (match, braced, bare) => {
+		const value = env[String(braced ?? bare)];
+		if (value === void 0) {
+			unresolved = true;
+			return match;
+		}
+		return value;
+	});
+	return unresolved ? void 0 : expanded;
+}
+/**
+* User-writable roots used by the PATH report. Explicit `userDirs` extend the
+* home directory without consulting the ambient environment; otherwise common
+* OS temp/profile variables are added so TEMP outside HOME is still recognized.
+*/
+function collectUserRoots(options, windows, env) {
+	const raw = [options.homeDir ?? homedir()];
+	if (options.userDirs !== void 0) raw.push(...options.userDirs);
+	else if (windows) {
+		raw.push(readEnvValue(env, "USERPROFILE", true), readEnvValue(env, "LOCALAPPDATA", true), readEnvValue(env, "APPDATA", true), readEnvValue(env, "TEMP", true), readEnvValue(env, "TMP", true));
+		const drive = readEnvValue(env, "HOMEDRIVE", true);
+		const homePath = readEnvValue(env, "HOMEPATH", true);
+		if (drive && homePath) raw.push(`${drive}${homePath}`);
+	} else raw.push(readEnvValue(env, "HOME", false), readEnvValue(env, "TMPDIR", false), readEnvValue(env, "XDG_DATA_HOME", false), readEnvValue(env, "XDG_CONFIG_HOME", false), readEnvValue(env, "DSH_HOME", false));
+	const seen = /* @__PURE__ */ new Set();
+	const roots = [];
+	for (const value of raw) {
+		if (!value || !value.trim()) continue;
+		const id = normalizeSegment(value, windows);
+		if (!id || id === "/" || id === "\\" || /^[a-z]:[\\/]?$/.test(id)) continue;
+		if (seen.has(id)) continue;
+		seen.add(id);
+		roots.push(value);
+	}
+	return roots;
+}
 /**
 * Inspect one PATH value without returning secrets or the full value.
 *
@@ -753,10 +857,11 @@ function criticalSegmentIds(windows) {
 *
 * - `linked-directory`: the directory is a symlink/junction, so its target can
 *   be swapped outside the plugin's control;
-* - `user-directory`: a directory under the user's home appears before the
-*   first system directory. It is normally an ordinary absolute directory, yet
-*   the same user (or anything running as that user) can drop a shadowing
-*   binary into it;
+* - `user-directory`: a directory under the user's home or another
+*   user-writable root (including fully expanded `%VAR%`/`$VAR` segments)
+*   appears before the first system directory. It is normally an ordinary
+*   absolute directory, yet the same user (or anything running as that user)
+*   can drop a shadowing binary into it;
 * - `hijack-order`: a risky segment (relative, staging, world-writable, linked
 *   or user-owned) appears before the first system directory, so a hostile
 *   binary there would win name resolution. The report only flags it; it never
@@ -770,7 +875,8 @@ async function inspectPathValue(platform, value, options = {}) {
 	const findings = [];
 	const risky = [];
 	const userOwned = [];
-	const home = options.homeDir ?? homedir();
+	const env = options.env ?? process.env;
+	const userRoots = collectUserRoots(options, windows, env);
 	const seen = /* @__PURE__ */ new Set();
 	const duplicates = /* @__PURE__ */ new Set();
 	const critical = criticalSegmentIds(windows);
@@ -779,7 +885,7 @@ async function inspectPathValue(platform, value, options = {}) {
 		if (seen.has(id)) duplicates.add(segment);
 		else seen.add(id);
 		const quoted = segment.length > 1 && (segment.startsWith("\"") && segment.endsWith("\"") || segment.startsWith("'") && segment.endsWith("'"));
-		const bare = quoted ? segment.slice(1, -1) : segment;
+		const bare = stripQuotes(segment);
 		if (relativeKind(bare, windows)) {
 			findings.push({
 				code: "relative-segment",
@@ -811,7 +917,27 @@ async function inspectPathValue(platform, value, options = {}) {
 				code: "staging-directory"
 			});
 		}
-		if (windows ? bare.includes("%") : bare.includes("$")) continue;
+		if (hasExpansion(bare, windows)) {
+			const expanded = expandForInspection(bare, windows, env);
+			if (expanded !== void 0) {
+				if (!isStaging(bare, windows) && isStaging(expanded, windows)) {
+					findings.push({
+						code: "staging-directory",
+						detail: segment
+					});
+					risky.push({
+						index,
+						detail: segment,
+						code: "staging-directory"
+					});
+				}
+				if (userRoots.some((root) => isWithinDirectory(expanded, root, windows))) userOwned.push({
+					index,
+					segment
+				});
+			}
+			continue;
+		}
 		try {
 			const info = await statPath(bare);
 			if (!info.isDirectory()) findings.push({
@@ -841,7 +967,7 @@ async function inspectPathValue(platform, value, options = {}) {
 						code: "linked-directory"
 					});
 				}
-				if (home && isWithinDirectory(bare, home, windows)) userOwned.push({
+				if (userRoots.some((root) => isWithinDirectory(bare, root, windows))) userOwned.push({
 					index,
 					segment
 				});
@@ -2575,6 +2701,52 @@ async function hasEncryptedSnapshots(dir) {
 	}
 	return false;
 }
+async function ensureSnapshotDir(dir) {
+	await mkdir(dir, {
+		recursive: true,
+		mode: 448
+	});
+	const info = await lstat(dir);
+	if (info.isSymbolicLink()) throw new Error("snapshot directory must not be a symlink");
+	if (!info.isDirectory()) throw new Error("snapshot directory is not a directory");
+}
+/**
+* Read the key file without following links and tighten POSIX permissions.
+*
+* A symlinked key is rejected instead of followed so a local attacker cannot
+* redirect key reads to another file; permissive modes are narrowed back to
+* `0600` on a best-effort basis. Missing keys return `undefined` so callers
+* can decide between creating one and failing closed.
+*/
+async function readSnapshotKeyMaterial(dataDir) {
+	const path = snapshotKeyPath(dataDir);
+	let info;
+	try {
+		info = await lstat(path);
+	} catch (error) {
+		if (error.code === "ENOENT") return void 0;
+		throw error;
+	}
+	if (info.isSymbolicLink()) throw new Error("snapshot key file must not be a symlink");
+	if (!info.isFile()) throw new Error("snapshot key file is corrupt");
+	if (process.platform !== "win32" && (info.mode & 63) !== 0) try {
+		await chmod(path, 384);
+	} catch {}
+	const flags = process.platform === "win32" ? constants.O_RDONLY : constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
+	let handle;
+	try {
+		handle = await open(path, flags);
+	} catch (error) {
+		if (error.code === "ELOOP") throw new Error("snapshot key file must not be a symlink");
+		throw error;
+	}
+	try {
+		if (!(await handle.stat()).isFile()) throw new Error("snapshot key file is corrupt");
+		return parseSnapshotKey(await handle.readFile("utf8"));
+	} finally {
+		await handle.close();
+	}
+}
 /**
 * Load the per-directory snapshot key, creating it on first use.
 *
@@ -2586,17 +2758,11 @@ async function hasEncryptedSnapshots(dir) {
 */
 async function loadOrCreateSnapshotKey(dataDir) {
 	const dir = snapshotDir(dataDir);
-	await mkdir(dir, {
-		recursive: true,
-		mode: 448
-	});
-	const path = snapshotKeyPath(dataDir);
-	try {
-		return parseSnapshotKey(await readFile(path, "utf8"));
-	} catch (error) {
-		if (error.code !== "ENOENT") throw error;
-	}
+	await ensureSnapshotDir(dir);
+	const existingKey = await readSnapshotKeyMaterial(dataDir);
+	if (existingKey !== void 0) return existingKey;
 	if (await hasEncryptedSnapshots(dir)) throw new Error("snapshot key is missing while encrypted snapshots exist; refusing to create a new key");
+	const path = snapshotKeyPath(dataDir);
 	const material = randomBytes(KEY_BYTES);
 	const body = `${JSON.stringify({
 		version: KEY_VERSION,
@@ -2614,12 +2780,14 @@ async function loadOrCreateSnapshotKey(dataDir) {
 		return material;
 	} catch (error) {
 		if (error.code !== "EEXIST") throw error;
-		return parseSnapshotKey(await readFile(path, "utf8"));
+		const raced = await readSnapshotKeyMaterial(dataDir);
+		if (raced === void 0) throw new Error("snapshot key file is corrupt");
+		return raced;
 	}
 }
 async function readSnapshotKeyIfPresent(dataDir) {
 	try {
-		return parseSnapshotKey(await readFile(snapshotKeyPath(dataDir), "utf8"));
+		return await readSnapshotKeyMaterial(dataDir);
 	} catch {
 		return;
 	}
@@ -2750,21 +2918,86 @@ async function writeTempAndPublish(dir, file, body) {
 	}
 }
 /**
+* Replace an existing snapshot atomically via a synced temp file and rename.
+*
+* Used only for in-place format migration of records already owned by this
+* module; new snapshots keep exclusive publish via {@link writeTempAndPublish}.
+*/
+async function writeTempReplace(dir, file, body) {
+	const tmp = join(dir, `.${randomUUID().slice(0, 8)}.snapshot.tmp`);
+	try {
+		await writeExclusiveFile(tmp, body);
+		await rename(tmp, file);
+	} finally {
+		try {
+			await unlink(tmp);
+		} catch {}
+	}
+}
+/**
+* Upgrade legacy plaintext (v1) snapshots of one scope to encrypted v2.
+*
+* Migration runs lazily before the next write of the same scope. Each record
+* is re-encrypted with the data-directory key and replaced atomically; a file
+* that cannot be replaced is left readable in legacy form rather than lost.
+* Returns the number of snapshots successfully migrated.
+*/
+async function migrateLegacySnapshots(dataDir, scopeInput, existingKey) {
+	const scope = scopeOf(scopeInput);
+	const dir = snapshotDir(dataDir);
+	await ensureSnapshotDir(dir);
+	const key = existingKey ?? await loadOrCreateSnapshotKey(dataDir);
+	let migrated = 0;
+	for (const revision of await existingRevisions(dir, scope)) {
+		const file = join(dir, snapshotFileName(scope, revision));
+		let parsed;
+		try {
+			parsed = JSON.parse(await readFile(file, "utf8"));
+		} catch {
+			continue;
+		}
+		if (!isLegacyRecord(parsed) || parsed.scope !== scope || parsed.revision !== revision) continue;
+		const meta = {
+			version: 2,
+			scope: parsed.scope,
+			platform: parsed.platform,
+			revision: parsed.revision,
+			createdAt: parsed.createdAt,
+			pid: parsed.pid,
+			reason: parsed.reason,
+			redacted: parsed.redacted
+		};
+		const envelope = {
+			...meta,
+			cipher: encryptPayload(meta, {
+				before: parsed.before,
+				changes: parsed.changes
+			}, key)
+		};
+		try {
+			await writeTempReplace(dir, file, `${JSON.stringify(envelope)}\n`);
+			migrated += 1;
+		} catch {}
+	}
+	return migrated;
+}
+/**
 * Persist the pre-write values of one scope and prune older revisions.
 *
-* The ciphertext is published atomically; revision allocation retries on
-* `EEXIST` so callers never overwrite an existing snapshot even if they race
-* outside the scope lock.
+* Legacy plaintext snapshots of the same scope are migrated to encrypted v2
+* before the new revision is allocated. The ciphertext is published
+* atomically; revision allocation retries on `EEXIST` so callers never
+* overwrite an existing snapshot even if they race outside the scope lock.
 */
 async function writeOsSnapshot(dataDir, input, options = {}) {
 	const scope = scopeOf(input.scope);
 	const keep = clampKeep(options.keep);
 	const dir = snapshotDir(dataDir);
-	await mkdir(dir, {
-		recursive: true,
-		mode: 448
-	});
+	await ensureSnapshotDir(dir);
 	const key = await loadOrCreateSnapshotKey(dataDir);
+	try {
+		await migrateLegacySnapshots(dataDir, scope, key);
+	} catch {}
 	const { values, redacted } = redactSnapshotBefore(input.before);
 	let revision = ((await existingRevisions(dir, scope))[0] ?? 0) + 1;
 	let record;
@@ -3520,15 +3753,18 @@ var EnvSystemService = class extends Service {
 		return withScopeLock(dataDir, scope, perform, this.lockOptions ?? {});
 	}
 	/**
-	* Restore one retained snapshot over the current scope (R9).
+	* Restore one retained snapshot over the current scope (R9/R15).
 	*
 	* The restore is a normal guarded write: the plan is computed from the
 	* decrypted snapshot and the locked current read, then passed through
 	* `guardSystemWrite`, preceded by a `restore:<rev>` snapshot, and rolled back
 	* on failure. Redacted credential values cannot be reconstructed and are
 	* skipped; protected variables that drifted are skipped with a warning.
+	* Snapshots recorded on another platform are refused. With `dryRun: true`
+	* the same validation and guard run, but no OS value or snapshot is written.
 	*/
-	async restoreOsSnapshot(scope, revision) {
+	async restoreOsSnapshot(scope, revision, options = {}) {
+		const dryRun = options.dryRun === true;
 		if (scope === "sys" && !this.machineAllowed()) throw new EnvError(ErrorCode.scopeNotWritable, "system scope is disabled; enable machine writes from the panel in an elevated DSH process");
 		if (this.deps.platform !== "win32" && scope === "sys") throw new EnvError(ErrorCode.scopeNotWritable, "system scope is not supported on this platform");
 		if (revision !== void 0 && (!Number.isInteger(revision) || revision <= 0)) throw new EnvError(ErrorCode.valueInvalid, "snapshot revision must be a positive integer", { details: {
@@ -3541,6 +3777,11 @@ var EnvSystemService = class extends Service {
 		const perform = async () => {
 			const record = revision === void 0 ? await readLatestOsSnapshot(dataDir, scope) : await readOsSnapshot(dataDir, scope, revision);
 			if (record === void 0) throw new EnvError(ErrorCode.snapshotMissing, revision === void 0 ? `no OS snapshot is available for ${scope}` : `OS snapshot #${revision} for ${scope} was not found or could not be decrypted`);
+			if (record.platform !== this.deps.platform) throw new EnvError(ErrorCode.valueInvalid, `OS snapshot #${record.revision} was recorded on ${record.platform} and cannot be restored on ${this.deps.platform}`, { details: {
+				reason: "snapshot-platform",
+				snapshot: record.platform,
+				platform: this.deps.platform
+			} });
 			const base = await this.read(scope);
 			const plan = planOsRestore(record, base, this.deps.platform);
 			const warnings = [...plan.warnings];
@@ -3548,14 +3789,29 @@ var EnvSystemService = class extends Service {
 				set: plan.set,
 				unset: plan.unset
 			};
-			if (Object.keys(changes.set).length === 0 && changes.unset.length === 0) return {
+			const planned = {
+				set: Object.keys(changes.set).sort(),
+				unset: [...changes.unset].sort()
+			};
+			if (planned.set.length === 0 && planned.unset.length === 0) return {
 				scope,
 				restored: false,
 				restoredFrom: record.revision,
+				...dryRun ? { dryRun: true } : {},
+				changes: planned,
 				warnings,
 				skippedRedacted: plan.skippedRedacted
 			};
 			warnings.push(...guardSystemWrite(this.deps.platform, changes, base, guardOptions));
+			if (dryRun) return {
+				scope,
+				restored: false,
+				restoredFrom: record.revision,
+				dryRun: true,
+				changes: planned,
+				warnings,
+				skippedRedacted: plan.skippedRedacted
+			};
 			let snapshot;
 			try {
 				const pre = await writeOsSnapshot(dataDir, {
@@ -3581,6 +3837,7 @@ var EnvSystemService = class extends Service {
 				restored: true,
 				restoredFrom: record.revision,
 				...snapshot !== void 0 ? { snapshot } : {},
+				changes: planned,
 				warnings,
 				skippedRedacted: plan.skippedRedacted
 			};
@@ -3808,4 +4065,4 @@ function apply(ctx, config) {
 	const service = new EnvSystemService(ctx, config, { writeWindows: writeWindowsWithBroadcast });
 	ctx.effect(() => service.start(), "dsh-env-system: inventory warmup");
 }
-export { Config, DEFAULT_SAFETY_LIMITS, DEFAULT_SCOPE_LOCK_OPTIONS, DEFAULT_SNAPSHOT_KEEP, ENVIRONMENT_BROADCAST_CHANNEL, EnvSystemService, LEGACY_OS_SNAPSHOT_VERSION, MAX_OS_VALUE_BYTES, MAX_PATH_BYTES, MAX_SNAPSHOT_KEEP, OS_DOMAINS, OS_LOCK_DIR, OS_MERGE_ORDER, OS_SNAPSHOT_DIR, OS_SNAPSHOT_KEY_FILE, OS_SNAPSHOT_VERSION, OsInventoryCache, POSIX_PROFILE_CANDIDATES, POWERSHELL_SAMPLE_COMMAND, REGISTRY_PATHS, SHELL_SAMPLE_CANDIDATES, SHELL_SAMPLE_COMMAND, SHELL_SAMPLE_DEFAULTS, WARN_PATH_BYTES, WINDOWS_EXPANDABLE_KEYS, apply, broadcastWindowsEnvironment, classifyRegistryError, countPathSegments, describeElevation, detectTerminalShells, guardSystemWrite, inspectManagedBlock, inspectPathValue, inspectTerminalProfiles, isElevatedWindows, isExpandableWindowsKey, isProtectedKey, isSecretName, listOsSnapshots, loadOrCreateSnapshotKey, mergeDomains, name, parseOsSnapshot, parsePowerShellProfile, parseRegQuery, parseRegQueryEntries, parseShellProfile, parseShellSample, planOsRestore, posixProfilePath, posixProfileTargets, powershellProfileFiles, protectedKeys, pruneOsSnapshots, readLatestOsSnapshot, readOsDomains, readOsSnapshot, readPosix, readPosixProfiles, readShellProfiles, readWindows, readWindowsShellProfiles, redactSnapshotBefore, registryValueType, runShellCommand, sampleShellCandidates, sampleShellEnvironment, sanitizeEnv, scopeLockPath, scopeReclaimPath, shellProfileFiles, shellSampleArgs, shellSampleChildEnv, snapshotDir, snapshotFileName, snapshotKeyPath, syncSystemScope, syncUserScope, terminalInventory, windowsShellSampleCandidates, withScopeLock, writeOsSnapshot, writePosix, writePosixProfiles, writeWindows, writeWindowsWithBroadcast };
+export { Config, DEFAULT_SAFETY_LIMITS, DEFAULT_SCOPE_LOCK_OPTIONS, DEFAULT_SNAPSHOT_KEEP, ENVIRONMENT_BROADCAST_CHANNEL, EnvSystemService, LEGACY_OS_SNAPSHOT_VERSION, MAX_OS_VALUE_BYTES, MAX_PATH_BYTES, MAX_SNAPSHOT_KEEP, OS_DOMAINS, OS_LOCK_DIR, OS_MERGE_ORDER, OS_SNAPSHOT_DIR, OS_SNAPSHOT_KEY_FILE, OS_SNAPSHOT_VERSION, OsInventoryCache, POSIX_PROFILE_CANDIDATES, POWERSHELL_SAMPLE_COMMAND, REGISTRY_PATHS, SHELL_SAMPLE_CANDIDATES, SHELL_SAMPLE_COMMAND, SHELL_SAMPLE_DEFAULTS, WARN_PATH_BYTES, WINDOWS_EXPANDABLE_KEYS, apply, broadcastWindowsEnvironment, classifyRegistryError, countPathSegments, describeElevation, detectTerminalShells, guardSystemWrite, inspectManagedBlock, inspectPathValue, inspectTerminalProfiles, isElevatedWindows, isExpandableWindowsKey, isProtectedKey, isSecretName, listOsSnapshots, loadOrCreateSnapshotKey, mergeDomains, migrateLegacySnapshots, name, parseOsSnapshot, parsePowerShellProfile, parseRegQuery, parseRegQueryEntries, parseShellProfile, parseShellSample, planOsRestore, posixProfilePath, posixProfileTargets, powershellProfileFiles, protectedKeys, pruneOsSnapshots, readLatestOsSnapshot, readOsDomains, readOsSnapshot, readPosix, readPosixProfiles, readShellProfiles, readWindows, readWindowsShellProfiles, redactSnapshotBefore, registryValueType, runShellCommand, sampleShellCandidates, sampleShellEnvironment, sanitizeEnv, scopeLockPath, scopeReclaimPath, shellProfileFiles, shellSampleArgs, shellSampleChildEnv, snapshotDir, snapshotFileName, snapshotKeyPath, syncSystemScope, syncUserScope, terminalInventory, windowsShellSampleCandidates, withScopeLock, writeOsSnapshot, writePosix, writePosixProfiles, writeWindows, writeWindowsWithBroadcast };

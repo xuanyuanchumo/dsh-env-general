@@ -628,13 +628,14 @@ export function envTools(
         "writing, compare them with one plugin scope, and stage a plan that imports selected OS values. " +
         "The safety action reports the write guard's protected keys and a values-free PATH risk scan. " +
         "The snapshots action lists retained encrypted pre-write OS snapshots (values-free metadata); " +
-        "restore applies one snapshot back through the guard, scope lock and a pre-restore snapshot. " +
+        "restore previews or applies one snapshot back through the guard, scope lock and a pre-restore " +
+        "snapshot; pass dryRun=true to preview the set/unset keys without writing. " +
         "Volatile and shell domains are read-only; import writes through the normal plan/apply path.",
       parameters: {
         action: {
           type: "string",
           description:
-            "read (default) compares domains with a scope; import stages a plan; safety reports the write guard and PATH risk; snapshots lists retained OS snapshots; restore applies one snapshot revision back to the OS.",
+            "read (default) compares domains with a scope; import stages a plan; safety reports the write guard and PATH risk; snapshots lists retained OS snapshots; restore previews or applies one snapshot revision back to the OS (dryRun=true previews).",
         },
         scope: {
           type: "string",
@@ -741,7 +742,11 @@ export function envTools(
               "restore requires a positive integer revision from action=snapshots",
             );
           }
-          return asJson(await system.restoreOsSnapshot(rawScope, revision));
+          const result =
+            args.dryRun === true
+              ? await system.restoreOsSnapshot(rawScope, revision, { dryRun: true })
+              : await system.restoreOsSnapshot(rawScope, revision);
+          return asJson(result);
         }
         const wantsReveal = args.reveal === true;
         const approved =

@@ -22,6 +22,7 @@ import {
   inspectPathValue,
   listOsSnapshots,
   loadOrCreateSnapshotKey,
+  migrateLegacySnapshots,
   parseOsSnapshot,
   planOsRestore,
   posixProfilePath,
@@ -1300,5 +1301,282 @@ describe("R12 user-owned directories ahead of system directories", () => {
     });
     expect(report.findings.filter((item) => item.code === "user-directory")).toHaveLength(1);
     expect(report.findings.filter((item) => item.code === "hijack-order")).toHaveLength(1);
+  });
+});
+
+describe("R14 snapshot key hardening and legacy plaintext migration", () => {
+  function legacyRecord(revision: number): OsSnapshotRecord {
+    return {
+      version: 1,
+      scope: "user",
+      platform: "win32",
+      revision,
+      createdAt: new Date().toISOString(),
+      pid: process.pid,
+      reason: "write",
+      before: { FOO: "legacy-value", Path: "C:\\Windows\\system32" },
+      redacted: [],
+      changes: { set: ["FOO"], unset: [] },
+    };
+  }
+
+  it("migrates legacy plaintext snapshots explicitly and before the next write", async () => {
+    const dataDir = await tempDir("dsh-env-r14-migrate-");
+    const dir = snapshotDir(dataDir);
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, snapshotFileName("user", 1)), JSON.stringify(legacyRecord(1)));
+    const plaintext = await readFile(join(dir, snapshotFileName("user", 1)), "utf8");
+    expect(plaintext).toContain("legacy-value");
+
+    await expect(migrateLegacySnapshots(dataDir, "user")).resolves.toBe(1);
+    const migrated = await readFile(join(dir, snapshotFileName("user", 1)), "utf8");
+    expect(migrated).not.toContain("legacy-value");
+    expect(JSON.parse(migrated).version).toBe(2);
+    const key = await loadOrCreateSnapshotKey(dataDir);
+    expect(parseOsSnapshot(migrated)).toBeUndefined();
+    expect(parseOsSnapshot(migrated, key)).toMatchObject({
+      version: 2,
+      revision: 1,
+      before: { FOO: "legacy-value", Path: "C:\\Windows\\system32" },
+    });
+
+    await writeFile(join(dir, snapshotFileName("user", 2)), JSON.stringify(legacyRecord(2)));
+    const fresh = await writeOsSnapshot(dataDir, {
+      scope: "user",
+      platform: "win32",
+      before: { FOO: "new" },
+      changes: { set: ["FOO"], unset: [] },
+    });
+    expect(fresh.revision).toBe(3);
+    const second = await readFile(join(dir, snapshotFileName("user", 2)), "utf8");
+    expect(second).not.toContain("legacy-value");
+    expect(JSON.parse(second).version).toBe(2);
+    for (const revision of [1, 2, 3]) {
+      expect((await readOsSnapshot(dataDir, "user", revision))?.version).toBe(2);
+    }
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "rejects a symlinked snapshot key and tightens permissive key modes",
+    async () => {
+      const dataDir = await tempDir("dsh-env-r14-key-");
+      const dir = snapshotDir(dataDir);
+      await mkdir(dir, { recursive: true });
+      const target = join(dataDir, "elsewhere.key");
+      await writeFile(target, '{"version":1,"key":"AAAA"}');
+      await symlink(target, snapshotKeyPath(dataDir));
+      await expect(loadOrCreateSnapshotKey(dataDir)).rejects.toThrow(/must not be a symlink/);
+      await expect(
+        writeOsSnapshot(dataDir, {
+          scope: "user",
+          platform: "linux",
+          before: { PATH: "/usr/bin" },
+          changes: { set: ["PATH"], unset: [] },
+        }),
+      ).rejects.toThrow(/must not be a symlink/);
+      expect(await readFile(target, "utf8")).toBe('{"version":1,"key":"AAAA"}');
+
+      await rm(snapshotKeyPath(dataDir));
+      const key = await loadOrCreateSnapshotKey(dataDir);
+      await chmod(snapshotKeyPath(dataDir), 0o644);
+      const again = await loadOrCreateSnapshotKey(dataDir);
+      expect(again.equals(key)).toBe(true);
+      expect((await stat(snapshotKeyPath(dataDir))).mode & 0o777).toBe(0o600);
+    },
+  );
+
+  it.skipIf(process.platform === "win32")("rejects a symlinked snapshot directory", async () => {
+    const dataDir = await tempDir("dsh-env-r14-dir-");
+    const real = join(dataDir, "real-snapshots");
+    await mkdir(real, { recursive: true });
+    await symlink(real, snapshotDir(dataDir));
+    await expect(loadOrCreateSnapshotKey(dataDir)).rejects.toThrow(
+      /snapshot directory must not be a symlink/,
+    );
+  });
+});
+
+describe("R15 restore platform validation and dry-run preview", () => {
+  function statefulWindowsPreview(dataDir: string, initial: Record<string, string>) {
+    const state: Record<string, string> = { ...initial };
+    const readWindows = vi.fn(async () => ({ ...state }));
+    const writeWindows = vi.fn(
+      async (
+        _scope: "user" | "sys",
+        changes: { set: Record<string, string>; unset: readonly string[] },
+      ) => {
+        for (const key of changes.unset) delete state[key];
+        for (const [key, value] of Object.entries(changes.set)) state[key] = value;
+      },
+    );
+    const deps = writeDeps(dataDir, { readWindows, writeWindows });
+    return { state, deps, writeWindows };
+  }
+
+  it("previews a restore with dryRun without writing OS values or snapshots", async () => {
+    const dataDir = await tempDir("dsh-env-r15-preview-");
+    const { state, deps, writeWindows } = statefulWindowsPreview(dataDir, {
+      Path: "C:\\Windows\\system32",
+      FOO: "old",
+      OLD: "keep",
+    });
+    const service = new EnvSystemService(new Context(), config, deps);
+    await service.writeReport("user", { set: { FOO: "new" }, unset: ["OLD"] });
+    const callsAfterWrite = writeWindows.mock.calls.length;
+
+    const preview = await service.restoreOsSnapshot("user", 1, { dryRun: true });
+    expect(preview).toMatchObject({
+      scope: "user",
+      restored: false,
+      restoredFrom: 1,
+      dryRun: true,
+      changes: { set: ["FOO", "OLD"], unset: [] },
+      skippedRedacted: [],
+    });
+    expect(preview.snapshot).toBeUndefined();
+    expect(state).toEqual({ Path: "C:\\Windows\\system32", FOO: "new" });
+    expect(writeWindows.mock.calls.length).toBe(callsAfterWrite);
+    expect((await listOsSnapshots(dataDir, "user")).map((row) => row.revision)).toEqual([1]);
+
+    const actual = await service.restoreOsSnapshot("user", 1);
+    expect(actual).toMatchObject({
+      restored: true,
+      restoredFrom: 1,
+      changes: { set: ["FOO", "OLD"], unset: [] },
+    });
+    expect(actual.dryRun).toBeUndefined();
+    expect(actual.snapshot?.revision).toBe(2);
+    expect(state).toEqual({ Path: "C:\\Windows\\system32", FOO: "old", OLD: "keep" });
+  });
+
+  it("rejects a snapshot recorded on another platform before touching the OS", async () => {
+    const dataDir = await tempDir("dsh-env-r15-platform-");
+    await writeOsSnapshot(dataDir, {
+      scope: "user",
+      platform: "linux",
+      before: { PATH: "/usr/bin" },
+      changes: { set: ["PATH"], unset: [] },
+    });
+    const readWindows = vi.fn(async () => ({ Path: "C:\\Windows\\system32" }));
+    const deps = writeDeps(dataDir, { readWindows });
+    const service = new EnvSystemService(new Context(), config, deps);
+    await expect(service.restoreOsSnapshot("user", 1)).rejects.toMatchObject({
+      code: ErrorCode.valueInvalid,
+      details: { reason: "snapshot-platform", snapshot: "linux", platform: "win32" },
+    });
+    expect(readWindows).not.toHaveBeenCalled();
+    expect(deps.writeWindows).not.toHaveBeenCalled();
+    expect((await listOsSnapshots(dataDir, "user")).length).toBe(1);
+  });
+});
+
+describe("R16 write-time duplicate keys and PATH ordering warnings", () => {
+  function caught(fn: () => unknown): unknown {
+    try {
+      fn();
+    } catch (error) {
+      return error;
+    }
+    throw new Error("expected the guard to throw");
+  }
+
+  it("rejects duplicate or conflicting keys within one write", () => {
+    expect(
+      caught(() =>
+        guardSystemWrite(
+          "win32",
+          { set: { PATH: "C:\\Windows\\system32", Path: "C:\\Windows" }, unset: [] },
+          { PATH: "C:\\Windows\\system32" },
+        ),
+      ),
+    ).toMatchObject({ code: ErrorCode.unsafeWrite, details: { reason: "duplicate-key" } });
+    expect(
+      caught(() => guardSystemWrite("win32", { set: { FOO: "1" }, unset: ["foo"] }, {})),
+    ).toMatchObject({ code: ErrorCode.unsafeWrite, details: { reason: "conflicting-key" } });
+    expect(
+      caught(() => guardSystemWrite("linux", { set: {}, unset: ["FOO", "FOO"] }, {})),
+    ).toMatchObject({ code: ErrorCode.unsafeWrite, details: { reason: "duplicate-key" } });
+    expect(() =>
+      guardSystemWrite("linux", { set: { FOO: "1", foo: "2" }, unset: [] }, {}),
+    ).not.toThrow();
+  });
+
+  it("warns when risky PATH segments stay ahead of the first system directory", () => {
+    const warnings = guardSystemWrite(
+      "linux",
+      { set: { PATH: "/tmp:/usr/bin" }, unset: [] },
+      { PATH: "/usr/bin" },
+    );
+    expect(warnings.join(" ")).toContain("staging directory");
+    expect(warnings.join(" ")).toContain("/usr/bin");
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "warns when user-controlled home directories precede a system directory",
+    () => {
+      const home = homedir();
+      const warnings = guardSystemWrite(
+        "linux",
+        { set: { PATH: `${home}/bin:/usr/bin` }, unset: [] },
+        { PATH: "/usr/bin" },
+      );
+      expect(warnings.join(" ")).toContain("user-controlled");
+    },
+  );
+});
+
+describe("R17 expanded and user-directory PATH inspection", () => {
+  const statDirectory = async () => ({ isDirectory: () => true, mode: 0o755 });
+
+  it("flags an expanded Windows profile path before system directories", async () => {
+    const stats: string[] = [];
+    const report = await inspectPathValue("win32", "%USERPROFILE%\\bin;C:\\Windows\\system32", {
+      statPath: async (path) => {
+        stats.push(path);
+        return { isDirectory: () => true, mode: 0o755 };
+      },
+      homeDir: "C:\\Users\\alice",
+      env: { USERPROFILE: "C:\\Users\\alice" },
+      userDirs: ["C:\\Users\\alice"],
+    });
+    expect(report.risk).toBe("high");
+    expect(report.findings.map((item) => item.code)).toEqual(
+      expect.arrayContaining(["expandable-segment", "user-directory", "hijack-order"]),
+    );
+    expect(stats).toEqual(["C:\\Windows\\system32"]);
+  });
+
+  it("flags an expanded POSIX home path before system directories", async () => {
+    const report = await inspectPathValue("linux", "$HOME/bin:/usr/bin", {
+      statPath: statDirectory,
+      homeDir: "/home/alice",
+      env: { HOME: "/home/alice" },
+      userDirs: ["/home/alice"],
+    });
+    expect(report.risk).toBe("high");
+    expect(report.findings.map((item) => item.code)).toEqual(
+      expect.arrayContaining(["expandable-segment", "user-directory", "hijack-order"]),
+    );
+  });
+
+  it("recognizes environment-provided temp roots outside the home directory", async () => {
+    const report = await inspectPathValue("win32", "D:\\Temp\\bin;C:\\Windows\\system32", {
+      statPath: statDirectory,
+      homeDir: "C:\\Users\\alice",
+      env: { TEMP: "D:\\Temp" },
+    });
+    expect(report.findings.map((item) => item.code)).toContain("user-directory");
+  });
+
+  it("does not classify an unresolved expansion as user-controlled", async () => {
+    const report = await inspectPathValue("win32", "%NOPE%\\bin;C:\\Windows\\system32", {
+      statPath: statDirectory,
+      homeDir: "C:\\Users\\alice",
+      env: {},
+    });
+    const codes = report.findings.map((item) => item.code);
+    expect(codes).toContain("expandable-segment");
+    expect(codes).not.toContain("user-directory");
+    expect(codes).not.toContain("hijack-order");
   });
 });

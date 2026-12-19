@@ -173,18 +173,21 @@ describe("shell sampling", () => {
     ).rejects.toMatchObject({ code: ErrorCode.providerFailed });
   });
 
+  // Cold PowerShell start on a busy CI/coverage run can exceed the production
+  // 2 s bound; the smoke test opts into a wider bound so it asserts real output
+  // instead of failing on host startup jitter (the 2 s default is covered above).
   it("samples the host shell when available, otherwise reports a provider error", async () => {
     if (process.platform === "win32") {
-      const sampled = await sampleShellEnvironment({ platform: "win32" });
+      const sampled = await sampleShellEnvironment({ platform: "win32", timeoutMs: 10_000 });
       const pathKey = Object.keys(sampled.values).find((key) => key.toLowerCase() === "path");
       expect(pathKey).toBeTruthy();
       expect(sampled.values[pathKey!]).toBeTruthy();
       return;
     }
-    const sampled = await sampleShellEnvironment({ platform: "linux" });
+    const sampled = await sampleShellEnvironment({ platform: "linux", timeoutMs: 10_000 });
     expect(typeof sampled.values.PATH).toBe("string");
     expect(sampled.values.PATH).toBeTruthy();
-  });
+  }, 20_000);
 
   it("runs one real bounded child process", async () => {
     const result = await runShellCommand(

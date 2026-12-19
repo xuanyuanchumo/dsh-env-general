@@ -7,6 +7,8 @@ export { Config, EnvSystemService } from "./service.js";
 export type {
   ElevationDeps,
   EnvSystemDeps,
+  SystemRestoreChanges,
+  SystemRestoreOptions,
   SystemRestoreReport,
   SystemWrite,
   SystemWriteReport,
@@ -38,6 +40,7 @@ export {
   snapshotFileName,
   redactSnapshotBefore,
   loadOrCreateSnapshotKey,
+  migrateLegacySnapshots,
   parseOsSnapshot,
   writeOsSnapshot,
   pruneOsSnapshots,

@@ -38,6 +38,8 @@ export function createOsPanel(ui: Ui) {
     const [snapshotBusy, setSnapshotBusy] = useState(false);
     const [snapshotError, setSnapshotError] = useState("");
     const [snapshotNotice, setSnapshotNotice] = useState("");
+    const [snapshotWarnings, setSnapshotWarnings] = useState<string[]>([]);
+    const [snapshotPreview, setSnapshotPreview] = useState<AnyRecord | null>(null);
     const [restoreTarget, setRestoreTarget] = useState("");
     const sequence = React.useRef(0);
     const active = React.useRef<AbortController | null>(null);
@@ -172,7 +174,12 @@ export function createOsPanel(ui: Ui) {
     const chooseVisible = () =>
       setSelected(Object.fromEntries(visibleImportable.map((row) => [row.key, true])));
 
-    const loadSnapshots = async () => {
+    const loadSnapshots = async (resetPreview = true) => {
+      if (resetPreview) {
+        setRestoreTarget("");
+        setSnapshotPreview(null);
+        setSnapshotWarnings([]);
+      }
       setSnapshotBusy(true);
       setSnapshotError("");
       try {
@@ -180,7 +187,7 @@ export function createOsPanel(ui: Ui) {
         setSnapshotList(Array.isArray(next?.snapshots) ? next.snapshots : []);
       } catch (reason) {
         setSnapshotList([]);
-        setSnapshotError(errorText(reason));
+        setSnapshotError(t("os.snapshots.loadFailed", { detail: errorText(reason) }));
       } finally {
         setSnapshotBusy(false);
       }
@@ -190,22 +197,62 @@ export function createOsPanel(ui: Ui) {
       const next = !snapshotsOpen;
       setSnapshotsOpen(next);
       setRestoreTarget("");
+      setSnapshotPreview(null);
+      setSnapshotWarnings([]);
       setSnapshotNotice("");
       setSnapshotError("");
       if (next) void loadSnapshots();
     };
 
+    const cancelRestore = () => {
+      setRestoreTarget("");
+      setSnapshotPreview(null);
+      setSnapshotNotice("");
+      setSnapshotWarnings([]);
+    };
+
     const runRestore = async (restoreScope: string, revision: number) => {
       const id = `${restoreScope}:${revision}`;
       if (restoreTarget !== id) {
+        // First click: ask the backend for a dry-run preview (no OS write).
         setRestoreTarget(id);
+        setSnapshotPreview(null);
         setSnapshotNotice("");
+        setSnapshotWarnings([]);
+        setSnapshotError("");
+        setSnapshotBusy(true);
+        try {
+          const preview = await callTool("env_os", {
+            action: "restore",
+            scope: restoreScope,
+            revision,
+            dryRun: true,
+          });
+          setSnapshotPreview(preview && typeof preview === "object" ? preview : {});
+        } catch (reason) {
+          setRestoreTarget("");
+          setSnapshotPreview(null);
+          setSnapshotError(t("os.snapshots.failed", { detail: errorText(reason) }));
+        } finally {
+          setSnapshotBusy(false);
+        }
         return;
       }
+      if (snapshotBusy || snapshotPreview === null) return;
+      const previewChanges =
+        snapshotPreview.changes && typeof snapshotPreview.changes === "object"
+          ? (snapshotPreview.changes as AnyRecord)
+          : {};
+      const setCount = Array.isArray(previewChanges.set) ? previewChanges.set.length : 0;
+      const unsetCount = Array.isArray(previewChanges.unset) ? previewChanges.unset.length : 0;
+      if (setCount + unsetCount === 0) return;
+      // Second click: apply the previewed plan.
       setRestoreTarget("");
+      setSnapshotPreview(null);
       setSnapshotBusy(true);
       setSnapshotError("");
       setSnapshotNotice("");
+      setSnapshotWarnings([]);
       try {
         const result = await callTool("env_os", {
           action: "restore",
@@ -217,7 +264,15 @@ export function createOsPanel(ui: Ui) {
             ? t("os.snapshots.unchanged", { revision })
             : t("os.snapshots.done", { revision }),
         );
-        await loadSnapshots();
+        const notes: string[] = Array.isArray(result?.warnings) ? result.warnings.map(String) : [];
+        const skipped: string[] = Array.isArray(result?.skippedRedacted)
+          ? result.skippedRedacted.map(String)
+          : [];
+        if (skipped.length > 0) {
+          notes.push(t("os.snapshots.skipped", { keys: skipped.join(", ") }));
+        }
+        setSnapshotWarnings(notes);
+        await loadSnapshots(false);
         await load(true);
       } catch (reason) {
         setSnapshotError(t("os.snapshots.failed", { detail: errorText(reason) }));
@@ -453,9 +508,42 @@ export function createOsPanel(ui: Ui) {
                 marginBottom: "8px",
               },
             },
-            h("div", { className: "dsh-env-muted" }, t("os.snapshots.hint")),
-            snapshotError ? h("div", null, snapshotError) : null,
-            snapshotNotice ? h("div", null, snapshotNotice) : null,
+            h(
+              "div",
+              { style: { display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" } },
+              h(
+                "span",
+                { className: "dsh-env-muted", style: { flex: "1" } },
+                t("os.snapshots.hint"),
+              ),
+              h(
+                "button",
+                {
+                  className: "dsh-env-btn",
+                  type: "button",
+                  "data-testid": "os-snapshots-refresh",
+                  disabled: snapshotBusy,
+                  onClick: () => {
+                    setSnapshotNotice("");
+                    void loadSnapshots();
+                  },
+                },
+                t("os.snapshots.refresh"),
+              ),
+            ),
+            snapshotError ? h("div", { "data-testid": "os-snapshot-error" }, snapshotError) : null,
+            snapshotNotice
+              ? h("div", { "data-testid": "os-snapshot-notice" }, snapshotNotice)
+              : null,
+            snapshotWarnings.length > 0
+              ? h(
+                  "div",
+                  { className: "dsh-env-muted", "data-testid": "os-snapshot-warnings" },
+                  t("os.snapshots.warnings", {
+                    detail: snapshotWarnings.slice(0, 4).join("; "),
+                  }),
+                )
+              : null,
             snapshotBusy && snapshotList === null
               ? h("div", { className: "dsh-env-muted" }, t("os.snapshots.loading"))
               : null,
@@ -466,6 +554,25 @@ export function createOsPanel(ui: Ui) {
               const restoreScope = String(row.scope ?? "user");
               const revision = Number(row.revision ?? 0);
               const id = `${restoreScope}:${revision}`;
+              const isTarget = restoreTarget === id;
+              const preview = isTarget ? snapshotPreview : null;
+              const previewChanges =
+                preview?.changes && typeof preview.changes === "object"
+                  ? (preview.changes as AnyRecord)
+                  : {};
+              const previewSet = Array.isArray(previewChanges.set) ? previewChanges.set.length : 0;
+              const previewUnset = Array.isArray(previewChanges.unset)
+                ? previewChanges.unset.length
+                : 0;
+              const previewSkipped = Array.isArray(preview?.skippedRedacted)
+                ? preview.skippedRedacted.length
+                : 0;
+              const previewWarnings: string[] = Array.isArray(preview?.warnings)
+                ? preview.warnings.map(String)
+                : [];
+              const previewReady = isTarget && preview !== null;
+              const previewEmpty = previewReady && previewSet + previewUnset === 0;
+              const confirmDisabled = snapshotBusy || (isTarget && (!previewReady || previewEmpty));
               return h(
                 "div",
                 {
@@ -492,22 +599,61 @@ export function createOsPanel(ui: Ui) {
                   {
                     className: "dsh-env-btn",
                     type: "button",
-                    disabled: snapshotBusy,
+                    disabled: confirmDisabled,
                     onClick: () => void runRestore(restoreScope, revision),
                   },
-                  restoreTarget === id
-                    ? t("os.snapshots.confirm", { revision })
+                  isTarget
+                    ? previewReady
+                      ? t("os.snapshots.confirm", { revision })
+                      : t("os.snapshots.previewing")
                     : t("os.snapshots.restore"),
                 ),
-                restoreTarget === id
+                isTarget
                   ? h(
                       "button",
                       {
                         className: "dsh-env-link",
                         type: "button",
-                        onClick: () => setRestoreTarget(""),
+                        disabled: snapshotBusy,
+                        onClick: cancelRestore,
                       },
                       t("os.snapshots.cancel"),
+                    )
+                  : null,
+                previewReady
+                  ? h(
+                      "div",
+                      {
+                        "data-testid": `os-snapshot-preview-${restoreScope}-${revision}`,
+                        className: "dsh-env-muted",
+                        style: {
+                          width: "100%",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: "2px",
+                        },
+                      },
+                      h(
+                        "div",
+                        null,
+                        previewEmpty
+                          ? t("os.snapshots.previewEmpty")
+                          : t("os.snapshots.preview", {
+                              set: previewSet,
+                              unset: previewUnset,
+                              skipped: previewSkipped,
+                            }),
+                      ),
+                      previewWarnings.length > 0
+                        ? h(
+                            "div",
+                            null,
+                            t("os.snapshots.warnings", {
+                              detail: previewWarnings.slice(0, 3).join("; "),
+                            }),
+                          )
+                        : null,
+                      previewEmpty ? null : h("div", null, t("os.snapshots.confirmHint")),
                     )
                   : null,
               );

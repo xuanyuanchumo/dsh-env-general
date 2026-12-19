@@ -1446,3 +1446,11 @@ available → installing → installed → (mismatch | corrupted)
 - **FR-SAFE-18（R11 POSIX 边界）**：写 profile 前须先 `lstat` 判定存在性；已存在路径（含符号链接）必须 `realpath` 解析真实目标，悬空链接或真实目标消失时拒绝写入并报 `E_PROVIDER_FAILED`；已有文件须保留原权限位（新文件默认 `0600`），临时文件与回滚恢复使用相同权限位。
 - **FR-SAFE-19（R12 用户目录顺序劫持）**：PATH 报告须识别位于用户家目录之下的目录段；当其位于首个系统关键目录之前时追加 `user-directory` 与 `hijack-order` 发现并把风险升为 `high`；位于系统目录之后不产生该发现，已由其他风险类型标记的段不重复报告；`homeDir` 可注入以便测试。
 - **FR-SAFE-20（R13 姿态与边界登记）**：`HardeningLayers` 扩展为 7 层（新增 `snapshotEncryption`、`snapshotRestore`），`dataDir` 不可用时对应层显示 `false` 且恢复显式报错；面板安全条显示“纵深 N/7”；不可由用户态消除的边界（管理员绕过、同用户密钥可读、Windows ACL 尽力、跨主机共享盘、旧 v1 明文保留期、恢复时内存明文、非家目录启发式上限）须在研究、需求、设计、实现、测试与审计文档中如实登记。
+
+## 附录 G：v0.9.74 快照密钥/恢复预览/写入门禁需求增补（R14–R18）
+
+- **FR-SAFE-21（R14 快照密钥加固与旧明文迁移）**：快照目录须在创建后以 `lstat` 拒绝符号链接/非目录；密钥读取须拒绝符号链接与非普通文件、POSIX 上对宽于 `0600` 的权限尽力收紧、并以 `O_NOFOLLOW` 打开后二次校验类型；须提供 `migrateLegacySnapshots(dataDir, scope, key?)` 把同 scope 的 v1 明文快照原子重加密为 v2（逐条尽力，失败保留可读 v1），且 `writeOsSnapshot` 在分配新 revision 前自动迁移；v1 读取兼容保留。
+- **FR-SAFE-22（R15 跨平台恢复拒绝与 dry-run 预览）**：`restoreOsSnapshot(scope, revision?, options?)` 须在读取当前 OS 前校验 `record.platform === deps.platform`，不一致抛 `E_VALUE_INVALID`（`reason: "snapshot-platform"`）；`SystemRestoreOptions { dryRun?: boolean }` 与 `SystemRestoreReport { dryRun?, changes?: { set, unset } }` 须为向后兼容的可选扩展；`dryRun: true` 复用锁/计划/门禁校验并返回 `restored: false`、键名列表与告警，不得写 OS 或写前快照；`env_os action=restore` 透传 `dryRun`，未传时仍以两参调用服务。
+- **FR-SAFE-23（R16 写入重复/冲突键与 PATH 写时告警）**：`guardSystemWrite` 须按平台大小写规则拒绝同一写入内的重复 set 键、重复 unset 键及 set/unset 同键冲突（`E_UNSAFE_WRITE`，`duplicate-key`/`conflicting-key`），POSIX 大小写不同的独立键仍允许；`guardPathTransition` 须对位于首个系统关键目录之前的 staging、相对路径、用户家目录段返回 warning（不阻断合法写入）。
+- **FR-SAFE-24（R17 PATH 报告扩展感知）**：`inspectPathValue` 须支持 `env?` 与 `userDirs?` 选项；默认用户根合并家目录及平台常见用户可写环境变量（Windows `USERPROFILE/LOCALAPPDATA/APPDATA/TEMP/TMP/HOMEDRIVE+HOMEPATH`，POSIX `HOME/TMPDIR/XDG_DATA_HOME/XDG_CONFIG_HOME/DSH_HOME`）并跳过根目录；Windows `%VAR%` 与 POSIX `$VAR`/`${VAR}` 在全部引用可解析时仅作分析展开，命中用户根/staging 时按 `user-directory`/`staging-directory` 与 `hijack-order` 报告；未解析引用不得 `stat` 且不得误判为用户目录。
+- **FR-SAFE-25（R18 面板预览确认与边界登记）**：快照面板恢复须先 `dryRun` 预览再确认，展示将设置/删除/跳过脱敏数量、预览告警与恢复告警；预览为空时禁用确认；提供刷新按钮与加载失败本地化提示、错误/提示/告警可访问 testid；中英 i18n 同步新增 8 组键；`v1 明文保留期` 从接受项移除，`.reclaim` 观察→删除并发窗口与其余 R13 接受项须在研究、设计、实现、测试与审计同步登记。

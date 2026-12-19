@@ -146,14 +146,31 @@ async function harness(input: HarnessOptions = {}) {
       ];
       return scope ? all.filter((row) => row.scope === scope) : all;
     },
-    restoreOsSnapshot: async (scope: "user" | "sys", revision?: number) => ({
-      scope,
-      restored: true,
-      restoredFrom: revision ?? 1,
-      snapshot: { revision: 3, createdAt: "2026-12-18T00:00:00.000Z" },
-      warnings: [],
-      skippedRedacted: [],
-    }),
+    restoreOsSnapshot: async (
+      scope: "user" | "sys",
+      revision?: number,
+      restoreOptions?: { dryRun?: boolean },
+    ) => {
+      if (restoreOptions?.dryRun === true) {
+        return {
+          scope,
+          restored: false,
+          restoredFrom: revision ?? 1,
+          dryRun: true,
+          changes: { set: ["EDITOR"], unset: ["OLD"] },
+          warnings: [],
+          skippedRedacted: [],
+        };
+      }
+      return {
+        scope,
+        restored: true,
+        restoredFrom: revision ?? 1,
+        snapshot: { revision: 3, createdAt: "2026-12-18T00:00:00.000Z" },
+        warnings: [],
+        skippedRedacted: [],
+      };
+    },
   });
   const tool = envTools(ctx, options).find((row) => row.name === "env_os");
   const run = (args: Record<string, unknown>, exec: unknown = {}) =>
@@ -533,6 +550,21 @@ describe("env_os snapshots and restore", () => {
     });
     const restored = await run({ action: "restore", scope: "user", revision: 2 });
     expect(restored).toMatchObject({ scope: "user", restored: true, restoredFrom: 2 });
+    expect(inventory).not.toHaveBeenCalled();
+    await core.dispose();
+  });
+
+  it("passes dryRun to restoreOsSnapshot for previews without applying", async () => {
+    const { run, core, inventory } = await harness();
+    const preview = await run({ action: "restore", scope: "user", revision: 2, dryRun: true });
+    expect(preview).toMatchObject({
+      scope: "user",
+      restored: false,
+      restoredFrom: 2,
+      dryRun: true,
+      changes: { set: ["EDITOR"], unset: ["OLD"] },
+    });
+    expect(preview.snapshot).toBeUndefined();
     expect(inventory).not.toHaveBeenCalled();
     await core.dispose();
   });

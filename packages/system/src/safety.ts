@@ -171,6 +171,43 @@ export function guardSystemWrite(
   const windows = windowsOf(platform);
   const warnings: string[] = [];
 
+  // R16: one logical key may appear only once per write. On Windows the map is
+  // case-insensitive, so `PATH` and `Path` in the same write are rejected.
+  const setIds = new Map<string, string>();
+  for (const key of Object.keys(changes.set)) {
+    const id = keyId(key, windows);
+    const previous = setIds.get(id);
+    if (previous !== undefined) {
+      throw new EnvError(
+        ErrorCode.unsafeWrite,
+        `refusing to write duplicate key ${previous} and ${key} in the same write`,
+        { details: { reason: "duplicate-key", keys: [previous, key] } },
+      );
+    }
+    setIds.set(id, key);
+  }
+  const unsetIds = new Map<string, string>();
+  for (const key of changes.unset) {
+    const id = keyId(key, windows);
+    const previous = unsetIds.get(id);
+    if (previous !== undefined) {
+      throw new EnvError(
+        ErrorCode.unsafeWrite,
+        `refusing to unset duplicate key ${previous} and ${key} in the same write`,
+        { details: { reason: "duplicate-key", keys: [previous, key] } },
+      );
+    }
+    const setKey = setIds.get(id);
+    if (setKey !== undefined) {
+      throw new EnvError(
+        ErrorCode.unsafeWrite,
+        `refusing to set and unset ${setKey} in the same write`,
+        { details: { reason: "conflicting-key", key: setKey } },
+      );
+    }
+    unsetIds.set(id, key);
+  }
+
   for (const key of Object.keys(changes.set)) {
     assertSafeKey(key);
     const value = changes.set[key]!;
@@ -293,6 +330,15 @@ function isAbsolutePosix(segment: string): boolean {
   return /^\$(?:\{HOME\}|HOME|DSH_[A-Z0-9_]+)[/\\]/.test(segment);
 }
 
+/** Remove one matching pair of surrounding quotes from a PATH segment. */
+function stripQuotes(segment: string): string {
+  const quoted =
+    segment.length > 1 &&
+    ((segment.startsWith('"') && segment.endsWith('"')) ||
+      (segment.startsWith("'") && segment.endsWith("'")));
+  return quoted ? segment.slice(1, -1) : segment;
+}
+
 function guardPathTransition(
   platform: NodeJS.Platform,
   before: Readonly<Record<string, string>>,
@@ -373,6 +419,7 @@ function guardPathTransition(
   }
 
   const critical = windows ? WINDOWS_CRITICAL_SEGMENTS : POSIX_CRITICAL_SEGMENTS;
+  const criticalIds = new Set(critical.map((segment) => normalizeSegment(segment, windows)));
   const nextIds = new Set(nextSegments.map((segment) => normalizeSegment(segment, windows)));
   for (const segment of critical) {
     const id = normalizeSegment(segment, windows);
@@ -380,6 +427,28 @@ function guardPathTransition(
       throw new EnvError(ErrorCode.unsafeWrite, "refusing to remove a system directory from PATH", {
         details: { reason: "path-critical-segment", segment },
       });
+    }
+  }
+
+  // R16: surface risky segments that stay ahead of the first system directory
+  // so the caller can repair the ordering; the write itself is not blocked.
+  const firstSystemIndex = nextSegments.findIndex((segment) =>
+    criticalIds.has(normalizeSegment(segment, windows)),
+  );
+  if (firstSystemIndex > 0) {
+    const systemSegment = nextSegments[firstSystemIndex]!;
+    const home = homedir();
+    for (const segment of nextSegments.slice(0, firstSystemIndex)) {
+      const bare = stripQuotes(segment);
+      if (isStaging(bare, windows)) {
+        warnings.push(
+          `PATH entry ${segment} is a shared staging directory ahead of ${systemSegment}`,
+        );
+      } else if (relativeKind(bare, windows)) {
+        warnings.push(`PATH entry ${segment} is relative and precedes ${systemSegment}`);
+      } else if (home && isWithinDirectory(bare, home, windows)) {
+        warnings.push(`PATH entry ${segment} is user-controlled and precedes ${systemSegment}`);
+      }
     }
   }
 
@@ -498,6 +567,109 @@ function criticalSegmentIds(windows: boolean): Set<string> {
   return new Set(list.map((segment) => normalizeSegment(segment, windows)));
 }
 
+function readEnvValue(
+  env: Readonly<Record<string, string | undefined>>,
+  name: string,
+  windows: boolean,
+): string | undefined {
+  if (Object.prototype.hasOwnProperty.call(env, name)) return env[name];
+  if (!windows) return undefined;
+  const lower = name.toLowerCase();
+  for (const key of Object.keys(env)) {
+    if (key.toLowerCase() === lower) return env[key];
+  }
+  return undefined;
+}
+
+/**
+ * Expand `%VAR%` (Windows) or `$VAR`/`${VAR}` (POSIX) references for analysis
+ * only. Returns `undefined` when any reference is unresolved, so callers never
+ * classify a partially expanded path.
+ */
+function expandForInspection(
+  segment: string,
+  windows: boolean,
+  env: Readonly<Record<string, string | undefined>>,
+): string | undefined {
+  if (windows) {
+    if (!segment.includes("%")) return segment;
+    let unresolved = false;
+    const expanded = segment.replace(/%([^%]+)%/g, (match, name: string) => {
+      const value = readEnvValue(env, name, true);
+      if (value === undefined) {
+        unresolved = true;
+        return match;
+      }
+      return value;
+    });
+    return unresolved ? undefined : expanded;
+  }
+  if (!segment.includes("$")) return segment;
+  let unresolved = false;
+  const expanded = segment.replace(
+    /\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/g,
+    (match, braced: string | undefined, bare: string | undefined) => {
+      const value = env[String(braced ?? bare)];
+      if (value === undefined) {
+        unresolved = true;
+        return match;
+      }
+      return value;
+    },
+  );
+  return unresolved ? undefined : expanded;
+}
+
+/**
+ * User-writable roots used by the PATH report. Explicit `userDirs` extend the
+ * home directory without consulting the ambient environment; otherwise common
+ * OS temp/profile variables are added so TEMP outside HOME is still recognized.
+ */
+function collectUserRoots(
+  options: {
+    homeDir?: string;
+    userDirs?: readonly string[];
+    env?: Readonly<Record<string, string | undefined>>;
+  },
+  windows: boolean,
+  env: Readonly<Record<string, string | undefined>>,
+): string[] {
+  const raw: (string | undefined)[] = [options.homeDir ?? homedir()];
+  if (options.userDirs !== undefined) {
+    raw.push(...options.userDirs);
+  } else if (windows) {
+    raw.push(
+      readEnvValue(env, "USERPROFILE", true),
+      readEnvValue(env, "LOCALAPPDATA", true),
+      readEnvValue(env, "APPDATA", true),
+      readEnvValue(env, "TEMP", true),
+      readEnvValue(env, "TMP", true),
+    );
+    const drive = readEnvValue(env, "HOMEDRIVE", true);
+    const homePath = readEnvValue(env, "HOMEPATH", true);
+    if (drive && homePath) raw.push(`${drive}${homePath}`);
+  } else {
+    raw.push(
+      readEnvValue(env, "HOME", false),
+      readEnvValue(env, "TMPDIR", false),
+      readEnvValue(env, "XDG_DATA_HOME", false),
+      readEnvValue(env, "XDG_CONFIG_HOME", false),
+      readEnvValue(env, "DSH_HOME", false),
+    );
+  }
+  const seen = new Set<string>();
+  const roots: string[] = [];
+  for (const value of raw) {
+    if (!value || !value.trim()) continue;
+    const id = normalizeSegment(value, windows);
+    if (!id || id === "/" || id === "\\" || /^[a-z]:[\\/]?$/.test(id)) continue;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    roots.push(value);
+  }
+  return roots;
+}
+
 /**
  * Inspect one PATH value without returning secrets or the full value.
  *
@@ -509,10 +681,11 @@ function criticalSegmentIds(windows: boolean): Set<string> {
  *
  * - `linked-directory`: the directory is a symlink/junction, so its target can
  *   be swapped outside the plugin's control;
- * - `user-directory`: a directory under the user's home appears before the
- *   first system directory. It is normally an ordinary absolute directory, yet
- *   the same user (or anything running as that user) can drop a shadowing
- *   binary into it;
+ * - `user-directory`: a directory under the user's home or another
+ *   user-writable root (including fully expanded `%VAR%`/`$VAR` segments)
+ *   appears before the first system directory. It is normally an ordinary
+ *   absolute directory, yet the same user (or anything running as that user)
+ *   can drop a shadowing binary into it;
  * - `hijack-order`: a risky segment (relative, staging, world-writable, linked
  *   or user-owned) appears before the first system directory, so a hostile
  *   binary there would win name resolution. The report only flags it; it never
@@ -521,7 +694,15 @@ function criticalSegmentIds(windows: boolean): Set<string> {
 export async function inspectPathValue(
   platform: NodeJS.Platform,
   value: string,
-  options: { statPath?: StatPath; limits?: SafetyLimits; homeDir?: string } = {},
+  options: {
+    statPath?: StatPath;
+    limits?: SafetyLimits;
+    homeDir?: string;
+    /** Additional user-writable roots; replaces environment-derived roots. */
+    userDirs?: readonly string[];
+    /** Environment used to expand variable references; defaults to process.env. */
+    env?: Readonly<Record<string, string | undefined>>;
+  } = {},
 ): Promise<PathInspection> {
   const limits = options.limits ?? DEFAULT_SAFETY_LIMITS;
   const windows = windowsOf(platform);
@@ -530,7 +711,8 @@ export async function inspectPathValue(
   const findings: PathFinding[] = [];
   const risky: { index: number; detail: string; code: PathFindingCode }[] = [];
   const userOwned: { index: number; segment: string }[] = [];
-  const home = options.homeDir ?? homedir();
+  const env = options.env ?? process.env;
+  const userRoots = collectUserRoots(options, windows, env);
   const seen = new Set<string>();
   const duplicates = new Set<string>();
   const critical = criticalSegmentIds(windows);
@@ -545,7 +727,7 @@ export async function inspectPathValue(
       segment.length > 1 &&
       ((segment.startsWith('"') && segment.endsWith('"')) ||
         (segment.startsWith("'") && segment.endsWith("'")));
-    const bare = quoted ? segment.slice(1, -1) : segment;
+    const bare = stripQuotes(segment);
     if (relativeKind(bare, windows)) {
       findings.push({ code: "relative-segment", detail: segment });
       risky.push({ index, detail: segment, code: "relative-segment" });
@@ -561,8 +743,20 @@ export async function inspectPathValue(
       findings.push({ code: "staging-directory", detail: segment });
       risky.push({ index, detail: segment, code: "staging-directory" });
     }
-    if (windows ? bare.includes("%") : bare.includes("$")) {
-      // The literal directory cannot be stat'ed before expansion.
+    if (hasExpansion(bare, windows)) {
+      // R17: never stat the literal reference, but classify it when every
+      // variable expands cleanly so `%USERPROFILE%\bin` or `$HOME/bin` before
+      // a system directory is still reported as user-controlled.
+      const expanded = expandForInspection(bare, windows, env);
+      if (expanded !== undefined) {
+        if (!isStaging(bare, windows) && isStaging(expanded, windows)) {
+          findings.push({ code: "staging-directory", detail: segment });
+          risky.push({ index, detail: segment, code: "staging-directory" });
+        }
+        if (userRoots.some((root) => isWithinDirectory(expanded, root, windows))) {
+          userOwned.push({ index, segment });
+        }
+      }
       continue;
     }
     try {
@@ -578,7 +772,7 @@ export async function inspectPathValue(
           findings.push({ code: "linked-directory", detail: segment });
           risky.push({ index, detail: segment, code: "linked-directory" });
         }
-        if (home && isWithinDirectory(bare, home, windows)) {
+        if (userRoots.some((root) => isWithinDirectory(bare, root, windows))) {
           userOwned.push({ index, segment });
         }
       }

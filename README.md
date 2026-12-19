@@ -6,7 +6,7 @@
 
 DeepSeek Harness（DSH）的统一环境与运行时管理器。用一个插件管理六层作用域的环境变量，以及 Node、npm、pnpm、Python、Java、Maven、Go、Rust 等运行时的版本安装与切换。
 
-> 当前状态：**v0.9.73 残余边界收敛（R8–R13 安全冗余）**。在 v0.9.72 系统级安全冗余之上，本轮继续收敛登记边界：快照 v2 使用 AES-256-GCM + AAD 静态加密并绑定元数据（每数据目录 `snapshot.key` 0600/wx 创建、已有 v2 而缺密钥拒绝重铸、临时文件+硬链接原子发布、legacy v1 明文兼容）；新增快照恢复闭环（`restoreOsSnapshot` 锁内读取→门禁→`restore:<rev>` 写前快照→provider→失败回滚，`osSnapshots` 元数据列表，`env_os snapshots|restore`，系统环境页安全条 `os-snapshots-toggle` 面板与两击确认恢复）；写锁回收新增 `.reclaim` 独占令牌与二次观察；POSIX profile 写入 lstat-first 拒绝悬空链接并保留原权限位；PATH 报告新增 `user-directory` 顺序劫持发现，`hardening` 扩展为 7 层（纵深 N/7）；R13 接受项（管理员/同用户密钥/Windows ACL/跨主机/`dataDir` 降级/v1 保留期/内存明文/启发式上限）如实登记。宿主版本仍只声明下限 `>=0.2.3-alpha.2`、不限制上界并由能力探测兜底；本地 1187 个测试 / 87 文件通过（Windows 上 system 2 例 POSIX 专属跳过；`pnpm gate` 通过；沙箱 90/90、工具卡片 17/17、真机只读 24/24、真实配置 11/11、单包与 GitHub 包装配各 4/4、首屏 `errors=0`（summary 中位 23.5 ms / 完整 387.7 ms）），详见测试报告 §2.90；安全模型与残余风险见 [系统环境变量与PATH注入安全研究](./docs/research/10-系统环境变量与PATH注入安全研究.md)，修复回执见 [审计报告 §128](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)；npm `dsh-env-general@0.9.73` 已发布（shasum `3204aa5cea866fd7495542b25575dcf58452f673`）并经 `e2e:npm-package` 4/4 复验；GitHub Release `v0.9.73` 非草稿，三附件齐全且 `SHA256SUMS.txt` 与附件一致（tgz `80e80a89…ca17d`、github-package `a2b2d39d…62c11`）。
+> 当前状态：**v0.9.74 生命周期加固（R14–R18 安全冗余）**。在 v0.9.73 加密快照与恢复闭环之上，本轮继续收敛登记边界：快照密钥读取拒绝符号链接并以 `O_NOFOLLOW` 打开、POSIX 宽权限收紧为 `0600`；旧 v1 明文快照在同 scope 下次写入前自动重加密迁移为 v2（`migrateLegacySnapshots` 可显式迁移）；`restoreOsSnapshot` 在读取当前 OS 前拒绝跨平台快照，并支持 `dryRun: true` 无写入预览（返回将设置/删除/跳过脱敏的键名与告警）；写入门禁拒绝同一写入内的重复/冲突逻辑键（含 Windows `PATH`/`Path`）并对 PATH 系统目录前置的 staging/相对/用户目录段给出写时告警；PATH 报告支持 `env`/`userDirs`，能识别完整展开的 `%USERPROFILE%`/`$HOME` 与环境派生的用户可写根；系统环境页快照管理改为“预览→确认”，新增刷新、预览计数、恢复告警与跳过脱敏键展示。`v1 明文保留期` 已从接受项移除；管理员绕过、同用户密钥可读、Windows ACL、跨主机共享盘、`dataDir` 降级、恢复时内存明文与 `.reclaim` 观察→删除并发窗口继续如实登记。宿主版本仍只声明下限 `>=0.2.3-alpha.2`、不限制上界并由能力探测兜底；本地 1200 个测试 / 87 文件通过（Windows 上 system 5 例 POSIX 专属跳过；`pnpm gate` 通过；沙箱 91/91、工具卡片 17/17、真机只读 24/24、真实配置 11/11、单包与 GitHub 包装配各 4/4、首屏 `errors=0`），详见测试报告 §2.91；安全模型与残余风险见 [系统环境变量与PATH注入安全研究](./docs/research/10-系统环境变量与PATH注入安全研究.md)，修复回执见 [审计报告 §129](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)。
 >
 > 历史 npm 包说明：`dsh-env-core/system/runtime/tools/client` 五个 0.9.4 实现层包与 `dsh-env-general@0.9.4` 已 `deprecate` 并指向 `dsh-env-general@latest`。npm 自服务 `unpublish` 对超过 72 小时且存在 dependents/周下载 >300 的包返回 422 `{"success":false}`；本轮已通过网页登录 + WebAuthn 2FA 实测确认该策略阻塞；2026-12-16 已由账号所有者通过 npm support 表单提交删除请求并收到受理提示，等待 npm 邮件回复（见审计报告 §117.3），不会绕过 registry 策略。
 
@@ -32,7 +32,7 @@ DSH 的 profile、项目与会话各自有环境需求，但环境变量和运�
 | 运行时   | 适配器模式：native / nvm / sdkman / pyenv / gvm / rustup，统一 `list / install / remove / use / detect`；一个主安装根加多个只读附加根、每版本安装路径可见，切换写 home + 辅助变量 + PATH，PATH 分段探测、版本识别与冲突标记、读回校验与自动回滚 |
 | 密钥     | `ref` 值只存 vault refId，明文由 `ctx.credentials` 在写入/导出/显示时短暂解析                                                                                                                                                                   |
 | 前端     | 左侧边栏「环境与运行时」入口；同源回环 API，只转发已注册工具；PATH 页签可勾选探测来源                                                                                                                                                           |
-| 测试     | 1187 个单元/集成测试 + 五包覆盖率阈值；真实 Chrome 首屏基准 + 沙箱 E2E + 真实 Web 工具卡片 E2E + 真机只读校验 + 打包产物装配                                                                                                                      |
+| 测试     | 1200 个单元/集成测试 + 五包覆盖率阈值；真实 Chrome 首屏基准 + 沙箱 E2E + 真实 Web 工具卡片 E2E + 真机只读校验 + 打包产物装配                                                                                                                      |
 | 版本     | 根目录 `VERSION` 单一来源，`pnpm version:check` 校验全部包                                                                                                                                                                                      |
 | 技术栈   | Vite+ 单链 + Node 24 + TypeScript 7 + Vitest 5                                                                                                                                                                                                  |
 
@@ -82,8 +82,8 @@ packages/
 pnpm install
 pnpm engine:check     # Node >=24.11.0；gate 首步也会执行
 pnpm -r run check     # 每个包格式 + Lint + 类型
-pnpm -r run test      # 1187 个测试
-pnpm test:coverage    # 1187 个测试 + 分包含覆盖率阈值
+pnpm -r run test      # 1200 个测试
+pnpm test:coverage    # 1200 个测试 + 分包含覆盖率阈值
 pnpm eol:check        # 校验 LF；.bat/.cmd 允许 CRLF
 pnpm docs:check       # 对照覆盖率和测试数，校验文档硬数字
 pnpm -r run build     # vp pack + tsc 声明
@@ -114,7 +114,7 @@ pnpm package:npm      # 生成唯一公开包 dist/dsh-env-general-<version>.tgz
 
 ## 安装
 
-桌面端与网页端共用 profile 机制。当前发布版本为 `0.9.68`，推荐直接安装唯一公开包：
+桌面端与网页端共用 profile 机制。当前发布版本为 `0.9.74`，推荐直接安装唯一公开包：
 
 ```bash
 # 桌面端

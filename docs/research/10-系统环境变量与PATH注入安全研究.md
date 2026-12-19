@@ -377,5 +377,38 @@ v0.9.71 把“安全管理环境变量与 PATH”从**约定**变成**可执行�
 - 恢复路径：`snapshots` 元数据 → 显式选择 revision → `restoreOsSnapshot` 重新过门禁/锁/写前快照 → `SystemRestoreReport`；脱敏凭据、受保护变量与 PATH 均有安全跳过规则；工具与面板双入口。
 - 读取侧：默认链接探测（R6）、顺序劫持报告（R7）、用户目录前置（R12）、9 类发现码、7 层姿态（`hardening`）。
 - 仍不可消除的边界（R5 管理员绕过、同用户密钥可读、Windows ACL、跨主机共享盘、`dataDir` 降级、旧 v1 明文保留期、内存明文、非家目录启发式上限）在 §12.7 如实登记，不用代码制造虚假的安全感。
+- v0.9.74 继续把生命周期推进一层：旧明文快照在同 scope 下次写入时自动迁移为加密 v2（R14）、密钥读取拒绝链接并收紧权限、恢复拒绝跨平台快照并提供无写入 dry-run 预览（R15）、写入门禁拒绝同一写入内的重复/冲突键并对 PATH 前置风险给出写时告警（R16）、PATH 报告识别完整展开的用户目录与环境派生用户可写根（R17），并把 UI 恢复改为先预览后确认（R18）。
 
 安全冗余的核心不是“多加几个 if”，而是**每一层都能独立阻止一类灾难，并且失败时留下可诊断、可回滚、可验证的状态**。
+
+## 14. v0.9.74 快照密钥/旧明文、恢复预览与写入门禁收敛（R14–R18）
+
+### 14.1 R14 快照密钥加固与旧明文迁移（`system/snapshot.ts`）
+
+- `ensureSnapshotDir` 在 `mkdir` 后 `lstat` 目录，拒绝把 `os-snapshots` 做成符号链接或非目录。
+- `readSnapshotKeyMaterial` 先 `lstat` 拒绝符号链接/非普通文件；POSIX 下 `mode & 0o077` 非零时尽力收紧为 `0600`；随后 POSIX 以 `O_NOFOLLOW` 打开句柄并再次校验文件类型，消除 `lstat → open` 的链接替换窗口；内容仍由 `parseSnapshotKey` 校验。`loadOrCreateSnapshotKey` 的 `EEXIST` 并发回读走同一加固路径。
+- 新增 `migrateLegacySnapshots(dataDir, scope, key?)`：逐条解析 v1 明文记录，以数据目录密钥重加密为 v2 信封（保留 revision/公开元数据/脱敏列表），写私有临时文件 fsync 后 `rename` 原子替换；单条失败保留可读 v1 而不丢数据。`writeOsSnapshot` 分配新 revision 前对同 scope 尽力迁移（失败不阻断写入）。
+- R13 中“旧 v1 明文按剪枝淘汰”由本条收敛为“同 scope 下一次写入自动迁移为 v2”，显式调用可立即迁移；读取兼容 v1 仍保留以支持回滚旧版本。
+
+### 14.2 R15 恢复平台校验与 dry-run 预览（`system/service.ts`、`sync.ts`、`tools/env-tools.ts`）
+
+- `restoreOsSnapshot(scope, revision?, options?)` 新增 `SystemRestoreOptions { dryRun?: boolean }`；读取快照后先校验 `record.platform === deps.platform`，跨平台快照在读取当前 OS 之前即抛 `E_VALUE_INVALID`（details `reason: "snapshot-platform"`），不写 OS、不写快照。
+- `SystemRestoreReport` 新增可选 `dryRun?: boolean` 与 `changes?: { set: string[]; unset: string[] }`（仅键名无值）；无差异、预览与成功结果均带 `changes`。`dryRun: true` 复用相同的锁、计划与 `guardSystemWrite` 校验，返回 `restored: false, dryRun: true, changes`，不写 OS、不写 `restore:<rev>` 快照。
+- `env_os action=restore` 仅在 `dryRun: true` 时把第三参 `{ dryRun: true }` 传给服务，未传时保持两参调用；`SystemTarget.restoreOsSnapshot?` 签名同步扩展可选 options，旧宿主缺方法时仍结构化降级。
+- 面板恢复流程改为“预览→确认”：第一次点击发 `dryRun: true`，行内展示将设置/删除/跳过脱敏数量、预览告警与确认提示；预览为空时显示无需恢复并禁用确认；第二次点击才执行真实恢复；恢复结果展示 `warnings` 与未恢复脱敏键；新增刷新按钮 `os-snapshots-refresh`、错误/提示/告警 testid 与本地化加载失败文案。
+
+### 14.3 R16 写入门禁重复/冲突键与 PATH 写时顺序告警（`system/safety.ts`）
+
+- `guardSystemWrite` 在逐键校验前按平台大小写规则（`keyId`）检查同一写入内的重复 set 键（Windows 上含 `PATH` 与 `Path`）、重复 unset 键以及 set/unset 同键冲突；命中抛 `E_UNSAFE_WRITE`，details `reason` 为 `duplicate-key` 或 `conflicting-key`。POSIX 区分大小写键仍允许 `FOO` 与 `foo` 并存。
+- `guardPathTransition` 在关键系统目录保留检查后，对首个系统关键目录之前的段追加 write-time warning：staging 共享目录、相对路径、用户家目录（`homedir()` 下）；只告警不阻断合法写入，与报告侧 `hijack-order` 同口径。
+
+### 14.4 R17 PATH 报告扩展感知与用户目录扩展（`system/safety.ts`）
+
+- `inspectPathValue` 选项新增 `userDirs?`（显式用户可写根，替代环境派生根）与 `env?`（默认 `process.env`，便于测试隔离）；`collectUserRoots` 默认合并家目录与平台常见用户可写变量（Windows `USERPROFILE/LOCALAPPDATA/APPDATA/TEMP/TMP/HOMEDRIVE+HOMEPATH`；POSIX `HOME/TMPDIR/XDG_DATA_HOME/XDG_CONFIG_HOME/DSH_HOME`），去重并跳过空值与盘符/文件系统根，避免 `HOME=/` 造成全量误报。
+- `expandForInspection` 对 Windows `%VAR%`（大小写不敏感查找）与 POSIX `$VAR`/`${VAR}` 只做分析展开：任一引用未解析即返回 `undefined`，且永不 `stat` 字面量；完整展开后若命中用户根（如 `%USERPROFILE%\bin`、`$HOME/bin`）或 staging（展开后命中而字面量未命中）则按对应发现码与 `hijack-order` 报告。R13 的“仅家目录之下”启发式上限收窄为“家目录与常见用户可写根（含完整展开段），可用显式 `userDirs` 扩展”。
+
+### 14.5 R18 UI、测试与残余边界
+
+- 面板与 i18n：新增 `os.snapshots.{refresh,loadFailed,previewing,preview,previewEmpty,confirmHint,warnings,skipped}` 8 组中英键；快照加载失败可刷新重试，预览/恢复告警可见；预览未完成或计划为空时确认按钮禁用，取消/刷新清理预览。
+- 测试：`pnpm test:coverage` **1200 测试 / 87 文件**（core 276、system 248（Windows 243 passed / 5 skipped：5 例 POSIX 专属 `skipIf(win32)`）、runtime 385、tools 123、client 168）；覆盖率 core 95.28/88.77/95.84/96.86、system 93.82/87.00/96.21/96.36、runtime 95.39/90.45/94.83/96.46、tools 97.79/88.40/96.51/99.11、client 96.37/88.04/96.47/98.22（语句/分支/函数/行）。新增 system R14–R17 12 例（含 3 例 POSIX 专属 skip）、tools dryRun 1 例；沙箱断言扩展至 91/91。
+- 仍接受的边界（v0.9.74 更新）：R5 管理员/内核绕过、同用户密钥可读（R14 防链接替换与宽松权限，不防同用户恶意进程同时读取密钥与密文）、Windows ACL 尽力、跨主机共享盘并发、`dataDir` 不可用降级、恢复时内存明文；**v1 明文保留期已由 R14 迁移收敛，不再作为接受项**；PATH 启发式不会自动判定与用户根无关的自建普通绝对目录（可用显式 `userDirs` 扩展）。此外 `scope-lock.ts` 的 `.reclaim` 陈旧清理仍为“观察→rm”，若另一进程恰好在两次系统调用间删除旧令牌并建立新令牌，观察者可能误删新令牌；因持令牌回收还需主锁二次观察且陈旧令牌有 30 s/5 s 宽限、实际触发需同 scope 多进程同时回收，本轮继续登记为已接受边界，后续可改为带条件的所有权校验回收。

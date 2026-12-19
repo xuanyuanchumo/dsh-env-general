@@ -1,5 +1,6 @@
 import type { SettingsWriteResult } from "dsh-env-core";
 import type {
+  SystemRestoreOptions,
   SystemRestoreReport,
   SystemWrite,
   SystemWriteReport,
@@ -52,7 +53,11 @@ export interface SystemTarget {
   /** Optional values-free metadata of retained OS snapshots (R9). */
   osSnapshots?(scope?: "user" | "sys"): Promise<OsSnapshotMeta[]>;
   /** Optional guarded restore of one retained OS snapshot (R9). */
-  restoreOsSnapshot?(scope: "user" | "sys", revision?: number): Promise<SystemRestoreReport>;
+  restoreOsSnapshot?(
+    scope: "user" | "sys",
+    revision?: number,
+    options?: SystemRestoreOptions,
+  ): Promise<SystemRestoreReport>;
 }
 
 /** One value that a scope wants the OS to carry. A missing value means remove. */

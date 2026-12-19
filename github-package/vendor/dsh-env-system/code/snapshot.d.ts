@@ -122,11 +122,21 @@ export declare function loadOrCreateSnapshotKey(dataDir: string): Promise<Buffer
  */
 export declare function parseOsSnapshot(text: string, key?: Buffer): OsSnapshotRecord | undefined;
 /**
+ * Upgrade legacy plaintext (v1) snapshots of one scope to encrypted v2.
+ *
+ * Migration runs lazily before the next write of the same scope. Each record
+ * is re-encrypted with the data-directory key and replaced atomically; a file
+ * that cannot be replaced is left readable in legacy form rather than lost.
+ * Returns the number of snapshots successfully migrated.
+ */
+export declare function migrateLegacySnapshots(dataDir: string, scopeInput: OsSnapshotScope, existingKey?: Buffer): Promise<number>;
+/**
  * Persist the pre-write values of one scope and prune older revisions.
  *
- * The ciphertext is published atomically; revision allocation retries on
- * `EEXIST` so callers never overwrite an existing snapshot even if they race
- * outside the scope lock.
+ * Legacy plaintext snapshots of the same scope are migrated to encrypted v2
+ * before the new revision is allocated. The ciphertext is published
+ * atomically; revision allocation retries on `EEXIST` so callers never
+ * overwrite an existing snapshot even if they race outside the scope lock.
  */
 export declare function writeOsSnapshot(dataDir: string, input: OsSnapshotInput, options?: OsSnapshotOptions): Promise<OsSnapshotRecord>;
 /** Delete all but the newest `keep` snapshots of one scope. */

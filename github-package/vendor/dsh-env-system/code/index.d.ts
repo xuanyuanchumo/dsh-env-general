@@ -1,12 +1,12 @@
 import type { Context } from "@deepseek-ai/cordis";
 import { Config } from "./service.js";
 export { Config, EnvSystemService } from "./service.js";
-export type { ElevationDeps, EnvSystemDeps, SystemRestoreReport, SystemWrite, SystemWriteReport, TerminalReportView, TerminalSampleSummary, TerminalSamplingView, } from "./service.js";
+export type { ElevationDeps, EnvSystemDeps, SystemRestoreChanges, SystemRestoreOptions, SystemRestoreReport, SystemWrite, SystemWriteReport, TerminalReportView, TerminalSampleSummary, TerminalSamplingView, } from "./service.js";
 export { describeElevation } from "./elevation.js";
 export type { ElevationInput, ElevationMode, ElevationStatus, RelaunchBlock } from "./elevation.js";
 export { posixProfilePath, posixProfileTargets, POSIX_PROFILE_CANDIDATES, readPosix, readPosixProfiles, writePosix, writePosixProfiles, } from "./posix.js";
 export type { PosixProfileDialect, PosixProfileTarget, PosixWriteOptions } from "./posix.js";
-export { OS_SNAPSHOT_DIR, OS_SNAPSHOT_KEY_FILE, OS_SNAPSHOT_VERSION, LEGACY_OS_SNAPSHOT_VERSION, DEFAULT_SNAPSHOT_KEEP, MAX_SNAPSHOT_KEEP, snapshotDir, snapshotKeyPath, snapshotFileName, redactSnapshotBefore, loadOrCreateSnapshotKey, parseOsSnapshot, writeOsSnapshot, pruneOsSnapshots, listOsSnapshots, readOsSnapshot, readLatestOsSnapshot, planOsRestore, } from "./snapshot.js";
+export { OS_SNAPSHOT_DIR, OS_SNAPSHOT_KEY_FILE, OS_SNAPSHOT_VERSION, LEGACY_OS_SNAPSHOT_VERSION, DEFAULT_SNAPSHOT_KEEP, MAX_SNAPSHOT_KEEP, snapshotDir, snapshotKeyPath, snapshotFileName, redactSnapshotBefore, loadOrCreateSnapshotKey, migrateLegacySnapshots, parseOsSnapshot, writeOsSnapshot, pruneOsSnapshots, listOsSnapshots, readOsSnapshot, readLatestOsSnapshot, planOsRestore, } from "./snapshot.js";
 export type { OsRestorePlan, OsSnapshotChanges, OsSnapshotInput, OsSnapshotMeta, OsSnapshotOptions, OsSnapshotRecord, OsSnapshotScope, } from "./snapshot.js";
 export { OS_LOCK_DIR, DEFAULT_SCOPE_LOCK_OPTIONS, scopeLockPath, scopeReclaimPath, withScopeLock, } from "./scope-lock.js";
 export type { ScopeLockOptions } from "./scope-lock.js";

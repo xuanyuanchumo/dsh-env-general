@@ -384,6 +384,10 @@ async function main() {
       osSafety.body.data?.hardening?.valueTypeWhitelist === true &&
       osSafety.body.data?.hardening?.hijackOrder === true &&
       osSafety.body.data?.hardening?.linkDetection === true &&
+      osSafety.body.data?.hardening?.snapshots === true &&
+      osSafety.body.data?.hardening?.snapshotEncryption === true &&
+      osSafety.body.data?.hardening?.snapshotRestore === true &&
+      osSafety.body.data?.hardening?.scopeLock === true &&
       Array.isArray(osSafety.body.data?.snapshots),
     JSON.stringify(osSafety.body.data ?? osSafety.body.error),
   );
@@ -524,6 +528,21 @@ async function main() {
       (await snapshotToggle.count()) > 0 && /快照|Snapshots/.test(await snapshotToggle.first().innerText()),
       (await snapshotToggle.count()) > 0 ? await snapshotToggle.first().innerText() : "missing",
     );
+    if (await snapshotToggle.count()) {
+      await snapshotToggle.first().click({ force: true });
+      await page.waitForTimeout(300);
+      const snapshotsPanel = page.locator('[data-testid="os-snapshots-panel"]');
+      const snapshotsRefresh = page.locator('[data-testid="os-snapshots-refresh"]');
+      check(
+        "snapshot panel exposes refresh and preview workflow",
+        (await snapshotsPanel.count()) > 0 && (await snapshotsRefresh.count()) > 0,
+        (await snapshotsPanel.count()) > 0
+          ? (await snapshotsPanel.first().innerText()).slice(0, 160)
+          : "missing",
+      );
+    } else {
+      check("snapshot panel exposes refresh and preview workflow", false, "toggle missing");
+    }
   } else {
     check("system values safety bar renders", false, "system values tab not found");
   }

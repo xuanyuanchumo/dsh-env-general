@@ -27,7 +27,19 @@
  */
 
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
-import { link, mkdir, open, readFile, readdir, rm, unlink } from "node:fs/promises";
+import { constants } from "node:fs";
+import {
+  chmod,
+  link,
+  lstat,
+  mkdir,
+  open,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  unlink,
+} from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { isPathKey } from "dsh-env-core";
 import { isSecretName } from "./sanitize.js";
@@ -308,6 +320,61 @@ async function hasEncryptedSnapshots(dir: string): Promise<boolean> {
   return false;
 }
 
+async function ensureSnapshotDir(dir: string): Promise<void> {
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const info = await lstat(dir);
+  if (info.isSymbolicLink()) throw new Error("snapshot directory must not be a symlink");
+  if (!info.isDirectory()) throw new Error("snapshot directory is not a directory");
+}
+
+/**
+ * Read the key file without following links and tighten POSIX permissions.
+ *
+ * A symlinked key is rejected instead of followed so a local attacker cannot
+ * redirect key reads to another file; permissive modes are narrowed back to
+ * `0600` on a best-effort basis. Missing keys return `undefined` so callers
+ * can decide between creating one and failing closed.
+ */
+async function readSnapshotKeyMaterial(dataDir: string): Promise<Buffer | undefined> {
+  const path = snapshotKeyPath(dataDir);
+  let info;
+  try {
+    info = await lstat(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  if (info.isSymbolicLink()) throw new Error("snapshot key file must not be a symlink");
+  if (!info.isFile()) throw new Error("snapshot key file is corrupt");
+  if (process.platform !== "win32" && (info.mode & 0o077) !== 0) {
+    try {
+      await chmod(path, 0o600);
+    } catch {
+      // Best-effort tightening; the contents are still validated below.
+    }
+  }
+  const flags =
+    process.platform === "win32"
+      ? constants.O_RDONLY
+      : constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
+  let handle;
+  try {
+    handle = await open(path, flags);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ELOOP") {
+      throw new Error("snapshot key file must not be a symlink");
+    }
+    throw error;
+  }
+  try {
+    const opened = await handle.stat();
+    if (!opened.isFile()) throw new Error("snapshot key file is corrupt");
+    return parseSnapshotKey(await handle.readFile("utf8"));
+  } finally {
+    await handle.close();
+  }
+}
+
 /**
  * Load the per-directory snapshot key, creating it on first use.
  *
@@ -319,18 +386,15 @@ async function hasEncryptedSnapshots(dir: string): Promise<boolean> {
  */
 export async function loadOrCreateSnapshotKey(dataDir: string): Promise<Buffer> {
   const dir = snapshotDir(dataDir);
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  const path = snapshotKeyPath(dataDir);
-  try {
-    return parseSnapshotKey(await readFile(path, "utf8"));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
+  await ensureSnapshotDir(dir);
+  const existingKey = await readSnapshotKeyMaterial(dataDir);
+  if (existingKey !== undefined) return existingKey;
   if (await hasEncryptedSnapshots(dir)) {
     throw new Error(
       "snapshot key is missing while encrypted snapshots exist; refusing to create a new key",
     );
   }
+  const path = snapshotKeyPath(dataDir);
   const material = randomBytes(KEY_BYTES);
   const body = `${JSON.stringify({
     version: KEY_VERSION,
@@ -348,13 +412,15 @@ export async function loadOrCreateSnapshotKey(dataDir: string): Promise<Buffer> 
     return material;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    return parseSnapshotKey(await readFile(path, "utf8"));
+    const raced = await readSnapshotKeyMaterial(dataDir);
+    if (raced === undefined) throw new Error("snapshot key file is corrupt");
+    return raced;
   }
 }
 
 async function readSnapshotKeyIfPresent(dataDir: string): Promise<Buffer | undefined> {
   try {
-    return parseSnapshotKey(await readFile(snapshotKeyPath(dataDir), "utf8"));
+    return await readSnapshotKeyMaterial(dataDir);
   } catch {
     return undefined;
   }
@@ -525,11 +591,85 @@ async function writeTempAndPublish(
 }
 
 /**
+ * Replace an existing snapshot atomically via a synced temp file and rename.
+ *
+ * Used only for in-place format migration of records already owned by this
+ * module; new snapshots keep exclusive publish via {@link writeTempAndPublish}.
+ */
+async function writeTempReplace(dir: string, file: string, body: string): Promise<void> {
+  const tmp = join(dir, `.${randomUUID().slice(0, 8)}.snapshot.tmp`);
+  try {
+    await writeExclusiveFile(tmp, body);
+    await rename(tmp, file);
+  } finally {
+    try {
+      await unlink(tmp);
+    } catch {
+      // Best-effort cleanup when rename succeeded or failed before committing.
+    }
+  }
+}
+
+/**
+ * Upgrade legacy plaintext (v1) snapshots of one scope to encrypted v2.
+ *
+ * Migration runs lazily before the next write of the same scope. Each record
+ * is re-encrypted with the data-directory key and replaced atomically; a file
+ * that cannot be replaced is left readable in legacy form rather than lost.
+ * Returns the number of snapshots successfully migrated.
+ */
+export async function migrateLegacySnapshots(
+  dataDir: string,
+  scopeInput: OsSnapshotScope,
+  existingKey?: Buffer,
+): Promise<number> {
+  const scope = scopeOf(scopeInput);
+  const dir = snapshotDir(dataDir);
+  await ensureSnapshotDir(dir);
+  const key = existingKey ?? (await loadOrCreateSnapshotKey(dataDir));
+  let migrated = 0;
+  for (const revision of await existingRevisions(dir, scope)) {
+    const file = join(dir, snapshotFileName(scope, revision));
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(await readFile(file, "utf8"));
+    } catch {
+      continue;
+    }
+    if (!isLegacyRecord(parsed) || parsed.scope !== scope || parsed.revision !== revision) {
+      continue;
+    }
+    const meta: Omit<EnvelopeV2, "cipher"> = {
+      version: OS_SNAPSHOT_VERSION,
+      scope: parsed.scope,
+      platform: parsed.platform,
+      revision: parsed.revision,
+      createdAt: parsed.createdAt,
+      pid: parsed.pid,
+      reason: parsed.reason,
+      redacted: parsed.redacted,
+    };
+    const envelope: EnvelopeV2 = {
+      ...meta,
+      cipher: encryptPayload(meta, { before: parsed.before, changes: parsed.changes }, key),
+    };
+    try {
+      await writeTempReplace(dir, file, `${JSON.stringify(envelope)}\n`);
+      migrated += 1;
+    } catch {
+      // Leave the legacy record readable if it cannot be replaced right now.
+    }
+  }
+  return migrated;
+}
+
+/**
  * Persist the pre-write values of one scope and prune older revisions.
  *
- * The ciphertext is published atomically; revision allocation retries on
- * `EEXIST` so callers never overwrite an existing snapshot even if they race
- * outside the scope lock.
+ * Legacy plaintext snapshots of the same scope are migrated to encrypted v2
+ * before the new revision is allocated. The ciphertext is published
+ * atomically; revision allocation retries on `EEXIST` so callers never
+ * overwrite an existing snapshot even if they race outside the scope lock.
  */
 export async function writeOsSnapshot(
   dataDir: string,
@@ -539,8 +679,13 @@ export async function writeOsSnapshot(
   const scope = scopeOf(input.scope);
   const keep = clampKeep(options.keep);
   const dir = snapshotDir(dataDir);
-  await mkdir(dir, { recursive: true, mode: 0o700 });
+  await ensureSnapshotDir(dir);
   const key = await loadOrCreateSnapshotKey(dataDir);
+  try {
+    await migrateLegacySnapshots(dataDir, scope, key);
+  } catch {
+    // Migration is best-effort; a new encrypted revision still proceeds.
+  }
   const { values, redacted } = redactSnapshotBefore(input.before);
   const existing = await existingRevisions(dir, scope);
   let revision = (existing[0] ?? 0) + 1;

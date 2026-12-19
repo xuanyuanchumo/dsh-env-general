@@ -90,10 +90,11 @@ export type StatPath = (path: string) => Promise<{
  *
  * - `linked-directory`: the directory is a symlink/junction, so its target can
  *   be swapped outside the plugin's control;
- * - `user-directory`: a directory under the user's home appears before the
- *   first system directory. It is normally an ordinary absolute directory, yet
- *   the same user (or anything running as that user) can drop a shadowing
- *   binary into it;
+ * - `user-directory`: a directory under the user's home or another
+ *   user-writable root (including fully expanded `%VAR%`/`$VAR` segments)
+ *   appears before the first system directory. It is normally an ordinary
+ *   absolute directory, yet the same user (or anything running as that user)
+ *   can drop a shadowing binary into it;
  * - `hijack-order`: a risky segment (relative, staging, world-writable, linked
  *   or user-owned) appears before the first system directory, so a hostile
  *   binary there would win name resolution. The report only flags it; it never
@@ -103,6 +104,10 @@ export declare function inspectPathValue(platform: NodeJS.Platform, value: strin
     statPath?: StatPath;
     limits?: SafetyLimits;
     homeDir?: string;
+    /** Additional user-writable roots; replaces environment-derived roots. */
+    userDirs?: readonly string[];
+    /** Environment used to expand variable references; defaults to process.env. */
+    env?: Readonly<Record<string, string | undefined>>;
 }): Promise<PathInspection>;
 /** One scope's PATH inspection in the safety report. */
 export interface ScopePathReport extends PathInspection {
