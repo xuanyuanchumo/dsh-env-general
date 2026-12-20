@@ -186,8 +186,35 @@ describe("disk-full preflight before streaming", () => {
     expect(await readFile(target, "utf8")).toBe(body);
   });
 
-  it("skips the free-space check when the response has no content-length", async () => {
+  it("refuses a chunked response when free space is below the unknown-length reserve", async () => {
     const dir = await scratch("dsh-env-chunked-");
+    let calls = 0;
+    const base = await serve((_request, response) => {
+      calls += 1;
+      response.write("first-");
+      response.end("second");
+    });
+    const target = join(dir, "chunked.bin");
+    const url = `${base}/chunked.bin`;
+    await expect(
+      download(url, target, {
+        timeoutMs: 5_000,
+        retries: 2,
+        retryDelayMs: 1,
+        // Unknown-size responses keep a 16 MiB safety reserve.
+        diskFree: async () => 1024,
+      }),
+    ).rejects.toMatchObject({
+      code: ErrorCode.diskFull,
+      message: expect.stringContaining("size unknown, need at least 16777216 bytes free"),
+    });
+    expect(calls).toBe(1);
+    expect(await exists(target)).toBe(false);
+    expect(await exists(partialPath(url, target))).toBe(false);
+  });
+
+  it("downloads a chunked response when free-space probing is unavailable", async () => {
+    const dir = await scratch("dsh-env-chunked-unknown-");
     const base = await serve((_request, response) => {
       response.write("first-");
       response.end("second");
@@ -196,8 +223,7 @@ describe("disk-full preflight before streaming", () => {
     await expect(
       download(`${base}/chunked.bin`, target, {
         timeoutMs: 5_000,
-        // Would block a known-length body; a chunked response skips the check.
-        diskFree: async () => 0,
+        diskFree: async () => undefined,
       }),
     ).resolves.toBe("first-second".length);
     expect(await readFile(target, "utf8")).toBe("first-second");

@@ -240,3 +240,9 @@ v0.9.62 把三条“已声明但未闭环”的边界补成实现事实。其一
 - **工具与界面消费**：`env_terminal action=read` 只查询 `DSH_HOME`、`PATH` 与 `ADAPTER_COMMAND_ENV_KEYS` 的 8 个 `DSH_ENV_*_BIN`，输出到 `hostShell.launchEnvironment`；终端页以 `terminal-launch-environment` 卡片展示来源层与 `.env` 路径（不显示值），旧后端/旧宿主分别显示“未返回快照/快照不可用（reason）”。沙箱 97/97 验证卡片与 API 无 `value` 字段。
 - **归档清理边界**：`extractArchive` 的残余问题（清理失败掩盖原错、已发布安装后空 staging 清理失败被误判为解压失败）本轮收敛：可选 `remove` 注入便于稳定测试，成功发布后空目录清理失败忽略；catch 清理失败保留原错误（`EnvError` 原码/`details`/`cause` + 消息后缀；磁盘满仍 `E_DISK_FULL`；其余仍 `E_PROVIDER_FAILED`）。
 - **保持边界的残余项**：① chunked 下载无 `content-length` 时跳过盘前空间预检（无总长度无法做可靠占用预估，不臆测上限）；② 旧 `DSH_*_HOME` 变量值不自动删除（仅清理旧 PATH 引用）；③ Windows `sys`（HKLM）仍需管理员与显式开关（安全边界，用户作用域无管理员路径已闭环）；④ 启动环境快照不可变，不承诺实时反映进程内写入或后续 `.env` 变更；⑤ 发布决策（npm/GitHub Release、tag 推送）仍待用户确认，本轮沿用只推 `origin/main` + 本地 tag。
+## 13. 原始字节下载、动态文案与发布链路复核（v0.9.82 / R29）
+
+- **复核对象与结论**：桌面版 0.3.0-rc.4 宿主 API/能力契约无变化，本轮不新增任何 `@deepseek-ai/*` 依赖或能力行；`engines.dsh` 仍只声明下限 `>=0.2.3-alpha.2`，`VERIFIED_HOSTS` 保持 0.2.3-alpha.4 / 0.3.0-rc.1 / 0.3.0-rc.2 / 0.3.0-rc.4。社区知识库分层经验（core 纯函数 / runtime 传输与适配 / client 展示与 i18n、TS strict、React 18.2）继续适用，无新破坏性变更需适配。
+- **Node 24 fetch 可观测行为**：未设置 `Accept-Encoding` 时 undici 默认发送 `gzip, deflate` 并透明解压响应，同时保留压缩后的 `Content-Length`/`Content-Encoding` 头，归档校验和与盘前长度估算会失真；显式设置 `accept-encoding: identity` 可约束初始请求。`Range` 请求下 Node 24.14 会再自动追加一个 `identity`，服务端看到 `"identity, identity"`；插件统一显式设置 identity 并以逗号列表语义测试，避免依赖 Node 内部自动头行为。服务器忽略 identity 并返回压缩响应时，插件在读取正文前按 `E_NETWORK` + `details.retryable=false` 拒收，允许上层回退到其他镜像而不是重试同一错误响应。
+- **chunked 磁盘余量取舍**：没有 `Content-Length` 时无法获得精确所需字节，R29 以 16 MiB 可用空间作为安全余量，流式阶段每 4 MiB 重新采样；低于余量即 `E_DISK_FULL` 并删除 `.part`，避免耗尽卷空间后才由 ENOSPC 兜底；探测不可用（`undefined`）时关闭监控继续，不因探测能力缺失阻断下载。已知长度仍按精确长度预检，语义不变。
+- **动态文案与发布链路**：客户端在 `translateText` 单次匹配模型下需让组合句规则先于通用前缀规则；新增扫描测试覆盖全部中文模板样本。发布工作流对照 GitHub Actions 与 npm Trusted Publishing 实践补上 `pnpm gate`、目标标签检出与 `HEAD == tag^{commit}` 断言，避免“新提交配旧标签”或未经测试发布；与 R28 的归档清理边界共同形成完整生命周期证据。

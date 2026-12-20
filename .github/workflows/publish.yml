@@ -48,14 +48,15 @@ jobs:
   publish:
     if: ${{ github.event_name == 'workflow_dispatch' || vars.NPM_PUBLISH_ENABLED == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
-      # 构建使用触发本次运行的提交（dispatch 时默认分支的最新提交），
-      # 由下一步的版本断言保证它与标签版本严格一致。
+      # 构建使用触发本次运行的提交（dispatch 时为目标标签提交），
+      # 由下一步的版本与提交断言保证它与标签严格一致。
       - name: Checkout
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
+          ref: ${{ github.event.inputs.tag || github.ref }}
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -84,6 +85,10 @@ jobs:
           version="$(tr -d '[:space:]' < VERSION)"
           if [ "v$version" != "$tag" ]; then
             echo "::error::tag $tag does not match VERSION $version"
+            exit 1
+          fi
+          if [ "$(git rev-parse HEAD)" != "$(git rev-parse "${tag}^{commit}")" ]; then
+            echo "::error::tag $tag does not point at the checked-out commit"
             exit 1
           fi
           echo "PACKAGE_VERSION=$version" >> "$GITHUB_ENV"

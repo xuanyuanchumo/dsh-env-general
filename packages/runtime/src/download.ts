@@ -15,6 +15,16 @@ import type { SourceSignatureSpec } from "./types.js";
 
 const execFileAsync = promisify(execFile);
 
+/**
+ * Free-space reserve for chunked responses whose total size is unknown.
+ * Known-length downloads compare against the announced length; unknown ones
+ * keep this safety margin so a response without Content-Length cannot consume
+ * the last bytes of the destination volume before failing.
+ */
+const UNKNOWN_LENGTH_FREE_RESERVE_BYTES = 16 * 1024 * 1024;
+/** Bytes written between free-space probes during an unknown-length transfer. */
+const DISK_MONITOR_INTERVAL_BYTES = 4 * 1024 * 1024;
+
 /** Hash one file with SHA-256. */
 export async function sha256File(file: string): Promise<string> {
   const hash = createHash("sha256");
@@ -99,7 +109,9 @@ function retryable(error: unknown): boolean {
   if (!(error instanceof EnvError)) return false;
   if (error.code === ErrorCode.aborted) return false;
   if (error.code !== ErrorCode.network) return false;
-  const status = (error.details as { status?: unknown } | undefined)?.status;
+  const details = error.details as { status?: unknown; retryable?: unknown } | undefined;
+  if (details?.retryable === false) return false;
+  const status = details?.status;
   if (typeof status === "number" && status !== 429 && status < 500) return false;
   return true;
 }
@@ -442,10 +454,12 @@ async function downloadOnce(
     const request = async (from: number): Promise<Response> => {
       watchdog.reset();
       try {
+        const headers: Record<string, string> = { "accept-encoding": "identity" };
+        if (from > 0) headers.range = `bytes=${from}-`;
         const response = await fetch(url, {
           signal,
           redirect: "follow",
-          headers: from > 0 ? { range: `bytes=${from}-` } : undefined,
+          headers,
         });
         watchdog.reset();
         return response;
@@ -487,13 +501,24 @@ async function downloadOnce(
       start = 0;
     }
 
+    const encoding = response.headers.get("content-encoding")?.trim().toLowerCase();
+    if (encoding && encoding !== "identity") {
+      await response.body?.cancel();
+      throw new EnvError(
+        ErrorCode.network,
+        `download refused compressed response for ${basename(url)}: content-encoding ${encoding} (raw archive bytes required)`,
+        { details: { status: response.status, contentEncoding: encoding, retryable: false } },
+      );
+    }
+
     const length = Number(response.headers.get("content-length") ?? "0") || undefined;
     const total = length === undefined ? undefined : start + length;
     // Fail fast when the announced body cannot fit on the destination volume:
     // a full disk is decided, not flaky, so it must not enter the retry loop or
     // make every configured mirror repeat the same doomed transfer. Unknown
-    // length (chunked) and unknown free space fall through to the streaming
-    // ENOSPC mapping below.
+    // length (chunked) requires a safety reserve instead and keeps probing as
+    // bytes arrive, so it cannot consume the last bytes of the volume either.
+    let monitorDisk = false;
     if (length !== undefined) {
       const free = await freeSpace;
       if (free !== undefined && free < length) {
@@ -503,12 +528,29 @@ async function downloadOnce(
           `not enough disk space for ${basename(url)}: need ${length} bytes, ${Math.max(0, Math.floor(free))} free`,
         );
       }
+    } else {
+      const free = await freeSpace;
+      if (free !== undefined && free < UNKNOWN_LENGTH_FREE_RESERVE_BYTES) {
+        await response.body?.cancel();
+        throw new EnvError(
+          ErrorCode.diskFull,
+          `not enough disk space for ${basename(url)}: size unknown, need at least ${UNKNOWN_LENGTH_FREE_RESERVE_BYTES} bytes free, ${Math.max(0, Math.floor(free))} free`,
+        );
+      }
+      monitorDisk = free !== undefined;
     }
     const body = Readable.fromWeb(response.body as Parameters<typeof Readable.fromWeb>[0]);
     const cap =
       options.maxBytes !== undefined && options.maxBytes > 0 ? options.maxBytes : undefined;
+    const probeDisk = options.diskFree ?? defaultDiskFree;
+    const unknownLengthDiskFull = (free: number): EnvError =>
+      new EnvError(
+        ErrorCode.diskFull,
+        `not enough disk space for ${basename(url)}: size unknown, need at least ${UNKNOWN_LENGTH_FREE_RESERVE_BYTES} bytes free, ${Math.max(0, Math.floor(free))} free`,
+      );
     let received = start;
     let lastReport = 0;
+    let lastDiskProbe = start;
     const transform = new Transform({
       transform(chunk: Buffer, _encoding, callback) {
         watchdog.reset();
@@ -522,7 +564,30 @@ async function downloadOnce(
           lastReport = now;
           options.onProgress(received, total);
         }
-        callback(null, chunk);
+        if (!monitorDisk || received - lastDiskProbe < DISK_MONITOR_INTERVAL_BYTES) {
+          callback(null, chunk);
+          return;
+        }
+        lastDiskProbe = received;
+        void Promise.resolve()
+          .then(() => probeDisk(dirname(part)))
+          .then(
+            (free) => {
+              if (free === undefined) {
+                monitorDisk = false;
+                callback(null, chunk);
+                return;
+              }
+              callback(
+                free < UNKNOWN_LENGTH_FREE_RESERVE_BYTES ? unknownLengthDiskFull(free) : null,
+                chunk,
+              );
+            },
+            () => {
+              monitorDisk = false;
+              callback(null, chunk);
+            },
+          );
       },
     });
     try {
@@ -538,6 +603,10 @@ async function downloadOnce(
           ErrorCode.valueInvalid,
           `download exceeded ${error.cap} bytes for ${basename(url)}; raise downloadMaxBytes or fix the source`,
         );
+      }
+      if (error instanceof EnvError && error.code === ErrorCode.diskFull) {
+        await removeFile(part).catch(() => undefined);
+        throw error;
       }
       if (watchdog.timedOut()) throw stalled();
       if (options.signal?.aborted) throw new EnvError(ErrorCode.aborted, "download aborted");

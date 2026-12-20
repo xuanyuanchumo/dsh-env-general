@@ -535,7 +535,7 @@ export function createApp(ui: Ui, parts: ClientParts) {
       setModal({
         kind: "confirm",
         title: `更新 ${row.displayName || row.id}`,
-        message: `将安装 ${target}（已安装则直接切换），并把 ${scope} 切换到该版本。当前 ${update.current || "版本"} 会保留，可随时切回；写入后仍按版本探测校验，失败自动回滚。`,
+        message: `将安装 ${target}（已安装则直接切换），并把 ${scope} 切换到该版本。当前 ${update.current || "-"} 会保留，可随时切回；写入后仍按版本探测校验，失败自动回滚。`,
         confirmLabel: "更新并切换",
         onConfirm: async () => {
           const result = (await callTool("runtime_update", {

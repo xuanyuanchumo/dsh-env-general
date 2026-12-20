@@ -46,11 +46,13 @@ env:
 jobs:
   release:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
+          ref: ${{ github.event.inputs.tag || github.ref }}
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -75,8 +77,15 @@ jobs:
             echo "::error::tag $tag does not match VERSION $version"
             exit 1
           fi
+          if [ "$(git rev-parse HEAD)" != "$(git rev-parse "${tag}^{commit}")" ]; then
+            echo "::error::tag $tag does not point at the checked-out commit"
+            exit 1
+          fi
           echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
           echo "PACKAGE_VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Gate
+        run: pnpm gate
 
       - name: Build
         run: pnpm -r build
