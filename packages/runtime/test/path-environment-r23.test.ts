@@ -125,21 +125,29 @@ describe("runtime current version follows live OS environment", () => {
     state.sys[pathKey] = `${sysPath}${SEP}${join(spec.root, "1.2.4")}`;
 
     expect(await service.current("demo", "user")).toBe("1.2.3");
-    expect(await service.current("demo", "sys")).toBe("1.2.4");
-    expect((await service.list())[0]?.active).toBe("1.2.4");
+    if (WINDOWS) {
+      expect(await service.current("demo", "sys")).toBe("1.2.4");
+      expect((await service.list())[0]?.active).toBe("1.2.4");
+    } else {
+      // System scope is Windows-only; POSIX reports only the readable user OS env.
+      expect(await service.current("demo", "sys")).toBeUndefined();
+      expect((await service.list())[0]?.active).toBe("1.2.3");
+    }
     reads.count = 0;
     await service.list();
-    expect(reads.count).toBe(2);
+    expect(reads.count).toBe(WINDOWS ? 2 : 1);
   });
 
   it("parses a version from the family env key when PATH has no versioned segment", async () => {
-    const { service, reads } = await setup({
-      envSys: { DSH_DEMO_HOME: "3.4.5" },
-      sysPath: WINDOWS ? "C:\\Windows" : "/usr/bin",
-    });
-    expect(await service.current("demo", "sys")).toBe("3.4.5");
+    const scope = WINDOWS ? "sys" : "user";
+    const { service, reads } = await setup(
+      WINDOWS
+        ? { envSys: { DSH_DEMO_HOME: "3.4.5" }, sysPath: "C:\\Windows" }
+        : { envUser: { DSH_DEMO_HOME: "3.4.5" }, userPath: "/usr/bin" },
+    );
+    expect(await service.current("demo", scope)).toBe("3.4.5");
     reads.count = 0;
-    expect(await service.currentMany(["demo"], "sys")).toEqual({ demo: "3.4.5" });
+    expect(await service.currentMany(["demo"], scope)).toEqual({ demo: "3.4.5" });
     expect(reads.count).toBe(1);
   });
 });

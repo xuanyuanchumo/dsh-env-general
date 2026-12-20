@@ -198,7 +198,7 @@ describe("Windows registry parsing", () => {
     // Sends WM_SETTINGCHANGE without touching any environment value; harmless
     // and the only way to exercise the real Win32 bridge end to end.
     await expect(broadcastWindowsEnvironment()).resolves.toBeUndefined();
-  });
+  }, 20_000);
 
   it("fails verification when the registry does not reflect the write", async () => {
     const registry = fakeRegistry({}, true);

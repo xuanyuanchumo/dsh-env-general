@@ -6,7 +6,7 @@
 
 DeepSeek Harness（DSH）的统一环境与运行时管理器。用一个插件管理六层作用域的环境变量，以及 Node、npm、pnpm、Python、Java、Maven、Go、Rust 等运行时的版本安装与切换。
 
-> 当前状态：**v0.9.83 跨平台终端 profile 路径修复发布版（R30，含 R29）**。R29 英文界面补齐 36 类动态模板文案并新增 `i18n-templates.test.ts` 全模板样本扫描（组合计数/签名标签/更新确认/总览扫描等）；归档下载固定 `Accept-Encoding: identity` 并拒收非 identity 压缩响应，chunked 无 `content-length` 采用 16 MiB 磁盘余量预检与每 4 MiB 流式采样（不足 `E_DISK_FULL` 并清理 `.part`，探测不可用降级 ENOSPC）；`release.yml` 增加 `pnpm gate`，两个发布工作流绑定目标标签提交并断言 `HEAD == tag^{commit}`。R30 修复 `inspectTerminalProfiles` 在非 Windows 宿主以注入 `platform: "win32"` 检查时仍使用宿主 `path.join` 导致候选路径分隔符错误：`powershellProfileFiles` 增加可注入 `joinPath`（默认 `join`），终端清单在 `platform === "win32"` 分支显式传入 `win32.join`；v0.9.82 首次标签推送在 Linux `pnpm gate` 暴露该缺陷，故由 v0.9.83 取代并发布 npm `dsh-env-general@0.9.83` 与 GitHub Release `v0.9.83`（npm 0.9.82 保留为历史构建，不创建 GitHub Release）。宿主版本仍只声明下限 `>=0.2.3-alpha.2`、不限制上界；本地 1287 个测试 / 99 文件通过（Windows 上 system 5 例 POSIX 专属跳过；详细门禁、沙箱 97/97、工具卡片 17/17、真机只读 24/24、宿主与 npm 单包装配 4/4 见测试报告 §2.100，R29 见 §2.99）；安全模型与残余风险见 [系统环境变量与PATH注入安全研究](./docs/research/10-系统环境变量与PATH注入安全研究.md)，修复回执见 [审计报告 §138](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)（R29 见 §137）。
+> 当前状态：**v0.9.84 跨平台门禁收口与保存重试取消修复发布版（R31，含 R30/R29）**。R31 修复配置保存冲突重试竞态：`EnvRuntimeService` 新增 `saveRetryEpoch` / `cancelSaveRetry()`，在 `resolveConfigConflict` / `discardConfigChanges` 使旧重试链失效，排队或进行中的 `saveDoc` 失败不再重新调度，避免旧快照覆盖已解决文档；同时收敛 Ubuntu/Linux `pnpm gate`：`path-environment-r23` 按平台选择可读作用域，`download-hardening` 中断冲刷改为确定性流测试并放宽续传响应销毁时序，`env-os` 使用宿主平台，`env-path-sync-r23` 的 sys 写入在非 Windows 跳过，并为两个 PowerShell 冒烟测试显式设置 20 秒超时。R30 修复 `inspectTerminalProfiles` 注入 `platform: "win32"` 时的 `win32.join` 路径拼接；R29 补齐英文动态模板、下载 `Accept-Encoding: identity` 与 chunked 磁盘余量、发布工作流 gate 与标签提交断言。v0.9.82 与 v0.9.83 为历史 npm 构建（发布工作流在 Ubuntu gate 发现跨平台测试/并发缺陷，均未创建 GitHub Release，且 granular token 受 2FA 策略限制无法 unpublish），由 v0.9.84 取代并发布 npm `dsh-env-general@0.9.84` 与 GitHub Release `v0.9.84`。宿主版本仍只声明下限 `>=0.2.3-alpha.2`、不限制上界；本地 Windows 与 Ubuntu VM 的 `pnpm gate` 均通过，1287 个测试 / 99 文件（Windows 上 system 5 例 POSIX 专属跳过；详细门禁、沙箱 97/97、工具卡片 17/17、真机只读 24/24、宿主与 npm 单包装配 4/4 见测试报告 §2.101，R30 见 §2.100，R29 见 §2.99）；安全模型与残余风险见 [系统环境变量与PATH注入安全研究](./docs/research/10-系统环境变量与PATH注入安全研究.md)，修复回执见 [审计报告 §139](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)（R30 见 §138，R29 见 §137）。
 >
 > 历史 npm 包说明：`dsh-env-core/system/runtime/tools/client` 五个 0.9.4 实现层包与 `dsh-env-general@0.9.4` 已 `deprecate` 并指向 `dsh-env-general@latest`。npm 自服务 `unpublish` 对超过 72 小时且存在 dependents/周下载 >300 的包返回 422 `{"success":false}`；本轮已通过网页登录 + WebAuthn 2FA 实测确认该策略阻塞；2026-12-16 已由账号所有者通过 npm support 表单提交删除请求并收到受理提示，等待 npm 邮件回复（见审计报告 §117.3），不会绕过 registry 策略。
 
@@ -47,7 +47,7 @@ DSH 的 profile、项目与会话各自有环境需求，但环境变量和运�
 - [数据与存储设计](./docs/design/05-数据与存储设计.md)
 - [接口契约](./docs/design/06-接口契约.md)
 - [测试与验收](./docs/design/07-测试与验收.md) ｜ [实施计划](./docs/design/08-实施计划.md)
-- [实现说明（v0.9.83）](./docs/implementation/00-实现说明.md)
+- [实现说明（v0.9.84）](./docs/implementation/00-实现说明.md)
 - [终端环境与 Shell 兼容研究](./docs/research/09-终端环境与Shell兼容研究.md)
 - [一致性审计与优化建议](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)
 - 参考项目研究：[XuanSysEnv 研究](./docs/research/00-项目研究总览.md)
@@ -114,7 +114,7 @@ pnpm package:npm      # 生成唯一公开包 dist/dsh-env-general-<version>.tgz
 
 ## 安装
 
-桌面端与网页端共用 profile 机制。当前发布版本为 `0.9.83`，推荐直接安装唯一公开包：
+桌面端与网页端共用 profile 机制。当前发布版本为 `0.9.84`，推荐直接安装唯一公开包：
 
 ```bash
 # 桌面端

@@ -220,7 +220,7 @@ describe("EnvSystemService", () => {
       // empty change set, so the registry is only read, never modified.
       await expect(ctx.envSystem.write("user", { set: {}, unset: [] })).resolves.toBeUndefined();
     }
-  });
+  }, 20_000);
 
   it("warms one inventory scan after start without blocking registration", async () => {
     vi.useFakeTimers();

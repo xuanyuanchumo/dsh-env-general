@@ -211,7 +211,7 @@ describe("env_os read", () => {
   });
 
   it("defaults to the domains the host reports", async () => {
-    const { core, run } = await harness();
+    const { core, run } = await harness({ platform: process.platform });
     const result = await run({});
     expect(result.domains.map((row: { id: string }) => row.id)).toEqual(
       process.platform === "win32" ? ["user", "sys", "volatile", "shell"] : ["user", "shell"],

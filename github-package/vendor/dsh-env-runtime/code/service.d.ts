@@ -119,6 +119,8 @@ export declare class EnvRuntimeService extends Service {
     private persistenceFailure?;
     private saveRetryTimer?;
     private saveRetryAttempts;
+    /** Incremented by explicit conflict actions to invalidate queued/in-flight retries. */
+    private saveRetryEpoch;
     private jobsRefreshAt;
     private jobsRefresh?;
     /**
@@ -158,6 +160,8 @@ export declare class EnvRuntimeService extends Service {
     discardConfigChanges(): Promise<void>;
     /** Last persistence failure, surfaced through `runtime_job list`. */
     persistenceWarning(): string | undefined;
+    /** Cancel any pending or in-flight save retry chain before conflict actions. */
+    private cancelSaveRetry;
     /** Retry a transient save failure with bounded exponential backoff. */
     private scheduleSaveRetry;
     /** Read the on-disk document under the save lock; malformed files are absent. */
