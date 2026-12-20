@@ -29,6 +29,23 @@ function check(name, ok, detail = "") {
   console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? `: ${detail}` : ""}`);
 }
 
+async function waitUntil(predicate, timeoutMs = 6_000, intervalMs = 100) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      if (await predicate()) return true;
+    } catch {
+      // The page can be mid-render while a panel swaps payloads; retry.
+    }
+    await new Promise((done) => setTimeout(done, intervalMs));
+  }
+  try {
+    return Boolean(await predicate());
+  } catch {
+    return false;
+  }
+}
+
 async function freePort() {
   const socket = createServer();
   await new Promise((done) => socket.listen(0, "127.0.0.1", done));
@@ -776,13 +793,22 @@ async function main() {
   const updateButton = page.getByText("检查更新", { exact: true }).first();
   if (await updateButton.count()) {
     await updateButton.click({ force: true });
-    await page.waitForTimeout(3000);
+    await waitUntil(
+      async () => {
+        const text = await page.locator("body").innerText();
+        return text.includes("更新检查") && text.includes("检查失败");
+      },
+      12_000,
+    );
     const body = await page.locator("body").innerText();
     let badgeAction = false;
     const failedBadge = page.getByText("检查失败", { exact: true }).first();
     if (await failedBadge.count()) {
       await failedBadge.click({ force: true });
-      await page.waitForTimeout(300);
+      await waitUntil(
+        async () => (await page.locator("body").innerText()).includes("版本源"),
+        3_000,
+      );
       const modalBody = await page.locator("body").innerText();
       badgeAction = modalBody.includes("版本源");
       if (badgeAction) await page.getByText("关闭", { exact: true }).first().click({ force: true });
@@ -884,7 +910,13 @@ async function main() {
     if (await scanInput.count()) {
       await scanInput.fill(scanRoot);
       await page.getByRole("button", { name: "添加", exact: true }).first().click({ force: true });
-      await page.waitForTimeout(700);
+      await waitUntil(
+        async () => {
+          const text = await page.locator("body").innerText();
+          return text.includes("安装根与环境 ·") && text.includes(scanRoot);
+        },
+        4_000,
+      );
       const afterAdd = await page.locator("body").innerText();
       const afterList = await api("runtime_list", {});
       const afterNode = (afterList.body.data?.runtimes || []).find((row) => row.id === "node");
@@ -1000,7 +1032,10 @@ async function main() {
         customizeBody.includes("列表视图"),
     );
     await page.getByText("列表视图", { exact: true }).first().click({ force: true });
-    await page.waitForTimeout(200);
+    await waitUntil(
+      async () => (await page.locator(".dsh-env-runtime-list").count()) === 1,
+      3_000,
+    );
     check(
       "runtime list layout applies",
       (await page.locator(".dsh-env-runtime-list").count()) === 1,
@@ -1011,25 +1046,39 @@ async function main() {
       .first()
       .locator("input");
     await compactRuntime.check();
-    await page.waitForTimeout(200);
+    await waitUntil(
+      async () => (await page.locator(".dsh-env-runtime-list.dsh-env-compact").count()) === 1,
+      3_000,
+    );
     check(
       "runtime compact class applies",
       (await page.locator(".dsh-env-runtime-list.dsh-env-compact").count()) === 1,
     );
     await page.getByText("总览", { exact: true }).first().click({ force: true });
-    await page.waitForTimeout(600);
+    await page.waitForTimeout(400);
     await page.getByText("运行时", { exact: true }).first().click({ force: true });
-    await page.waitForTimeout(600);
+    await waitUntil(
+      async () => (await page.locator(".dsh-env-runtime-list.dsh-env-compact").count()) === 1,
+      4_000,
+    );
     check(
       "runtime preferences survive tab switches",
       (await page.locator(".dsh-env-runtime-list.dsh-env-compact").count()) === 1,
     );
     if (!(await page.locator(".dsh-env-customize").count())) {
       await page.getByText("自定义界面", { exact: true }).first().click({ force: true });
-      await page.waitForTimeout(200);
+      await waitUntil(
+        async () => (await page.locator(".dsh-env-customize").count()) === 1,
+        3_000,
+      );
     }
     await page.getByText("恢复默认", { exact: true }).first().click({ force: true });
-    await page.waitForTimeout(250);
+    await waitUntil(
+      async () =>
+        (await page.locator(".dsh-env-runtime-grid").count()) === 1 &&
+        (await page.locator(".dsh-env-runtime-list").count()) === 0,
+      3_000,
+    );
     check(
       "runtime customization resets to cards",
       (await page.locator(".dsh-env-runtime-grid").count()) === 1 &&
@@ -1045,7 +1094,13 @@ async function main() {
   const selectButton = page.getByText("自选配置", { exact: true }).first();
   if (await selectButton.count()) {
     await selectButton.click({ force: true });
-    await page.waitForTimeout(300);
+    await waitUntil(
+      async () => {
+        const text = await page.locator("body").innerText();
+        return text.includes("自选运行环境") && (await page.locator('input[type="checkbox"]').count()) >= ids.length;
+      },
+      4_000,
+    );
     const body = await page.locator("body").innerText();
     const boxes = await page.locator('input[type="checkbox"]').count();
     check("runtime select modal", body.includes("自选运行环境") && boxes >= ids.length);
@@ -1061,12 +1116,27 @@ async function main() {
         emptyShown && (await selectSearch.inputValue()) === "",
       );
       await page.getByText("清空", { exact: true }).first().click({ force: true });
-      await page.waitForTimeout(120);
+      await waitUntil(
+        async () =>
+          (await page
+            .locator('.dsh-env-select-row input[type="checkbox"]:checked')
+            .count()) === 0,
+        2_000,
+      );
       const afterClear = await page
         .locator('.dsh-env-select-row input[type="checkbox"]:checked')
         .count();
       await page.getByText("全选", { exact: true }).first().click({ force: true });
-      await page.waitForTimeout(120);
+      await waitUntil(
+        async () => {
+          const total = await page.locator('.dsh-env-select-row input[type="checkbox"]').count();
+          const checked = await page
+            .locator('.dsh-env-select-row input[type="checkbox"]:checked')
+            .count();
+          return total > 0 && checked === total;
+        },
+        2_000,
+      );
       const totalRows = await page.locator('.dsh-env-select-row input[type="checkbox"]').count();
       const checkedRows = await page
         .locator('.dsh-env-select-row input[type="checkbox"]:checked')

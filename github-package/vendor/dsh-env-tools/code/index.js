@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { defineTool } from "@deepseek-ai/dsh-tools";
 import { ADAPTER_COMMAND_ENV_KEYS } from "dsh-env-runtime";
 import { OS_DOMAINS, isSecretName, mergeDomains, mergeScopePath, readOsDomains, syncSystemScope } from "dsh-env-system";
+import { createHash } from "node:crypto";
 // src/present.ts
 function record(raw) {
 	return typeof raw === "object" && raw !== null && !Array.isArray(raw) ? raw : {};
@@ -401,6 +402,10 @@ function createShellEnvBridge(ctx, options) {
 	return new RuntimeShellEnvBridge(ctx, options);
 }
 // src/vault.ts
+/**
+* Vault helpers: translate `ref` entries to `ctx.credentials` references.
+* @module dsh-env-tools/vault
+*/
 /** Credential provider, when the host composes one. */
 function credentialsOf(ctx) {
 	return ctx.get?.("credentials", false);
@@ -409,9 +414,17 @@ function credentialsOf(ctx) {
 function approvalOf(ctx) {
 	return ctx.get?.("approval", false);
 }
-/** Deterministic vault address for one scoped variable. */
+/**
+* Deterministic vault address for one scoped variable.
+*
+* The readable prefix alone is lossy: `A-B` and `A_B` (or `profile:work` +
+* `X` and `profile` + `work_X`) collapse to the same POSIX name and would
+* share one stored secret across scopes or keys. A stable digest of the exact
+* `(scope, key)` pair appended to the readable part keeps the id POSIX-valid
+* and collision-free while remaining deterministic across processes.
+*/
 function vaultRef(scope, key) {
-	return `DSH_ENV_${scope.replace(/[^A-Za-z0-9]+/gu, "_").toUpperCase()}_${key.replace(/[^A-Za-z0-9]+/gu, "_").toUpperCase()}`;
+	return `DSH_ENV_${scope.replace(/[^A-Za-z0-9]+/gu, "_").toUpperCase()}_${key.replace(/[^A-Za-z0-9]+/gu, "_").toUpperCase()}_${createHash("sha256").update(`${scope}\0${key}`, "utf8").digest("hex").slice(0, 8).toUpperCase()}`;
 }
 /**
 * Find the newest successful vault write for `key` and classify its age.
@@ -1897,7 +1910,12 @@ function envTools(ctx, options, shellEnv) {
 			},
 			async execute(args) {
 				const core = coreOf(ctx);
-				const ref = vaultRef(args.scope, args.key);
+				let ref = vaultRef(args.scope, args.key);
+				try {
+					const raw = await core.rawEntries(args.scope);
+					const existing = Object.values(raw).find((row) => keyId(row.key) === keyId(args.key));
+					if (existing?.kind === "ref" && existing.value) ref = existing.value;
+				} catch {}
 				const plan = await core.planSet(args.scope, args.key, ref, {
 					actor: "tool:env_vault_set",
 					kind: "ref"

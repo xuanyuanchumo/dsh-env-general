@@ -28,6 +28,18 @@ export declare function broadcastWindowsEnvironment(channel?: string): Promise<v
 export type RegistryRunner = (args: readonly string[]) => Promise<string>;
 /** Map `reg.exe` failures to stable plugin error codes. */
 export declare function classifyRegistryError(error: unknown): EnvError;
+/**
+ * Decode raw `reg.exe` output independent of the console code page.
+ *
+ * When stdout is redirected, reg.exe writes bytes in the active console code
+ * page: UTF-8 on code page 65001 systems, GBK on Chinese code page 936. Node's
+ * default UTF-8 decoding turns GBK values (and localized errors such as
+ * "拒绝访问") into replacement characters, which would break read-back
+ * verification and elevation classification. Honour UTF-16/UTF-8 BOMs, accept
+ * strictly valid UTF-8, and otherwise fall back to GBK before a lossless
+ * one-byte fallback.
+ */
+export declare function decodeRegistryOutput(data: string | Uint8Array | undefined | null): string;
 /** Run the Windows elevation probe; injectable for tests. */
 export type ElevationProbe = () => Promise<{
     stdout: string;

@@ -6,7 +6,7 @@
 
 DeepSeek Harness（DSH）的统一环境与运行时管理器。用一个插件管理六层作用域的环境变量，以及 Node、npm、pnpm、Python、Java、Maven、Go、Rust 等运行时的版本安装与切换。
 
-> 当前状态：**v0.9.85 边界语义与文档闭环迭代版（R32，基于已发布的 v0.9.84）**。R32 在 `fix/r32-boundary-closure` 分支完成六项收口：① `projectMatches` / `matchProjectScope` / `globToRegExp` 在 Windows 下统一折叠路径大小写（含无 glob 前缀匹配与 `windows` 可注入参数，POSIX 保持大小写敏感）；② `.dshenv.toml` 的 `[env]` 值在解析阶段即走写入边界校验（NUL、32,767 字节上限）并带 `file:line` 诊断，预览与激活语义一致、非法标记在 `bindProject` 之前失败；③ `discoverProjectFile` 改用 `statSync` 判定常规文件并在读取前限制 65,536 字节（标记为目录时跳过继续向上、超大文件不读入内存直接报错）；④ 引用展开在 64 步广度上限之外补齐 64 层嵌套深度上限，超长无环链以 `E_REFERENCE_CYCLE` 收敛而不再原生栈溢出；⑤ `mergeDomains(domains, windows?)` 在 Windows 上折叠跨域键名大小写（`sys` 的 `Path` 被 `user` 的 `PATH` 取代，同域重复仍交由 `diffScopeWithOs` 报告）；⑥ `env_os` 导入的未解析 shell 键名按平台折叠（`osValueUnresolved` 纯函数，`Path` 未解析时 `PATH` 不复用）。同步更新需求 §7.3.1/§7.6 与设计 01/06/07、实现说明、测试报告、审计、研究文档。宿主兼容不变：`engines.dsh` 仍只声明下限 `>=0.2.3-alpha.2`、不限制上界，无新增宿主包依赖/API/工具 schema；本地 Windows 与 Ubuntu VM 的 `pnpm gate` 均通过（1298 个测试 / 100 文件；门禁、沙箱 97/97、工具卡片 17/17、真机只读 24/24、宿主与 npm 单包装配 4/4 见测试报告 §2.102，R31 见 §2.101）；v0.9.85 尚未推送 npm/GitHub Release，当前已发布版本为 v0.9.84。安全模型与残余风险见 [系统环境变量与PATH注入安全研究](./docs/research/10-系统环境变量与PATH注入安全研究.md)，修复回执见 [审计报告 §140](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)（R31 见 §139）。
+> 当前状态：**v0.9.86 安全边界、解析鲁棒性与状态一致性迭代版（R33，基于 v0.9.85；当前 npm/GitHub 已发布版本仍为 v0.9.84）**。R33 在 `fix/r33-closure-audit` 分支完成十项收口：① 引用展开新增输出上限 `MAX_EXPANDED_CHARS = 256 × 1024`，指数复制模板以 `E_VALUE_INVALID` 收敛而不再 OOM；② `.env` / `.dshenv.toml` / runtime lock / 版本文件（含目录扫描）统一剥离首部 UTF-8 BOM；③ 项目名清洗后限制 128 字符；④ 阈值签名密钥环按 SPKI 指纹拒绝重复物理公钥、签名者身份恒按材质指纹计数，杜绝单密钥改名重复计入 M-of-N；⑤ 下载严格校验 `Content-Length` 与 206 `Content-Range`，错误标签去除 URL query 凭证，超上限 `.part` 预清理，归档暂存改用 `mkdtemp` 独占随机目录，签名体长度同样严格解析；⑥ 版本目录名上限 128 字符，GVM `=>` 默认标记可解析；⑦ `reg.exe` 输出按字节解码（UTF-16LE/UTF-8 BOM、严格 UTF-8、GBK 回退、latin1 兜底），CP936 实测中文值不再损坏；⑧ Vault ref 追加 `(scope,key)` SHA-256 8 位十六进制摘要消除 `A-B`/`A_B` 与作用域折叠碰撞，`env_vault_set` 原位兼容轮换旧 refId；⑨ 源 URL 使用 `new URL` 严格校验 http/https；⑩ 复核宿主 0.3.0-rc.4 与社区 KB（`dsh-plugin-dev-kb@1.9.0` / `dsh-plugin-git-dev-kb@0.14.0`）无新增破坏性变更，`engines.dsh` 仍只声明下限 `>=0.2.3-alpha.2`、不限制上界，无新增宿主包依赖/API/工具 schema。同步更新需求附录 S 与设计 01/06/07、实现说明、测试报告、审计、研究文档。本地 Windows 与 Ubuntu VM 的 `pnpm gate` 均通过（1317 个测试 / 103 文件；沙箱 97/97、工具卡片 17/17、真机只读 24/24、宿主与 npm 单包装配 4/4 见测试报告 §2.103，R32 见 §2.102）；v0.9.86 尚未推送 npm/GitHub Release，当前已发布版本为 v0.9.84。安全模型与残余风险见 [系统环境变量与PATH注入安全研究](./docs/research/10-系统环境变量与PATH注入安全研究.md)，修复回执见 [审计报告 §141](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)（R32 见 §140）。
 >
 > 历史 npm 包说明：`dsh-env-core/system/runtime/tools/client` 五个 0.9.4 实现层包与 `dsh-env-general@0.9.4` 已 `deprecate` 并指向 `dsh-env-general@latest`。npm 自服务 `unpublish` 对超过 72 小时且存在 dependents/周下载 >300 的包返回 422 `{"success":false}`；本轮已通过网页登录 + WebAuthn 2FA 实测确认该策略阻塞；2026-12-16 已由账号所有者通过 npm support 表单提交删除请求并收到受理提示，等待 npm 邮件回复（见审计报告 §117.3），不会绕过 registry 策略。
 
@@ -32,7 +32,7 @@ DSH 的 profile、项目与会话各自有环境需求，但环境变量和运�
 | 运行时   | 适配器模式：native / nvm / sdkman / pyenv / gvm / rustup，统一 `list / install / remove / use / detect`；一个主安装根加多个只读附加根、每版本安装路径可见，切换写 home + 辅助变量 + PATH，PATH 分段探测、版本识别与冲突标记、读回校验与自动回滚 |
 | 密钥     | `ref` 值只存 vault refId，明文由 `ctx.credentials` 在写入/导出/显示时短暂解析                                                                                                                                                                   |
 | 前端     | 左侧边栏「环境与运行时」入口；同源回环 API，只转发已注册工具；PATH 页签可勾选探测来源                                                                                                                                                           |
-| 测试     | 1298 个单元/集成测试 + 五包覆盖率阈值；真实 Chrome 首屏基准 + 沙箱 E2E + 真实 Web 工具卡片 E2E + 真机只读校验 + 打包产物装配 |
+| 测试     | 1317 个单元/集成测试 + 五包覆盖率阈值；真实 Chrome 首屏基准 + 沙箱 E2E + 真实 Web 工具卡片 E2E + 真机只读校验 + 打包产物装配 |
 | 版本     | 根目录 `VERSION` 单一来源，`pnpm version:check` 校验全部包                                                                                                                                                                                      |
 | 技术栈   | Vite+ 单链 + Node 24 + TypeScript 7 + Vitest 5                                                                                                                                                                                                  |
 
@@ -47,7 +47,7 @@ DSH 的 profile、项目与会话各自有环境需求，但环境变量和运�
 - [数据与存储设计](./docs/design/05-数据与存储设计.md)
 - [接口契约](./docs/design/06-接口契约.md)
 - [测试与验收](./docs/design/07-测试与验收.md) ｜ [实施计划](./docs/design/08-实施计划.md)
-- [实现说明（v0.9.85）](./docs/implementation/00-实现说明.md)
+- [实现说明（v0.9.86）](./docs/implementation/00-实现说明.md)
 - [终端环境与 Shell 兼容研究](./docs/research/09-终端环境与Shell兼容研究.md)
 - [一致性审计与优化建议](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)
 - 参考项目研究：[XuanSysEnv 研究](./docs/research/00-项目研究总览.md)
@@ -82,8 +82,8 @@ packages/
 pnpm install
 pnpm engine:check     # Node >=24.11.0；gate 首步也会执行
 pnpm -r run check     # 每个包格式 + Lint + 类型
-pnpm -r run test      # 1298 个测试
-pnpm test:coverage    # 1298 个测试 + 分包含覆盖率阈值
+pnpm -r run test      # 1317 个测试
+pnpm test:coverage    # 1317 个测试 + 分包含覆盖率阈值
 pnpm eol:check        # 校验 LF；.bat/.cmd 允许 CRLF
 pnpm docs:check       # 对照覆盖率和测试数，校验文档硬数字
 pnpm -r run build     # vp pack + tsc 声明

@@ -12,6 +12,17 @@ export declare function sha512File(file: string): Promise<string>;
 export declare function partialPath(url: string, target: string): string;
 /** Derive a safe cache filename from a URL, ignoring query and fragment. */
 export declare function archiveNameFor(url: string, fallback: string): string;
+/** Parse a non-negative safe-integer Content-Length; malformed values mean "unknown". */
+export declare function parseContentLength(header: string | null | undefined): number | undefined;
+/** One validated `Content-Range: bytes start-end/total` response header. */
+export interface ByteContentRange {
+    start: number;
+    end: number;
+    /** Absent when the server sent `*` instead of a complete length. */
+    total?: number;
+}
+/** Strictly parse a single-range `Content-Range`; malformed values return undefined. */
+export declare function parseContentRange(header: string | null | undefined): ByteContentRange | undefined;
 /** Remove stale or oversized `.part` files in one cache directory; returns deleted count. */
 export declare function sweepPartials(dir: string, options?: {
     maxAgeMs?: number;

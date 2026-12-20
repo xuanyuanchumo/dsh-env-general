@@ -218,6 +218,7 @@ function signatureKeyList(spec) {
 	if (entries.length === 0) throw new EnvError(ErrorCode.signatureInvalid, "signature has no public key");
 	if (entries.length > 8) throw new EnvError(ErrorCode.signatureInvalid, `signature trusts more than 8 keys`);
 	const seen = /* @__PURE__ */ new Set();
+	const seenKeys = /* @__PURE__ */ new Set();
 	const revokedIds = /* @__PURE__ */ new Set();
 	for (const id of spec.revokedKeyIds ?? []) {
 		if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(id)) throw new EnvError(ErrorCode.signatureInvalid, `invalid revoked key id: ${id}`);
@@ -237,9 +238,13 @@ function signatureKeyList(spec) {
 			if (!Number.isFinite(date.getTime()) || date.toISOString() !== entry.notAfter) throw new EnvError(ErrorCode.signatureInvalid, `signature key notAfter must be a canonical UTC ISO timestamp: ${entry.notAfter}`);
 			notAfter = date.getTime();
 		}
+		const key = parseSignaturePublicKey(entry.publicKey);
+		const fingerprint = keyFingerprint(key);
+		if (seenKeys.has(fingerprint)) throw new EnvError(ErrorCode.signatureInvalid, "duplicate signature public key");
+		seenKeys.add(fingerprint);
 		return {
 			...id !== void 0 ? { id } : {},
-			key: parseSignaturePublicKey(entry.publicKey),
+			key,
 			revoked: entry.revoked === true || id !== void 0 && revokedIds.has(id),
 			...notAfter !== void 0 ? { notAfter } : {}
 		};
@@ -294,8 +299,9 @@ async function fetchSignaturePayload(url, timeoutMs, signal) {
 		throw new EnvError(ErrorCode.signatureInvalid, `signature download failed: ${error.message}`);
 	}
 	if (!response.ok) throw new EnvError(ErrorCode.signatureInvalid, `signature download failed: HTTP ${response.status}`);
-	const length = Number(response.headers.get("content-length") ?? "0") || void 0;
-	if (length !== void 0 && length > 65536) throw new EnvError(ErrorCode.signatureInvalid, `signature is larger than ${MAX_SOURCE_SIGNATURE_BYTES} bytes`);
+	const rawLength = response.headers.get("content-length")?.trim() ?? "";
+	const length = /^\d+$/u.test(rawLength) ? Number(rawLength) : void 0;
+	if (length !== void 0 && (!Number.isSafeInteger(length) || length > 65536)) throw new EnvError(ErrorCode.signatureInvalid, `signature is larger than ${MAX_SOURCE_SIGNATURE_BYTES} bytes`);
 	try {
 		return await readSignatureBytes(response.body);
 	} catch (error) {
@@ -383,14 +389,21 @@ async function sha256Digest(file) {
 	await pipeline(createReadStream(file), hash);
 	return hash.digest();
 }
-/** Stable identity of one parsed key for threshold distinctness. */
-function keyIdentity(entry) {
-	if (entry.id !== void 0) return `id:${entry.id}`;
-	const der = entry.key.export({
+/** SHA-256 fingerprint of a public key's canonical SPKI DER encoding. */
+function keyFingerprint(key) {
+	const der = key.export({
 		type: "spki",
 		format: "der"
 	});
-	return `fp:${createHash("sha256").update(der).digest("hex")}`;
+	return createHash("sha256").update(der).digest("hex");
+}
+/**
+* Stable identity of one parsed key for threshold distinctness. Identity is
+* always derived from key material, never from the optional rotation label:
+* two labels pointing at the same physical key must count as one signer.
+*/
+function keyIdentity(entry) {
+	return `fp:${keyFingerprint(entry.key)}`;
 }
 /** Validate the M-of-N threshold policy shared by config and verification. */
 function thresholdOf(signature, format) {
@@ -678,6 +691,36 @@ function archiveNameFor(url, fallback) {
 	if (!safe || safe === "." || safe === ".." || safe.includes("/") || safe.includes("\\")) return fallback;
 	return safe;
 }
+/** Parse a non-negative safe-integer Content-Length; malformed values mean "unknown". */
+function parseContentLength(header) {
+	const text = header?.trim();
+	if (!text || !/^\d+$/u.test(text)) return void 0;
+	const value = Number(text);
+	return Number.isSafeInteger(value) ? value : void 0;
+}
+/** Strictly parse a single-range `Content-Range`; malformed values return undefined. */
+function parseContentRange(header) {
+	const match = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/iu.exec(header?.trim() ?? "");
+	if (!match) return void 0;
+	const start = Number(match[1]);
+	const end = Number(match[2]);
+	if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end < start) return void 0;
+	if (match[3] === "*") return {
+		start,
+		end
+	};
+	const total = Number(match[3]);
+	if (!Number.isSafeInteger(total) || total <= end) return void 0;
+	return {
+		start,
+		end,
+		total
+	};
+}
+/** Display label for transfer messages: strips query/fragment credentials from the URL. */
+function transferLabel(url) {
+	return archiveNameFor(url, "download");
+}
 /** Remove stale or oversized `.part` files in one cache directory; returns deleted count. */
 async function sweepPartials(dir, options = {}) {
 	let names;
@@ -931,6 +974,8 @@ function pipeResponseToFile(source, transform, writer) {
 async function downloadOnce(url, target, options) {
 	const watchdog = idleTimeout(options.timeoutMs, options.signal);
 	const signal = watchdog.signal;
+	const label = transferLabel(url);
+	const cap = options.maxBytes !== void 0 && options.maxBytes > 0 ? options.maxBytes : void 0;
 	const window = options.timeoutMs >= 1e3 ? `${Math.round(options.timeoutMs / 1e3)}s` : `${options.timeoutMs}ms`;
 	const stalled = () => new EnvError(ErrorCode.network, `download stalled: no data received for ${window}`);
 	try {
@@ -942,7 +987,7 @@ async function downloadOnce(url, target, options) {
 		else if (resume) try {
 			const info = await stat(part);
 			const tooOld = info.isFile() && options.partialMaxAgeMs !== 0 && Date.now() - info.mtimeMs > (options.partialMaxAgeMs ?? 864e5);
-			const tooLarge = info.isFile() && options.partialMaxBytes !== 0 && info.size > (options.partialMaxBytes ?? 0x40000000);
+			const tooLarge = info.isFile() && (options.partialMaxBytes !== 0 && info.size > (options.partialMaxBytes ?? 0x40000000) || cap !== void 0 && info.size > cap);
 			if (info.isFile() && !tooOld && !tooLarge) start = info.size;
 			else await removeFile(part);
 		} catch {}
@@ -976,39 +1021,51 @@ async function downloadOnce(url, target, options) {
 		if (response.status === 416 && start > 0) response = await restart(response);
 		if (!response.ok || !response.body) throw new EnvError(ErrorCode.network, `download failed: HTTP ${response.status}`, { details: { status: response.status } });
 		if (response.status === 206 && start > 0) {
-			const match = /^bytes (\d+)-(\d+)\/(\d+|\*)$/u.exec(response.headers.get("content-range") ?? "");
-			if (!match || Number(match[1]) !== start) response = await restart(response);
+			const range = parseContentRange(response.headers.get("content-range"));
+			if (!range || range.start !== start || range.total !== void 0 && range.end !== range.total - 1) {
+				response = await restart(response);
+				if (!response.ok || !response.body) throw new EnvError(ErrorCode.network, `download failed: HTTP ${response.status}`, { details: { status: response.status } });
+			}
 		} else if (response.status === 200 && start > 0) start = 0;
+		if (response.status === 206) {
+			const range = parseContentRange(response.headers.get("content-range"));
+			if (!(range !== void 0 && range.start === start && (start > 0 ? range.total === void 0 || range.end === range.total - 1 : range.total !== void 0 && range.end === range.total - 1))) {
+				await response.body?.cancel();
+				throw new EnvError(ErrorCode.network, `download refused an invalid partial response for ${label}`, { details: {
+					status: 206,
+					retryable: false
+				} });
+			}
+		}
 		const encoding = response.headers.get("content-encoding")?.trim().toLowerCase();
 		if (encoding && encoding !== "identity") {
 			await response.body?.cancel();
-			throw new EnvError(ErrorCode.network, `download refused compressed response for ${basename(url)}: content-encoding ${encoding} (raw archive bytes required)`, { details: {
+			throw new EnvError(ErrorCode.network, `download refused compressed response for ${label}: content-encoding ${encoding} (raw archive bytes required)`, { details: {
 				status: response.status,
 				contentEncoding: encoding,
 				retryable: false
 			} });
 		}
-		const length = Number(response.headers.get("content-length") ?? "0") || void 0;
+		const length = parseContentLength(response.headers.get("content-length"));
 		const total = length === void 0 ? void 0 : start + length;
 		let monitorDisk = false;
 		if (length !== void 0) {
 			const free = await freeSpace;
 			if (free !== void 0 && free < length) {
 				await response.body?.cancel();
-				throw new EnvError(ErrorCode.diskFull, `not enough disk space for ${basename(url)}: need ${length} bytes, ${Math.max(0, Math.floor(free))} free`);
+				throw new EnvError(ErrorCode.diskFull, `not enough disk space for ${label}: need ${length} bytes, ${Math.max(0, Math.floor(free))} free`);
 			}
 		} else {
 			const free = await freeSpace;
 			if (free !== void 0 && free < UNKNOWN_LENGTH_FREE_RESERVE_BYTES) {
 				await response.body?.cancel();
-				throw new EnvError(ErrorCode.diskFull, `not enough disk space for ${basename(url)}: size unknown, need at least ${UNKNOWN_LENGTH_FREE_RESERVE_BYTES} bytes free, ${Math.max(0, Math.floor(free))} free`);
+				throw new EnvError(ErrorCode.diskFull, `not enough disk space for ${label}: size unknown, need at least ${UNKNOWN_LENGTH_FREE_RESERVE_BYTES} bytes free, ${Math.max(0, Math.floor(free))} free`);
 			}
 			monitorDisk = free !== void 0;
 		}
 		const body = Readable.fromWeb(response.body);
-		const cap = options.maxBytes !== void 0 && options.maxBytes > 0 ? options.maxBytes : void 0;
 		const probeDisk = options.diskFree ?? defaultDiskFree;
-		const unknownLengthDiskFull = (free) => new EnvError(ErrorCode.diskFull, `not enough disk space for ${basename(url)}: size unknown, need at least ${UNKNOWN_LENGTH_FREE_RESERVE_BYTES} bytes free, ${Math.max(0, Math.floor(free))} free`);
+		const unknownLengthDiskFull = (free) => new EnvError(ErrorCode.diskFull, `not enough disk space for ${label}: size unknown, need at least ${UNKNOWN_LENGTH_FREE_RESERVE_BYTES} bytes free, ${Math.max(0, Math.floor(free))} free`);
 		let received = start;
 		let lastReport = 0;
 		let lastDiskProbe = start;
@@ -1046,7 +1103,7 @@ async function downloadOnce(url, target, options) {
 		} catch (error) {
 			if (error instanceof DownloadTooLarge) {
 				await removeFile(part);
-				throw new EnvError(ErrorCode.valueInvalid, `download exceeded ${error.cap} bytes for ${basename(url)}; raise downloadMaxBytes or fix the source`);
+				throw new EnvError(ErrorCode.valueInvalid, `download exceeded ${error.cap} bytes for ${label}; raise downloadMaxBytes or fix the source`);
 			}
 			if (error instanceof EnvError && error.code === ErrorCode.diskFull) {
 				await removeFile(part).catch(() => void 0);
@@ -1065,14 +1122,14 @@ async function downloadOnce(url, target, options) {
 			const actual = await sha256File(part);
 			if (actual.toLowerCase() !== options.expectedSha256.toLowerCase()) {
 				await removeFile(part);
-				throw new EnvError(ErrorCode.checksumMismatch, `checksum mismatch for ${basename(url)}: expected ${options.expectedSha256}, got ${actual}`);
+				throw new EnvError(ErrorCode.checksumMismatch, `checksum mismatch for ${label}: expected ${options.expectedSha256}, got ${actual}`);
 			}
 		}
 		if (options.expectedSha512) {
 			const actual = await sha512File(part);
 			if (actual.toLowerCase() !== options.expectedSha512.toLowerCase()) {
 				await removeFile(part);
-				throw new EnvError(ErrorCode.checksumMismatch, `checksum mismatch for ${basename(url)}: expected ${options.expectedSha512}, got ${actual}`);
+				throw new EnvError(ErrorCode.checksumMismatch, `checksum mismatch for ${label}: expected ${options.expectedSha512}, got ${actual}`);
 			}
 		}
 		if (options.signature) try {
@@ -1211,9 +1268,9 @@ async function assertContainedSymlinks(root) {
 async function extractArchive(archive, target, options = {}) {
 	const run = options.run ?? execFileAsync$2;
 	const remove = options.remove ?? removeTree;
-	const staging = `${target}.staging-${process.pid}-${Date.now()}`;
 	await assertSafeArchive(archive, run);
-	await mkdir(staging, { recursive: true });
+	await mkdir(dirname(target), { recursive: true });
+	const staging = await mkdtemp(join(dirname(target), `.${basename(target)}.staging-`));
 	try {
 		await run("tar", archive.endsWith(".zip") ? [
 			"-xf",
@@ -1288,7 +1345,7 @@ function commandFor(kind) {
 }
 /** Reject ids that could escape a version directory or look like a flag. */
 function isSafeVersion(version) {
-	return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(version) && !version.includes("..");
+	return version.length > 0 && version.length <= 128 && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(version) && !version.includes("..");
 }
 async function exists$1(path) {
 	try {
@@ -1402,7 +1459,7 @@ function parseSdkmanInstalled(names) {
 function parseGvmRemote(text) {
 	const rows = /* @__PURE__ */ new Set();
 	for (const line of lines(stripAnsi(text))) {
-		const token = line.replace(/[*\->]/g, " ").trim().split(/\s+/)[0];
+		const token = line.replace(/=>|->|[*]/g, " ").trim().split(/\s+/)[0];
 		if (!token) continue;
 		const name = token.startsWith("go") ? token.slice(2) : token;
 		if (/^\d+\.\d+(?:\.\d+)?$/.test(name)) rows.add(name);
@@ -3534,6 +3591,9 @@ function parseLines(file, format, text, runtimeId) {
 }
 /** Parse a single version file. */
 function parseVersionFile(file, format, text) {
+	return parseVersionFileText(file, format, text.replace(/^\uFEFF/u, ""));
+}
+function parseVersionFileText(file, format, text) {
 	if (format === "mise") return parseMise(file, text);
 	if (format === "package-json") {
 		let parsed;
@@ -3813,9 +3873,10 @@ function optionalDigest(value, field, pattern) {
 /** Parse and validate one lock document. Throws a plain Error with a precise reason. */
 function parseRuntimeLock(text) {
 	if (Buffer.byteLength(text, "utf8") > MAX_LOCK_BYTES) throw new Error(`lock file exceeds ${MAX_LOCK_BYTES} bytes`);
+	const sourceText = text.replace(/^\uFEFF/u, "");
 	let raw;
 	try {
-		raw = JSON.parse(text);
+		raw = JSON.parse(sourceText);
 	} catch {
 		throw new Error("lock file is not valid JSON");
 	}
@@ -7444,7 +7505,13 @@ var EnvRuntimeService = class extends Service {
 	async addSource(runtimeId, source) {
 		await this.loaded;
 		const spec = this.spec(runtimeId);
-		if (!/^https?:\/\//i.test(source.url)) throw new EnvError(ErrorCode.valueInvalid, "source URL must use http or https");
+		let parsedUrl;
+		try {
+			parsedUrl = new URL(source.url);
+		} catch {
+			parsedUrl = void 0;
+		}
+		if (!parsedUrl || parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") throw new EnvError(ErrorCode.valueInvalid, "source URL must use http or https");
 		if (!isSourceFormat(source.format)) throw new EnvError(ErrorCode.valueInvalid, `unsupported source format: ${String(source.format)}; expected ${SOURCE_FORMATS.join(", ")}`);
 		if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(source.id)) throw new EnvError(ErrorCode.valueInvalid, "source id must be 1-64 letters, digits, dots, underscores or dashes");
 		const priority = source.priority ?? 0;

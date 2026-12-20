@@ -4,6 +4,16 @@
  */
 import type { ResolvedValue } from "./types.js";
 /**
+ * Maximum size of one expanded value in UTF-16 code units.
+ *
+ * The per-value reference guard and depth cap do not bound the output size:
+ * doubling templates (`A=${B}${B}`, `B=${C}${C}`, …) stay under both caps and
+ * would otherwise expand to terabytes of string before any limit fires. The
+ * cap keeps interpolation linear in the number of stored values and turns a
+ * hostile chain into a deterministic `E_VALUE_INVALID` instead of an OOM.
+ */
+export declare const MAX_EXPANDED_CHARS: number;
+/**
  * Expand `${VAR}` in every resolved value.
  *
  * Unknown names stay literal so OS templates such as `${HOME}` are not
