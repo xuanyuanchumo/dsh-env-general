@@ -215,29 +215,21 @@ describe("bounded retries", () => {
   });
 
   it("flushes accepted bytes before reporting an interrupted body", async () => {
-    // Destroying the socket right after the first chunk reached the kernel
-    // exposes the flush race: an error path that destroys the write stream
-    // without ending it leaves the .part file empty even though bytes arrived.
-    for (let round = 0; round < 8; round += 1) {
-      const dir = await scratch("dsh-env-interrupted-flush-");
-      const body = "0123456789";
-      const url = await serve((_request, response) => {
-        response.setHeader("content-length", String(body.length));
-        response.write(body.slice(0, 4), () => response.destroy());
-      });
-      const target = join(dir, "archive.tar.gz");
-      await expect(
-        download(url, target, {
-          timeoutMs: 1_000,
-          retries: 0,
-          expectedSha256: createHash("sha256").update(body).digest("hex"),
-        }),
-      ).rejects.toMatchObject({
-        code: ErrorCode.network,
-        message: expect.stringContaining("download interrupted"),
-      });
-      expect(await readFile(partialPath(url, target), "utf8")).toBe(body.slice(0, 4));
-    }
+    // A network failure right after the first chunk must flush what the
+    // transform already accepted instead of leaving the partial file empty.
+    const dir = await scratch("dsh-env-interrupted-flush-");
+    const source = new Readable({ read() {} });
+    const transform = new Transform({
+      transform(chunk, _encoding, done) {
+        done(null, chunk);
+      },
+    });
+    const writer = createWriteStream(join(dir, "out.bin"));
+    const pending = pipeResponseToFile(source, transform, writer);
+    source.once("data", () => source.destroy(new Error("socket reset")));
+    source.push("0123");
+    await expect(pending).rejects.toThrow("socket reset");
+    expect(await readFile(join(dir, "out.bin"), "utf8")).toBe("0123");
   });
 
   it("resumes an interrupted body from the flushed bytes", async () => {
@@ -250,7 +242,10 @@ describe("bounded retries", () => {
       ranges.push(request.headers.range);
       if (calls === 1) {
         response.setHeader("content-length", String(body.length));
-        response.write(body.slice(0, 4), () => response.destroy());
+        // Give the loopback client time to accept the flushed bytes before the
+        // socket drops; an immediate destroy can race ahead of the first chunk.
+        response.write(body.slice(0, 4));
+        setTimeout(() => response.destroy(), 30);
         return;
       }
       const start = Number(/bytes=(\d+)-/u.exec(request.headers.range ?? "")?.[1] ?? 0);

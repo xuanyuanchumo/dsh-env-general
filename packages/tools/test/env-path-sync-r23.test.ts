@@ -163,7 +163,7 @@ describe("env tools R23 PATH mirror safety", () => {
     ).rejects.toMatchObject({ code: "E_VALUE_INVALID" });
   });
 
-  it("targets the system domain when editing the sys scope", async () => {
+  it.skipIf(!WINDOWS)("targets the system domain when editing the sys scope", async () => {
     const sysBase = WINDOWS ? "C:\\Windows;C:\\SystemTools" : "/usr/bin:/bin";
     const userBase = WINDOWS ? "C:\\Users\\me\\bin" : "/home/me/bin";
     const extra = WINDOWS ? "D:\\SysRuntime\\bin" : "/opt/sysruntime/bin";

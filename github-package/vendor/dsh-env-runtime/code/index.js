@@ -4417,6 +4417,8 @@ var EnvRuntimeService = class extends Service {
 	persistenceFailure;
 	saveRetryTimer;
 	saveRetryAttempts = 0;
+	/** Incremented by explicit conflict actions to invalidate queued/in-flight retries. */
+	saveRetryEpoch = 0;
 	jobsRefreshAt = 0;
 	jobsRefresh;
 	/**
@@ -4480,6 +4482,7 @@ var EnvRuntimeService = class extends Service {
 			clearTimeout(this.saveRetryTimer);
 			this.saveRetryTimer = void 0;
 		}
+		const retryEpoch = this.saveRetryEpoch;
 		return this.lock("doc-save", async () => {
 			let fileLock;
 			let configDirty = false;
@@ -4507,7 +4510,7 @@ var EnvRuntimeService = class extends Service {
 				const conflict = error instanceof EnvError && error.code === ErrorCode.stateInconsistent && message.includes("configuration changed");
 				const subject = configDirty ? "runtime configuration and job history" : "job history";
 				this.persistenceFailure = `${subject} not saved${this.saveRetryAttempts > 0 ? ` after ${this.saveRetryAttempts} retries` : ""}: ${message}`;
-				if (!conflict) this.scheduleSaveRetry();
+				if (!conflict && this.saveRetryEpoch === retryEpoch) this.scheduleSaveRetry(retryEpoch);
 				throw error;
 			} finally {
 				await fileLock?.release();
@@ -4539,10 +4542,7 @@ var EnvRuntimeService = class extends Service {
 	*/
 	async resolveConfigConflict(choices) {
 		await this.loaded;
-		if (this.saveRetryTimer) {
-			clearTimeout(this.saveRetryTimer);
-			this.saveRetryTimer = void 0;
-		}
+		this.cancelSaveRetry();
 		return this.lock("doc-save", async () => {
 			let fileLock;
 			try {
@@ -4570,10 +4570,7 @@ var EnvRuntimeService = class extends Service {
 	*/
 	async discardConfigChanges() {
 		await this.loaded;
-		if (this.saveRetryTimer) {
-			clearTimeout(this.saveRetryTimer);
-			this.saveRetryTimer = void 0;
-		}
+		this.cancelSaveRetry();
 		await this.lock("doc-save", async () => {
 			const disk = await this.readDiskDoc();
 			if (!disk) throw new EnvError(ErrorCode.stateInconsistent, "runtime.json is unavailable; there is nothing to reload");
@@ -4590,14 +4587,23 @@ var EnvRuntimeService = class extends Service {
 	persistenceWarning() {
 		return this.persistenceFailure;
 	}
+	/** Cancel any pending or in-flight save retry chain before conflict actions. */
+	cancelSaveRetry() {
+		this.saveRetryEpoch += 1;
+		if (this.saveRetryTimer) {
+			clearTimeout(this.saveRetryTimer);
+			this.saveRetryTimer = void 0;
+		}
+	}
 	/** Retry a transient save failure with bounded exponential backoff. */
-	scheduleSaveRetry() {
+	scheduleSaveRetry(epoch) {
 		const index = this.saveRetryAttempts;
 		if (index >= SAVE_RETRY_DELAYS.length) return;
 		const delay = SAVE_RETRY_DELAYS[index];
 		this.saveRetryAttempts += 1;
 		this.saveRetryTimer = setTimeout(() => {
 			this.saveRetryTimer = void 0;
+			if (this.saveRetryEpoch !== epoch) return;
 			this.saveDoc().catch(() => void 0);
 		}, delay);
 		this.saveRetryTimer.unref?.();

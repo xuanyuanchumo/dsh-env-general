@@ -863,6 +863,8 @@ export class EnvRuntimeService extends Service {
   private persistenceFailure?: string;
   private saveRetryTimer?: ReturnType<typeof setTimeout>;
   private saveRetryAttempts = 0;
+  /** Incremented by explicit conflict actions to invalidate queued/in-flight retries. */
+  private saveRetryEpoch = 0;
   private jobsRefreshAt = 0;
   private jobsRefresh?: Promise<void>;
 
@@ -945,6 +947,7 @@ export class EnvRuntimeService extends Service {
       clearTimeout(this.saveRetryTimer);
       this.saveRetryTimer = undefined;
     }
+    const retryEpoch = this.saveRetryEpoch;
     // Serialize renames so an older snapshot cannot overwrite a newer one, and
     // take a cross-process lock so two hosts sharing `dataDir` cannot interleave
     // a read-modify-write of the same runtime.json.
@@ -998,8 +1001,9 @@ export class EnvRuntimeService extends Service {
           this.saveRetryAttempts > 0 ? ` after ${this.saveRetryAttempts} retries` : ""
         }: ${message}`;
         // A configuration conflict needs a user decision; retrying the same
-        // document would fail forever. Transient I/O failures use the backoff.
-        if (!conflict) this.scheduleSaveRetry();
+        // document would fail forever. Transient I/O failures use the backoff,
+        // unless an explicit conflict action cancelled this retry chain.
+        if (!conflict && this.saveRetryEpoch === retryEpoch) this.scheduleSaveRetry(retryEpoch);
         throw error;
       } finally {
         await fileLock?.release();
@@ -1030,10 +1034,7 @@ export class EnvRuntimeService extends Service {
    */
   async resolveConfigConflict(choices: ConfigConflictChoices): Promise<{ resolved: string[] }> {
     await this.loaded;
-    if (this.saveRetryTimer) {
-      clearTimeout(this.saveRetryTimer);
-      this.saveRetryTimer = undefined;
-    }
+    this.cancelSaveRetry();
     return this.lock("doc-save", async () => {
       let fileLock: Awaited<ReturnType<typeof acquireFileLock>> | undefined;
       try {
@@ -1075,10 +1076,7 @@ export class EnvRuntimeService extends Service {
    */
   async discardConfigChanges(): Promise<void> {
     await this.loaded;
-    if (this.saveRetryTimer) {
-      clearTimeout(this.saveRetryTimer);
-      this.saveRetryTimer = undefined;
-    }
+    this.cancelSaveRetry();
     await this.lock("doc-save", async () => {
       const disk = await this.readDiskDoc();
       if (!disk) {
@@ -1099,14 +1097,25 @@ export class EnvRuntimeService extends Service {
     return this.persistenceFailure;
   }
 
+  /** Cancel any pending or in-flight save retry chain before conflict actions. */
+  private cancelSaveRetry(): void {
+    this.saveRetryEpoch += 1;
+    if (this.saveRetryTimer) {
+      clearTimeout(this.saveRetryTimer);
+      this.saveRetryTimer = undefined;
+    }
+  }
+
   /** Retry a transient save failure with bounded exponential backoff. */
-  private scheduleSaveRetry(): void {
+  private scheduleSaveRetry(epoch: number): void {
     const index = this.saveRetryAttempts;
     if (index >= SAVE_RETRY_DELAYS.length) return;
     const delay = SAVE_RETRY_DELAYS[index]!;
     this.saveRetryAttempts += 1;
     this.saveRetryTimer = setTimeout(() => {
       this.saveRetryTimer = undefined;
+      // A conflict action may have cancelled this chain while the timer fired.
+      if (this.saveRetryEpoch !== epoch) return;
       // The retry itself records a new failure and schedules the next step.
       void this.saveDoc().catch(() => undefined);
     }, delay);
