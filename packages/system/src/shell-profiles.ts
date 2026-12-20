@@ -103,17 +103,18 @@ export async function readShellProfiles(files = shellProfileFiles()): Promise<Sh
 export function powershellProfileFiles(
   home = homedir(),
   env: NodeJS.ProcessEnv = process.env,
+  joinPath: typeof join = join,
 ): string[] {
-  const documents = [join(home, "Documents")];
-  if (env.OneDrive) documents.push(join(env.OneDrive, "Documents"));
+  const documents = [joinPath(home, "Documents")];
+  if (env.OneDrive) documents.push(joinPath(env.OneDrive, "Documents"));
   if (env.USERPROFILE && env.USERPROFILE.toLowerCase() !== home.toLowerCase()) {
-    documents.push(join(env.USERPROFILE, "Documents"));
+    documents.push(joinPath(env.USERPROFILE, "Documents"));
   }
   const files: string[] = [];
   for (const base of documents) {
     for (const folder of ["WindowsPowerShell", "PowerShell"]) {
       for (const name of ["profile.ps1", "Microsoft.PowerShell_profile.ps1"]) {
-        const file = join(base, folder, name);
+        const file = joinPath(base, folder, name);
         if (!files.includes(file)) files.push(file);
       }
     }
