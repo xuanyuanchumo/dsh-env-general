@@ -587,6 +587,16 @@ function importCaseConflict(windows, key, twin, clash) {
 	if (twin) return `${key}: 与 ${twin} 大小写重复，导入会互相覆盖`;
 	if (clash && clash !== key) return `${key}: 作用域已有 ${clash}，Windows 下视为同一变量`;
 }
+/**
+* True when the OS value for `key` is still an unresolved shell expression.
+* Windows variable names are case-insensitive: a shell profile may report
+* `Path` unresolved while the caller imports `PATH`. Extracted so the Windows
+* branch stays testable from either host platform.
+*/
+function osValueUnresolved(unresolved, key, windows) {
+	const wanted = keyId(key, windows);
+	return unresolved.some((name) => keyId(name, windows) === wanted);
+}
 function normalizeOsDomains(input, fallback) {
 	if (!input || input.length === 0) return {
 		ok: true,
@@ -816,7 +826,7 @@ const dryRunParam = {
 	type: "boolean",
 	description: "Stage a plan without writing (default depends on plugin config)."
 };
-/** Build the eighteen env_* tools. */
+/** Build the nineteen env_* tools. */
 function envTools(ctx, options, shellEnv) {
 	return [
 		defineTool({
@@ -1029,9 +1039,9 @@ function envTools(ctx, options, shellEnv) {
 				const scope = args.scope ?? "user";
 				const read = await readDomainRows(ctx, requested.domains, { force: args.refresh === true });
 				if (!read) throw new EnvError(ErrorCode.providerFailed, "the host does not expose an environment-domain reader");
-				const merged = mergeDomains(read.rows);
-				const entries = await core.rawEntries(scope);
 				const windows = read.platform === "win32";
+				const merged = mergeDomains(read.rows, windows);
+				const entries = await core.rawEntries(scope);
 				const diff = diffScopeWithOs(entries, merged, { windows });
 				if (action === "import") {
 					const selected = args.keys?.length ? args.keys.map((key) => validateKey(key)) : diff.rows.filter((row) => row.status === "os-only").map((row) => row.key);
@@ -1040,7 +1050,7 @@ function envTools(ctx, options, shellEnv) {
 					const skipped = [];
 					const existing = new Map(Object.keys(entries).map((key) => [key.toLowerCase(), key]));
 					const seen = /* @__PURE__ */ new Map();
-					const unresolved = new Set(read.rows.flatMap((row) => row.available ? row.unresolved ?? [] : []));
+					const unresolved = read.rows.flatMap((row) => row.available ? row.unresolved ?? [] : []);
 					for (const key of selected) {
 						const lower = key.toLowerCase();
 						const conflict = importCaseConflict(windows, key, seen.get(lower), existing.get(lower));
@@ -1058,7 +1068,7 @@ function envTools(ctx, options, shellEnv) {
 							skipped.push(`${key}: 值包含控制字符，不能写入单行环境`);
 							continue;
 						}
-						if (unresolved.has(key)) {
+						if (osValueUnresolved(unresolved, key, windows)) {
 							skipped.push(`${key}: 值仍是 shell 表达式，未展开前不能导入`);
 							continue;
 						}

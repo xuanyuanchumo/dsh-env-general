@@ -172,6 +172,21 @@ export function importCaseConflict(
   return undefined;
 }
 
+/**
+ * True when the OS value for `key` is still an unresolved shell expression.
+ * Windows variable names are case-insensitive: a shell profile may report
+ * `Path` unresolved while the caller imports `PATH`. Extracted so the Windows
+ * branch stays testable from either host platform.
+ */
+export function osValueUnresolved(
+  unresolved: readonly string[],
+  key: string,
+  windows: boolean,
+): boolean {
+  const wanted = keyId(key, windows);
+  return unresolved.some((name) => keyId(name, windows) === wanted);
+}
+
 function normalizeOsDomains(
   input: readonly string[] | undefined,
   fallback: readonly OsDomain[],
@@ -525,7 +540,7 @@ const dryRunParam = {
   description: "Stage a plan without writing (default depends on plugin config).",
 };
 
-/** Build the eighteen env_* tools. */
+/** Build the nineteen env_* tools. */
 export function envTools(
   ctx: Context,
   options: EnvToolOptions,
@@ -820,11 +835,11 @@ export function envTools(
             "the host does not expose an environment-domain reader",
           );
         }
+        const windows = read.platform === "win32";
         // mergeDomains applies the platform precedence, so registry order from
         // the host cannot let the machine value shadow the user value.
-        const merged = mergeDomains(read.rows);
+        const merged = mergeDomains(read.rows, windows);
         const entries = await core.rawEntries(scope);
-        const windows = read.platform === "win32";
         const diff = diffScopeWithOs(entries, merged, { windows });
 
         if (action === "import") {
@@ -846,8 +861,8 @@ export function envTools(
             Object.keys(entries).map((key) => [key.toLowerCase(), key] as const),
           );
           const seen = new Map<string, string>();
-          const unresolved = new Set(
-            read.rows.flatMap((row) => (row.available ? (row.unresolved ?? []) : [])),
+          const unresolved: string[] = read.rows.flatMap((row) =>
+            row.available ? (row.unresolved ?? []) : [],
           );
           for (const key of selected) {
             const lower = key.toLowerCase();
@@ -868,7 +883,7 @@ export function envTools(
               skipped.push(`${key}: 值包含控制字符，不能写入单行环境`);
               continue;
             }
-            if (unresolved.has(key)) {
+            if (osValueUnresolved(unresolved, key, windows)) {
               skipped.push(`${key}: 值仍是 shell 表达式，未展开前不能导入`);
               continue;
             }

@@ -38,5 +38,12 @@ export declare function auditReveal(core: EnvService, scope: string, keys: reado
  * testable on either host platform.
  */
 export declare function importCaseConflict(windows: boolean, key: string, twin: string | undefined, clash: string | undefined): string | undefined;
-/** Build the eighteen env_* tools. */
+/**
+ * True when the OS value for `key` is still an unresolved shell expression.
+ * Windows variable names are case-insensitive: a shell profile may report
+ * `Path` unresolved while the caller imports `PATH`. Extracted so the Windows
+ * branch stays testable from either host platform.
+ */
+export declare function osValueUnresolved(unresolved: readonly string[], key: string, windows: boolean): boolean;
+/** Build the nineteen env_* tools. */
 export declare function envTools(ctx: Context, options: EnvToolOptions, shellEnv?: RuntimeShellEnvBridge): ToolDefinition[];

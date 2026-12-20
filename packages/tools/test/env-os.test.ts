@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { Context } from "@deepseek-ai/cordis";
 import { EnvService, MemoryStateStore } from "dsh-env-core";
 import type { OsDomainRead } from "dsh-env-system";
-import { envTools, importCaseConflict } from "../src/env-tools.js";
+import { envTools, importCaseConflict, osValueUnresolved } from "../src/env-tools.js";
 
 const options = {
   dryRunByDefault: true,
@@ -384,6 +384,12 @@ describe("env_os import", () => {
     expect(result.keys).toEqual(["LITERAL"]);
     expect(result.skipped[0]).toContain("FROM_RC");
     await core.dispose();
+  });
+
+  it("matches unresolved shell keys case-insensitively on Windows", () => {
+    expect(osValueUnresolved(["Path"], "PATH", true)).toBe(true);
+    expect(osValueUnresolved(["Path"], "PATH", false)).toBe(false);
+    expect(osValueUnresolved(["Path"], "OTHER", true)).toBe(false);
   });
 
   it("reports when the requested keys have no OS value", async () => {

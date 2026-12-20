@@ -614,9 +614,11 @@ $
 
 受管段不得把安装目录的绝对路径直接内联进 PATH。写入顺序固定为：
 
-1. 先写 home 变量：`DSH_<RUNTIME>_HOME` = 安装目录（如 `D:\JetBrains\nodejs\22.22.1`）；
-2. 再把引用拼进 PATH：Windows `%DSH_<RUNTIME>_HOME%\bin`，POSIX `$DSH_<RUNTIME>_HOME/bin`；
+1. 先写 home 变量：内置族默认 `NODE_HOME` / `NPM_HOME` / `PNPM_HOME` / `PYTHON_HOME` / `JAVA_HOME` / `MAVEN_HOME` / `GRADLE_HOME` / `GO_HOME` / `RUST_HOME`（可用 `envKey` 覆盖，留空恢复默认），值为安装目录（如 `D:\JetBrains\nodejs\22.22.1`）；
+2. 再把引用拼进 PATH：Windows `%NODE_HOME%\bin`，POSIX `$NODE_HOME/bin`；
 3. 需要时由 `{home}` 与 `binSubdir` 推导可执行目录，而不是另存绝对路径。
+
+历史版本曾使用 `DSH_<RUNTIME>_HOME` 命名；v0.9.80 起内置族统一为工具名约定，旧版受管段按下方「幂等与迁移」规则在下一次写入时清理。
 
 约束：
 
@@ -680,27 +682,24 @@ $
 
 ## 7.6 镜像评分
 
-对镜像 $m$，定义归一化指标：
+评分实现为「健康感知的常量分 + 明确优先级 + 默认镜像偏好 + 延迟加成」（`runtime/service.ts` 的 `sourceScore`，细节见设计 01 §24 与接口契约 §866）：
 
 $
-q(m) = w_1 \cdot \frac{1}{1 + \hat{t}(m)} + w_2 \cdot \frac{\hat{s}(m)}{s_{max}} + w_3 \cdot \hat{r}(m)
+q(m) = q_{health}(m) + 10 \cdot clamp(priority_m, 0, 100) + 10 \cdot \mathbb{1}[m = m_{default}] + \Delta_{lat}(m)
 $
 
-- $\hat{t}$：指数滑动平均延迟
+- 健康分 $q_{health}$：未探测 70；`ok` 且新鲜为 $20 + 80 \cdot \hat{c}(m)$（$\hat{c}$ 为可用度置信度，初值 0.5，$\hat{c}_{new} = 0.7 \cdot \hat{c}_{old} + 0.3 \cdot \mathbb{1}[ok]$，保留 3 位小数）；陈旧（stale）55；失败 20；
+- 默认镜像偏好：`kind` 与 `defaultMirror`（`official` / `custom`）一致时加 10 分，用于官方源与自定义源同分时破平；
+- 延迟加成：$\Delta_{lat}(m) = \frac{1}{10} \cdot round(50 \cdot clamp((2000 - \hat{t}(m)) / 1900, 0, 1)) \in [0, 5]$ 分，仅当健康记录 `ok`、未陈旧且 `latencyMs` 存在时计入；$\hat{t}$ 为显式 `source_test` 探测成功路径的索引往返耗时指数滑动平均 $\hat{t}_{new} = 0.7 \cdot \hat{t}_{old} + 0.3 \cdot t_{sample}$（整数毫秒，最小 1 ms）；
+- 优先级每个单位 10 分且截断到 $[0, 100]$：在健康状态相同的源之间每高一级 +10 分，大于延迟加成上限 5 分，运维可用它改写同健康级别的排序。
 
-- $\hat{s}$：滑动平均下载速率
-
-- $\hat{r}$：成功率
-
-- 建议权重 $w = (0.3, 0.4, 0.3)$
-
-选择：
+选择与故障转移：
 
 $
 m^* = \arg\max_{m \in M_{enabled}} q(m)
 $
 
-故障转移：按 $q$ 降序尝试，第 $i$ 次失败后切换到下一个。整条链路成功率：
+故障转移按 $q$ 降序尝试，第 $i$ 次失败后切换到下一个。整条链路成功率（设计参考指标，沿用期望值模型，不参与排序）：
 
 $
 R = 1 - \prod_{i=1}^{n} (1 - \hat{r}_i)
@@ -1512,3 +1511,11 @@ available → installing → installed → (mismatch | corrupted)
 - **FR-RT-25（配置保存冲突重试取消语义，v0.9.84 闭环）**：`EnvRuntimeService` 在 `resolveConfigConflict` 或 `discardConfigChanges` 被调用后，必须使此前排队或仍在途的配置保存重试链失效：新增内部 `saveRetryEpoch` 与 `cancelSaveRetry()`（递增 epoch、清除 timer）；`saveDoc()` 捕获本轮 epoch，失败回调只有在非配置冲突且 epoch 未变化时才可调度下一次重试；`scheduleSaveRetry(epoch)` 的 timer 回调首先校验 epoch，匹配才执行。任何旧重试不得在显式冲突处理之后重新写入旧文档或覆盖已解决选择；外部服务方法签名、错误码、持久文档格式保持不变。
 - **FR-TEST-03（跨平台门禁测试确定性，v0.9.84 闭环）**：`pnpm gate` 必须同时在 Windows 与 Ubuntu/Linux 通过。平台相关测试须按宿主平台选择可读作用域与断言（`path-environment-r23` 非 Windows 用 user 作用域；`env-os` 使用 `process.platform`；`env-path-sync-r23` 的 Windows 专属 sys 写入在非 Windows 跳过）；网络失败冲刷测试不得依赖真实 socket 时序（使用受控流直接验证 `pipeResponseToFile`，续传首响应保留足够时序避免首块未达即断开）；Windows PowerShell 冒烟测试（`broadcastWindowsEnvironment` 与 `EnvSystemService` 默认平台接线）显式设置 20 秒超时，避免高负载下 5 秒默认超时 flake。测试不得降低功能断言或跳过 Windows 覆盖。
 - **FR-TOOL-08（跨平台验证后发布与历史版本如实记录，v0.9.84 闭环）**：发布新版本前须在独立 Linux 环境对同一提交运行完整 `pnpm gate` 通过，并在 Windows 完成 `pnpm gate`、沙箱 97/97、工具卡片 17/17、真机只读 24/24、宿主与 npm 单包装配各 4/4；随后发布 npm 新版本、等待 registry 可见、清理失败标签并推送对应 tag，确保 `release`/`publish` 工作流成功且 GitHub Release 资产齐全。v0.9.82/v0.9.83 为历史 npm 构建（两次 tag 工作流均在 Ubuntu gate 失败且未创建 GitHub Release，granular token 受 403 2FA 策略限制不可 unpublish），不得在文档中宣称为当前发布版或已创建 GitHub Release；`engines.dsh` 保持下限-only、不设宿主版本上界，不新增管理员边界或宿主依赖。
+## 附录 R：v0.9.85 边界语义闭环、模型校准与宿主契约复核需求增补（R32）
+
+- **FR-PROJ-07（Windows 项目路径大小写折叠，v0.9.85 闭环）**：`projectMatches` / `matchProjectScope` / `globToRegExp` 在 Windows 下对存储 origin、cwd 与 glob 匹配统一折叠大小写（与 `keyId` / `normalizeSegment` 的平台语义一致），无 glob 时的目录前缀比较、带 glob 时的相对模式与绝对模式均不因盘符或目录大小写不同而漏配；POSIX 保持大小写敏感。三个函数增加可选 `windows` 参数（默认 `process.platform === "win32"`），公开签名向后兼容，使双平台分支可在任一宿主单测。
+- **FR-PROJ-08（`.dshenv.toml` 解析期写入边界校验与有界读取，v0.9.85 闭环）**：`parseProjectFile` 的 `[env]` 值必须与 `env_set` / `env_import` 走同一 `validateValue` 规则（禁止 NUL、UTF-8 不超过 32,767 字节），违规在解析阶段以 `file:line: <原因>` 报 `E_VALUE_INVALID`，不得出现“预览成功、激活时在 `bindProject` 之后才失败”的不一致。`discoverProjectFile` 必须用 `statSync` 判定常规文件：同名路径为目录时跳过并继续向上查找；常规文件在 `readFileSync` 之前按 `size > 65,536` 拒绝，不得先把超大文件读入内存再校验。
+- **FR-MERGE-02（引用展开深度上限，v0.9.85 闭环）**：`interpolateValues` 在既有“单值 64 步广度上限”之外增加 64 层嵌套引用深度上限；深度检查先于记忆化查询，保证超长无环链（A→B→C→…）无论 Map 迭代顺序都以 `E_REFERENCE_CYCLE`（`reference expansion exceeded 64 steps`）稳定失败，不得以原生 `RangeError` 栈溢出污染作用域读取；0–64 层链保持正常展开。
+- **FR-OS-06（跨域合并与未解析 shell 键名的 Windows 大小写语义，v0.9.85 闭环）**：`mergeDomains(domains, windows?)` 在 Windows 下按平台优先级折叠跨域键名大小写：较晚域的同名键（如 user 的 `PATH`）必须删除较早域的不同拼写（sys 的 `Path`）并写入自身拼写，避免精确匹配读回机器级旧值；同一域内仅大小写不同的重复键保持原样，继续交由 `diffScopeWithOs` 以 `osDuplicates` 报告。`env_os action=import` 的未解析 shell 表达式判定使用纯函数 `osValueUnresolved(unresolved, key, windows)`，Windows 下 `Path` 未解析时导入 `PATH` 同样跳过并给出原因。
+- **FR-DOC-03（需求数学模型与实现校准，v0.9.85 闭环）**：需求 §7.3.1 的 home 变量命名须与 v0.9.80 起的 `工具名_HOME` 约定一致（`NODE_HOME`…`RUST_HOME`，并注明旧 `DSH_<RUNTIME>_HOME` 迁移口径）；需求 §7.6 镜像评分须写明当前 `sourceScore` 公式（未探测 70 / stale 55 / 失败 20 / `ok` 20+80·confidence、priority×10 截断 [0,100]、defaultMirror +10、延迟 0–5 分、confidence/latency EMA 0.7/0.3），不得保留与实现不符的加权公式。
+- **FR-HOST-03（宿主契约与社区 KB 复核，v0.9.85 闭环）**：每轮复核 `dsh-plugin-dev-kb` 与 `dsh-plugin-git-dev-kb` 的版本/变更并记录于研究 07；确认 `engines.dsh` 保持下限-only `>=0.2.3-alpha.2` 且不限制上界符合官方“SemVer 范围准入”规则（不匹配才拒绝）；核对宿主 `snapshotJsonValue` 无损 JSON 约束与工具层 `asJson` 边界一致，无新增宿主包依赖/API/工具 schema/持久格式变更；发布动作（npm/GitHub Release/tag）须用户显式确认，本轮仅本地版本同步 `0.9.85`。

@@ -356,6 +356,33 @@ describe("OS domain inventory", () => {
     expect(merged).toEqual({ A: "sys", B: "user", C: "user" });
   });
 
+  it("folds differently-cased Windows keys so a later domain keeps precedence", () => {
+    const merged = mergeDomains(
+      [
+        {
+          id: "sys",
+          available: true,
+          writable: false,
+          values: { Path: "C:\\Windows", KEEP: "sys" },
+        },
+        { id: "user", available: true, writable: true, values: { PATH: "C:\\Users\\me\\bin" } },
+      ],
+      true,
+    );
+    expect(merged).toEqual({ KEEP: "sys", PATH: "C:\\Users\\me\\bin" });
+  });
+
+  it("keeps differently-cased keys distinct on POSIX", () => {
+    const merged = mergeDomains(
+      [
+        { id: "sys", available: true, writable: false, values: { Path: "/sys" } },
+        { id: "user", available: true, writable: true, values: { PATH: "/user/bin" } },
+      ],
+      false,
+    );
+    expect(merged).toEqual({ Path: "/sys", PATH: "/user/bin" });
+  });
+
   it("applies the documented precedence even when rows arrive out of order", () => {
     const merged = mergeDomains([
       { id: "process", available: true, writable: false, values: { A: "process" } },

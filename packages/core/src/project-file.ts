@@ -7,9 +7,10 @@
  * @module dsh-env-core/project-file
  */
 
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { EnvError, ErrorCode } from "./errors.js";
+import { validateValue } from "./plan.js";
 
 const KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const MAX_FILE_BYTES = 64 * 1024;
@@ -169,7 +170,15 @@ export function parseProjectFile(text: string, file = ".dshenv.toml"): ProjectFi
       if (Object.keys(env).length >= MAX_ENV) {
         fail(absolute, line, `[env] exceeds ${MAX_ENV} entries`);
       }
-      env[key] = parseString(raw, absolute, line);
+      const parsed = parseString(raw, absolute, line);
+      try {
+        // Apply the same value rules as env_set/env_import here so preview and
+        // activate agree: a marker that previews cleanly can never fail later
+        // inside createEntry without a file/line diagnostic.
+        env[key] = validateValue(parsed);
+      } catch (error) {
+        fail(absolute, line, error instanceof Error ? error.message : String(error));
+      }
       continue;
     }
     fail(
@@ -211,7 +220,18 @@ export function discoverProjectFile(
   }
   for (let depth = 0; depth <= maxDepth; depth += 1) {
     const file = isAbsolute(fileName) ? fileName : join(dir, fileName);
-    if (existsSync(file)) {
+    let info: ReturnType<typeof statSync> | undefined;
+    try {
+      info = statSync(file);
+    } catch {
+      // Missing or unreadable: keep walking upward.
+    }
+    if (info?.isFile()) {
+      // Bound the read before touching the file: a stray multi-gigabyte
+      // `.dshenv.toml` must fail with a size error, not exhaust memory.
+      if (info.size > MAX_FILE_BYTES) {
+        throw new EnvError(ErrorCode.valueInvalid, `${file}: file exceeds ${MAX_FILE_BYTES} bytes`);
+      }
       return parseProjectFile(readFileSync(file, "utf8"), file);
     }
     const parent = dirname(dir);
