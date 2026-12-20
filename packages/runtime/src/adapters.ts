@@ -42,9 +42,17 @@ function commandFor(kind: Exclude<AdapterId, "native">): string {
   return process.env[COMMAND_ENV[kind]] ?? COMMANDS[kind];
 }
 
+/** Upper bound for one version directory name accepted from managers or callers. */
+export const MAX_VERSION_CHARS = 128;
+
 /** Reject ids that could escape a version directory or look like a flag. */
 export function isSafeVersion(version: string): boolean {
-  return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(version) && !version.includes("..");
+  return (
+    version.length > 0 &&
+    version.length <= MAX_VERSION_CHARS &&
+    /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(version) &&
+    !version.includes("..")
+  );
 }
 
 async function exists(path: string): Promise<boolean> {
@@ -196,8 +204,10 @@ export function parseSdkmanInstalled(names: string[]): string[] {
 export function parseGvmRemote(text: string): string[] {
   const rows = new Set<string>();
   for (const line of lines(stripAnsi(text))) {
+    // GVM marks the default toolchain with `=>` and other rows with `->` or
+    // `*`; strip every marker shape before reading the command token.
     const token = line
-      .replace(/[*\->]/g, " ")
+      .replace(/=>|->|[*]/g, " ")
       .trim()
       .split(/\s+/)[0];
     if (!token) continue;

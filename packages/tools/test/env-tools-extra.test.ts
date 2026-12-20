@@ -211,6 +211,27 @@ describe("env tool workflows", () => {
     spy.mockRestore();
   });
 
+  it("rotates a legacy stored refId in place without leaving an orphan", async () => {
+    const { run, core, secrets } = await setup();
+    const plan = await core.planSet("project", "TOKEN", "DSH_ENV_PROJECT_TOKEN", {
+      kind: "ref",
+      actor: "test:seed",
+    });
+    await core.apply(plan.id, "test:seed");
+    secrets.set("DSH_ENV_PROJECT_TOKEN", "old");
+
+    const rotated = await run("env_vault_set", {
+      scope: "project",
+      key: "TOKEN",
+      value: "new",
+    });
+    expect(rotated.ref).toBe("DSH_ENV_PROJECT_TOKEN");
+    expect(rotated.rotated).toBe(true);
+    expect(secrets.get("DSH_ENV_PROJECT_TOKEN")).toBe("new");
+    expect(secrets.has(vaultRef("project", "TOKEN"))).toBe(false);
+    expect((await core.get("TOKEN", "project")).value).toBe("DSH_ENV_PROJECT_TOKEN");
+  });
+
   it("removes staged secrets and keeps plaintext when vault applies fail", async () => {
     const { run, core, secrets } = await setup();
     const spy = vi.spyOn(core, "apply").mockRejectedValueOnce(new Error("apply exploded"));
@@ -326,7 +347,9 @@ describe("env tool workflows", () => {
 
   it("keeps a secret when the reference state cannot be read", async () => {
     const { run, core, secrets } = await setup();
-    vi.spyOn(core, "rawEntries").mockRejectedValueOnce(new Error("state unavailable"));
+    vi.spyOn(core, "rawEntries")
+      .mockRejectedValueOnce(new Error("state unavailable"))
+      .mockRejectedValueOnce(new Error("state unavailable"));
     const spy = vi.spyOn(core, "apply").mockRejectedValueOnce(new Error("apply exploded"));
     await expect(
       run("env_vault_set", { scope: "project", key: "TOKEN", value: "secret" }),

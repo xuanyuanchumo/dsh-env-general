@@ -1102,6 +1102,9 @@ describe("runtime service native lifecycle", () => {
         },
       }),
     ).rejects.toMatchObject({ code: "E_SIGNATURE_INVALID" });
+    const otherJwk = generateKeyPairSync("ed25519").publicKey.export({ format: "jwk" });
+    if (!otherJwk.x) throw new Error("missing Ed25519 JWK x");
+    const otherPublicKey = Buffer.from(otherJwk.x, "base64url").toString("base64");
     const crl = await service.addSource("demo", {
       ...base,
       id: "crl-ok",
@@ -1109,7 +1112,7 @@ describe("runtime service native lifecycle", () => {
         algorithm: "ed25519-sha256",
         publicKeys: [
           { id: "a", publicKey },
-          { id: "b", publicKey },
+          { id: "b", publicKey: otherPublicKey },
         ],
         url: "{url}.sig",
         revokedKeyIds: ["a"],

@@ -64,7 +64,7 @@ export {
   scopeRank,
 } from "./scopes.js";
 export { resolveLayers, mergeLayers } from "./merge.js";
-export { interpolateValues } from "./interpolate.js";
+export { MAX_EXPANDED_CHARS, interpolateValues } from "./interpolate.js";
 export { globToRegExp, matchProjectScope, projectMatches } from "./project.js";
 export { discoverProjectFile, parseProjectFile } from "./project-file.js";
 export { watchProjectDirs } from "./project-watch.js";

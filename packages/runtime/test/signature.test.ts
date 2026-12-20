@@ -590,17 +590,38 @@ describe("signature keyring rotation and validity policy", () => {
     expect(() => signatureKeyList({ ...base, publicKeys: [{ publicKey: "AAAA" }] })).toThrow(
       /invalid Ed25519 public key/,
     );
-    // The primary key plus seven rotation keys is the supported maximum.
+    // The primary key plus seven distinct rotation keys is the supported maximum.
     expect(
       signatureKeyList({
         ...base,
         publicKey: pair.raw,
         publicKeys: Array.from({ length: MAX_SIGNATURE_KEYS - 1 }, (_, index) => ({
           id: `k${index}`,
-          publicKey: pair.raw,
+          publicKey: keyPair().raw,
         })),
       }),
     ).toHaveLength(MAX_SIGNATURE_KEYS);
+  });
+
+  it("rejects the same physical key under two labels, including unlabeled aliases", () => {
+    const pair = keyPair();
+    const base = { algorithm: "ed25519-sha256", url: "{url}.sig" } as const;
+    expect(() =>
+      signatureKeyList({
+        ...base,
+        publicKey: pair.raw,
+        publicKeys: [{ id: "backup", publicKey: pair.raw }],
+      }),
+    ).toThrow(/duplicate signature public key/);
+    expect(() =>
+      signatureKeyList({
+        ...base,
+        publicKeys: [
+          { id: "primary", publicKey: pair.pem },
+          { id: "renamed", publicKey: pair.raw },
+        ],
+      }),
+    ).toThrow(/duplicate signature public key/);
   });
 
   it("reports the key id that verified a manifest", async () => {
@@ -694,14 +715,15 @@ describe("signature key revocation and key-level expiry", () => {
   const iso = (ms: number): string => new Date(ms).toISOString();
 
   it("parses revoked and notAfter status and filters active keys at the boundary", () => {
-    const pair = keyPair();
+    const livePair = keyPair();
+    const deadPair = keyPair();
     const base = { algorithm: "ed25519-sha256", url: "{url}.sig" } as const;
     const notAfter = Date.now() + 3_600_000;
     const keys = signatureKeyList({
       ...base,
       publicKeys: [
-        { id: "live", publicKey: pair.raw, notAfter: iso(notAfter) },
-        { id: "dead", publicKey: pair.raw, revoked: true },
+        { id: "live", publicKey: livePair.raw, notAfter: iso(notAfter) },
+        { id: "dead", publicKey: deadPair.raw, revoked: true },
       ],
     });
     expect(keys[0]).toMatchObject({ id: "live", revoked: false, notAfter });
@@ -965,11 +987,12 @@ describe("threshold signatures, revocation lists and GPG", () => {
 
   it("applies an offline revocation list to the trusted key ring", () => {
     const a = keyPair();
+    const b = keyPair();
     const keys = signatureKeyList({
       algorithm: "ed25519-sha256",
       publicKeys: [
         { id: "a", publicKey: a.raw },
-        { id: "b", publicKey: a.raw },
+        { id: "b", publicKey: b.raw },
       ],
       revokedKeyIds: ["a"],
     });
@@ -1091,6 +1114,7 @@ describe("threshold signatures, revocation lists and GPG", () => {
   it("records trust counters for threshold and GPG failures", async () => {
     resetMetrics();
     const a = keyPair();
+    const b = keyPair();
     const body = Buffer.from("metric-body");
     const url = await serve((_request, response) =>
       response.end(thresholdBundle([a], digestOf(body.toString()))),
@@ -1102,7 +1126,7 @@ describe("threshold signatures, revocation lists and GPG", () => {
           algorithm: "ed25519-sha256",
           publicKeys: [
             { id: "a", publicKey: a.raw },
-            { id: "b", publicKey: a.raw },
+            { id: "b", publicKey: b.raw },
           ],
           url: `${url}.sig`,
           threshold: 2,

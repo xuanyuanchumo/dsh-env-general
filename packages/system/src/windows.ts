@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { TextDecoder } from "node:util";
 import { promisify } from "node:util";
 import { EnvError, ErrorCode } from "dsh-env-core";
 import { isExpandableWindowsKey } from "./safety.js";
@@ -84,16 +85,56 @@ export function classifyRegistryError(error: unknown): EnvError {
   return new EnvError(ErrorCode.providerFailed, `registry operation failed: ${text.trim()}`);
 }
 
+/**
+ * Decode raw `reg.exe` output independent of the console code page.
+ *
+ * When stdout is redirected, reg.exe writes bytes in the active console code
+ * page: UTF-8 on code page 65001 systems, GBK on Chinese code page 936. Node's
+ * default UTF-8 decoding turns GBK values (and localized errors such as
+ * "拒绝访问") into replacement characters, which would break read-back
+ * verification and elevation classification. Honour UTF-16/UTF-8 BOMs, accept
+ * strictly valid UTF-8, and otherwise fall back to GBK before a lossless
+ * one-byte fallback.
+ */
+export function decodeRegistryOutput(data: string | Uint8Array | undefined | null): string {
+  if (data === undefined || data === null) return "";
+  if (typeof data === "string") return data;
+  const bytes = Buffer.isBuffer(data) ? data : Buffer.from(data);
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    return bytes.subarray(2).toString("utf16le");
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    return bytes.subarray(3).toString("utf8");
+  }
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    // Not valid UTF-8: a DBCS console code page is the likely source.
+  }
+  try {
+    return new TextDecoder("gbk", { fatal: true }).decode(bytes);
+  } catch {
+    return bytes.toString("latin1");
+  }
+}
+
 async function reg(args: readonly string[]): Promise<string> {
   try {
     const { stdout } = await execFileAsync("reg.exe", args, {
       windowsHide: true,
       env: cleanEnv(),
       timeout: 15_000,
+      encoding: "buffer",
     });
-    return stdout;
+    return decodeRegistryOutput(stdout as unknown as Buffer);
   } catch (error) {
-    throw classifyRegistryError(error);
+    const attached = (error as { stderr?: string | Uint8Array }).stderr;
+    const decoded = decodeRegistryOutput(attached);
+    throw classifyRegistryError({
+      code: (error as NodeJS.ErrnoException).code,
+      stderr: decoded.trim().length > 0 ? decoded : undefined,
+      message: error instanceof Error ? error.message : String(error),
+    });
   }
 }
 

@@ -106,6 +106,7 @@ export {
   REGISTRY_PATHS,
   broadcastWindowsEnvironment,
   classifyRegistryError,
+  decodeRegistryOutput,
   isElevatedWindows,
   parseRegQuery,
   parseRegQueryEntries,
