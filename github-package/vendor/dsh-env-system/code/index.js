@@ -1293,13 +1293,13 @@ async function readShellProfiles(files = shellProfileFiles()) {
 * PowerShell 5.1 comes before PowerShell 7 so the newer host profile wins when
 * both define the same key.
 */
-function powershellProfileFiles(home = homedir(), env = process.env) {
-	const documents = [join(home, "Documents")];
-	if (env.OneDrive) documents.push(join(env.OneDrive, "Documents"));
-	if (env.USERPROFILE && env.USERPROFILE.toLowerCase() !== home.toLowerCase()) documents.push(join(env.USERPROFILE, "Documents"));
+function powershellProfileFiles(home = homedir(), env = process.env, joinPath = join) {
+	const documents = [joinPath(home, "Documents")];
+	if (env.OneDrive) documents.push(joinPath(env.OneDrive, "Documents"));
+	if (env.USERPROFILE && env.USERPROFILE.toLowerCase() !== home.toLowerCase()) documents.push(joinPath(env.USERPROFILE, "Documents"));
 	const files = [];
 	for (const base of documents) for (const folder of ["WindowsPowerShell", "PowerShell"]) for (const name of ["profile.ps1", "Microsoft.PowerShell_profile.ps1"]) {
-		const file = join(base, folder, name);
+		const file = joinPath(base, folder, name);
 		if (!files.includes(file)) files.push(file);
 	}
 	return files;
@@ -2394,7 +2394,7 @@ function profileCandidates(platform, home, env) {
 		group: groupOfPosixFile(row.name),
 		optional: platform === "win32" || row.name !== ".profile"
 	});
-	if (platform === "win32") for (const file of powershellProfileFiles(home, env)) {
+	if (platform === "win32") for (const file of powershellProfileFiles(home, env, win32.join)) {
 		const lower = file.toLowerCase();
 		candidates.push({
 			path: file,

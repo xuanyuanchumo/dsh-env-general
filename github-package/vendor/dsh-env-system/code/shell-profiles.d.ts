@@ -5,6 +5,7 @@
  * native terminal as well as Git Bash.
  * @module dsh-env-system/shell-profiles
  */
+import { join } from "node:path";
 /** Shell rc inventory with provenance. */
 export interface ShellProfileRead {
     files: string[];
@@ -31,7 +32,7 @@ export declare function readShellProfiles(files?: string[]): Promise<ShellProfil
  * PowerShell 5.1 comes before PowerShell 7 so the newer host profile wins when
  * both define the same key.
  */
-export declare function powershellProfileFiles(home?: string, env?: NodeJS.ProcessEnv): string[];
+export declare function powershellProfileFiles(home?: string, env?: NodeJS.ProcessEnv, joinPath?: typeof join): string[];
 /**
  * Parse unconditional column-zero PowerShell environment assignments:
  * `$env:NAME = 'literal'` and `Set-Item -Path Env:NAME -Value 'literal'`.

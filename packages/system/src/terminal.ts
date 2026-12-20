@@ -407,7 +407,9 @@ function profileCandidates(
     });
   }
   if (platform === "win32") {
-    for (const file of powershellProfileFiles(home, env)) {
+    // Use the injected platform's separator so Linux hosts/tests can inspect a
+    // Windows profile layout deterministically instead of the host's `join`.
+    for (const file of powershellProfileFiles(home, env, win32.join)) {
       const lower = file.toLowerCase();
       candidates.push({
         path: file,
