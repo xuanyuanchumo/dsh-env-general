@@ -1840,7 +1840,18 @@ export function envTools(
       output: { schema: OUT, render: renderJson },
       async execute(args) {
         const core = coreOf(ctx);
-        const ref = vaultRef(args.scope, args.key);
+        // Existing ref entries keep their stored refId so upgrading the id
+        // scheme never orphans a secret that is already in the host vault.
+        // A state read failure here is not fatal: the fresh ref is used and
+        // the real state error surfaces from apply/cleanup below.
+        let ref = vaultRef(args.scope, args.key);
+        try {
+          const raw = await core.rawEntries(args.scope);
+          const existing = Object.values(raw).find((row) => keyId(row.key) === keyId(args.key));
+          if (existing?.kind === "ref" && existing.value) ref = existing.value;
+        } catch {
+          // keep the freshly derived ref
+        }
         const plan = await core.planSet(args.scope, args.key, ref, {
           actor: "tool:env_vault_set",
           kind: "ref",

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream, type WriteStream } from "node:fs";
-import { lstat, mkdir, readdir, readlink, rename, stat, statfs } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readlink, rename, stat, statfs } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -58,6 +58,40 @@ export function archiveNameFor(url: string, fallback: string): string {
     return fallback;
   }
   return safe;
+}
+
+/** Parse a non-negative safe-integer Content-Length; malformed values mean "unknown". */
+export function parseContentLength(header: string | null | undefined): number | undefined {
+  const text = header?.trim();
+  if (!text || !/^\d+$/u.test(text)) return undefined;
+  const value = Number(text);
+  return Number.isSafeInteger(value) ? value : undefined;
+}
+
+/** One validated `Content-Range: bytes start-end/total` response header. */
+export interface ByteContentRange {
+  start: number;
+  end: number;
+  /** Absent when the server sent `*` instead of a complete length. */
+  total?: number;
+}
+
+/** Strictly parse a single-range `Content-Range`; malformed values return undefined. */
+export function parseContentRange(header: string | null | undefined): ByteContentRange | undefined {
+  const match = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/iu.exec(header?.trim() ?? "");
+  if (!match) return undefined;
+  const start = Number(match[1]);
+  const end = Number(match[2]);
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end < start) return undefined;
+  if (match[3] === "*") return { start, end };
+  const total = Number(match[3]);
+  if (!Number.isSafeInteger(total) || total <= end) return undefined;
+  return { start, end, total };
+}
+
+/** Display label for transfer messages: strips query/fragment credentials from the URL. */
+function transferLabel(url: string): string {
+  return archiveNameFor(url, "download");
 }
 
 /** Remove stale or oversized `.part` files in one cache directory; returns deleted count. */
@@ -415,6 +449,8 @@ async function downloadOnce(
 ): Promise<number> {
   const watchdog = idleTimeout(options.timeoutMs, options.signal);
   const signal = watchdog.signal;
+  const label = transferLabel(url);
+  const cap = options.maxBytes !== undefined && options.maxBytes > 0 ? options.maxBytes : undefined;
   const window =
     options.timeoutMs >= 1_000
       ? `${Math.round(options.timeoutMs / 1_000)}s`
@@ -437,8 +473,9 @@ async function downloadOnce(
           Date.now() - info.mtimeMs > (options.partialMaxAgeMs ?? 24 * 60 * 60 * 1000);
         const tooLarge =
           info.isFile() &&
-          options.partialMaxBytes !== 0 &&
-          info.size > (options.partialMaxBytes ?? 1024 * 1024 * 1024);
+          ((options.partialMaxBytes !== 0 &&
+            info.size > (options.partialMaxBytes ?? 1024 * 1024 * 1024)) ||
+            (cap !== undefined && info.size > cap));
         if (info.isFile() && !tooOld && !tooLarge) {
           start = info.size;
         } else {
@@ -493,12 +530,42 @@ async function downloadOnce(
       });
     }
     if (response.status === 206 && start > 0) {
-      const match = /^bytes (\d+)-(\d+)\/(\d+|\*)$/u.exec(
-        response.headers.get("content-range") ?? "",
-      );
-      if (!match || Number(match[1]) !== start) response = await restart(response);
+      const range = parseContentRange(response.headers.get("content-range"));
+      if (
+        !range ||
+        range.start !== start ||
+        (range.total !== undefined && range.end !== range.total - 1)
+      ) {
+        response = await restart(response);
+        if (!response.ok || !response.body) {
+          throw new EnvError(ErrorCode.network, `download failed: HTTP ${response.status}`, {
+            details: { status: response.status },
+          });
+        }
+      }
     } else if (response.status === 200 && start > 0) {
       start = 0;
+    }
+    if (response.status === 206) {
+      // After a restart (or when no Range was requested at all) a 206 must
+      // describe the whole representation from byte 0. A server that keeps
+      // answering with a different range would otherwise silently produce a
+      // truncated file.
+      const range = parseContentRange(response.headers.get("content-range"));
+      const complete =
+        range !== undefined &&
+        range.start === start &&
+        (start > 0
+          ? range.total === undefined || range.end === range.total - 1
+          : range.total !== undefined && range.end === range.total - 1);
+      if (!complete) {
+        await response.body?.cancel();
+        throw new EnvError(
+          ErrorCode.network,
+          `download refused an invalid partial response for ${label}`,
+          { details: { status: 206, retryable: false } },
+        );
+      }
     }
 
     const encoding = response.headers.get("content-encoding")?.trim().toLowerCase();
@@ -506,12 +573,12 @@ async function downloadOnce(
       await response.body?.cancel();
       throw new EnvError(
         ErrorCode.network,
-        `download refused compressed response for ${basename(url)}: content-encoding ${encoding} (raw archive bytes required)`,
+        `download refused compressed response for ${label}: content-encoding ${encoding} (raw archive bytes required)`,
         { details: { status: response.status, contentEncoding: encoding, retryable: false } },
       );
     }
 
-    const length = Number(response.headers.get("content-length") ?? "0") || undefined;
+    const length = parseContentLength(response.headers.get("content-length"));
     const total = length === undefined ? undefined : start + length;
     // Fail fast when the announced body cannot fit on the destination volume:
     // a full disk is decided, not flaky, so it must not enter the retry loop or
@@ -525,7 +592,7 @@ async function downloadOnce(
         await response.body?.cancel();
         throw new EnvError(
           ErrorCode.diskFull,
-          `not enough disk space for ${basename(url)}: need ${length} bytes, ${Math.max(0, Math.floor(free))} free`,
+          `not enough disk space for ${label}: need ${length} bytes, ${Math.max(0, Math.floor(free))} free`,
         );
       }
     } else {
@@ -534,19 +601,17 @@ async function downloadOnce(
         await response.body?.cancel();
         throw new EnvError(
           ErrorCode.diskFull,
-          `not enough disk space for ${basename(url)}: size unknown, need at least ${UNKNOWN_LENGTH_FREE_RESERVE_BYTES} bytes free, ${Math.max(0, Math.floor(free))} free`,
+          `not enough disk space for ${label}: size unknown, need at least ${UNKNOWN_LENGTH_FREE_RESERVE_BYTES} bytes free, ${Math.max(0, Math.floor(free))} free`,
         );
       }
       monitorDisk = free !== undefined;
     }
     const body = Readable.fromWeb(response.body as Parameters<typeof Readable.fromWeb>[0]);
-    const cap =
-      options.maxBytes !== undefined && options.maxBytes > 0 ? options.maxBytes : undefined;
     const probeDisk = options.diskFree ?? defaultDiskFree;
     const unknownLengthDiskFull = (free: number): EnvError =>
       new EnvError(
         ErrorCode.diskFull,
-        `not enough disk space for ${basename(url)}: size unknown, need at least ${UNKNOWN_LENGTH_FREE_RESERVE_BYTES} bytes free, ${Math.max(0, Math.floor(free))} free`,
+        `not enough disk space for ${label}: size unknown, need at least ${UNKNOWN_LENGTH_FREE_RESERVE_BYTES} bytes free, ${Math.max(0, Math.floor(free))} free`,
       );
     let received = start;
     let lastReport = 0;
@@ -601,7 +666,7 @@ async function downloadOnce(
         await removeFile(part);
         throw new EnvError(
           ErrorCode.valueInvalid,
-          `download exceeded ${error.cap} bytes for ${basename(url)}; raise downloadMaxBytes or fix the source`,
+          `download exceeded ${error.cap} bytes for ${label}; raise downloadMaxBytes or fix the source`,
         );
       }
       if (error instanceof EnvError && error.code === ErrorCode.diskFull) {
@@ -627,7 +692,7 @@ async function downloadOnce(
         await removeFile(part);
         throw new EnvError(
           ErrorCode.checksumMismatch,
-          `checksum mismatch for ${basename(url)}: expected ${options.expectedSha256}, got ${actual}`,
+          `checksum mismatch for ${label}: expected ${options.expectedSha256}, got ${actual}`,
         );
       }
     }
@@ -637,7 +702,7 @@ async function downloadOnce(
         await removeFile(part);
         throw new EnvError(
           ErrorCode.checksumMismatch,
-          `checksum mismatch for ${basename(url)}: expected ${options.expectedSha512}, got ${actual}`,
+          `checksum mismatch for ${label}: expected ${options.expectedSha512}, got ${actual}`,
         );
       }
     }
@@ -822,9 +887,12 @@ export async function extractArchive(
 ): Promise<void> {
   const run = options.run ?? execFileAsync;
   const remove = options.remove ?? removeTree;
-  const staging = `${target}.staging-${process.pid}-${Date.now()}`;
   await assertSafeArchive(archive, run);
-  await mkdir(staging, { recursive: true });
+  // Create the staging directory exclusively with a random suffix. A
+  // predictable pid/timestamp name next to a user-writable target could be
+  // pre-created as a directory or symlink by another local process.
+  await mkdir(dirname(target), { recursive: true });
+  const staging = await mkdtemp(join(dirname(target), `.${basename(target)}.staging-`));
   try {
     const args = archive.endsWith(".zip")
       ? ["-xf", archive, "-C", staging]

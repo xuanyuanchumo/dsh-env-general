@@ -11,6 +11,23 @@ const REFERENCE = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/;
 const ESCAPE = "\u0000";
 /** Maximum references resolved in one value and maximum nesting depth. */
 const MAX_EXPANSION_STEPS = 64;
+/**
+ * Maximum size of one expanded value in UTF-16 code units.
+ *
+ * The per-value reference guard and depth cap do not bound the output size:
+ * doubling templates (`A=${B}${B}`, `B=${C}${C}`, …) stay under both caps and
+ * would otherwise expand to terabytes of string before any limit fires. The
+ * cap keeps interpolation linear in the number of stored values and turns a
+ * hostile chain into a deterministic `E_VALUE_INVALID` instead of an OOM.
+ */
+export const MAX_EXPANDED_CHARS = 256 * 1024;
+
+function expandedTooLarge(): never {
+  throw new EnvError(
+    ErrorCode.valueInvalid,
+    `interpolated value exceeds ${MAX_EXPANDED_CHARS} characters`,
+  );
+}
 
 interface Expanded {
   value: string;
@@ -37,7 +54,10 @@ function expand(text: string, values: Map<string, ResolvedValue>, windows: boole
     let secret = false;
     while (offset < output.length) {
       const match = REFERENCE.exec(output.slice(offset));
-      if (!match) return { value: output, secret };
+      if (!match) {
+        if (output.length > MAX_EXPANDED_CHARS) expandedTooLarge();
+        return { value: output, secret };
+      }
       const start = offset + (match.index ?? 0);
       const name = match[1]!;
       const id = keyId(name, windows);
@@ -72,8 +92,12 @@ function expand(text: string, values: Map<string, ResolvedValue>, windows: boole
         stack.pop();
         memo.set(id, nested);
       }
+      const tail = output.slice(start + match[0].length);
+      if (start + nested.value.length + tail.length > MAX_EXPANDED_CHARS) {
+        expandedTooLarge();
+      }
       if (found.secret || nested.secret) secret = true;
-      output = output.slice(0, start) + nested.value + output.slice(start + match[0].length);
+      output = output.slice(0, start) + nested.value + tail;
       offset = start + nested.value.length;
     }
     return { value: output, secret };

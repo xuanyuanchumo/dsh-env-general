@@ -157,6 +157,7 @@ export function signatureKeyList(spec: SourceSignatureSpec): ParsedSignatureKey[
     );
   }
   const seen = new Set<string>();
+  const seenKeys = new Set<string>();
   const revokedIds = new Set<string>();
   for (const id of spec.revokedKeyIds ?? []) {
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(id)) {
@@ -187,9 +188,17 @@ export function signatureKeyList(spec: SourceSignatureSpec): ParsedSignatureKey[
       }
       notAfter = date.getTime();
     }
+    const key = parseSignaturePublicKey(entry.publicKey);
+    const fingerprint = keyFingerprint(key);
+    if (seenKeys.has(fingerprint)) {
+      // The same physical key under two labels (or one unlabeled copy) would
+      // otherwise be counted twice toward an M-of-N threshold.
+      throw new EnvError(ErrorCode.signatureInvalid, "duplicate signature public key");
+    }
+    seenKeys.add(fingerprint);
     return {
       ...(id !== undefined ? { id } : {}),
-      key: parseSignaturePublicKey(entry.publicKey),
+      key,
       revoked: entry.revoked === true || (id !== undefined && revokedIds.has(id)),
       ...(notAfter !== undefined ? { notAfter } : {}),
     };
@@ -264,8 +273,12 @@ async function fetchSignaturePayload(
       `signature download failed: HTTP ${response.status}`,
     );
   }
-  const length = Number(response.headers.get("content-length") ?? "0") || undefined;
-  if (length !== undefined && length > MAX_SOURCE_SIGNATURE_BYTES) {
+  const rawLength = response.headers.get("content-length")?.trim() ?? "";
+  const length = /^\d+$/u.test(rawLength) ? Number(rawLength) : undefined;
+  if (
+    length !== undefined &&
+    (!Number.isSafeInteger(length) || length > MAX_SOURCE_SIGNATURE_BYTES)
+  ) {
     throw new EnvError(
       ErrorCode.signatureInvalid,
       `signature is larger than ${MAX_SOURCE_SIGNATURE_BYTES} bytes`,
@@ -450,11 +463,19 @@ async function sha256Digest(file: string): Promise<Buffer> {
   return hash.digest();
 }
 
-/** Stable identity of one parsed key for threshold distinctness. */
+/** SHA-256 fingerprint of a public key's canonical SPKI DER encoding. */
+function keyFingerprint(key: KeyObject): string {
+  const der = key.export({ type: "spki", format: "der" }) as Buffer;
+  return createHash("sha256").update(der).digest("hex");
+}
+
+/**
+ * Stable identity of one parsed key for threshold distinctness. Identity is
+ * always derived from key material, never from the optional rotation label:
+ * two labels pointing at the same physical key must count as one signer.
+ */
 function keyIdentity(entry: ParsedSignatureKey): string {
-  if (entry.id !== undefined) return `id:${entry.id}`;
-  const der = entry.key.export({ type: "spki", format: "der" }) as Buffer;
-  return `fp:${createHash("sha256").update(der).digest("hex")}`;
+  return `fp:${keyFingerprint(entry.key)}`;
 }
 
 /** Validate the M-of-N threshold policy shared by config and verification. */

@@ -4860,7 +4860,13 @@ export class EnvRuntimeService extends Service {
   async addSource(runtimeId: string, source: SourceSpec): Promise<SourceSpec> {
     await this.loaded;
     const spec = this.spec(runtimeId);
-    if (!/^https?:\/\//i.test(source.url)) {
+    let parsedUrl: URL | undefined;
+    try {
+      parsedUrl = new URL(source.url);
+    } catch {
+      parsedUrl = undefined;
+    }
+    if (!parsedUrl || (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:")) {
       throw new EnvError(ErrorCode.valueInvalid, "source URL must use http or https");
     }
     if (!isSourceFormat(source.format)) {

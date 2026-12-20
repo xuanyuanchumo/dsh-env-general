@@ -42,9 +42,10 @@ export function parseRuntimeLock(text: string): RuntimeLockFile {
   if (Buffer.byteLength(text, "utf8") > MAX_LOCK_BYTES) {
     throw new Error(`lock file exceeds ${MAX_LOCK_BYTES} bytes`);
   }
+  const sourceText = text.replace(/^\uFEFF/u, "");
   let raw: unknown;
   try {
-    raw = JSON.parse(text);
+    raw = JSON.parse(sourceText);
   } catch {
     throw new Error("lock file is not valid JSON");
   }

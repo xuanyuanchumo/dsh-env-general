@@ -28,7 +28,12 @@ function unquoteDouble(raw: string): string {
  */
 export function parseEnvFile(text: string): EnvFileRecord[] {
   const rows = new Map<string, string>();
-  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  // Windows editors commonly save `.env` as UTF-8 with a BOM; without this
+  // strip the first key starts with U+FEFF and fails the name validation.
+  const lines = text
+    .replace(/^\uFEFF/u, "")
+    .replace(/\r\n?/g, "\n")
+    .split("\n");
   for (const [index, rawLine] of lines.entries()) {
     const line = rawLine.trim();
     if (line.length === 0 || line.startsWith("#")) continue;

@@ -3,6 +3,7 @@
  * @module dsh-env-tools/vault
  */
 
+import { createHash } from "node:crypto";
 import type { Context } from "@deepseek-ai/cordis";
 import { EnvError, ErrorCode, type EnvEntry, keyId } from "dsh-env-core";
 
@@ -35,11 +36,24 @@ export function approvalOf(ctx: Context): ApprovalFace | undefined {
   return ctx.get?.("approval", false) as ApprovalFace | undefined;
 }
 
-/** Deterministic vault address for one scoped variable. */
+/**
+ * Deterministic vault address for one scoped variable.
+ *
+ * The readable prefix alone is lossy: `A-B` and `A_B` (or `profile:work` +
+ * `X` and `profile` + `work_X`) collapse to the same POSIX name and would
+ * share one stored secret across scopes or keys. A stable digest of the exact
+ * `(scope, key)` pair appended to the readable part keeps the id POSIX-valid
+ * and collision-free while remaining deterministic across processes.
+ */
 export function vaultRef(scope: string, key: string): string {
   const scopePart = scope.replace(/[^A-Za-z0-9]+/gu, "_").toUpperCase();
   const keyPart = key.replace(/[^A-Za-z0-9]+/gu, "_").toUpperCase();
-  return `DSH_ENV_${scopePart}_${keyPart}`;
+  const digest = createHash("sha256")
+    .update(`${scope}\0${key}`, "utf8")
+    .digest("hex")
+    .slice(0, 8)
+    .toUpperCase();
+  return `DSH_ENV_${scopePart}_${keyPart}_${digest}`;
 }
 
 /** Rotation age derived from the audit journal, never from the secret itself. */

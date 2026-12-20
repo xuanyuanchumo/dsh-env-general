@@ -1093,6 +1093,7 @@ describe("signature keyring configuration", () => {
     ).rejects.toMatchObject({ code: "E_SIGNATURE_INVALID" });
 
     // A mixed keyring keeps one active key and round-trips the status fields.
+    const nextKey = Buffer.alloc(32, 8).toString("base64");
     const added = await service.addSource("go", {
       ...base,
       id: "mixed",
@@ -1100,14 +1101,14 @@ describe("signature keyring configuration", () => {
         algorithm: "ed25519-sha256",
         publicKeys: [
           { id: "old", publicKey: rawKey, revoked: true },
-          { id: "new", publicKey: rawKey, notAfter: "2027-01-01T00:00:00.000Z" },
+          { id: "new", publicKey: nextKey, notAfter: "2027-01-01T00:00:00.000Z" },
         ],
         url: "{url}.sig",
       },
     });
     expect(added.indexSignature?.publicKeys).toEqual([
       { id: "old", publicKey: rawKey, revoked: true },
-      { id: "new", publicKey: rawKey, notAfter: "2027-01-01T00:00:00.000Z" },
+      { id: "new", publicKey: nextKey, notAfter: "2027-01-01T00:00:00.000Z" },
     ]);
   });
 });

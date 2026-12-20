@@ -14,7 +14,7 @@ export { countPathSegments, detectTerminalShells, inspectManagedBlock, inspectTe
 export type { TerminalInventory, TerminalInventoryOptions, TerminalProfileDeps, TerminalProfileGroup, TerminalProfileInfo, TerminalShellInfo, TerminalShellKind, } from "./terminal.js";
 export { POWERSHELL_SAMPLE_COMMAND, SHELL_SAMPLE_CANDIDATES, SHELL_SAMPLE_COMMAND, SHELL_SAMPLE_DEFAULTS, parseShellSample, runShellCommand, sampleShellEnvironment, shellSampleArgs, shellSampleChildEnv, windowsShellSampleCandidates, } from "./shell-sample.js";
 export type { ShellSample, ShellSampleMode, ShellSampleOptions } from "./shell-sample.js";
-export { ENVIRONMENT_BROADCAST_CHANNEL, REGISTRY_PATHS, broadcastWindowsEnvironment, classifyRegistryError, isElevatedWindows, parseRegQuery, parseRegQueryEntries, readWindows, registryValueType, writeWindows, } from "./windows.js";
+export { ENVIRONMENT_BROADCAST_CHANNEL, REGISTRY_PATHS, broadcastWindowsEnvironment, classifyRegistryError, decodeRegistryOutput, isElevatedWindows, parseRegQuery, parseRegQueryEntries, readWindows, registryValueType, writeWindows, } from "./windows.js";
 export type { BroadcastRunner, RegistryEntry, RegistryRunner, RegistryValueType, WindowsScope, } from "./windows.js";
 export { isSecretName, sanitizeEnv } from "./sanitize.js";
 export { DEFAULT_SAFETY_LIMITS, MAX_OS_VALUE_BYTES, MAX_PATH_BYTES, WARN_PATH_BYTES, WINDOWS_EXPANDABLE_KEYS, guardSystemWrite, inspectPathValue, isExpandableWindowsKey, isProtectedKey, protectedKeys, } from "./safety.js";

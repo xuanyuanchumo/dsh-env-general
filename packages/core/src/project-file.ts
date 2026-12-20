@@ -16,6 +16,7 @@ const KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const MAX_FILE_BYTES = 64 * 1024;
 const MAX_GLOBS = 64;
 const MAX_ENV = 256;
+const MAX_PROJECT_NAME_CHARS = 128;
 
 /** Parsed project marker. */
 export interface ProjectFileInfo {
@@ -128,7 +129,9 @@ export function parseProjectFile(text: string, file = ".dshenv.toml"): ProjectFi
   const env: Record<string, string> = {};
   let table = "";
   let tableLine = 0;
-  const lines = text.split(/\r?\n/u);
+  // A UTF-8 BOM is common from Windows editors; without stripping it the
+  // first table header or key carries U+FEFF and fails parsing.
+  const lines = text.replace(/^\uFEFF/u, "").split(/\r?\n/u);
 
   for (let index = 0; index < lines.length; index += 1) {
     const line = index + 1;
@@ -196,6 +199,9 @@ export function parseProjectFile(text: string, file = ".dshenv.toml"): ProjectFi
     .replace(/\p{Cc}+/gu, "-")
     .replace(/^-+|-+$/gu, "");
   if (name.length === 0) fail(absolute, 1, "project name is empty after sanitizing");
+  if (name.length > MAX_PROJECT_NAME_CHARS) {
+    fail(absolute, 1, `project name exceeds ${MAX_PROJECT_NAME_CHARS} characters`);
+  }
   return {
     file: absolute,
     root,

@@ -389,6 +389,16 @@ export function parseVersionFile(
   format: VersionFileFormat,
   text: string,
 ): { pins: VersionPin[]; warnings: string[] } {
+  // UTF-8 BOMs are common in Windows-saved `.nvmrc` and JSON files. Strip the
+  // marker once at the boundary so line formats and JSON/TOML parsers agree.
+  return parseVersionFileText(file, format, text.replace(/^\uFEFF/u, ""));
+}
+
+function parseVersionFileText(
+  file: string,
+  format: VersionFileFormat,
+  text: string,
+): { pins: VersionPin[]; warnings: string[] } {
   if (format === "mise") return parseMise(file, text);
   if (format === "package-json") {
     let parsed: unknown;

@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { dirname, join, posix, resolve, win32 } from "node:path";
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { TextDecoder, promisify } from "node:util";
 import { constants, existsSync } from "node:fs";
 // src/posix.ts
 const BEGIN = "# >>> dsh-env-general >>>";
@@ -1088,16 +1088,48 @@ function classifyRegistryError(error) {
 	if (/拒绝访问|Access is denied|access denied|0x5\b/i.test(text)) return new EnvError(ErrorCode.elevationRequired, "writing this scope requires elevation; use the user scope for HKCU without administrator rights");
 	return new EnvError(ErrorCode.providerFailed, `registry operation failed: ${text.trim()}`);
 }
+/**
+* Decode raw `reg.exe` output independent of the console code page.
+*
+* When stdout is redirected, reg.exe writes bytes in the active console code
+* page: UTF-8 on code page 65001 systems, GBK on Chinese code page 936. Node's
+* default UTF-8 decoding turns GBK values (and localized errors such as
+* "拒绝访问") into replacement characters, which would break read-back
+* verification and elevation classification. Honour UTF-16/UTF-8 BOMs, accept
+* strictly valid UTF-8, and otherwise fall back to GBK before a lossless
+* one-byte fallback.
+*/
+function decodeRegistryOutput(data) {
+	if (data === void 0 || data === null) return "";
+	if (typeof data === "string") return data;
+	const bytes = Buffer.isBuffer(data) ? data : Buffer.from(data);
+	if (bytes.length >= 2 && bytes[0] === 255 && bytes[1] === 254) return bytes.subarray(2).toString("utf16le");
+	if (bytes.length >= 3 && bytes[0] === 239 && bytes[1] === 187 && bytes[2] === 191) return bytes.subarray(3).toString("utf8");
+	try {
+		return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+	} catch {}
+	try {
+		return new TextDecoder("gbk", { fatal: true }).decode(bytes);
+	} catch {
+		return bytes.toString("latin1");
+	}
+}
 async function reg(args) {
 	try {
 		const { stdout } = await execFileAsync("reg.exe", args, {
 			windowsHide: true,
 			env: cleanEnv(),
-			timeout: 15e3
+			timeout: 15e3,
+			encoding: "buffer"
 		});
-		return stdout;
+		return decodeRegistryOutput(stdout);
 	} catch (error) {
-		throw classifyRegistryError(error);
+		const decoded = decodeRegistryOutput(error.stderr);
+		throw classifyRegistryError({
+			code: error.code,
+			stderr: decoded.trim().length > 0 ? decoded : void 0,
+			message: error instanceof Error ? error.message : String(error)
+		});
 	}
 }
 async function probeWindowsElevation() {
@@ -4307,4 +4339,4 @@ function apply(ctx, config) {
 	const service = new EnvSystemService(ctx, config, { writeWindows: writeWindowsWithBroadcast });
 	ctx.effect(() => service.start(), "dsh-env-system: inventory warmup");
 }
-export { Config, DEFAULT_SAFETY_LIMITS, DEFAULT_SCOPE_LOCK_OPTIONS, DEFAULT_SNAPSHOT_KEEP, ENVIRONMENT_BROADCAST_CHANNEL, EnvSystemService, LEGACY_OS_SNAPSHOT_VERSION, MAX_OS_VALUE_BYTES, MAX_PATH_BYTES, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_KEEP, MAX_SNAPSHOT_KEY_BYTES, OS_DOMAINS, OS_LOCK_DIR, OS_MERGE_ORDER, OS_SNAPSHOT_DIR, OS_SNAPSHOT_KEY_FILE, OS_SNAPSHOT_VERSION, OsInventoryCache, POSIX_PROFILE_CANDIDATES, POWERSHELL_SAMPLE_COMMAND, REGISTRY_PATHS, SHELL_SAMPLE_CANDIDATES, SHELL_SAMPLE_COMMAND, SHELL_SAMPLE_DEFAULTS, WARN_PATH_BYTES, WINDOWS_EXPANDABLE_KEYS, apply, broadcastWindowsEnvironment, classifyRegistryError, countPathSegments, describeElevation, detectTerminalShells, evictAbandonedFile, guardSystemWrite, inspectManagedBlock, inspectPathValue, inspectTerminalProfiles, isElevatedWindows, isExpandableWindowsKey, isProtectedKey, isSecretName, listOsSnapshots, loadOrCreateSnapshotKey, mergeDomains, mergeScopePath, migrateLegacySnapshots, name, parseOsSnapshot, parsePowerShellProfile, parseRegQuery, parseRegQueryEntries, parseShellProfile, parseShellSample, planOsRestore, posixProfilePath, posixProfileTargets, powershellProfileFiles, protectedKeys, pruneOsSnapshots, readLatestOsSnapshot, readOsDomains, readOsSnapshot, readPosix, readPosixProfiles, readShellProfiles, readWindows, readWindowsShellProfiles, redactSnapshotBefore, registryValueType, releaseOwnedFile, runShellCommand, sampleShellCandidates, sampleShellEnvironment, sanitizeEnv, scopeLockPath, scopeReclaimPath, shellProfileFiles, shellSampleArgs, shellSampleChildEnv, snapshotDir, snapshotFileName, snapshotKeyPath, syncSystemScope, syncUserScope, terminalInventory, windowsShellSampleCandidates, withScopeLock, writeOsSnapshot, writePosix, writePosixProfiles, writeWindows, writeWindowsWithBroadcast };
+export { Config, DEFAULT_SAFETY_LIMITS, DEFAULT_SCOPE_LOCK_OPTIONS, DEFAULT_SNAPSHOT_KEEP, ENVIRONMENT_BROADCAST_CHANNEL, EnvSystemService, LEGACY_OS_SNAPSHOT_VERSION, MAX_OS_VALUE_BYTES, MAX_PATH_BYTES, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_KEEP, MAX_SNAPSHOT_KEY_BYTES, OS_DOMAINS, OS_LOCK_DIR, OS_MERGE_ORDER, OS_SNAPSHOT_DIR, OS_SNAPSHOT_KEY_FILE, OS_SNAPSHOT_VERSION, OsInventoryCache, POSIX_PROFILE_CANDIDATES, POWERSHELL_SAMPLE_COMMAND, REGISTRY_PATHS, SHELL_SAMPLE_CANDIDATES, SHELL_SAMPLE_COMMAND, SHELL_SAMPLE_DEFAULTS, WARN_PATH_BYTES, WINDOWS_EXPANDABLE_KEYS, apply, broadcastWindowsEnvironment, classifyRegistryError, countPathSegments, decodeRegistryOutput, describeElevation, detectTerminalShells, evictAbandonedFile, guardSystemWrite, inspectManagedBlock, inspectPathValue, inspectTerminalProfiles, isElevatedWindows, isExpandableWindowsKey, isProtectedKey, isSecretName, listOsSnapshots, loadOrCreateSnapshotKey, mergeDomains, mergeScopePath, migrateLegacySnapshots, name, parseOsSnapshot, parsePowerShellProfile, parseRegQuery, parseRegQueryEntries, parseShellProfile, parseShellSample, planOsRestore, posixProfilePath, posixProfileTargets, powershellProfileFiles, protectedKeys, pruneOsSnapshots, readLatestOsSnapshot, readOsDomains, readOsSnapshot, readPosix, readPosixProfiles, readShellProfiles, readWindows, readWindowsShellProfiles, redactSnapshotBefore, registryValueType, releaseOwnedFile, runShellCommand, sampleShellCandidates, sampleShellEnvironment, sanitizeEnv, scopeLockPath, scopeReclaimPath, shellProfileFiles, shellSampleArgs, shellSampleChildEnv, snapshotDir, snapshotFileName, snapshotKeyPath, syncSystemScope, syncUserScope, terminalInventory, windowsShellSampleCandidates, withScopeLock, writeOsSnapshot, writePosix, writePosixProfiles, writeWindows, writeWindowsWithBroadcast };

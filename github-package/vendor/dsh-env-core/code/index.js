@@ -893,7 +893,7 @@ function unquoteDouble(raw) {
 */
 function parseEnvFile(text) {
 	const rows = /* @__PURE__ */ new Map();
-	const lines = text.replace(/\r\n?/g, "\n").split("\n");
+	const lines = text.replace(/^\uFEFF/u, "").replace(/\r\n?/g, "\n").split("\n");
 	for (const [index, rawLine] of lines.entries()) {
 		const line = rawLine.trim();
 		if (line.length === 0 || line.startsWith("#")) continue;
@@ -950,6 +950,19 @@ const REFERENCE = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/;
 const ESCAPE = "\0";
 /** Maximum references resolved in one value and maximum nesting depth. */
 const MAX_EXPANSION_STEPS = 64;
+/**
+* Maximum size of one expanded value in UTF-16 code units.
+*
+* The per-value reference guard and depth cap do not bound the output size:
+* doubling templates (`A=${B}${B}`, `B=${C}${C}`, …) stay under both caps and
+* would otherwise expand to terabytes of string before any limit fires. The
+* cap keeps interpolation linear in the number of stored values and turns a
+* hostile chain into a deterministic `E_VALUE_INVALID` instead of an OOM.
+*/
+const MAX_EXPANDED_CHARS = 262144;
+function expandedTooLarge() {
+	throw new EnvError(ErrorCode.valueInvalid, `interpolated value exceeds ${MAX_EXPANDED_CHARS} characters`);
+}
 function expand(text, values, windows) {
 	const stack = [];
 	const memo = /* @__PURE__ */ new Map();
@@ -960,10 +973,13 @@ function expand(text, values, windows) {
 		let secret = false;
 		while (offset < output.length) {
 			const match = REFERENCE.exec(output.slice(offset));
-			if (!match) return {
-				value: output,
-				secret
-			};
+			if (!match) {
+				if (output.length > 262144) expandedTooLarge();
+				return {
+					value: output,
+					secret
+				};
+			}
 			const start = offset + (match.index ?? 0);
 			const id = keyId(match[1], windows);
 			const found = values.get(id);
@@ -982,8 +998,10 @@ function expand(text, values, windows) {
 				stack.pop();
 				memo.set(id, nested);
 			}
+			const tail = output.slice(start + match[0].length);
+			if (start + nested.value.length + tail.length > 262144) expandedTooLarge();
 			if (found.secret || nested.secret) secret = true;
-			output = output.slice(0, start) + nested.value + output.slice(start + match[0].length);
+			output = output.slice(0, start) + nested.value + tail;
 			offset = start + nested.value.length;
 		}
 		return {
@@ -1175,6 +1193,7 @@ const KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const MAX_FILE_BYTES = 65536;
 const MAX_GLOBS = 64;
 const MAX_ENV = 256;
+const MAX_PROJECT_NAME_CHARS = 128;
 function fail(file, line, message) {
 	throw new EnvError(ErrorCode.valueInvalid, `${file}:${line}: ${message}`);
 }
@@ -1264,7 +1283,7 @@ function parseProjectFile(text, file = ".dshenv.toml") {
 	const env = {};
 	let table = "";
 	let tableLine = 0;
-	const lines = text.split(/\r?\n/u);
+	const lines = text.replace(/^\uFEFF/u, "").split(/\r?\n/u);
 	for (let index = 0; index < lines.length; index += 1) {
 		const line = index + 1;
 		const clean = stripComment(lines[index]).trim();
@@ -1315,6 +1334,7 @@ function parseProjectFile(text, file = ".dshenv.toml") {
 	const fallback = basename(root) || "project";
 	const name = (project.name ?? fallback).trim().replace(/[\\/:*?"<>|]+/gu, "-").replace(/\p{Cc}+/gu, "-").replace(/^-+|-+$/gu, "");
 	if (name.length === 0) fail(absolute, 1, "project name is empty after sanitizing");
+	if (name.length > MAX_PROJECT_NAME_CHARS) fail(absolute, 1, `project name exceeds ${MAX_PROJECT_NAME_CHARS} characters`);
 	return {
 		file: absolute,
 		root,
@@ -4522,4 +4542,4 @@ function apply(ctx, config) {
 	});
 	return service.ready();
 }
-export { CHANGE_MARKER, Config, DIAGNOSTIC_CODES, ENV_KINDS, EnvError, EnvService, ErrorCode, FORWARD_HOST_LINES, FileBlobStore, FileStateStore, HOST_FLOOR, KvStateStore, MemoryBlobStore, MemoryStateStore, SCOPE_ORDER, STRATEGIES, VERIFIED_HOSTS, apply, applyOps, assertHostContract, comparableValue, configureSettings, createEntry, createPlan, createState, currentSession, defaultDataDir, describeLaunchEnvironment, diagnoseAll, diagnoseScope, diffScopeWithOs, diffValues, discoverProjectFile, ensureScope, formatEnvExport, globToRegExp, hostContractSummary, hostTierOf, interpolateValues, isEnvError, isEnvKind, isPathKey, isStrategy, isValidKey, isValidValue, isWindowsPlatform, joinPath, keyId, liveConfig, matchProjectScope, mergeLayers, mountProjectAutoActivation, mountProjectDisposal, name, normalizeScopeId, normalizeSegment, normalizeState, openKvStore, ownSettingsNamespace, parseEnvFile, parseProjectFile, parseScopeId, previewPath, probeHostContract, projectMatches, readHostVersion, reconcilePath, resolveLayers, resolveScopeId, runWithSession, scopeChain, scopeRank, splitPath, toDotenv, toYaml, updateOwnVolatileSettings, validateKey, validateValue, watchProjectDirs };
+export { CHANGE_MARKER, Config, DIAGNOSTIC_CODES, ENV_KINDS, EnvError, EnvService, ErrorCode, FORWARD_HOST_LINES, FileBlobStore, FileStateStore, HOST_FLOOR, KvStateStore, MAX_EXPANDED_CHARS, MemoryBlobStore, MemoryStateStore, SCOPE_ORDER, STRATEGIES, VERIFIED_HOSTS, apply, applyOps, assertHostContract, comparableValue, configureSettings, createEntry, createPlan, createState, currentSession, defaultDataDir, describeLaunchEnvironment, diagnoseAll, diagnoseScope, diffScopeWithOs, diffValues, discoverProjectFile, ensureScope, formatEnvExport, globToRegExp, hostContractSummary, hostTierOf, interpolateValues, isEnvError, isEnvKind, isPathKey, isStrategy, isValidKey, isValidValue, isWindowsPlatform, joinPath, keyId, liveConfig, matchProjectScope, mergeLayers, mountProjectAutoActivation, mountProjectDisposal, name, normalizeScopeId, normalizeSegment, normalizeState, openKvStore, ownSettingsNamespace, parseEnvFile, parseProjectFile, parseScopeId, previewPath, probeHostContract, projectMatches, readHostVersion, reconcilePath, resolveLayers, resolveScopeId, runWithSession, scopeChain, scopeRank, splitPath, toDotenv, toYaml, updateOwnVolatileSettings, validateKey, validateValue, watchProjectDirs };

@@ -32,7 +32,15 @@ export interface ApprovalFace {
 export declare function credentialsOf(ctx: Context): CredentialFace | undefined;
 /** Approval service, when the host composes one. */
 export declare function approvalOf(ctx: Context): ApprovalFace | undefined;
-/** Deterministic vault address for one scoped variable. */
+/**
+ * Deterministic vault address for one scoped variable.
+ *
+ * The readable prefix alone is lossy: `A-B` and `A_B` (or `profile:work` +
+ * `X` and `profile` + `work_X`) collapse to the same POSIX name and would
+ * share one stored secret across scopes or keys. A stable digest of the exact
+ * `(scope, key)` pair appended to the readable part keeps the id POSIX-valid
+ * and collision-free while remaining deterministic across processes.
+ */
 export declare function vaultRef(scope: string, key: string): string;
 /** Rotation age derived from the audit journal, never from the secret itself. */
 export interface VaultRotation {

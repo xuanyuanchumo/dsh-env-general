@@ -21,7 +21,13 @@ function entry(key: string, value: string, kind: EnvEntry["kind"] = "string"): E
 
 describe("vault helpers", () => {
   it("derives stable refs and degrades when no credential provider exists", async () => {
-    expect(vaultRef("profile:work", "api.token")).toBe("DSH_ENV_PROFILE_WORK_API_TOKEN");
+    expect(vaultRef("profile:work", "api.token")).toMatch(
+      /^DSH_ENV_PROFILE_WORK_API_TOKEN_[0-9A-F]{8}$/u,
+    );
+    expect(vaultRef("profile:work", "api.token")).toBe(vaultRef("profile:work", "api.token"));
+    // Lossy character folding must never make two pairs share one secret.
+    expect(vaultRef("project", "A-B")).not.toBe(vaultRef("project", "A_B"));
+    expect(vaultRef("profile:work", "X")).not.toBe(vaultRef("profile", "work_X"));
     await expect(resolveVaultRef(ctxWith({}), "REF")).resolves.toBeUndefined();
     await expect(storeVaultRef(ctxWith({}), "REF", "x")).rejects.toMatchObject({
       code: "E_SECRET_UNAVAILABLE",

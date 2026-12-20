@@ -7,6 +7,7 @@ import { EnvError, EnvService, MemoryStateStore } from "dsh-env-core";
 import { envTools } from "../src/env-tools.js";
 import { asJson } from "../src/helpers.js";
 import { runtimeTools } from "../src/runtime-tools.js";
+import { vaultRef } from "../src/vault.js";
 
 const ctx = {} as Context;
 const options = {
@@ -323,9 +324,8 @@ describe("env tools against a live service", () => {
       callId: "call-1",
     } as never);
     const entry = await core.rawEntries("project");
-    expect(Object.values(entry).find((row) => row.key === "TOKEN")?.value).toBe(
-      "DSH_ENV_PROJECT_TOKEN",
-    );
+    const expectedRef = vaultRef("project", "TOKEN");
+    expect(Object.values(entry).find((row) => row.key === "TOKEN")?.value).toBe(expectedRef);
     const revealed = (await get!.execute!({ scope: "project", key: "TOKEN", reveal: true }, {
       agent: { id: "test" },
       callId: "call-2",
@@ -337,7 +337,7 @@ describe("env tools against a live service", () => {
     expect(refs.refs).toEqual([
       expect.objectContaining({
         key: "TOKEN",
-        ref: "DSH_ENV_PROJECT_TOKEN",
+        ref: expectedRef,
         configured: true,
         source: "file",
         rotationDue: false,
