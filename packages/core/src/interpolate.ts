@@ -9,6 +9,8 @@ import type { ResolvedValue } from "./types.js";
 
 const REFERENCE = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/;
 const ESCAPE = "\u0000";
+/** Maximum references resolved in one value and maximum nesting depth. */
+const MAX_EXPANSION_STEPS = 64;
 
 interface Expanded {
   value: string;
@@ -22,7 +24,7 @@ function expand(text: string, values: Map<string, ResolvedValue>, windows: boole
   // from several values expands once. The cache also carries the secret taint
   // of the referenced chain, keeping the lookup order-independent.
   const memo = new Map<string, Expanded>();
-  const expandOne = (input: string): Expanded => {
+  const expandOne = (input: string, depth: number): Expanded => {
     // Escapes are neutralized on every entry, including recursive expansion of
     // a referenced value, so `$${X}` stays literal even when another value
     // inlines it through a `${VAR}` chain. Escaped references never taint.
@@ -53,13 +55,20 @@ function expand(text: string, values: Map<string, ResolvedValue>, windows: boole
         );
       }
       guard += 1;
-      if (guard > 64) {
+      if (guard > MAX_EXPANSION_STEPS) {
+        throw new EnvError(ErrorCode.referenceCycle, "reference expansion exceeded 64 steps");
+      }
+      // The per-value guard above only bounds breadth. A long acyclic chain
+      // (A -> B -> C -> …) would recurse once per link and end in a raw
+      // RangeError; bound the nesting depth before consulting the memo so the
+      // outcome is deterministic regardless of map iteration order.
+      if (depth >= MAX_EXPANSION_STEPS) {
         throw new EnvError(ErrorCode.referenceCycle, "reference expansion exceeded 64 steps");
       }
       let nested = memo.get(id);
       if (!nested) {
         stack.push(id);
-        nested = expandOne(found.value);
+        nested = expandOne(found.value, depth + 1);
         stack.pop();
         memo.set(id, nested);
       }
@@ -69,7 +78,7 @@ function expand(text: string, values: Map<string, ResolvedValue>, windows: boole
     }
     return { value: output, secret };
   };
-  return expandOne(text);
+  return expandOne(text, 0);
 }
 
 /**

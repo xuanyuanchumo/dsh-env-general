@@ -53,5 +53,10 @@ export declare const OS_MERGE_ORDER: readonly OsDomain[];
  * shadow the user value. Later domains win and PATH-like values are left
  * verbatim; callers that need expansion use `expandPathValue` from the runtime
  * package.
+ *
+ * On Windows variable names are case-insensitive: when a later domain carries
+ * `PATH` while an earlier one stored `Path`, the earlier spelling is removed
+ * instead of surviving as a second key that exact-match lookups could read
+ * back as the effective value.
  */
-export declare function mergeDomains(domains: readonly OsDomainRead[]): Record<string, string>;
+export declare function mergeDomains(domains: readonly OsDomainRead[], windows?: boolean): Record<string, string>;

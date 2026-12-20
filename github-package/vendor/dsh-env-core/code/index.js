@@ -948,10 +948,12 @@ function formatEnvExport(values, format) {
 */
 const REFERENCE = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/;
 const ESCAPE = "\0";
+/** Maximum references resolved in one value and maximum nesting depth. */
+const MAX_EXPANSION_STEPS = 64;
 function expand(text, values, windows) {
 	const stack = [];
 	const memo = /* @__PURE__ */ new Map();
-	const expandOne = (input) => {
+	const expandOne = (input, depth) => {
 		let output = input.replaceAll("$${", `${ESCAPE}{`);
 		let offset = 0;
 		let guard = 0;
@@ -971,11 +973,12 @@ function expand(text, values, windows) {
 			}
 			if (stack.includes(id)) throw new EnvError(ErrorCode.referenceCycle, `circular reference: ${[...stack, id].join(" -> ")}`);
 			guard += 1;
-			if (guard > 64) throw new EnvError(ErrorCode.referenceCycle, "reference expansion exceeded 64 steps");
+			if (guard > MAX_EXPANSION_STEPS) throw new EnvError(ErrorCode.referenceCycle, "reference expansion exceeded 64 steps");
+			if (depth >= MAX_EXPANSION_STEPS) throw new EnvError(ErrorCode.referenceCycle, "reference expansion exceeded 64 steps");
 			let nested = memo.get(id);
 			if (!nested) {
 				stack.push(id);
-				nested = expandOne(found.value);
+				nested = expandOne(found.value, depth + 1);
 				stack.pop();
 				memo.set(id, nested);
 			}
@@ -988,7 +991,7 @@ function expand(text, values, windows) {
 			secret
 		};
 	};
-	return expandOne(text);
+	return expandOne(text, 0);
 }
 /**
 * Expand `${VAR}` in every resolved value.
@@ -1108,7 +1111,7 @@ function slash(path) {
 	return path.replaceAll("\\", "/").replace(/\/+$/u, "");
 }
 /** Compile one glob pattern (`*`, `**`, `?`); all other regex characters are literal. */
-function globToRegExp(pattern) {
+function globToRegExp(pattern, windows = process.platform === "win32") {
 	let source = "";
 	for (let index = 0; index < pattern.length; index += 1) {
 		const char = pattern[index];
@@ -1128,28 +1131,36 @@ function globToRegExp(pattern) {
 		}
 		source += char.replace(/[.+^${}()|[\]\\]/gu, "\\$&");
 	}
-	return new RegExp(`^${source}$`, process.platform === "win32" ? "iu" : "u");
+	return new RegExp(`^${source}$`, windows ? "iu" : "u");
 }
 function isAbsolute(pattern) {
 	return pattern.startsWith("/") || /^[A-Za-z]:[\\/]/u.test(pattern);
 }
-/** True when one project node matches the working directory. */
-function projectMatches(node, cwd) {
+/**
+* True when one project node matches the working directory.
+*
+* Windows paths are case-insensitive everywhere — the equality check, the
+* no-glob prefix check and glob matching — because the host may report a cwd
+* with different drive or directory casing than the bound origin. `windows`
+* stays injectable so both platforms are testable from either host.
+*/
+function projectMatches(node, cwd, windows = process.platform === "win32") {
 	if (node.kind !== "project" || !node.origin) return false;
-	const origin = slash(node.origin);
-	const candidate = slash(cwd);
+	const fold = (value) => windows ? value.toLowerCase() : value;
+	const origin = fold(slash(node.origin));
+	const candidate = fold(slash(cwd));
 	if (candidate === origin) return true;
 	const globs = node.globs ?? [];
 	if (globs.length === 0) return candidate.startsWith(`${origin}/`);
 	return globs.some((pattern) => {
 		const normalized = slash(pattern);
-		if (isAbsolute(normalized)) return globToRegExp(normalized).test(candidate);
-		return globToRegExp(`${origin}/${normalized}`).test(candidate);
+		if (isAbsolute(normalized)) return globToRegExp(normalized, windows).test(candidate);
+		return globToRegExp(`${origin}/${normalized}`, windows).test(candidate);
 	});
 }
 /** Deepest matching project scope for a directory, if any. */
-function matchProjectScope(state, cwd) {
-	return Object.values(state.scopes).filter((node) => projectMatches(node, cwd)).sort((left, right) => (right.origin?.length ?? 0) - (left.origin?.length ?? 0))[0];
+function matchProjectScope(state, cwd, windows = process.platform === "win32") {
+	return Object.values(state.scopes).filter((node) => projectMatches(node, cwd, windows)).sort((left, right) => (right.origin?.length ?? 0) - (left.origin?.length ?? 0))[0];
 }
 // src/project-file.ts
 /**
@@ -1290,7 +1301,12 @@ function parseProjectFile(text, file = ".dshenv.toml") {
 			if (!KEY_RE.test(key)) fail(absolute, line, `invalid environment variable name: ${key}`);
 			if (key in env) fail(absolute, line, `duplicate environment variable: ${key}`);
 			if (Object.keys(env).length >= MAX_ENV) fail(absolute, line, `[env] exceeds ${MAX_ENV} entries`);
-			env[key] = parseString(raw, absolute, line);
+			const parsed = parseString(raw, absolute, line);
+			try {
+				env[key] = validateValue(parsed);
+			} catch (error) {
+				fail(absolute, line, error instanceof Error ? error.message : String(error));
+			}
 			continue;
 		}
 		fail(absolute, line, `key ${key} must be inside [project] or [env] (table opened at line ${tableLine})`);
@@ -1315,7 +1331,14 @@ function discoverProjectFile(cwd, fileName = ".dshenv.toml", maxDepth = 32) {
 	} catch {}
 	for (let depth = 0; depth <= maxDepth; depth += 1) {
 		const file = isAbsolute$1(fileName) ? fileName : join(dir, fileName);
-		if (existsSync(file)) return parseProjectFile(readFileSync(file, "utf8"), file);
+		let info;
+		try {
+			info = statSync(file);
+		} catch {}
+		if (info?.isFile()) {
+			if (info.size > MAX_FILE_BYTES) throw new EnvError(ErrorCode.valueInvalid, `${file}: file exceeds ${MAX_FILE_BYTES} bytes`);
+			return parseProjectFile(readFileSync(file, "utf8"), file);
+		}
 		const parent = dirname(dir);
 		if (parent === dir) break;
 		dir = parent;

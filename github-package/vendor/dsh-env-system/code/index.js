@@ -1607,12 +1607,33 @@ const OS_MERGE_ORDER = [
 * shadow the user value. Later domains win and PATH-like values are left
 * verbatim; callers that need expansion use `expandPathValue` from the runtime
 * package.
+*
+* On Windows variable names are case-insensitive: when a later domain carries
+* `PATH` while an earlier one stored `Path`, the earlier spelling is removed
+* instead of surviving as a second key that exact-match lookups could read
+* back as the effective value.
 */
-function mergeDomains(domains) {
+function mergeDomains(domains, windows = process.platform === "win32") {
 	const merged = {};
+	const spellings = /* @__PURE__ */ new Map();
 	const ordered = [...domains].sort((left, right) => OS_MERGE_ORDER.indexOf(left.id) - OS_MERGE_ORDER.indexOf(right.id));
 	for (const domain of ordered) {
 		if (!domain.available) continue;
+		if (!windows) {
+			Object.assign(merged, domain.values);
+			continue;
+		}
+		const current = /* @__PURE__ */ new Map();
+		for (const key of Object.keys(domain.values)) {
+			const id = key.toUpperCase();
+			const list = current.get(id) ?? [];
+			list.push(key);
+			current.set(id, list);
+		}
+		for (const [id, keys] of current) {
+			for (const previous of spellings.get(id) ?? []) if (!keys.includes(previous)) delete merged[previous];
+			spellings.set(id, keys);
+		}
 		Object.assign(merged, domain.values);
 	}
 	return merged;
