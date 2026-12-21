@@ -652,6 +652,20 @@ function idleTimeout(timeoutMs, external) {
 		}
 	};
 }
+// src/url-safety.ts
+/**
+* Return true when a string contains a C0 control character or DEL (U+0000 to
+* U+001F, U+007F). Shared by URL validators and archive entry guards so the
+* forbidden byte set stays identical across runtime inputs without a control
+* character regular expression.
+*/
+function hasControlCharacters(value) {
+	for (let index = 0; index < value.length; index += 1) {
+		const code = value.charCodeAt(index);
+		if (code <= 31 || code === 127) return true;
+	}
+	return false;
+}
 // src/download.ts
 const execFileAsync$2 = promisify(execFile);
 /**
@@ -870,12 +884,36 @@ async function ensureTargetDir(dir) {
 */
 async function publishPartial(part, target) {
 	try {
-		await removeFile(target);
 		await rename(part, target);
+		return;
 	} catch (error) {
-		const local = localWriteError(error);
-		if (local) throw local;
-		throw error;
+		const code = error.code;
+		let needsFallback = typeof code === "string" && (/* @__PURE__ */ new Set([
+			"EEXIST",
+			"EPERM",
+			"EACCES",
+			"EISDIR",
+			"ENOTEMPTY",
+			"EBUSY"
+		])).has(code);
+		if (needsFallback) try {
+			await stat(target);
+		} catch {
+			needsFallback = false;
+		}
+		if (!needsFallback) {
+			const local = localWriteError(error);
+			if (local) throw local;
+			throw error;
+		}
+		try {
+			await removeFile(target);
+			await rename(part, target);
+		} catch (retryError) {
+			const local = localWriteError(retryError);
+			if (local) throw local;
+			throw retryError;
+		}
 	}
 }
 /** Free bytes available to the current user under `dir`, or `undefined` when unknown. */
@@ -898,6 +936,14 @@ async function defaultDiskFree(dir) {
 * per chunk, not after the file grew to its final size.
 */
 async function download(url, target, options) {
+	if (hasControlCharacters(url)) throw new EnvError(ErrorCode.valueInvalid, "download URL must not contain control characters");
+	let parsedUrl;
+	try {
+		parsedUrl = new URL(url);
+	} catch {
+		throw new EnvError(ErrorCode.valueInvalid, "download URL must be an absolute URL");
+	}
+	if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:" || parsedUrl.hostname.length === 0) throw new EnvError(ErrorCode.valueInvalid, "download URL must use http or https");
 	const attempts = 1 + Math.max(0, Math.floor(options.retries ?? 0));
 	const retryDelayMs = options.retryDelayMs ?? 300;
 	let lastError;
@@ -1215,12 +1261,28 @@ async function sweepCache(dir, options = {}) {
 		bytes
 	};
 }
-/** Reject archive member names that could escape the staging directory. */
-function assertSafeEntryName(name) {
+const WINDOWS_RESERVED_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/iu;
+/**
+* Reject archive member names that could escape the staging directory or, on
+* Windows, resolve to a device/alternate-data-stream path. The `windows` flag
+* is injectable so POSIX tests can exercise the Windows rules deterministically.
+*/
+function assertSafeEntryName(name, windows = process.platform === "win32") {
 	const normalized = name.replace(/\\/g, "/");
 	if (!normalized || normalized.includes("\0")) throw new EnvError(ErrorCode.archiveUnsafe, `unsafe archive entry: ${JSON.stringify(name)}`);
+	if (hasControlCharacters(normalized)) throw new EnvError(ErrorCode.archiveUnsafe, `unsafe archive entry with control characters: ${JSON.stringify(name)}`);
 	if (normalized.startsWith("/") || /^[A-Za-z]:/.test(normalized)) throw new EnvError(ErrorCode.archiveUnsafe, `absolute archive entry: ${name}`);
-	if (normalized.split("/").some((part) => part === "..")) throw new EnvError(ErrorCode.archiveUnsafe, `parent-directory entry: ${name}`);
+	const parts = normalized.split("/");
+	if (parts.some((part) => part === "..")) throw new EnvError(ErrorCode.archiveUnsafe, `parent-directory entry: ${name}`);
+	if (!windows) return;
+	for (const part of parts) {
+		if (!part || part === ".") continue;
+		if (part.endsWith(".") || part.endsWith(" ")) throw new EnvError(ErrorCode.archiveUnsafe, `unsafe archive entry (Windows trailing dot or space): ${JSON.stringify(name)}`);
+		if (part.includes(":")) throw new EnvError(ErrorCode.archiveUnsafe, `unsafe archive entry (Windows drive or alternate data stream): ${JSON.stringify(name)}`);
+		const dot = part.indexOf(".");
+		const base = (dot < 0 ? part : part.slice(0, dot)).trimEnd();
+		if (WINDOWS_RESERVED_NAME.test(base)) throw new EnvError(ErrorCode.archiveUnsafe, `unsafe archive entry (Windows reserved device name): ${JSON.stringify(name)}`);
+	}
 }
 async function listArchiveEntries(archive, run = execFileAsync$2) {
 	const args = archive.endsWith(".zip") ? ["-tf", archive] : ["-tzf", archive];
@@ -1231,7 +1293,7 @@ async function listArchiveEntries(archive, run = execFileAsync$2) {
 			maxBuffer: 16777216,
 			env: sanitizeEnv(process.env)
 		});
-		return stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+		return stdout.split(/\r?\n/).filter((line) => line.length > 0);
 	} catch (error) {
 		if (error instanceof EnvError) throw error;
 		throw new EnvError(ErrorCode.providerFailed, `cannot list archive ${basename(archive)}: ${error.message}`, { cause: error });
@@ -2006,6 +2068,48 @@ function pushRow(rows, entry) {
 	if (rows.length >= 5e4) throw new EnvError(ErrorCode.network, `version index exceeds ${MAX_SOURCE_INDEX_ROWS} rows`);
 	rows.push(entry);
 }
+const URL_SCHEME = /^[A-Za-z][A-Za-z0-9+.-]*:/u;
+/**
+* Return the safe download URL for one index row, resolving relative rows
+* against the source URL when available. Absolute non-http(s) schemes
+* (`file:`, `ftp:`, `data:`) are dropped so an untrusted index cannot make the
+* downloader leave HTTP(S). Relative rows without a base are preserved for
+* callers that parse fixtures; the downloader rejects them at transfer time.
+*/
+function normalizeIndexUrl(value, base) {
+	if (hasControlCharacters(value)) return void 0;
+	const hasScheme = URL_SCHEME.test(value);
+	if (hasScheme || value.startsWith("//")) {
+		let parsed;
+		try {
+			parsed = base === void 0 ? new URL(value) : new URL(value, base);
+		} catch {
+			return;
+		}
+		if (parsed.protocol !== "http:" && parsed.protocol !== "https:" || parsed.hostname.length === 0) return;
+		return hasScheme ? value : parsed.href;
+	}
+	if (base === void 0) return value;
+	try {
+		const parsed = new URL(value, base);
+		if (parsed.protocol !== "http:" && parsed.protocol !== "https:" || parsed.hostname.length === 0) return;
+		return parsed.href;
+	} catch {
+		return;
+	}
+}
+function finishIndex(rows, sourceUrl) {
+	const out = [];
+	for (const row of rows) {
+		const url = normalizeIndexUrl(row.url, sourceUrl);
+		if (url === void 0) continue;
+		out.push(url === row.url ? row : {
+			...row,
+			url
+		});
+	}
+	return out;
+}
 const NODE_OS = {
 	win32: "win",
 	darwin: "darwin",
@@ -2423,14 +2527,14 @@ function parseIndex(format, payload, platform = process.platform, arch = process
 				sha256
 			});
 		}
-		return rows;
+		return finishIndex(rows, sourceUrl);
 	}
-	if (format === "maven") return mavenEntries(payload, sourceUrl);
-	if (format === "npm") return npmEntries(payload);
-	if (format === "gradle") return gradleEntries(payload);
-	if (format === "python") return pythonEntries(payload, platform, arch);
-	if (format === "github") return githubEntries(payload, platform, arch);
-	if (format === "html") return htmlEntries(payload, sourceUrl);
+	if (format === "maven") return finishIndex(mavenEntries(payload, sourceUrl), sourceUrl);
+	if (format === "npm") return finishIndex(npmEntries(payload), sourceUrl);
+	if (format === "gradle") return finishIndex(gradleEntries(payload), sourceUrl);
+	if (format === "python") return finishIndex(pythonEntries(payload, platform, arch), sourceUrl);
+	if (format === "github") return finishIndex(githubEntries(payload, platform, arch), sourceUrl);
+	if (format === "html") return finishIndex(htmlEntries(payload, sourceUrl), sourceUrl);
 	let data;
 	try {
 		data = JSON.parse(payload);
@@ -2445,7 +2549,7 @@ function parseIndex(format, payload, platform = process.platform, arch = process
 		const entry = format === "node" ? nodeEntry(record, platform, arch) : format === "go" ? goEntry(record, platform, arch) : format === "adoptium" ? adoptiumEntry(record) : genericEntry(record);
 		if (entry) pushRow(rows, entry);
 	}
-	return rows;
+	return finishIndex(rows, sourceUrl);
 }
 /** Read an index body with a hard cap, cancelling the stream once it is exceeded. */
 async function readIndexBody(response, url, onActivity) {
@@ -3851,6 +3955,7 @@ async function scanVersionFiles(root) {
 const RUNTIME_LOCK_SCHEMA = "dsh-env-runtime-lock";
 const RUNTIME_LOCK_VERSION = 1;
 const RUNTIME_LOCK_FILE = "dsh-env.runtime.lock.json";
+/** Hard cap applied before parsing a lock file (also used before reading it). */
 const MAX_LOCK_BYTES = 2097152;
 const ID = /^[a-z0-9][a-z0-9._-]*$/iu;
 const VERSION = /^[0-9a-z][0-9a-z._+-]*$/iu;
@@ -3872,7 +3977,7 @@ function optionalDigest(value, field, pattern) {
 }
 /** Parse and validate one lock document. Throws a plain Error with a precise reason. */
 function parseRuntimeLock(text) {
-	if (Buffer.byteLength(text, "utf8") > MAX_LOCK_BYTES) throw new Error(`lock file exceeds ${MAX_LOCK_BYTES} bytes`);
+	if (Buffer.byteLength(text, "utf8") > 2097152) throw new Error(`lock file exceeds ${MAX_LOCK_BYTES} bytes`);
 	const sourceText = text.replace(/^\uFEFF/u, "");
 	let raw;
 	try {
@@ -3898,9 +4003,18 @@ function parseRuntimeLock(text) {
 		if (!VERSION.test(version)) throw new Error(`runtimes[${index}].version contains unsupported characters`);
 		const sourceId = optionalString(row.sourceId, `runtimes[${index}].sourceId`);
 		const url = optionalString(row.url, `runtimes[${index}].url`);
+		if (url !== void 0) {
+			if (hasControlCharacters(url)) throw new Error(`runtimes[${index}].url must not contain control characters`);
+			let parsed;
+			try {
+				parsed = new URL(url);
+			} catch {
+				throw new Error(`runtimes[${index}].url must be an absolute URL`);
+			}
+			if (parsed.protocol !== "http:" && parsed.protocol !== "https:" || parsed.hostname.length === 0) throw new Error(`runtimes[${index}].url must use http or https`);
+		}
 		const sha256 = optionalDigest(row.sha256, `runtimes[${index}].sha256`, SHA256);
 		const sha512 = optionalDigest(row.sha512, `runtimes[${index}].sha512`, SHA512);
-		if (url && !/^https?:\/\//iu.test(url)) throw new Error(`runtimes[${index}].url must use http or https`);
 		return {
 			id,
 			adapter: requiredString(row.adapter, `runtimes[${index}].adapter`),
@@ -7216,8 +7330,12 @@ var EnvRuntimeService = class extends Service {
 	async readRuntimeLock(file) {
 		let text;
 		try {
+			const info = await stat(file);
+			if (!info.isFile()) throw new EnvError(ErrorCode.valueInvalid, `${file}: lock file is not a regular file`);
+			if (info.size > 2097152) throw new EnvError(ErrorCode.valueInvalid, `${file}: lock file exceeds ${MAX_LOCK_BYTES} bytes`);
 			text = await readFile(file, "utf8");
 		} catch (error) {
+			if (error instanceof EnvError) throw error;
 			if (error.code === "ENOENT") return {
 				found: false,
 				warnings: [`lock file not found: ${file}`]

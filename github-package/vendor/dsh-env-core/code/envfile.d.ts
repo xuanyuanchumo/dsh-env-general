@@ -7,8 +7,9 @@ export interface EnvFileRecord {
 export type EnvFileFormat = "json" | "dotenv" | "yaml";
 /**
  * Parse a `.env` document. Supports comments, `export` prefixes, single and
- * double quotes, empty values and duplicate keys (last one wins).
- * Values are never executed or interpolated; `${VAR}` stays literal.
+ * double quotes (including quoted values that span lines), empty values and
+ * duplicate keys (last one wins). Values are never executed or interpolated;
+ * `${VAR}` stays literal.
  */
 export declare function parseEnvFile(text: string): EnvFileRecord[];
 /** Serialize a value map as a `.env` document. */

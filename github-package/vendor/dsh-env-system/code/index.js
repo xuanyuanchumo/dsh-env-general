@@ -225,30 +225,46 @@ function decodeFishWord(value) {
 	return out;
 }
 function splitBlock(text) {
-	const lines = text.split("\n");
-	const begin = lines.findIndex((line) => line.trim() === BEGIN);
-	const end = begin === -1 ? -1 : lines.findIndex((line, index) => index > begin && line.trim() === END);
-	if (begin === -1 || end === -1) return {
-		before: lines,
-		values: {},
-		after: [],
-		found: false
-	};
+	const lines = text === "" ? [] : text.split("\n");
+	const kept = [];
 	const values = {};
-	for (const line of lines.slice(begin + 1, end)) {
-		const exported = line.match(/^\s*export\s+([A-Za-z_][A-Za-z0-9_]*)=(.*)$/);
-		if (exported?.[1] && exported[2] !== void 0) {
-			values[exported[1]] = decodeShellWord(exported[2]);
+	let insertAt = -1;
+	let found = false;
+	for (let index = 0; index < lines.length;) {
+		const line = lines[index];
+		if (line.trim() !== BEGIN) {
+			kept.push(line);
+			index += 1;
 			continue;
 		}
-		const fish = line.match(/^\s*set\s+-gx\s+([A-Za-z_][A-Za-z0-9_]*)\s+(.*)$/);
-		if (fish?.[1] && fish[2] !== void 0) values[fish[1]] = decodeFishWord(fish[2]);
+		let end = -1;
+		for (let probe = index + 1; probe < lines.length; probe += 1) if (lines[probe].trim() === END) {
+			end = probe;
+			break;
+		}
+		if (end < 0) {
+			kept.push(line);
+			index += 1;
+			continue;
+		}
+		if (insertAt < 0) insertAt = kept.length;
+		found = true;
+		for (const inner of lines.slice(index + 1, end)) {
+			const exported = inner.match(/^\s*export\s+([A-Za-z_][A-Za-z0-9_]*)=(.*)$/);
+			if (exported?.[1] && exported[2] !== void 0) {
+				values[exported[1]] = decodeShellWord(exported[2]);
+				continue;
+			}
+			const fish = inner.match(/^\s*set\s+-gx\s+([A-Za-z_][A-Za-z0-9_]*)\s+(.*)$/);
+			if (fish?.[1] && fish[2] !== void 0) values[fish[1]] = decodeFishWord(fish[2]);
+		}
+		index = end + 1;
 	}
 	return {
-		before: lines.slice(0, begin),
+		lines: kept,
+		insertAt: insertAt < 0 ? kept.length : insertAt,
 		values,
-		after: lines.slice(end + 1),
-		found: true
+		found
 	};
 }
 function dialectOf(file) {
@@ -277,12 +293,16 @@ function renderProfileText(text, changes, dialect) {
 		...changes.set
 	};
 	for (const key of changes.unset) delete values[key];
-	const lines = [...block.before];
-	if (lines.length > 0 && lines[lines.length - 1]?.trim() !== "") lines.push("");
-	if (Object.keys(values).length > 0) lines.push(...renderBlockLines(values, dialect));
-	if (block.after.length > 0) {
-		if (lines[lines.length - 1]?.trim() !== "") lines.push("");
-		lines.push(...block.after);
+	const before = block.lines.slice(0, block.insertAt);
+	const after = block.lines.slice(block.insertAt);
+	const lines = [...before];
+	if (Object.keys(values).length > 0) {
+		if (lines.length > 0 && lines[lines.length - 1]?.trim() !== "") lines.push("");
+		lines.push(...renderBlockLines(values, dialect));
+	}
+	if (after.length > 0) {
+		if (lines.length > 0 && lines[lines.length - 1]?.trim() !== "" && after[0]?.trim() !== "") lines.push("");
+		lines.push(...after);
 	}
 	return lines.join("\n");
 }
@@ -2418,19 +2438,33 @@ const ASSIGNMENT_PATTERNS = [
 /** Count managed assignments without returning their values. */
 function inspectManagedBlock(text) {
 	const lines = text.replace(/\r\n?/gu, "\n").split("\n");
-	const begin = lines.findIndex((line) => line.trim() === BLOCK_BEGIN);
-	const end = begin === -1 ? -1 : lines.findIndex((line, index) => index > begin && line.trim() === BLOCK_END);
-	if (begin === -1 || end === -1) return {
-		managed: false,
-		managedKeys: 0
-	};
+	let managed = false;
+	let blocks = 0;
 	let managedKeys = 0;
-	for (const line of lines.slice(begin + 1, end)) {
-		if (!line.trim() || line.trim().startsWith("#")) continue;
-		if (ASSIGNMENT_PATTERNS.some((pattern) => pattern.test(line))) managedKeys += 1;
+	for (let index = 0; index < lines.length;) {
+		if (lines[index].trim() !== BLOCK_BEGIN) {
+			index += 1;
+			continue;
+		}
+		let end = -1;
+		for (let probe = index + 1; probe < lines.length; probe += 1) if (lines[probe].trim() === BLOCK_END) {
+			end = probe;
+			break;
+		}
+		if (end < 0) {
+			index += 1;
+			continue;
+		}
+		managed = true;
+		blocks += 1;
+		for (const line of lines.slice(index + 1, end)) {
+			if (!line.trim() || line.trim().startsWith("#")) continue;
+			if (ASSIGNMENT_PATTERNS.some((pattern) => pattern.test(line))) managedKeys += 1;
+		}
+		index = end + 1;
 	}
 	return {
-		managed: true,
+		managed: managed && blocks > 0,
 		managedKeys
 	};
 }
