@@ -6,16 +6,20 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 const root = resolve(import.meta.dirname, "..");
+const gitTarget = process.argv[2] === "--git" ? process.argv[3] : undefined;
 const useTarball = process.argv[2] === "--tgz";
 const version = (await readFile(join(root, "VERSION"), "utf8")).trim();
 const packageDir = useTarball
   ? join(root, "dist", `dsh-env-general-${version}.tgz`)
-  : process.argv[2]
+  : process.argv[2] && !gitTarget
     ? resolve(process.argv[2])
     : join(root, "github-package");
-const manifest = useTarball
+const manifest = gitTarget
   ? { version }
-  : JSON.parse(await readFile(join(packageDir, "package.json"), "utf8"));
+  : useTarball
+    ? { version }
+    : JSON.parse(await readFile(join(packageDir, "package.json"), "utf8"));
+const installTarget = gitTarget ?? `file:${packageDir.replaceAll("\\", "/")}`;
 const profile = `dsh-env-pkg-${process.pid}-${Date.now().toString(36)}`;
 const sandbox = await mkdtemp(join(tmpdir(), "dsh-env-package-"));
 const env = { ...process.env, DSH_HOME: join(sandbox, "home") };
@@ -90,12 +94,9 @@ async function stopServer() {
 }
 
 try {
-  console.log(`dsh=${dshLabel}\nprofile=${profile}\nsandbox=${sandbox}`);
+  console.log(`dsh=${dshLabel}\nprofile=${profile}\ntarget=${installTarget}\nsandbox=${sandbox}`);
   await dsh(["--profile", profile, "--from-default-profile", "web", "--dump-config"], 180_000);
-  await dsh(
-    ["plugin", "--profile", profile, "add", `file:${packageDir.replaceAll("\\", "/")}`],
-    300_000,
-  );
+  await dsh(["plugin", "--profile", profile, "add", installTarget], 300_000);
   check("package installs into a fresh profile", true);
   const [serverFile, serverArgs, serverShell] = dshInvocation([
     "--profile",

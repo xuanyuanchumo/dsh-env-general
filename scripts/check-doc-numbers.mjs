@@ -55,6 +55,10 @@ function hasCoverage(text, name, metric) {
 }
 
 const version = read(join(root, "VERSION")).trim();
+const rootManifest = readJson(join(root, "package.json"));
+if (rootManifest.version !== version) {
+  fail(`package.json version ${rootManifest.version} != VERSION ${version}`);
+}
 for (const name of ["client", "core", "runtime", "system", "tools", "bundle"]) {
   const manifest = readJson(join(root, "packages", name, "package.json"));
   if (manifest.version !== version) {
