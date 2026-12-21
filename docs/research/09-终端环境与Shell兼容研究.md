@@ -17,9 +17,9 @@
 结论：
 
 1. DSH 模型 shell 与交互 PTY 都是 **profile-free 的干净启动**，不会读取注册表/profile 里的变量，只继承宿主进程启动时的清洗环境（含 `PATH`）、单次调用 `env` 以及 `dshEnv`。
-2. 本项目写入注册表或 shell profile 只对 **之后新启动的独立终端** 与 **重启后的宿主进程** 生效；正在运行的 DSH 进程不会热更新 `process.env`。
-3. 本项目管理的 `DSH_NODE_HOME` 等 `DSH_*` 变量若由子进程继承，会被 `dsh-subprocess` 清洗掉；`ctx.shellEnv` 贡献者只能注册 `DSH_*` 键，无法注入 `PATH` 或其他前缀。v0.9.70 已通过该官方通道注入受管 `DSH_*` 安装根（见 §5），但 `PATH` 仍不可注入，宿主仍是 `PATH` 的唯一权威。
-4. 依赖宿主 shell 自动看到插件变量的能力（例如“切换后当前模型 shell 立即可用”）不在 `profile-free` 契约内；用户需要新开终端或重启宿主，或由项目层在工具调用时显式注入。
+2. 本项目写入注册表或 shell profile 对 **之后新启动的独立终端** 与 **重启后的宿主进程** 生效；宿主不会热更新正在运行的 `process.env`。R36（v0.9.89）起，插件在 OS PATH 经门禁写入并回读校验成功后，主动**增量同步当前 DSH 进程的 `process.env.PATH`**（仅 PATH，见 §7），因此当前 DSH 内 profile-free 的模型 Shell 与后续子进程无需重启即可继承新 PATH。
+3. 本项目管理的 `DSH_NODE_HOME` 等 `DSH_*` 变量若由子进程继承，会被 `dsh-subprocess` 清洗掉；`ctx.shellEnv` 贡献者只能注册 `DSH_*` 键，无法注入 `PATH` 或其他前缀。v0.9.70 已通过该官方通道注入受管 `DSH_*` 安装根（见 §5），但 `PATH` 仍不可经 `ctx.shellEnv` 注入，宿主仍是 `PATH` 命名空间的权威。
+4. 依赖宿主 shell 自动看到插件所有变量的能力（例如切换后当前模型 Shell 立即看到任意用户变量）不在 `profile-free` 契约内；R36 起 PATH 由插件受控同步到当前 DSH 进程立即生效，其他用户变量仍需新开终端、重启宿主或由项目/会话层在工具调用时显式注入。
 
 ## 2. 本机终端面（事实）
 
@@ -47,7 +47,7 @@
 - 单测/覆盖率：`system` 126 例（新增跨 shell profile、PowerShell 解析、Windows shell 域、最小环境、采样与域接线用例），`tools` 102 例（默认域与 shell 行）。
 - 真机：Git Bash 实际 source 含受管块的 `.profile`/`.bashrc`/`.zshrc`，导出值正确；PowerShell 采样在本机返回 PATH；`verify:real` 22/22（新增 Windows shell 域与 PowerShell 采样两项，inventory 4/4 域）；`pnpm gate`、沙箱 80/80、工具卡片 17/17、真实配置 11/11、单包 npm 打包装配 4/4、首屏 `errors=0` 全部通过。
 - 观察到的 PATH 差异：本机 `NVM_HOME=D:\JetBrains\nvm` 存在，但当前终端 PATH 只有 `D:\JetBrains\nodejs` 符号链接、没有 `D:\JetBrains\nvm`；因此 `nvm` 适配器自动探测退回 native，显式把 nvm 目录加入 PATH 后恢复 nvm/auto。这印证了不同终端启动链继承的 PATH 会直接改变运行时探测结果。
-- 剩余边界：fish 未安装，未做真机 source 验证；`ctx.shellEnv` 贡献者在 v0.9.70 已实现（仅 `DSH_*`，同步快照与冲突降级见 §5），`PATH` 仍不可注入；宿主不读取 profile 的启动模式不会因插件写入而热更新；Windows shell 域只读。
+- 剩余边界：fish 未安装，未做真机 source 验证；`ctx.shellEnv` 贡献者在 v0.9.70 已实现（仅 `DSH_*`，同步快照与冲突降级见 §5），`PATH` 仍不可经 `ctx.shellEnv` 注入；宿主不读取 profile 的启动模式不会因插件写 OS 而由宿主热更新；R36 起插件在写 OS PATH 校验成功后增量同步当前 DSH 进程 PATH（见 §7）；Windows shell 域只读。
 ## 5. v0.9.70 PATH 不可注入研究、受管注入与宿主终端管理
 
 ### 5.1 为什么 PATH 不可注入（宿主源码取证）
@@ -69,7 +69,7 @@
 - `RuntimeShellEnvBridge` 注册 `dsh-env-general` 贡献者：`resolve()` 是宿主契约要求的同步函数，读取内存快照；快照在启动、`env/changed`、`runtime/activated`、`runtime/installed`、`runtime/removed`、`runtime/removed-family`、`runtime/path-settings` 事件与超过 1 秒 TTL 的读取时刷新（单飞、永不 reject）。错误记录在 `lastError`，保留旧快照。
 - 降级：宿主无 `ctx.shellEnv` → `reason:"host_unavailable"`；注册冲突按错误文本归一为 `name_conflict`/`key_conflict`/`registration_failed`，插件其余功能不受影响；配置 `shellEnvContribution`（volatile，默认 `true`）关闭时 `resolve()` 返回 `{}` 且 `report().values` 为空。
 - 生命周期：桥与 44 个工具注册在同一个 `ctx.effect` 中清理，dispose 后 `resolve()` 返回 `{}` 并释放贡献者与事件订阅。
-- `PATH_INJECTION_BOUNDARY` 以结构化常量提供给 `env_terminal` 与终端页：`{ key:"PATH", allowed:false, namespace:"DSH_*", reasonCode:"host_managed_namespace", options:[...] }`，三条可行方式为：改 OS 用户 PATH/POSIX 受管块后重启宿主；在宿主设置中选择 Shell 可执行文件（若执行器暴露路径字段）；使用 `DSH_*` 受管变量提供运行时安装根。
+- `PATH_INJECTION_BOUNDARY` 以结构化常量提供给 `env_terminal` 与终端页：`{ key:"PATH", allowed:false, namespace:"DSH_*", reasonCode:"host_managed_namespace", options:[...] }`，三条可行方式为：改 OS 用户/系统 PATH 或 POSIX 受管块（校验写入后插件增量同步当前 DSH 进程 PATH，无需等待重启）；在宿主设置中选择 Shell 可执行文件（若执行器暴露路径字段）；使用 `DSH_*` 受管变量提供运行时安装根。`ctx.shellEnv` 仍拒绝 PATH（v0.9.89 更新说明文案，见 §7）。
 
 ### 5.3 宿主设置写入与终端管理（`core/live-config`、`system/terminal`、`system/service`）
 
@@ -78,10 +78,17 @@
 - `EnvSystemService.terminalInfo()` 返回平台、shells/profiles、`sampling:{enabled,mode,capable,shell}`、能力读写域、`profileWritable` 与可选 `error`；`sampleTerminal()` 仅在 `sampleShell:true` 时执行固定采样，只返回 `{ sampled, mode, shell, count, truncated, pathSegments }`，关闭时 `{ sampled:false, reason:"disabled", mode }`；`configureSampling({enabled,mode})` 经 `updateOwnVolatileSettings` 写 `sampleShell`/`shellSampleMode` 并在更新后 `invalidate()`。`shellSampleMode` 改为 volatile，与 `sampleShell` 一同在宿主 Settings 页可编辑。
 - 工具：新增第 44 个工具 `env_terminal`（`action=read/sample/configure`）。`read` 返回 `{ action, terminal, hostShell:{ shellEnv, pathInjection } }`；`sample` 返回采样摘要与提示；`configure` 支持 `samplingEnabled`/`samplingMode`/`shellEnvContribution`，返回 `{ action, updated, results[], sampling, shellEnv }`，缺少配置项、非法 action 或 mode 抛 `E_VALUE_INVALID`。客户端 `callTool` 仅把 `action=configure` 视为写工具以清读缓存并唤醒订阅者。
 - 面板：新增「终端」页签（`app.tab.terminal`，位于 PATH 后），包含 PATH 边界说明卡、宿主模型 Shell 环境卡（贡献者/命名空间/活动变量表/开关/失效降级提示）、Shell 采样卡（目标 Shell/开关/clean-login 模式/立即采样仅在三层就绪时可用/结果与失败态）、检测到的终端表与终端启动文件表（分组/路径/存在与可读/受管块键数/Windows 只读标注），支持 `onOpenSystemValues` 跳转变量页系统值；错误与探测失败分 banner 提示，配置成功清除旧采样结果，全部文案中英双语。
-- 兼容与边界：宿主 `engines.dsh` 仍只声明下限 `>=0.2.3-alpha.2`，不限制上界；缺少 `ctx.shellEnv` 或 `ctx.settings` 时所有新能力降级为结构化原因且不影响其余 43 个既有工具与页面；Windows 终端启动文件保持只读；`PATH` 仍只能通过 OS 环境/POSIX 受管块后重启宿主生效。
+- 兼容与边界：宿主 `engines.dsh` 仍只声明下限 `>=0.2.3-alpha.2`，不限制上界；缺少 `ctx.shellEnv` 或 `ctx.settings` 时所有新能力降级为结构化原因且不影响其余 43 个既有工具与页面；Windows 终端启动文件保持只读；`PATH` 不可经 `ctx.shellEnv` 注入。R36 起经 OS 写入校验成功后可增量同步当前 DSH 进程 PATH（见 §7）。
 ## 6. v0.9.80 默认 `工具名_HOME` 与 `ctx.shellEnv` 固定 `DSH_*` 桥的关系
 
 - 背景：R27 将内置族默认 Home 变量统一为 `工具名_HOME`（node `NODE_HOME`、npm `NPM_HOME`、pnpm `PNPM_HOME`、python `PYTHON_HOME`、go `GO_HOME`、rust `RUST_HOME`；java/maven/gradle 保持 `JAVA_HOME`/`MAVEN_HOME`/`GRADLE_HOME`），但宿主 `dsh-shell-env` 仍只允许 `DSH_*` 键（见 §5.1）。
 - 两层职责：① OS/终端/项目环境与运行时激活写入的 Home 变量使用标准 `工具名_HOME` 名称（`runtime_use` 写 `spec.envKey`、`managedSegments` 清理旧 `DSH_*_HOME` PATH 引用、`normalizeDoc` 剪除冗余覆盖），方便用户在普通终端与 `.env` 中识别；② 宿主模型 Shell 的 `ctx.shellEnv` 桥（`packages/tools/src/shell-env.ts`）仍注册固定 9 个 `DSH_*` 键，`pickRuntimeShellEnv` 优先读取当前族 `envKey` 的受管值，因此标准默认名生效后模型 Shell 仍能通过 `DSH_*` 快照看到同一安装根。
-- 终端行为不变：`dsh-pwsh-local`/`dsh-bash-local`/`dsh-terminal-bash` 仍是 profile-free 启动，不读取注册表/用户 profile；OS 写入仍需新开终端或重启宿主生效。标准 `NODE_HOME`/`PYTHON_HOME` 等不落入宿主 `BOOTSTRAP_PREFIXES`（`DSH_`/`XDG_`/`DYLD_`/`BASH_FUNC_`），项目 `.env` 使用这些名称不会触发 `.env` bootstrap 拒绝（`PATH`/`HOME`/`NODE_OPTIONS` 等 `BOOTSTRAP_NAMES` 仍受限制）。
-- `PATH` 仍不可经 `ctx.shellEnv` 注入，结论同 §5.1；无管理员路径与用户作用域边界见研究 10 §17。
+- 终端行为不变：`dsh-pwsh-local`/`dsh-bash-local`/`dsh-terminal-bash` 仍是 profile-free 启动，不读取注册表/用户 profile；其他非 PATH 变量仍需新开终端或重启宿主生效。标准 `NODE_HOME`/`PYTHON_HOME` 等不落入宿主 `BOOTSTRAP_PREFIXES`（`DSH_`/`XDG_`/`DYLD_`/`BASH_FUNC_`），项目 `.env` 使用这些名称不会触发 `.env` bootstrap 拒绝（`PATH`/`HOME`/`NODE_OPTIONS` 等 `BOOTSTRAP_NAMES` 仍受限制）。
+- `PATH` 仍不可经 `ctx.shellEnv` 注入，结论同 §5.1；无管理员路径与用户作用域边界见研究 10 §17；R36 的宿主进程 PATH 增量同步见 §7。
+
+## 7. v0.9.89 用户 PATH 实时生效（R36）
+
+- **根因**：模型 Shell 每次 profile-free 启动，仅以 `ctx.shellEnv.collect(exec)`（`DSH_*`）为 `dshEnv`；`dsh-subprocess` 的 `scrubbedParentEnv()` 每次从当前 DSH 进程 `process.env` 复制（保留普通 PATH）；宿主无更新 `process.env` 的官方 API，`app.relaunch()` 继承旧 `process.env`。所以只写 OS 注册表/profile 时，当前 DSH 及模型 Shell 仍继承启动时的旧 PATH，表现为“用户环境变量 PATH 无用”。
+- **实现**：`packages/system/src/host-env.ts` 纯函数增量同步（Windows `%VAR%`/POSIX `$VAR` 有界展开、`%PATH%`/`$PATH` 锚点定位、系统关键段/otherScope/launcher 段保护、重复计数、未解析段跳过告警、值无关报告）；`EnvSystemService` 仅在显式传入 `hostEnv`（插件 `apply()` 传 `process.env`）时，在 OS 写入/回滚校验成功后同步，并提供 `reconcileHostPath` 在 OS 已一致但进程 PATH 过期时补缺；`syncSystemScope` 透传 `livePath`。
+- **边界**：只改 PATH 不传播其他变量/密钥/`DSH_*`；OS 失败不改宿主环境；`ctx.shellEnv` 仍拒绝 PATH、不写 `.env`、不调用宿主内部 API；插件卸载不回滚进程环境；POSIX 受管块仍以 `$PATH` 锚点保留用户既有段。
+- **验证**：新增 15 例单测（`path-live-r36.test.ts`）与独立子进程 E2E `scripts/e2e-path-live.mjs`（`pnpm verify:path-live`）；测试总数 1349 / 107 文件；Windows 与 Linux VM 门禁及 POSIX 子进程继承验证通过（详见测试报告 §2.106）。

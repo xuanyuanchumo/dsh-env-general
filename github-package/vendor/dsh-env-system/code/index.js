@@ -535,7 +535,7 @@ const WINDOWS_CRITICAL_SEGMENTS = [
 	"C:\\Windows\\System32",
 	"C:\\Windows"
 ];
-const POSIX_CRITICAL_SEGMENTS = [
+const POSIX_CRITICAL_SEGMENTS$1 = [
 	"/usr/bin",
 	"/bin",
 	"/usr/sbin",
@@ -730,7 +730,7 @@ function guardPathTransition(platform, before, nextValue, limits, options = {}) 
 		if (windows ? !isAbsoluteWindows(segment) : !isAbsolutePosix(segment)) throw new EnvError(ErrorCode.unsafeWrite, "refusing to add a relative PATH segment", { details });
 		if (!windows && (segment.includes("$(") || segment.includes("`"))) throw new EnvError(ErrorCode.unsafeWrite, "refusing to add a PATH segment with command substitution", { details });
 	}
-	const critical = windows ? WINDOWS_CRITICAL_SEGMENTS : POSIX_CRITICAL_SEGMENTS;
+	const critical = windows ? WINDOWS_CRITICAL_SEGMENTS : POSIX_CRITICAL_SEGMENTS$1;
 	const criticalIds = new Set(critical.map((segment) => normalizeSegment(segment, windows)));
 	const nextIds = new Set(nextSegments.map((segment) => normalizeSegment(segment, windows)));
 	for (const segment of critical) {
@@ -807,7 +807,7 @@ async function defaultStatPath(path) {
 	};
 }
 function criticalSegmentIds(windows) {
-	return new Set((windows ? WINDOWS_CRITICAL_SEGMENTS : POSIX_CRITICAL_SEGMENTS).map((segment) => normalizeSegment(segment, windows)));
+	return new Set((windows ? WINDOWS_CRITICAL_SEGMENTS : POSIX_CRITICAL_SEGMENTS$1).map((segment) => normalizeSegment(segment, windows)));
 }
 function readEnvValue(env, name, windows) {
 	if (Object.prototype.hasOwnProperty.call(env, name)) return env[name];
@@ -3636,6 +3636,256 @@ async function withScopeLock(dataDir, scope, task, options = {}) {
 		if (queues.get(path) === tail) queues.delete(path);
 	}
 }
+// src/host-env.ts
+const MAX_EXPANSION_PASSES = 8;
+const MAX_EXPANSION_CHARS = 65536;
+const POSIX_CRITICAL_SEGMENTS = [
+	"/bin",
+	"/usr/bin",
+	"/sbin",
+	"/usr/sbin",
+	"/usr/local/bin"
+];
+function findPathEntry(values, windows) {
+	for (const key of Object.keys(values)) {
+		if (!isPathKey(key, windows)) continue;
+		const value = values[key];
+		if (typeof value === "string") return [key, value];
+	}
+}
+function lookupKey(key, windows) {
+	return windows ? key.toLowerCase() : key;
+}
+function addExpansionValues(map, values, windows) {
+	for (const [key, value] of Object.entries(values)) {
+		if (typeof value !== "string" || isPathKey(key, windows)) continue;
+		map.set(lookupKey(key, windows), value);
+	}
+}
+function expansionMap(hostEnv, otherScope, target, unset, windows) {
+	const map = /* @__PURE__ */ new Map();
+	addExpansionValues(map, hostEnv, windows);
+	for (const key of unset) if (!isPathKey(key, windows)) map.delete(lookupKey(key, windows));
+	if (otherScope) addExpansionValues(map, otherScope, windows);
+	addExpansionValues(map, target, windows);
+	return map;
+}
+function afterScopeValues(before, set, unset, windows) {
+	const unsetKeys = new Set(unset.map((key) => lookupKey(key, windows)));
+	const after = {};
+	for (const [key, value] of Object.entries(before)) if (!unsetKeys.has(lookupKey(key, windows))) after[key] = value;
+	for (const [key, value] of Object.entries(set)) after[key] = value;
+	return after;
+}
+function expandWindows(value, map) {
+	let current = value;
+	for (let pass = 0; pass < MAX_EXPANSION_PASSES; pass += 1) {
+		let changed = false;
+		const next = current.replace(/%([^%]+)%/g, (token, rawName) => {
+			const replacement = map.get(rawName.trim().toLowerCase());
+			if (replacement === void 0) return token;
+			changed = true;
+			return replacement;
+		});
+		if (!changed || next === current) return current;
+		current = next;
+		if (current.length > MAX_EXPANSION_CHARS) return current;
+	}
+	return current;
+}
+function expandPosix(value, map) {
+	let current = value;
+	const pattern = /\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/g;
+	for (let pass = 0; pass < MAX_EXPANSION_PASSES; pass += 1) {
+		let changed = false;
+		const next = current.replace(pattern, (token, braced, bare) => {
+			const name = braced ?? bare;
+			if (!name) return token;
+			const replacement = map.get(name);
+			if (replacement === void 0) return token;
+			changed = true;
+			return replacement;
+		});
+		if (!changed || next === current) return current;
+		current = next;
+		if (current.length > MAX_EXPANSION_CHARS) return current;
+	}
+	return current;
+}
+function isPathAnchor(segment, windows) {
+	return windows ? segment.toLowerCase() === "%path%" : segment === "$PATH" || segment === "${PATH}";
+}
+function hasUnresolvedVariable(segment, windows) {
+	return windows ? /%[A-Za-z_][A-Za-z0-9_]*%/.test(segment) : /\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/.test(segment);
+}
+function countIds(segments, windows) {
+	const counts = /* @__PURE__ */ new Map();
+	for (const segment of segments) {
+		const id = normalizeSegment(segment, windows);
+		if (!id) continue;
+		counts.set(id, (counts.get(id) ?? 0) + 1);
+	}
+	return counts;
+}
+function criticalPathIds(windows, map) {
+	const ids = /* @__PURE__ */ new Set();
+	if (windows) for (const template of [
+		"%SystemRoot%\\system32",
+		"%SystemRoot%",
+		"%SystemRoot%\\System32\\Wbem",
+		"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0",
+		"C:\\Windows\\System32",
+		"C:\\Windows"
+	]) ids.add(normalizeSegment(expandWindows(template, map), true));
+	else for (const segment of POSIX_CRITICAL_SEGMENTS) ids.add(normalizeSegment(segment, false));
+	return ids;
+}
+/**
+* Plan an incremental update of the running host process PATH after a
+* successful OS PATH write. Never rebuilds the whole host PATH: launcher
+* injected entries, the opposite scope and unknown segments are preserved.
+*/
+function planHostPathSync(input) {
+	const windows = input.platform === "win32";
+	const setEntry = findPathEntry(input.set, windows);
+	const unsetPath = input.unset.some((key) => isPathKey(key, windows));
+	if (!setEntry) {
+		if (!unsetPath) return void 0;
+		return {
+			updated: false,
+			addedSegments: [],
+			removedSegments: [],
+			reason: "path-removal-not-supported",
+			warnings: []
+		};
+	}
+	const nextRaw = setEntry[1];
+	if (nextRaw.trim().length === 0) return {
+		updated: false,
+		addedSegments: [],
+		removedSegments: [],
+		reason: "empty-target",
+		warnings: []
+	};
+	const beforeEntry = findPathEntry(input.before, windows);
+	const afterScope = afterScopeValues(input.before, input.set, input.unset, windows);
+	const priorMap = expansionMap(input.hostEnv, input.otherScope, input.before, [], windows);
+	const nextMap = expansionMap(input.hostEnv, input.otherScope, afterScope, input.unset, windows);
+	const hostEntry = findPathEntry(input.hostEnv, windows);
+	const hostSegments = splitPath(hostEntry?.[1] ?? "", windows);
+	const warnings = [];
+	const expand = (segment, map) => windows ? expandWindows(segment, map) : expandPosix(segment, map);
+	const priorList = splitPath(beforeEntry?.[1] ?? "", windows).filter((segment) => !isPathAnchor(segment, windows)).map((segment) => expand(segment, priorMap));
+	const nextRawSegments = splitPath(nextRaw, windows);
+	const anchorIndex = nextRawSegments.findIndex((segment) => isPathAnchor(segment, windows));
+	const defaultPosition = windows && input.scope === "sys" ? "before" : "after";
+	let unresolvedCount = 0;
+	const nextItems = [];
+	for (const [index, segment] of nextRawSegments.entries()) {
+		if (isPathAnchor(segment, windows)) continue;
+		const value = expand(segment, nextMap);
+		const unresolved = hasUnresolvedVariable(value, windows);
+		if (unresolved) unresolvedCount += 1;
+		const position = anchorIndex === -1 ? defaultPosition : index < anchorIndex ? "before" : "after";
+		nextItems.push({
+			value,
+			position,
+			unresolved
+		});
+	}
+	if (unresolvedCount > 0) warnings.push("PATH 段含未解析变量，已跳过这些段的当前进程同步");
+	const priorCounts = countIds(priorList, windows);
+	const nextCounts = countIds(nextItems.map((item) => item.value), windows);
+	const removeNeed = /* @__PURE__ */ new Map();
+	for (const [id, count] of priorCounts) {
+		const diff = count - (nextCounts.get(id) ?? 0);
+		if (diff > 0) removeNeed.set(id, diff);
+	}
+	let otherIds = /* @__PURE__ */ new Set();
+	if (input.otherScope) {
+		const otherEntry = findPathEntry(input.otherScope, windows);
+		if (otherEntry) {
+			const otherMap = expansionMap(input.hostEnv, input.otherScope, input.otherScope, [], windows);
+			const otherSegments = splitPath(otherEntry[1], windows).filter((segment) => !isPathAnchor(segment, windows)).map((segment) => expand(segment, otherMap));
+			otherIds = new Set(otherSegments.map((segment) => normalizeSegment(segment, windows)).filter(Boolean));
+		}
+	}
+	const criticalIds = criticalPathIds(windows, nextMap);
+	const removed = /* @__PURE__ */ new Set();
+	const removedSegments = [];
+	const scanOrder = Array.from({ length: hostSegments.length }, (_, index) => index);
+	if (!(windows && input.scope === "sys")) scanOrder.reverse();
+	for (const index of scanOrder) {
+		const id = normalizeSegment(hostSegments[index], windows);
+		const need = removeNeed.get(id) ?? 0;
+		if (need <= 0) continue;
+		if (otherIds.has(id) || criticalIds.has(id)) continue;
+		removed.add(index);
+		removedSegments.push(hostSegments[index]);
+		removeNeed.set(id, need - 1);
+	}
+	const kept = hostSegments.filter((_, index) => !removed.has(index));
+	const presentIds = new Set(kept.map((segment) => normalizeSegment(segment, windows)).filter(Boolean));
+	const prepend = [];
+	const append = [];
+	const seenNext = /* @__PURE__ */ new Set();
+	for (const item of nextItems) {
+		const id = normalizeSegment(item.value, windows);
+		if (!id || seenNext.has(id)) continue;
+		seenNext.add(id);
+		if (presentIds.has(id)) continue;
+		if (item.unresolved) continue;
+		presentIds.add(id);
+		if (item.position === "before") prepend.push(item.value);
+		else append.push(item.value);
+	}
+	const finalSegments = [
+		...prepend,
+		...kept,
+		...append
+	];
+	const nextPath = joinPath(finalSegments, windows);
+	const hostPathKey = hostEntry?.[0] ?? (windows ? "Path" : "PATH");
+	if (hostEntry?.[1] === nextPath) return {
+		updated: false,
+		addedSegments: [],
+		removedSegments: [],
+		reason: "already-current",
+		warnings
+	};
+	if (finalSegments.length === 0) return {
+		updated: false,
+		addedSegments: [],
+		removedSegments,
+		reason: "empty-target",
+		warnings
+	};
+	return {
+		updated: true,
+		pathKey: hostPathKey,
+		nextPath,
+		addedSegments: [...prepend, ...append],
+		removedSegments,
+		warnings
+	};
+}
+/** Apply a planned PATH update to a host process environment object. */
+function applyHostPathPlan(plan, env) {
+	if (!plan) return void 0;
+	if (plan.updated && plan.pathKey !== void 0 && plan.nextPath !== void 0) env[plan.pathKey] = plan.nextPath;
+	const planWarnings = plan.warnings ?? [];
+	return {
+		updated: plan.updated,
+		added: plan.addedSegments.length,
+		removed: plan.removedSegments.length,
+		...plan.reason !== void 0 ? { reason: plan.reason } : {},
+		...planWarnings.length > 0 ? { warnings: planWarnings } : {}
+	};
+}
+/** Plan and apply one host-process PATH sync. */
+function syncHostPath(input) {
+	return applyHostPathPlan(planHostPathSync(input), input.hostEnv);
+}
 // src/service.ts
 /** Keep only bounded, non-empty string roots from config and per-call input. */
 function normalizeExtraUserDirs(configured, requested) {
@@ -3698,6 +3948,8 @@ function messageOf(error) {
 var EnvSystemService = class extends Service {
 	config;
 	deps;
+	hostEnv;
+	readOtherScope;
 	statPath;
 	explicitDataDir;
 	lockOptions;
@@ -3715,8 +3967,12 @@ var EnvSystemService = class extends Service {
 		this.statPath = deps.statPath;
 		this.explicitDataDir = deps.dataDir;
 		this.lockOptions = deps.lockOptions;
+		this.hostEnv = deps.hostEnv === false || deps.hostEnv === void 0 ? void 0 : deps.hostEnv;
+		const platform = deps.platform ?? process.platform;
+		const realWindowsAdapters = deps.readWindows === void 0;
+		this.readOtherScope = deps.readOtherScope ?? (realWindowsAdapters && platform === "win32" ? (scope) => this.read(scope) : void 0);
 		this.deps = {
-			platform: deps.platform ?? process.platform,
+			platform,
 			readWindows: deps.readWindows ?? readWindows,
 			writeWindows: deps.writeWindows ?? writeWindows,
 			readPosix: deps.readPosix ?? readPosixProfiles,
@@ -3992,10 +4248,12 @@ var EnvSystemService = class extends Service {
 				warnings.push(`pre-write snapshot failed: ${messageOf(error)}`);
 			}
 			await this.commitWithRollback(scope, base, changes);
+			const livePath = await this.syncLivePathAfterWrite(scope, base, changes);
 			return {
 				scope,
 				...snapshot !== void 0 ? { snapshot } : {},
-				warnings
+				warnings,
+				...livePath !== void 0 ? { livePath } : {}
 			};
 		};
 		if (dataDir === void 0) return perform();
@@ -4085,6 +4343,7 @@ var EnvSystemService = class extends Service {
 				warnings.push(`pre-restore snapshot failed: ${messageOf(error)}`);
 			}
 			await this.commitWithRollback(scope, base, changes);
+			const livePath = await this.syncLivePathAfterWrite(scope, base, changes);
 			return {
 				scope,
 				restored: true,
@@ -4092,10 +4351,82 @@ var EnvSystemService = class extends Service {
 				...snapshot !== void 0 ? { snapshot } : {},
 				changes: planned,
 				warnings,
-				skippedRedacted: plan.skippedRedacted
+				skippedRedacted: plan.skippedRedacted,
+				...livePath !== void 0 ? { livePath } : {}
 			};
 		};
 		return withScopeLock(dataDir, scope, perform, this.lockOptions ?? {});
+	}
+	/**
+	* R36: add any OS PATH segments missing from the running DSH process without
+	* writing the OS. Called by `syncSystemScope` when a requested PATH change
+	* already matches the registry/profile (so no OS write occurs) but the host
+	* process still carries a stale launch-time PATH.
+	*/
+	async reconcileHostPath(scope) {
+		if (!this.hostEnv) return void 0;
+		const windows = this.deps.platform === "win32";
+		try {
+			const current = await this.read(scope);
+			const entry = Object.entries(current).find(([key]) => isPathKey(key, windows));
+			if (!entry) return {
+				updated: false,
+				added: 0,
+				removed: 0,
+				reason: "empty-target"
+			};
+			const other = await this.otherScopeValues(scope);
+			return syncHostPath({
+				platform: this.deps.platform,
+				scope,
+				before: {},
+				set: { [entry[0]]: entry[1] },
+				unset: [],
+				hostEnv: this.hostEnv,
+				...other !== void 0 ? { otherScope: other } : {}
+			});
+		} catch (error) {
+			return {
+				updated: false,
+				added: 0,
+				removed: 0,
+				reason: "apply-failed",
+				warnings: [`当前 DSH 进程 PATH 同步失败：${messageOf(error)}`]
+			};
+		}
+	}
+	async otherScopeValues(scope) {
+		if (!this.readOtherScope || this.deps.platform !== "win32") return void 0;
+		try {
+			return await this.readOtherScope(scope === "user" ? "sys" : "user");
+		} catch {
+			return;
+		}
+	}
+	async syncLivePathAfterWrite(scope, base, changes) {
+		if (!this.hostEnv) return void 0;
+		const windows = this.deps.platform === "win32";
+		if (!(Object.keys(changes.set).some((key) => isPathKey(key, windows)) || changes.unset.some((key) => isPathKey(key, windows)))) return void 0;
+		try {
+			const other = Object.keys(changes.set).some((key) => isPathKey(key, windows)) ? await this.otherScopeValues(scope) : void 0;
+			return syncHostPath({
+				platform: this.deps.platform,
+				scope,
+				before: base,
+				set: changes.set,
+				unset: changes.unset,
+				hostEnv: this.hostEnv,
+				...other !== void 0 ? { otherScope: other } : {}
+			});
+		} catch (error) {
+			return {
+				updated: false,
+				added: 0,
+				removed: 0,
+				reason: "apply-failed",
+				warnings: [`当前 DSH 进程 PATH 同步失败：${messageOf(error)}`]
+			};
+		}
 	}
 	/** Values-free metadata of retained OS snapshots (optionally one scope). */
 	async osSnapshots(scope) {
@@ -4294,6 +4625,7 @@ async function syncSystemScope(system, scope, changes) {
 	const unset = /* @__PURE__ */ new Set();
 	const warnings = [];
 	let allowPathShrink = false;
+	let requestedPath = false;
 	for (const change of changes) {
 		const existing = actual.get(keyId(change.key, windows));
 		const pathChange = isPathKey(change.key, windows);
@@ -4319,18 +4651,38 @@ async function syncSystemScope(system, scope, changes) {
 			if (merged.warning) warnings.push(merged.warning);
 			if (merged.value === void 0) continue;
 			nextValue = merged.value;
+			requestedPath = true;
 			if (merged.value === change.value && change.strategy === "replace" && change.allowPathShrink === true) allowPathShrink = true;
 		}
 		if (current[target] !== nextValue) set[target] = nextValue;
 	}
 	const keys = Object.keys(set);
-	if (keys.length === 0 && unset.size === 0) return {
-		scope: kind,
-		written: false,
-		set: [],
-		unset: [],
-		...warnings.length > 0 ? { warnings } : {}
-	};
+	if (keys.length === 0 && unset.size === 0) {
+		let livePath;
+		if (requestedPath && system.reconcileHostPath) {
+			try {
+				livePath = await system.reconcileHostPath(kind);
+			} catch (error) {
+				livePath = {
+					updated: false,
+					added: 0,
+					removed: 0,
+					reason: "apply-failed",
+					warnings: [`当前 DSH 进程 PATH 同步失败：${error instanceof Error ? error.message : String(error)}`]
+				};
+			}
+			if (livePath?.warnings) warnings.push(...livePath.warnings);
+		}
+		return {
+			scope: kind,
+			written: false,
+			set: [],
+			unset: [],
+			...warnings.length > 0 ? { warnings } : {},
+			...livePath !== void 0 ? { livePath } : {}
+		};
+	}
+	let livePath;
 	if (system.writeReport) {
 		const report = await system.writeReport(kind, {
 			set,
@@ -4338,6 +4690,8 @@ async function syncSystemScope(system, scope, changes) {
 			...allowPathShrink ? { allowPathShrink: true } : {}
 		});
 		warnings.push(...report.warnings);
+		livePath = report.livePath;
+		if (livePath?.warnings && livePath.warnings.length > 0) warnings.push(...livePath.warnings);
 	} else await system.write(kind, {
 		set,
 		unset: [...unset],
@@ -4348,7 +4702,8 @@ async function syncSystemScope(system, scope, changes) {
 		written: true,
 		set: keys,
 		unset: [...unset],
-		...warnings.length > 0 ? { warnings } : {}
+		...warnings.length > 0 ? { warnings } : {},
+		...livePath !== void 0 ? { livePath } : {}
 	};
 }
 /** Push changed keys of a user scope into the OS user environment. */
@@ -4370,7 +4725,10 @@ function writeWindowsWithBroadcast(scope, changes) {
 /** Mount the system provider service. */
 function apply(ctx, config) {
 	configureSettings(ctx, "dsh-env-system: settings page");
-	const service = new EnvSystemService(ctx, config, { writeWindows: writeWindowsWithBroadcast });
+	const service = new EnvSystemService(ctx, config, {
+		writeWindows: writeWindowsWithBroadcast,
+		hostEnv: process.env
+	});
 	ctx.effect(() => service.start(), "dsh-env-system: inventory warmup");
 }
-export { Config, DEFAULT_SAFETY_LIMITS, DEFAULT_SCOPE_LOCK_OPTIONS, DEFAULT_SNAPSHOT_KEEP, ENVIRONMENT_BROADCAST_CHANNEL, EnvSystemService, LEGACY_OS_SNAPSHOT_VERSION, MAX_OS_VALUE_BYTES, MAX_PATH_BYTES, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_KEEP, MAX_SNAPSHOT_KEY_BYTES, OS_DOMAINS, OS_LOCK_DIR, OS_MERGE_ORDER, OS_SNAPSHOT_DIR, OS_SNAPSHOT_KEY_FILE, OS_SNAPSHOT_VERSION, OsInventoryCache, POSIX_PROFILE_CANDIDATES, POWERSHELL_SAMPLE_COMMAND, REGISTRY_PATHS, SHELL_SAMPLE_CANDIDATES, SHELL_SAMPLE_COMMAND, SHELL_SAMPLE_DEFAULTS, WARN_PATH_BYTES, WINDOWS_EXPANDABLE_KEYS, apply, broadcastWindowsEnvironment, classifyRegistryError, countPathSegments, decodeRegistryOutput, describeElevation, detectTerminalShells, evictAbandonedFile, guardSystemWrite, inspectManagedBlock, inspectPathValue, inspectTerminalProfiles, isElevatedWindows, isExpandableWindowsKey, isProtectedKey, isSecretName, listOsSnapshots, loadOrCreateSnapshotKey, mergeDomains, mergeScopePath, migrateLegacySnapshots, name, parseOsSnapshot, parsePowerShellProfile, parseRegQuery, parseRegQueryEntries, parseShellProfile, parseShellSample, planOsRestore, posixProfilePath, posixProfileTargets, powershellProfileFiles, protectedKeys, pruneOsSnapshots, readLatestOsSnapshot, readOsDomains, readOsSnapshot, readPosix, readPosixProfiles, readShellProfiles, readWindows, readWindowsShellProfiles, redactSnapshotBefore, registryValueType, releaseOwnedFile, runShellCommand, sampleShellCandidates, sampleShellEnvironment, sanitizeEnv, scopeLockPath, scopeReclaimPath, shellProfileFiles, shellSampleArgs, shellSampleChildEnv, snapshotDir, snapshotFileName, snapshotKeyPath, syncSystemScope, syncUserScope, terminalInventory, windowsShellSampleCandidates, withScopeLock, writeOsSnapshot, writePosix, writePosixProfiles, writeWindows, writeWindowsWithBroadcast };
+export { Config, DEFAULT_SAFETY_LIMITS, DEFAULT_SCOPE_LOCK_OPTIONS, DEFAULT_SNAPSHOT_KEEP, ENVIRONMENT_BROADCAST_CHANNEL, EnvSystemService, LEGACY_OS_SNAPSHOT_VERSION, MAX_OS_VALUE_BYTES, MAX_PATH_BYTES, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_KEEP, MAX_SNAPSHOT_KEY_BYTES, OS_DOMAINS, OS_LOCK_DIR, OS_MERGE_ORDER, OS_SNAPSHOT_DIR, OS_SNAPSHOT_KEY_FILE, OS_SNAPSHOT_VERSION, OsInventoryCache, POSIX_PROFILE_CANDIDATES, POWERSHELL_SAMPLE_COMMAND, REGISTRY_PATHS, SHELL_SAMPLE_CANDIDATES, SHELL_SAMPLE_COMMAND, SHELL_SAMPLE_DEFAULTS, WARN_PATH_BYTES, WINDOWS_EXPANDABLE_KEYS, apply, applyHostPathPlan, broadcastWindowsEnvironment, classifyRegistryError, countPathSegments, decodeRegistryOutput, describeElevation, detectTerminalShells, evictAbandonedFile, guardSystemWrite, inspectManagedBlock, inspectPathValue, inspectTerminalProfiles, isElevatedWindows, isExpandableWindowsKey, isProtectedKey, isSecretName, listOsSnapshots, loadOrCreateSnapshotKey, mergeDomains, mergeScopePath, migrateLegacySnapshots, name, parseOsSnapshot, parsePowerShellProfile, parseRegQuery, parseRegQueryEntries, parseShellProfile, parseShellSample, planHostPathSync, planOsRestore, posixProfilePath, posixProfileTargets, powershellProfileFiles, protectedKeys, pruneOsSnapshots, readLatestOsSnapshot, readOsDomains, readOsSnapshot, readPosix, readPosixProfiles, readShellProfiles, readWindows, readWindowsShellProfiles, redactSnapshotBefore, registryValueType, releaseOwnedFile, runShellCommand, sampleShellCandidates, sampleShellEnvironment, sanitizeEnv, scopeLockPath, scopeReclaimPath, shellProfileFiles, shellSampleArgs, shellSampleChildEnv, snapshotDir, snapshotFileName, snapshotKeyPath, syncHostPath, syncSystemScope, syncUserScope, terminalInventory, windowsShellSampleCandidates, withScopeLock, writeOsSnapshot, writePosix, writePosixProfiles, writeWindows, writeWindowsWithBroadcast };

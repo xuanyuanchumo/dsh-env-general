@@ -11,6 +11,7 @@ import type {
 } from "./service.js";
 import type { SystemSafetyReport } from "./safety.js";
 import type { OsSnapshotMeta } from "./snapshot.js";
+import type { LivePathSyncReport } from "./host-env.js";
 
 /** Structural view of one OS environment domain. */
 export interface SystemDomainRead {
@@ -60,6 +61,11 @@ export interface SystemTarget {
     revision?: number,
     options?: SystemRestoreOptions,
   ): Promise<SystemRestoreReport>;
+  /**
+   * R36: reconcile the running host process PATH with the current OS value
+   * without writing the OS (used when a requested PATH already matches disk).
+   */
+  reconcileHostPath?(scope: "user" | "sys"): Promise<LivePathSyncReport | undefined>;
 }
 
 /** Strategy attached to a PATH change when it is mirrored to the OS. */
@@ -91,6 +97,8 @@ export interface ScopeSyncResult {
   unset: string[];
   reason?: string;
   warnings?: string[];
+  /** R36: PATH update applied to the running DSH process (when available). */
+  livePath?: LivePathSyncReport;
 }
 
 /** Input for {@link mergeScopePath}. */
@@ -210,6 +218,7 @@ export async function syncSystemScope(
   const unset = new Set<string>();
   const warnings: string[] = [];
   let allowPathShrink = false;
+  let requestedPath = false;
   for (const change of changes) {
     const existing = actual.get(keyId(change.key, windows));
     const pathChange = isPathKey(change.key, windows);
@@ -235,6 +244,7 @@ export async function syncSystemScope(
       if (merged.warning) warnings.push(merged.warning);
       if (merged.value === undefined) continue;
       nextValue = merged.value;
+      requestedPath = true;
       if (
         merged.value === change.value &&
         change.strategy === "replace" &&
@@ -248,14 +258,33 @@ export async function syncSystemScope(
 
   const keys = Object.keys(set);
   if (keys.length === 0 && unset.size === 0) {
+    let livePath: LivePathSyncReport | undefined;
+    if (requestedPath && system.reconcileHostPath) {
+      try {
+        livePath = await system.reconcileHostPath(kind);
+      } catch (error) {
+        livePath = {
+          updated: false,
+          added: 0,
+          removed: 0,
+          reason: "apply-failed",
+          warnings: [
+            `当前 DSH 进程 PATH 同步失败：${error instanceof Error ? error.message : String(error)}`,
+          ],
+        };
+      }
+      if (livePath?.warnings) warnings.push(...livePath.warnings);
+    }
     return {
       scope: kind,
       written: false,
       set: [],
       unset: [],
       ...(warnings.length > 0 ? { warnings } : {}),
+      ...(livePath !== undefined ? { livePath } : {}),
     };
   }
+  let livePath: LivePathSyncReport | undefined;
   if (system.writeReport) {
     const report = await system.writeReport(kind, {
       set,
@@ -263,6 +292,10 @@ export async function syncSystemScope(
       ...(allowPathShrink ? { allowPathShrink: true } : {}),
     });
     warnings.push(...report.warnings);
+    livePath = report.livePath;
+    if (livePath?.warnings && livePath.warnings.length > 0) {
+      warnings.push(...livePath.warnings);
+    }
   } else {
     await system.write(kind, {
       set,
@@ -276,6 +309,7 @@ export async function syncSystemScope(
     set: keys,
     unset: [...unset],
     ...(warnings.length > 0 ? { warnings } : {}),
+    ...(livePath !== undefined ? { livePath } : {}),
   };
 }
 

@@ -3373,7 +3373,7 @@
     }
     // src/client/components/plan-modal.ts
     function createPlanModal(ui) {
-      const { React, h, useState, callTool, Modal } = ui;
+      const { React, h, useState, callTool, Modal, t } = ui;
       function PlanModal(props) {
         const { plan, title, onClose, onDone } = props;
         const [busy, setBusy] = useState(false);
@@ -3386,8 +3386,22 @@
           setBusy(true);
           setError("");
           try {
-            await callTool("env_apply", { planId: plan.planId });
-            onDone("变更已写入");
+            const system = (await callTool("env_apply", { planId: plan.planId }))?.system || {};
+            const notes = [];
+            if (system.livePath && system.livePath.updated === true)
+              notes.push(t("plan.livePathSynced"));
+            const warnings = Array.isArray(system.warnings)
+              ? system.warnings.filter(Boolean).map(String)
+              : [];
+            if (warnings.length > 0) {
+              const shown = warnings.slice(0, 2).join("；");
+              notes.push(warnings.length > 2 ? `${shown}…` : shown);
+            }
+            onDone(
+              notes.length > 0
+                ? `${t("plan.committed")}；${notes.join("；")}`
+                : t("plan.committed"),
+            );
           } catch (reason) {
             setError(errorText(reason));
           } finally {
@@ -9772,14 +9786,17 @@
         "terminal.path.boundary": "仅受管 DSH_* 可注入",
         "terminal.path.allowed": "PATH 可注入",
         "terminal.path.reason":
-          "宿主模型 Shell 工具只把 ctx.shellEnv.collect 生成的 DSH_* 受管快照作为 dshEnv 传入；贡献者键名必须以 DSH_ 开头，PATH 不在该命名空间内，启动期的 .env 也禁止 PATH。因此本项目可以注入受管 DSH_* 事实，但不能改写模型 Shell 的 PATH。",
+          "宿主模型 Shell 工具只把 ctx.shellEnv.collect 生成的 DSH_* 受管快照作为 dshEnv 传入；贡献者键名必须以 DSH_ 开头，PATH 不在该命名空间内，启动期的 .env 也禁止 PATH。因此本项目不能通过 ctx.shellEnv 注入 PATH；但通过安全守卫写入用户/系统 PATH 或 POSIX 受管块后，插件会把 PATH 增量同步到当前 DSH 进程，模型 Shell 与子进程无需重启即可看到（仅 PATH，保留系统段与启动器注入项）。",
         "terminal.path.reasonUnavailable":
           "宿主未返回 PATH 边界信息；模型 Shell 的受管环境仍以宿主 DSH_* 规则为准。",
         "terminal.path.optionsTitle": "可行方式",
-        "terminal.path.opt1": "修改系统/用户 PATH 或 POSIX Shell 受管块后，从新环境重启 DSH。",
+        "terminal.path.opt1":
+          "修改用户/系统 PATH 或 POSIX Shell 受管块：写入成功后插件增量同步当前 DSH 进程 PATH，模型 Shell 与后续子进程立即可用；独立终端/应用仍由 OS 广播或下次启动继承。",
         "terminal.path.opt2":
           "在宿主设置 → Shell 中选择 Shell 可执行文件（若执行器提供路径配置）。",
         "terminal.path.opt3": "使用下方 DSH_* 受管变量把活动运行时安装根提供给模型 Shell。",
+        "plan.committed": "变更已写入",
+        "plan.livePathSynced": "已同步当前 DSH 进程 PATH",
         "terminal.shellEnv.title": "宿主模型 Shell 环境",
         "terminal.shellEnv.active": "受管注入生效",
         "terminal.shellEnv.inactive": "受管注入已关闭",
@@ -10107,16 +10124,18 @@
         "terminal.path.boundary": "Only managed DSH_* facts",
         "terminal.path.allowed": "PATH injectable",
         "terminal.path.reason":
-          "Host model-shell tools pass only the managed DSH_* snapshot produced by ctx.shellEnv.collect as dshEnv. Contributor keys must start with DSH_, PATH is outside that namespace, and the bootstrap .env loader forbids PATH. This plugin can therefore inject managed DSH_* facts but cannot rewrite model-shell PATH.",
+          "Host model-shell tools pass only the managed DSH_* snapshot produced by ctx.shellEnv.collect as dshEnv. Contributor keys must start with DSH_, PATH is outside that namespace, and the bootstrap .env loader forbids PATH, so this plugin cannot inject PATH through ctx.shellEnv. After a guard-verified OS user/system PATH or POSIX managed-block write, however, the plugin incrementally syncs PATH into the running DSH process so model shells and subprocesses see it without a restart (PATH only; system and launcher segments are preserved).",
         "terminal.path.reasonUnavailable":
           "The host did not return PATH boundary metadata; the host DSH_* rules still govern model-shell environment injection.",
         "terminal.path.optionsTitle": "Supported paths",
         "terminal.path.opt1":
-          "Update system/user PATH or the POSIX shell managed block, then restart DSH from the new environment.",
+          "Edit user/system PATH or the POSIX shell managed block: after a verified write the plugin incrementally syncs the running DSH process PATH, so model shells and later subprocesses pick it up immediately; standalone terminals and apps still rely on the OS broadcast or their next launch.",
         "terminal.path.opt2":
           "Pick the shell executable in DSH Settings → Shell when the executor exposes a path field.",
         "terminal.path.opt3":
           "Use the managed DSH_* variables below to expose active runtime homes to model shells.",
+        "plan.committed": "Change committed",
+        "plan.livePathSynced": "Current DSH process PATH synced",
         "terminal.shellEnv.title": "Host model-shell environment",
         "terminal.shellEnv.active": "Managed injection active",
         "terminal.shellEnv.inactive": "Managed injection off",

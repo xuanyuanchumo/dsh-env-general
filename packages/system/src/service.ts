@@ -60,6 +60,7 @@ import {
   type OsSnapshotMeta,
 } from "./snapshot.js";
 import { withScopeLock, type ScopeLockOptions } from "./scope-lock.js";
+import { syncHostPath, type LivePathSyncReport } from "./host-env.js";
 
 /** Keep only bounded, non-empty string roots from config and per-call input. */
 function normalizeExtraUserDirs(configured: unknown, requested: unknown): string[] {
@@ -229,6 +230,14 @@ export interface EnvSystemDeps {
   /** Tuning for the per-scope cross-process write lock (R3). */
   lockOptions?: ScopeLockOptions;
   isElevated?: () => Promise<boolean>;
+  /**
+   * R36: process environment to keep in step with successful OS PATH writes.
+   * The mounted plugin passes `process.env`; library embedders and hermetic
+   * tests leave it unset (or `false`) so no host environment is touched.
+   */
+  hostEnv?: NodeJS.ProcessEnv | false;
+  /** Opposite-scope reader used for PATH expansion and removal protection. */
+  readOtherScope?: (scope: "user" | "sys") => Promise<Record<string, string>>;
 }
 
 /** Report returned by {@link EnvSystemService.writeReport}. */
@@ -238,6 +247,8 @@ export interface SystemWriteReport {
   snapshot?: { revision: number; createdAt: string };
   /** Guard warnings and non-fatal hardening notes for the caller to surface. */
   warnings: string[];
+  /** R36: incremental PATH update applied to the running DSH process. */
+  livePath?: LivePathSyncReport;
 }
 
 /** Keys touched by a restore plan, without values. */
@@ -269,6 +280,8 @@ export interface SystemRestoreReport {
   warnings: string[];
   /** Credential-like keys whose redacted values could not be restored. */
   skippedRedacted: string[];
+  /** R36: incremental PATH update applied to the running DSH process. */
+  livePath?: LivePathSyncReport;
 }
 
 /** Read-only terminal management view returned by `envSystem.terminalInfo()`. */
@@ -317,11 +330,20 @@ export class EnvSystemService extends Service {
   private readonly deps: Required<
     Omit<
       EnvSystemDeps,
-      "readShell" | "readTerminal" | "runShellSample" | "statPath" | "dataDir" | "lockOptions"
+      | "readShell"
+      | "readTerminal"
+      | "runShellSample"
+      | "statPath"
+      | "dataDir"
+      | "lockOptions"
+      | "hostEnv"
+      | "readOtherScope"
     >
   > & {
     readShell?: () => Promise<OsShellProfileRead>;
   };
+  private readonly hostEnv?: NodeJS.ProcessEnv;
+  private readonly readOtherScope?: (scope: "user" | "sys") => Promise<Record<string, string>>;
   private readonly statPath?: StatPath;
   private readonly explicitDataDir?: string;
   private readonly lockOptions?: ScopeLockOptions;
@@ -360,8 +382,14 @@ export class EnvSystemService extends Service {
     this.statPath = deps.statPath;
     this.explicitDataDir = deps.dataDir;
     this.lockOptions = deps.lockOptions;
+    this.hostEnv = deps.hostEnv === false || deps.hostEnv === undefined ? undefined : deps.hostEnv;
+    const platform = deps.platform ?? process.platform;
+    const realWindowsAdapters = deps.readWindows === undefined;
+    this.readOtherScope =
+      deps.readOtherScope ??
+      (realWindowsAdapters && platform === "win32" ? (scope) => this.read(scope) : undefined);
     this.deps = {
-      platform: deps.platform ?? process.platform,
+      platform,
       readWindows: deps.readWindows ?? readWindows,
       writeWindows: deps.writeWindows ?? writeWindows,
       readPosix: deps.readPosix ?? readPosixProfiles,
@@ -707,7 +735,13 @@ export class EnvSystemService extends Service {
         }
       }
       await this.commitWithRollback(scope, base, changes);
-      return { scope, ...(snapshot !== undefined ? { snapshot } : {}), warnings };
+      const livePath = await this.syncLivePathAfterWrite(scope, base, changes);
+      return {
+        scope,
+        ...(snapshot !== undefined ? { snapshot } : {}),
+        warnings,
+        ...(livePath !== undefined ? { livePath } : {}),
+      };
     };
     if (dataDir === undefined) return perform();
     return withScopeLock(dataDir, scope, perform, this.lockOptions ?? {});
@@ -837,6 +871,7 @@ export class EnvSystemService extends Service {
         warnings.push(`pre-restore snapshot failed: ${messageOf(error)}`);
       }
       await this.commitWithRollback(scope, base, changes);
+      const livePath = await this.syncLivePathAfterWrite(scope, base, changes);
       return {
         scope,
         restored: true,
@@ -845,9 +880,91 @@ export class EnvSystemService extends Service {
         changes: planned,
         warnings,
         skippedRedacted: plan.skippedRedacted,
+        ...(livePath !== undefined ? { livePath } : {}),
       };
     };
     return withScopeLock(dataDir, scope, perform, this.lockOptions ?? {});
+  }
+
+  /**
+   * R36: add any OS PATH segments missing from the running DSH process without
+   * writing the OS. Called by `syncSystemScope` when a requested PATH change
+   * already matches the registry/profile (so no OS write occurs) but the host
+   * process still carries a stale launch-time PATH.
+   */
+  async reconcileHostPath(scope: "user" | "sys"): Promise<LivePathSyncReport | undefined> {
+    if (!this.hostEnv) return undefined;
+    const windows = this.deps.platform === "win32";
+    try {
+      const current = await this.read(scope);
+      const entry = Object.entries(current).find(([key]) => isPathKey(key, windows));
+      if (!entry) {
+        return { updated: false, added: 0, removed: 0, reason: "empty-target" };
+      }
+      const other = await this.otherScopeValues(scope);
+      return syncHostPath({
+        platform: this.deps.platform,
+        scope,
+        before: {},
+        set: { [entry[0]]: entry[1] },
+        unset: [],
+        hostEnv: this.hostEnv,
+        ...(other !== undefined ? { otherScope: other } : {}),
+      });
+    } catch (error) {
+      return {
+        updated: false,
+        added: 0,
+        removed: 0,
+        reason: "apply-failed",
+        warnings: [`当前 DSH 进程 PATH 同步失败：${messageOf(error)}`],
+      };
+    }
+  }
+
+  private async otherScopeValues(
+    scope: "user" | "sys",
+  ): Promise<Record<string, string> | undefined> {
+    if (!this.readOtherScope || this.deps.platform !== "win32") return undefined;
+    try {
+      return await this.readOtherScope(scope === "user" ? "sys" : "user");
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async syncLivePathAfterWrite(
+    scope: "user" | "sys",
+    base: Record<string, string>,
+    changes: SystemWrite,
+  ): Promise<LivePathSyncReport | undefined> {
+    if (!this.hostEnv) return undefined;
+    const windows = this.deps.platform === "win32";
+    const touchesPath =
+      Object.keys(changes.set).some((key) => isPathKey(key, windows)) ||
+      changes.unset.some((key) => isPathKey(key, windows));
+    if (!touchesPath) return undefined;
+    try {
+      const hasPathSet = Object.keys(changes.set).some((key) => isPathKey(key, windows));
+      const other = hasPathSet ? await this.otherScopeValues(scope) : undefined;
+      return syncHostPath({
+        platform: this.deps.platform,
+        scope,
+        before: base,
+        set: changes.set,
+        unset: changes.unset,
+        hostEnv: this.hostEnv,
+        ...(other !== undefined ? { otherScope: other } : {}),
+      });
+    } catch (error) {
+      return {
+        updated: false,
+        added: 0,
+        removed: 0,
+        reason: "apply-failed",
+        warnings: [`当前 DSH 进程 PATH 同步失败：${messageOf(error)}`],
+      };
+    }
   }
 
   /** Values-free metadata of retained OS snapshots (optionally one scope). */

@@ -2,7 +2,7 @@ import type { AnyProps, AnyRecord, Ui } from "../types.js";
 import { errorText } from "../types.js";
 
 export function createPlanModal(ui: Ui) {
-  const { React, h, useState, callTool, Modal } = ui;
+  const { React, h, useState, callTool, Modal, t } = ui;
 
   function PlanModal(props: AnyProps) {
     const { plan, title, onClose, onDone } = props;
@@ -16,8 +16,22 @@ export function createPlanModal(ui: Ui) {
       setBusy(true);
       setError("");
       try {
-        await callTool("env_apply", { planId: plan.planId });
-        onDone("变更已写入");
+        const result = (await callTool("env_apply", { planId: plan.planId })) as AnyRecord;
+        const system = (result?.system || {}) as AnyRecord;
+        const notes: string[] = [];
+        if (system.livePath && (system.livePath as AnyRecord).updated === true) {
+          notes.push(t("plan.livePathSynced"));
+        }
+        const warnings = Array.isArray(system.warnings)
+          ? system.warnings.filter(Boolean).map(String)
+          : [];
+        if (warnings.length > 0) {
+          const shown = warnings.slice(0, 2).join("；");
+          notes.push(warnings.length > 2 ? `${shown}…` : shown);
+        }
+        onDone(
+          notes.length > 0 ? `${t("plan.committed")}；${notes.join("；")}` : t("plan.committed"),
+        );
       } catch (reason) {
         setError(errorText(reason));
       } finally {

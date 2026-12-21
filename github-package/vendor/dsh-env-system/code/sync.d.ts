@@ -2,6 +2,7 @@ import type { SettingsWriteResult } from "dsh-env-core";
 import type { SafetyReportOptions, SystemRestoreOptions, SystemRestoreReport, SystemWrite, SystemWriteReport, TerminalReportView, TerminalSampleSummary } from "./service.js";
 import type { SystemSafetyReport } from "./safety.js";
 import type { OsSnapshotMeta } from "./snapshot.js";
+import type { LivePathSyncReport } from "./host-env.js";
 /** Structural view of one OS environment domain. */
 export interface SystemDomainRead {
     id: string;
@@ -52,6 +53,11 @@ export interface SystemTarget {
     osSnapshots?(scope?: "user" | "sys"): Promise<OsSnapshotMeta[]>;
     /** Optional guarded restore of one retained OS snapshot (R9). */
     restoreOsSnapshot?(scope: "user" | "sys", revision?: number, options?: SystemRestoreOptions): Promise<SystemRestoreReport>;
+    /**
+     * R36: reconcile the running host process PATH with the current OS value
+     * without writing the OS (used when a requested PATH already matches disk).
+     */
+    reconcileHostPath?(scope: "user" | "sys"): Promise<LivePathSyncReport | undefined>;
 }
 /** Strategy attached to a PATH change when it is mirrored to the OS. */
 export type ScopePathStrategy = "replace" | "prepend" | "append" | "mask";
@@ -79,6 +85,8 @@ export interface ScopeSyncResult {
     unset: string[];
     reason?: string;
     warnings?: string[];
+    /** R36: PATH update applied to the running DSH process (when available). */
+    livePath?: LivePathSyncReport;
 }
 /** Input for {@link mergeScopePath}. */
 export interface PathMergeInput {

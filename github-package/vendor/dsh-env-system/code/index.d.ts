@@ -24,6 +24,8 @@ export type { OsDomain, OsDomainDeps, OsDomainRead, ShellProfileRead } from "./d
 export { OsInventoryCache, type OsInventory, type OsInventoryDeps, type OsInventoryOptions, type OsScanDomainView, type OsScanState, type OsScanTrigger, type OsScanView, } from "./inventory.js";
 export { mergeScopePath, syncSystemScope, syncUserScope } from "./sync.js";
 export type { PathMergeInput, PathMergeResult, ScopeChange, ScopePathStrategy, ScopeSyncResult, SystemDomainRead, SystemScope, SystemTarget, } from "./sync.js";
+export { applyHostPathPlan, planHostPathSync, syncHostPath } from "./host-env.js";
+export type { HostPathPlan, HostPathPlanInput, LivePathScope, LivePathSyncReport, } from "./host-env.js";
 /** Plugin name used in logs. */
 export declare const name = "dsh-env-system";
 /**

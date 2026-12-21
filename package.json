@@ -1,6 +1,6 @@
 {
   "name": "dsh-env-general",
-  "version": "0.9.88",
+  "version": "0.9.89",
   "private": true,
   "description": "Unified environment and runtime manager for DeepSeek Harness",
   "homepage": "https://github.com/xuanyuanchumo/dsh-env-general#readme",
@@ -62,7 +62,8 @@
     "e2e:dsh-package": "node scripts/build-npm-package.mjs && node scripts/e2e-package.mjs --tgz",
     "e2e:first-screen": "pnpm -r run build && node scripts/first-screen.mjs",
     "verify:real": "pnpm -r run build && node scripts/real-machine.mjs",
-    "verify": "pnpm run gate && pnpm run e2e:sandbox && pnpm run e2e:tool-card && pnpm run e2e:first-screen && pnpm run verify:real",
+    "verify:path-live": "pnpm -r run build && node scripts/e2e-path-live.mjs",
+    "verify": "pnpm run gate && pnpm run e2e:sandbox && pnpm run e2e:tool-card && pnpm run e2e:first-screen && pnpm run verify:real && pnpm run verify:path-live",
     "version:sync": "node scripts/sync-version.mjs",
     "version:check": "node scripts/sync-version.mjs --check",
     "engine:check": "node scripts/check-engines.mjs",
