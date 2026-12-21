@@ -238,33 +238,60 @@ function decodeFishWord(value: string): string {
 }
 
 interface Block {
-  before: string[];
+  /** Lines that remain after every complete managed block is removed. */
+  lines: string[];
+  /** Index in `lines` where the next canonical block should be inserted. */
+  insertAt: number;
   values: Record<string, string>;
-  after: string[];
   found: boolean;
 }
 
 function splitBlock(text: string): Block {
-  const lines = text.split("\n");
-  const begin = lines.findIndex((line) => line.trim() === BEGIN);
-  const end =
-    begin === -1 ? -1 : lines.findIndex((line, index) => index > begin && line.trim() === END);
-  if (begin === -1 || end === -1) {
-    return { before: lines, values: {}, after: [], found: false };
-  }
+  const lines = text === "" ? [] : text.split("\n");
+  const kept: string[] = [];
   const values: Record<string, string> = {};
-  for (const line of lines.slice(begin + 1, end)) {
-    const exported = line.match(/^\s*export\s+([A-Za-z_][A-Za-z0-9_]*)=(.*)$/);
-    if (exported?.[1] && exported[2] !== undefined) {
-      values[exported[1]] = decodeShellWord(exported[2]);
+  let insertAt = -1;
+  let found = false;
+  for (let index = 0; index < lines.length;) {
+    const line = lines[index]!;
+    if (line.trim() !== BEGIN) {
+      kept.push(line);
+      index += 1;
       continue;
     }
-    const fish = line.match(/^\s*set\s+-gx\s+([A-Za-z_][A-Za-z0-9_]*)\s+(.*)$/);
-    if (fish?.[1] && fish[2] !== undefined) {
-      values[fish[1]] = decodeFishWord(fish[2]);
+    let end = -1;
+    for (let probe = index + 1; probe < lines.length; probe += 1) {
+      if (lines[probe]!.trim() === END) {
+        end = probe;
+        break;
+      }
     }
+    if (end < 0) {
+      // Keep an unterminated block verbatim; a later complete block can still
+      // be recognized without destroying user text.
+      kept.push(line);
+      index += 1;
+      continue;
+    }
+    if (insertAt < 0) insertAt = kept.length;
+    found = true;
+    // Duplicate blocks are merged in file order (the later assignment wins)
+    // and collapsed into one canonical block on the next write, so a stale
+    // second block can never keep exporting a removed variable.
+    for (const inner of lines.slice(index + 1, end)) {
+      const exported = inner.match(/^\s*export\s+([A-Za-z_][A-Za-z0-9_]*)=(.*)$/);
+      if (exported?.[1] && exported[2] !== undefined) {
+        values[exported[1]] = decodeShellWord(exported[2]);
+        continue;
+      }
+      const fish = inner.match(/^\s*set\s+-gx\s+([A-Za-z_][A-Za-z0-9_]*)\s+(.*)$/);
+      if (fish?.[1] && fish[2] !== undefined) {
+        values[fish[1]] = decodeFishWord(fish[2]);
+      }
+    }
+    index = end + 1;
   }
-  return { before: lines.slice(0, begin), values, after: lines.slice(end + 1), found: true };
+  return { lines: kept, insertAt: insertAt < 0 ? kept.length : insertAt, values, found };
 }
 
 function dialectOf(file: string): PosixProfileDialect {
@@ -326,12 +353,18 @@ function renderProfileText(
   const values = { ...block.values, ...changes.set };
   for (const key of changes.unset) delete values[key];
 
-  const lines = [...block.before];
-  if (lines.length > 0 && lines[lines.length - 1]?.trim() !== "") lines.push("");
-  if (Object.keys(values).length > 0) lines.push(...renderBlockLines(values, dialect));
-  if (block.after.length > 0) {
-    if (lines[lines.length - 1]?.trim() !== "") lines.push("");
-    lines.push(...block.after);
+  const before = block.lines.slice(0, block.insertAt);
+  const after = block.lines.slice(block.insertAt);
+  const lines = [...before];
+  if (Object.keys(values).length > 0) {
+    if (lines.length > 0 && lines[lines.length - 1]?.trim() !== "") lines.push("");
+    lines.push(...renderBlockLines(values, dialect));
+  }
+  if (after.length > 0) {
+    if (lines.length > 0 && lines[lines.length - 1]?.trim() !== "" && after[0]?.trim() !== "") {
+      lines.push("");
+    }
+    lines.push(...after);
   }
   return lines.join("\n");
 }

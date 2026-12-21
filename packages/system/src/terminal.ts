@@ -365,18 +365,34 @@ const ASSIGNMENT_PATTERNS = [
 /** Count managed assignments without returning their values. */
 export function inspectManagedBlock(text: string): { managed: boolean; managedKeys: number } {
   const lines = text.replace(/\r\n?/gu, "\n").split("\n");
-  const begin = lines.findIndex((line) => line.trim() === BLOCK_BEGIN);
-  const end =
-    begin === -1
-      ? -1
-      : lines.findIndex((line, index) => index > begin && line.trim() === BLOCK_END);
-  if (begin === -1 || end === -1) return { managed: false, managedKeys: 0 };
+  let managed = false;
+  let blocks = 0;
   let managedKeys = 0;
-  for (const line of lines.slice(begin + 1, end)) {
-    if (!line.trim() || line.trim().startsWith("#")) continue;
-    if (ASSIGNMENT_PATTERNS.some((pattern) => pattern.test(line))) managedKeys += 1;
+  for (let index = 0; index < lines.length;) {
+    if (lines[index]!.trim() !== BLOCK_BEGIN) {
+      index += 1;
+      continue;
+    }
+    let end = -1;
+    for (let probe = index + 1; probe < lines.length; probe += 1) {
+      if (lines[probe]!.trim() === BLOCK_END) {
+        end = probe;
+        break;
+      }
+    }
+    if (end < 0) {
+      index += 1;
+      continue;
+    }
+    managed = true;
+    blocks += 1;
+    for (const line of lines.slice(index + 1, end)) {
+      if (!line.trim() || line.trim().startsWith("#")) continue;
+      if (ASSIGNMENT_PATTERNS.some((pattern) => pattern.test(line))) managedKeys += 1;
+    }
+    index = end + 1;
   }
-  return { managed: true, managedKeys };
+  return { managed: managed && blocks > 0, managedKeys };
 }
 
 function groupOfPosixFile(name: string): TerminalProfileGroup {

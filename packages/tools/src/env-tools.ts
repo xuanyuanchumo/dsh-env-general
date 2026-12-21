@@ -540,6 +540,46 @@ const dryRunParam = {
   description: "Stage a plan without writing (default depends on plugin config).",
 };
 
+/** One validated env_bundle row; extra fields stay unknown for service validation. */
+export interface BundleChangeRow {
+  key: string;
+  value?: string;
+  kind?: unknown;
+  strategy?: unknown;
+  priority?: unknown;
+  [field: string]: unknown;
+}
+
+/**
+ * Defensively validate env_bundle rows. The public tool schema rejects bad
+ * shapes first with INVALID_ARGS; this guard keeps direct/internal callers on
+ * the same E_VALUE_INVALID contract before any core state is touched.
+ */
+export function parseBundleChanges(raw: unknown): BundleChangeRow[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new EnvError(ErrorCode.valueInvalid, "changes must contain at least one row");
+  }
+  return raw.map((entry, index) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new EnvError(
+        ErrorCode.valueInvalid,
+        `changes[${index}] must be an object with a string key`,
+      );
+    }
+    const row = entry as Record<string, unknown>;
+    if (typeof row.key !== "string") {
+      throw new EnvError(ErrorCode.valueInvalid, `changes[${index}].key must be a string`);
+    }
+    if (row.value !== undefined && typeof row.value !== "string") {
+      throw new EnvError(
+        ErrorCode.valueInvalid,
+        `changes[${index}].value must be a string when provided`,
+      );
+    }
+    return row as BundleChangeRow;
+  });
+}
+
 /** Build the nineteen env_* tools. */
 export function envTools(
   ctx: Context,
@@ -1676,12 +1716,9 @@ export function envTools(
       output: { schema: OUT, render: renderJson },
       async execute(args) {
         const core = coreOf(ctx);
-        const rows = args.changes as Array<Record<string, unknown>>;
-        if (!Array.isArray(rows) || rows.length === 0) {
-          throw new EnvError(ErrorCode.valueInvalid, "changes must contain at least one row");
-        }
+        const rows = parseBundleChanges(args.changes);
         const ops = rows.map((row) => {
-          const key = String(row.key ?? "");
+          const key = row.key as string;
           if (row.strategy === "mask") {
             return {
               op: "set" as const,
@@ -1695,7 +1732,7 @@ export function envTools(
           }
           return {
             op: "set" as const,
-            entry: createEntry(key, String(row.value ?? ""), {
+            entry: createEntry(key, row.value ?? "", {
               kind: row.kind as EnvEntry["kind"],
               strategy: row.strategy as SetOptions["strategy"],
               priority: row.priority as number | undefined,

@@ -7,11 +7,13 @@
  */
 
 import type { RuntimeLockEntry, RuntimeLockFile } from "./types.js";
+import { hasControlCharacters } from "./url-safety.js";
 
 export const RUNTIME_LOCK_SCHEMA = "dsh-env-runtime-lock";
 export const RUNTIME_LOCK_VERSION = 1;
 export const RUNTIME_LOCK_FILE = "dsh-env.runtime.lock.json";
-const MAX_LOCK_BYTES = 2 * 1024 * 1024;
+/** Hard cap applied before parsing a lock file (also used before reading it). */
+export const MAX_LOCK_BYTES = 2 * 1024 * 1024;
 
 const ID = /^[a-z0-9][a-z0-9._-]*$/iu;
 const VERSION = /^[0-9a-z][0-9a-z._+-]*$/iu;
@@ -78,11 +80,25 @@ export function parseRuntimeLock(text: string): RuntimeLockFile {
     }
     const sourceId = optionalString(row.sourceId, `runtimes[${index}].sourceId`);
     const url = optionalString(row.url, `runtimes[${index}].url`);
+    if (url !== undefined) {
+      if (hasControlCharacters(url)) {
+        throw new Error(`runtimes[${index}].url must not contain control characters`);
+      }
+      let parsed: URL;
+      try {
+        parsed = new URL(url);
+      } catch {
+        throw new Error(`runtimes[${index}].url must be an absolute URL`);
+      }
+      if (
+        (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+        parsed.hostname.length === 0
+      ) {
+        throw new Error(`runtimes[${index}].url must use http or https`);
+      }
+    }
     const sha256 = optionalDigest(row.sha256, `runtimes[${index}].sha256`, SHA256);
     const sha512 = optionalDigest(row.sha512, `runtimes[${index}].sha512`, SHA512);
-    if (url && !/^https?:\/\//iu.test(url)) {
-      throw new Error(`runtimes[${index}].url must use http or https`);
-    }
     return {
       id,
       adapter: requiredString(row.adapter, `runtimes[${index}].adapter`),
