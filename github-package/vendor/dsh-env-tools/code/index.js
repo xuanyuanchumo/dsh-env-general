@@ -839,6 +839,21 @@ const dryRunParam = {
 	type: "boolean",
 	description: "Stage a plan without writing (default depends on plugin config)."
 };
+/**
+* Defensively validate env_bundle rows. The public tool schema rejects bad
+* shapes first with INVALID_ARGS; this guard keeps direct/internal callers on
+* the same E_VALUE_INVALID contract before any core state is touched.
+*/
+function parseBundleChanges(raw) {
+	if (!Array.isArray(raw) || raw.length === 0) throw new EnvError(ErrorCode.valueInvalid, "changes must contain at least one row");
+	return raw.map((entry, index) => {
+		if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new EnvError(ErrorCode.valueInvalid, `changes[${index}] must be an object with a string key`);
+		const row = entry;
+		if (typeof row.key !== "string") throw new EnvError(ErrorCode.valueInvalid, `changes[${index}].key must be a string`);
+		if (row.value !== void 0 && typeof row.value !== "string") throw new EnvError(ErrorCode.valueInvalid, `changes[${index}].value must be a string when provided`);
+		return row;
+	});
+}
 /** Build the nineteen env_* tools. */
 function envTools(ctx, options, shellEnv) {
 	return [
@@ -1753,10 +1768,8 @@ function envTools(ctx, options, shellEnv) {
 			},
 			async execute(args) {
 				const core = coreOf(ctx);
-				const rows = args.changes;
-				if (!Array.isArray(rows) || rows.length === 0) throw new EnvError(ErrorCode.valueInvalid, "changes must contain at least one row");
-				const ops = rows.map((row) => {
-					const key = String(row.key ?? "");
+				const ops = parseBundleChanges(args.changes).map((row) => {
+					const key = row.key;
 					if (row.strategy === "mask") return {
 						op: "set",
 						entry: createEntry(key, "", {
@@ -1768,7 +1781,7 @@ function envTools(ctx, options, shellEnv) {
 					};
 					return {
 						op: "set",
-						entry: createEntry(key, String(row.value ?? ""), {
+						entry: createEntry(key, row.value ?? "", {
 							kind: row.kind,
 							strategy: row.strategy,
 							priority: row.priority,

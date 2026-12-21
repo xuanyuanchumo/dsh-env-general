@@ -878,6 +878,7 @@ function createPlan(state, scope, ops, diff, actor, ttlMs = 6e5, ledger, now = /
 }
 // src/envfile.ts
 const ASSIGN_RE = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/;
+const AFTER_QUOTE_RE = /^\s*(?:#.*)?$/u;
 function unquoteDouble(raw) {
 	return raw.replace(/\\([nrt"\\])/g, (_match, code) => {
 		if (code === "n") return "\n";
@@ -886,34 +887,91 @@ function unquoteDouble(raw) {
 		return code;
 	});
 }
+function unterminated(line) {
+	throw new EnvError(ErrorCode.valueInvalid, `line ${line}: unterminated quote`);
+}
+function afterQuote(rest, line) {
+	if (!AFTER_QUOTE_RE.test(rest)) throw new EnvError(ErrorCode.valueInvalid, `line ${line}: unexpected text after closing quote`);
+}
+/**
+* Read a single- or double-quoted value that may span physical lines. The
+* opening quote is already consumed from `first`; `lines[startIndex]` is the
+* line that owns it. Returns the decoded value, preserving literal newlines
+* and escape sequences (`\n`, `\r`, `\t`, `\"`, `\\`).
+*/
+function readQuoted(lines, startIndex, first, quote, startLine) {
+	let content = "";
+	let current = first;
+	let lineIndex = startIndex;
+	while (true) {
+		if (quote === "'") {
+			const close = current.indexOf("'");
+			if (close >= 0) {
+				content += current.slice(0, close);
+				afterQuote(current.slice(close + 1), startLine);
+				return {
+					value: content,
+					lastIndex: lineIndex
+				};
+			}
+			content += current;
+		} else {
+			let offset = 0;
+			while (offset < current.length) {
+				const char = current[offset];
+				if (char === "\\") {
+					if (offset + 1 < current.length) {
+						content += char + current[offset + 1];
+						offset += 2;
+						continue;
+					}
+					content += char;
+					offset += 1;
+					continue;
+				}
+				if (char === "\"") {
+					afterQuote(current.slice(offset + 1), startLine);
+					return {
+						value: unquoteDouble(content),
+						lastIndex: lineIndex
+					};
+				}
+				content += char;
+				offset += 1;
+			}
+		}
+		lineIndex += 1;
+		if (lineIndex >= lines.length) unterminated(startLine);
+		content += "\n";
+		current = lines[lineIndex];
+	}
+}
 /**
 * Parse a `.env` document. Supports comments, `export` prefixes, single and
-* double quotes, empty values and duplicate keys (last one wins).
-* Values are never executed or interpolated; `${VAR}` stays literal.
+* double quotes (including quoted values that span lines), empty values and
+* duplicate keys (last one wins). Values are never executed or interpolated;
+* `${VAR}` stays literal.
 */
 function parseEnvFile(text) {
 	const rows = /* @__PURE__ */ new Map();
 	const lines = text.replace(/^\uFEFF/u, "").replace(/\r\n?/g, "\n").split("\n");
-	for (const [index, rawLine] of lines.entries()) {
-		const line = rawLine.trim();
-		if (line.length === 0 || line.startsWith("#")) continue;
+	for (let index = 0; index < lines.length; index += 1) {
+		const lineNumber = index + 1;
+		const line = lines[index].replace(/^\s+/u, "");
+		if (line.trim().length === 0 || line.startsWith("#")) continue;
 		const match = ASSIGN_RE.exec(line);
-		if (!match) throw new EnvError(ErrorCode.valueInvalid, `line ${index + 1}: expected KEY=VALUE, got "${line.slice(0, 40)}"`);
+		if (!match) throw new EnvError(ErrorCode.valueInvalid, `line ${lineNumber}: expected KEY=VALUE, got "${line.trim().slice(0, 40)}"`);
 		const key = validateKey(match[1]);
-		let raw = (match[2] ?? "").trim();
+		const raw = (match[2] ?? "").trimStart();
 		let value;
-		if (raw.startsWith("'")) {
-			const match = /^'([^']*)'(\s*(?:#.*)?)?$/.exec(raw);
-			if (!match) throw new EnvError(ErrorCode.valueInvalid, `line ${index + 1}: unterminated quote`);
-			value = match[1] ?? "";
-		} else if (raw.startsWith("\"")) {
-			const match = /^"((?:\\.|[^"\\])*)"(\s*(?:#.*)?)?$/.exec(raw);
-			if (!match) throw new EnvError(ErrorCode.valueInvalid, `line ${index + 1}: unterminated quote`);
-			value = unquoteDouble(match[1] ?? "");
+		if (raw.startsWith("'") || raw.startsWith("\"")) {
+			const quote = raw[0];
+			const parsed = readQuoted(lines, index, raw.slice(1), quote, lineNumber);
+			index = parsed.lastIndex;
+			value = parsed.value;
 		} else {
 			const inline = raw.search(/\s#/);
-			if (inline >= 0) raw = raw.slice(0, inline);
-			value = raw.trimEnd();
+			value = (inline >= 0 ? raw.slice(0, inline) : raw).trimEnd();
 		}
 		rows.set(key, validateValue(value));
 	}
@@ -1246,6 +1304,7 @@ function splitArray(body, file, line) {
 		if (char === "," || index === body.length) {
 			const item = body.slice(start, index).trim();
 			if (item.length > 0) values.push(item);
+			else if (body.trim().length > 0 && (index < body.length || !body.trimEnd().endsWith(","))) fail(file, line, "empty item in string array");
 			start = index + 1;
 		}
 	}
@@ -1281,6 +1340,7 @@ function parseProjectFile(text, file = ".dshenv.toml") {
 	const absolute = isAbsolute$1(file) ? file : resolve(file);
 	const project = {};
 	const env = {};
+	const tables = /* @__PURE__ */ new Set();
 	let table = "";
 	let tableLine = 0;
 	const lines = text.replace(/^\uFEFF/u, "").split(/\r?\n/u);
@@ -1293,6 +1353,8 @@ function parseProjectFile(text, file = ".dshenv.toml") {
 			if (!match) fail(absolute, line, "invalid table header");
 			const next = match[1];
 			if (next !== "project" && next !== "env") fail(absolute, line, `unsupported table: ${next}`);
+			if (tables.has(next)) fail(absolute, line, `duplicate table header: [${next}]`);
+			tables.add(next);
 			table = next;
 			tableLine = line;
 			continue;
@@ -1310,7 +1372,9 @@ function parseProjectFile(text, file = ".dshenv.toml") {
 			}
 			if (key === "globs") {
 				if (project.globs !== void 0) fail(absolute, line, "duplicate key: globs");
-				project.globs = parseArray(raw, absolute, line).filter((item) => item.trim().length > 0);
+				const parsedGlobs = parseArray(raw, absolute, line);
+				if (parsedGlobs.some((item) => item.trim().length === 0)) fail(absolute, line, "globs entries must not be empty");
+				project.globs = parsedGlobs;
 				if (project.globs.length > MAX_GLOBS) fail(absolute, line, `globs exceeds ${MAX_GLOBS} entries`);
 				continue;
 			}
@@ -2625,7 +2689,6 @@ var EnvService = class extends Service {
 			const owners = this.liveWatchOwners(watch);
 			if (watch.panel || owners.length > 0) throw new EnvError(ErrorCode.stateInconsistent, `project ${id} still has an active watcher; run env_project deactivate first`);
 		}
-		const snapshotRefs = Object.values(this.state.snapshots).filter((snapshot) => snapshot.scope === id).map((snapshot) => snapshot.ref);
 		const removedPlans = Object.entries(this.state.plans).filter(([, plan]) => plan.scope === id);
 		const removedSnapshots = Object.entries(this.state.snapshots).filter(([, snapshot]) => snapshot.scope === id);
 		const restore = {
@@ -2659,10 +2722,10 @@ var EnvService = class extends Service {
 			this.projectWatches.delete(origin);
 		}
 		const warnings = [];
-		for (const ref of snapshotRefs) try {
-			await this.blobs?.delete(`snapshots/${ref}.json`);
+		for (const [, snapshot] of removedSnapshots) try {
+			await this.blobs?.delete(this.snapshotBlob(snapshot));
 		} catch (error) {
-			warnings.push(`snapshot ${ref} cleanup failed: ${error.message}`);
+			warnings.push(`snapshot ${snapshot.ref} cleanup failed: ${error.message}`);
 		}
 		this.emit("env/projectRemoved", {
 			scope: id,
@@ -2673,7 +2736,7 @@ var EnvService = class extends Service {
 			removed: true,
 			scope: id,
 			entries,
-			snapshots: snapshotRefs.length,
+			snapshots: removedSnapshots.length,
 			...warnings.length > 0 ? { warnings } : {}
 		};
 	}

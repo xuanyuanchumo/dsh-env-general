@@ -82,7 +82,13 @@ function splitArray(body: string, file: string, line: number): string[] {
     }
     if (char === "," || index === body.length) {
       const item = body.slice(start, index).trim();
-      if (item.length > 0) values.push(item);
+      if (item.length > 0) {
+        values.push(item);
+      } else if (body.trim().length > 0 && (index < body.length || !body.trimEnd().endsWith(","))) {
+        // A trailing comma is valid TOML (`[a,]`); a leading, doubled or
+        // whitespace-only item is malformed and must not be silently dropped.
+        fail(file, line, "empty item in string array");
+      }
       start = index + 1;
     }
   }
@@ -127,6 +133,7 @@ export function parseProjectFile(text: string, file = ".dshenv.toml"): ProjectFi
   const absolute = isAbsolute(file) ? file : resolve(file);
   const project: { name?: string; globs?: string[] } = {};
   const env: Record<string, string> = {};
+  const tables = new Set<string>();
   let table = "";
   let tableLine = 0;
   // A UTF-8 BOM is common from Windows editors; without stripping it the
@@ -142,6 +149,8 @@ export function parseProjectFile(text: string, file = ".dshenv.toml"): ProjectFi
       if (!match) fail(absolute, line, "invalid table header");
       const next = match[1]!;
       if (next !== "project" && next !== "env") fail(absolute, line, `unsupported table: ${next}`);
+      if (tables.has(next)) fail(absolute, line, `duplicate table header: [${next}]`);
+      tables.add(next);
       table = next;
       tableLine = line;
       continue;
@@ -159,7 +168,11 @@ export function parseProjectFile(text: string, file = ".dshenv.toml"): ProjectFi
       }
       if (key === "globs") {
         if (project.globs !== undefined) fail(absolute, line, "duplicate key: globs");
-        project.globs = parseArray(raw, absolute, line).filter((item) => item.trim().length > 0);
+        const parsedGlobs = parseArray(raw, absolute, line);
+        if (parsedGlobs.some((item) => item.trim().length === 0)) {
+          fail(absolute, line, "globs entries must not be empty");
+        }
+        project.globs = parsedGlobs;
         if (project.globs.length > MAX_GLOBS) {
           fail(absolute, line, `globs exceeds ${MAX_GLOBS} entries`);
         }

@@ -11,6 +11,7 @@ import { sanitizeEnv } from "dsh-env-system";
 import { verifySourceSignature } from "./signature.js";
 import { removeFile, removeTree } from "./fsx.js";
 import { idleTimeout } from "./idle-timeout.js";
+import { hasControlCharacters } from "./url-safety.js";
 import type { SourceSignatureSpec } from "./types.js";
 
 const execFileAsync = promisify(execFile);
@@ -282,12 +283,37 @@ async function ensureTargetDir(dir: string): Promise<void> {
  */
 export async function publishPartial(part: string, target: string): Promise<void> {
   try {
-    await removeFile(target);
+    // Prefer an atomic replacement: POSIX rename replaces atomically, and
+    // modern Windows MoveFileEx does the same, so a failed publish never
+    // deletes the previously cached archive before the new one is ready.
     await rename(part, target);
+    return;
   } catch (error) {
-    const local = localWriteError(error);
-    if (local) throw local;
-    throw error;
+    const code = (error as NodeJS.ErrnoException).code;
+    const fallbackCodes = new Set(["EEXIST", "EPERM", "EACCES", "EISDIR", "ENOTEMPTY", "EBUSY"]);
+    let needsFallback = typeof code === "string" && fallbackCodes.has(code);
+    if (needsFallback) {
+      try {
+        await stat(target);
+      } catch {
+        // The target is absent, so the first rename failed for another
+        // reason (for example a missing .part or a permission error on it).
+        needsFallback = false;
+      }
+    }
+    if (!needsFallback) {
+      const local = localWriteError(error);
+      if (local) throw local;
+      throw error;
+    }
+    try {
+      await removeFile(target);
+      await rename(part, target);
+    } catch (retryError) {
+      const local = localWriteError(retryError);
+      if (local) throw local;
+      throw retryError;
+    }
   }
 }
 
@@ -337,6 +363,21 @@ export async function download(
     onProgress?: (received: number, total?: number) => void;
   },
 ): Promise<number> {
+  if (hasControlCharacters(url)) {
+    throw new EnvError(ErrorCode.valueInvalid, "download URL must not contain control characters");
+  }
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(url);
+  } catch {
+    throw new EnvError(ErrorCode.valueInvalid, "download URL must be an absolute URL");
+  }
+  if (
+    (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") ||
+    parsedUrl.hostname.length === 0
+  ) {
+    throw new EnvError(ErrorCode.valueInvalid, "download URL must use http or https");
+  }
   const attempts = 1 + Math.max(0, Math.floor(options.retries ?? 0));
   const retryDelayMs = options.retryDelayMs ?? 300;
   let lastError: unknown;
@@ -798,17 +839,57 @@ export async function sweepCache(
   return { removed, bytes };
 }
 
-/** Reject archive member names that could escape the staging directory. */
-export function assertSafeEntryName(name: string): void {
+const WINDOWS_RESERVED_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/iu;
+
+/**
+ * Reject archive member names that could escape the staging directory or, on
+ * Windows, resolve to a device/alternate-data-stream path. The `windows` flag
+ * is injectable so POSIX tests can exercise the Windows rules deterministically.
+ */
+export function assertSafeEntryName(
+  name: string,
+  windows: boolean = process.platform === "win32",
+): void {
   const normalized = name.replace(/\\/g, "/");
   if (!normalized || normalized.includes("\0")) {
     throw new EnvError(ErrorCode.archiveUnsafe, `unsafe archive entry: ${JSON.stringify(name)}`);
   }
+  if (hasControlCharacters(normalized)) {
+    throw new EnvError(
+      ErrorCode.archiveUnsafe,
+      `unsafe archive entry with control characters: ${JSON.stringify(name)}`,
+    );
+  }
   if (normalized.startsWith("/") || /^[A-Za-z]:/.test(normalized)) {
     throw new EnvError(ErrorCode.archiveUnsafe, `absolute archive entry: ${name}`);
   }
-  if (normalized.split("/").some((part) => part === "..")) {
+  const parts = normalized.split("/");
+  if (parts.some((part) => part === "..")) {
     throw new EnvError(ErrorCode.archiveUnsafe, `parent-directory entry: ${name}`);
+  }
+  if (!windows) return;
+  for (const part of parts) {
+    if (!part || part === ".") continue;
+    if (part.endsWith(".") || part.endsWith(" ")) {
+      throw new EnvError(
+        ErrorCode.archiveUnsafe,
+        `unsafe archive entry (Windows trailing dot or space): ${JSON.stringify(name)}`,
+      );
+    }
+    if (part.includes(":")) {
+      throw new EnvError(
+        ErrorCode.archiveUnsafe,
+        `unsafe archive entry (Windows drive or alternate data stream): ${JSON.stringify(name)}`,
+      );
+    }
+    const dot = part.indexOf(".");
+    const base = (dot < 0 ? part : part.slice(0, dot)).trimEnd();
+    if (WINDOWS_RESERVED_NAME.test(base)) {
+      throw new EnvError(
+        ErrorCode.archiveUnsafe,
+        `unsafe archive entry (Windows reserved device name): ${JSON.stringify(name)}`,
+      );
+    }
   }
 }
 
@@ -824,10 +905,7 @@ async function listArchiveEntries(
       maxBuffer: 16 * 1024 * 1024,
       env: sanitizeEnv(process.env),
     });
-    return stdout
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter(Boolean);
+    return stdout.split(/\r?\n/).filter((line) => line.length > 0);
   } catch (error) {
     if (error instanceof EnvError) throw error;
     // A missing tar, an unreadable or corrupt archive, or a timeout is a tool

@@ -113,7 +113,12 @@ import {
   sortVersions,
 } from "./versions.js";
 import { scanVersionFiles, type VersionPin } from "./version-files.js";
-import { RUNTIME_LOCK_FILE, parseRuntimeLock, serializeRuntimeLock } from "./lockfile.js";
+import {
+  MAX_LOCK_BYTES,
+  RUNTIME_LOCK_FILE,
+  parseRuntimeLock,
+  serializeRuntimeLock,
+} from "./lockfile.js";
 import {
   MAX_SIGNATURE_KEYS,
   signatureKeyList,
@@ -4542,8 +4547,19 @@ export class EnvRuntimeService extends Service {
   ): Promise<{ found: boolean; lock?: RuntimeLockFile; warnings: string[] }> {
     let text: string;
     try {
+      const info = await stat(file);
+      if (!info.isFile()) {
+        throw new EnvError(ErrorCode.valueInvalid, `${file}: lock file is not a regular file`);
+      }
+      if (info.size > MAX_LOCK_BYTES) {
+        throw new EnvError(
+          ErrorCode.valueInvalid,
+          `${file}: lock file exceeds ${MAX_LOCK_BYTES} bytes`,
+        );
+      }
       text = await readFile(file, "utf8");
     } catch (error) {
+      if (error instanceof EnvError) throw error;
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
         return { found: false, warnings: [`lock file not found: ${file}`] };
       }

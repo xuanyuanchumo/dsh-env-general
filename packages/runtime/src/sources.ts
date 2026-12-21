@@ -2,6 +2,7 @@ import { EnvError, ErrorCode } from "dsh-env-core";
 import { idleTimeout } from "./idle-timeout.js";
 import { verifySourceSignatureBytes, type SourceSignatureMetadata } from "./signature.js";
 import { SOURCE_FORMATS, type SourceFormat, type SourceSpec } from "./types.js";
+import { hasControlCharacters } from "./url-safety.js";
 import { compareVersions, parseVersion } from "./versions.js";
 
 /** Hard cap for one index response body; protects memory from runaway indexes. */
@@ -29,6 +30,58 @@ function pushRow(rows: IndexEntry[], entry: IndexEntry): void {
     throw new EnvError(ErrorCode.network, `version index exceeds ${MAX_SOURCE_INDEX_ROWS} rows`);
   }
   rows.push(entry);
+}
+
+const URL_SCHEME = /^[A-Za-z][A-Za-z0-9+.-]*:/u;
+
+/**
+ * Return the safe download URL for one index row, resolving relative rows
+ * against the source URL when available. Absolute non-http(s) schemes
+ * (`file:`, `ftp:`, `data:`) are dropped so an untrusted index cannot make the
+ * downloader leave HTTP(S). Relative rows without a base are preserved for
+ * callers that parse fixtures; the downloader rejects them at transfer time.
+ */
+function normalizeIndexUrl(value: string, base?: string): string | undefined {
+  if (hasControlCharacters(value)) return undefined;
+  const hasScheme = URL_SCHEME.test(value);
+  if (hasScheme || value.startsWith("//")) {
+    let parsed: URL;
+    try {
+      parsed = base === undefined ? new URL(value) : new URL(value, base);
+    } catch {
+      return undefined;
+    }
+    if (
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      parsed.hostname.length === 0
+    ) {
+      return undefined;
+    }
+    return hasScheme ? value : parsed.href;
+  }
+  if (base === undefined) return value;
+  try {
+    const parsed = new URL(value, base);
+    if (
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      parsed.hostname.length === 0
+    ) {
+      return undefined;
+    }
+    return parsed.href;
+  } catch {
+    return undefined;
+  }
+}
+
+function finishIndex(rows: IndexEntry[], sourceUrl?: string): IndexEntry[] {
+  const out: IndexEntry[] = [];
+  for (const row of rows) {
+    const url = normalizeIndexUrl(row.url, sourceUrl);
+    if (url === undefined) continue;
+    out.push(url === row.url ? row : { ...row, url });
+  }
+  return out;
 }
 
 /** One row of a version index. */
@@ -584,15 +637,15 @@ export function parseIndex(
       const version = rawVersion ? parseVersion(rawVersion) : undefined;
       if (version && url) pushRow(rows, { version, url, sha256 });
     }
-    return rows;
+    return finishIndex(rows, sourceUrl);
   }
 
-  if (format === "maven") return mavenEntries(payload, sourceUrl);
-  if (format === "npm") return npmEntries(payload);
-  if (format === "gradle") return gradleEntries(payload);
-  if (format === "python") return pythonEntries(payload, platform, arch);
-  if (format === "github") return githubEntries(payload, platform, arch);
-  if (format === "html") return htmlEntries(payload, sourceUrl);
+  if (format === "maven") return finishIndex(mavenEntries(payload, sourceUrl), sourceUrl);
+  if (format === "npm") return finishIndex(npmEntries(payload), sourceUrl);
+  if (format === "gradle") return finishIndex(gradleEntries(payload), sourceUrl);
+  if (format === "python") return finishIndex(pythonEntries(payload, platform, arch), sourceUrl);
+  if (format === "github") return finishIndex(githubEntries(payload, platform, arch), sourceUrl);
+  if (format === "html") return finishIndex(htmlEntries(payload, sourceUrl), sourceUrl);
 
   let data: unknown;
   try {
@@ -616,7 +669,7 @@ export function parseIndex(
             : genericEntry(record);
     if (entry) pushRow(rows, entry);
   }
-  return rows;
+  return finishIndex(rows, sourceUrl);
 }
 
 /** Result of one conditional index fetch. */

@@ -800,9 +800,6 @@ export class EnvService extends Service {
       }
     }
 
-    const snapshotRefs = Object.values(this.state.snapshots)
-      .filter((snapshot) => snapshot.scope === id)
-      .map((snapshot) => snapshot.ref);
     const removedPlans = Object.entries(this.state.plans).filter(([, plan]) => plan.scope === id);
     const removedSnapshots = Object.entries(this.state.snapshots).filter(
       ([, snapshot]) => snapshot.scope === id,
@@ -851,11 +848,14 @@ export class EnvService extends Service {
     }
 
     const warnings: string[] = [];
-    for (const ref of snapshotRefs) {
+    for (const [, snapshot] of removedSnapshots) {
+      // Snapshot blobs are content-addressed (`snapshots/<digest>.json`), not
+      // named after the short `snap-…` reference; delete the same path that
+      // `snapshotBlob()` writes and `collectSnapshotBlobs()` tracks.
       try {
-        await this.blobs?.delete(`snapshots/${ref}.json`);
+        await this.blobs?.delete(this.snapshotBlob(snapshot));
       } catch (error) {
-        warnings.push(`snapshot ${ref} cleanup failed: ${(error as Error).message}`);
+        warnings.push(`snapshot ${snapshot.ref} cleanup failed: ${(error as Error).message}`);
       }
     }
     this.emit("env/projectRemoved", { scope: id, origin, entries });
@@ -863,7 +863,7 @@ export class EnvService extends Service {
       removed: true,
       scope: id,
       entries,
-      snapshots: snapshotRefs.length,
+      snapshots: removedSnapshots.length,
       ...(warnings.length > 0 ? { warnings } : {}),
     };
   }

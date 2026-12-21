@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Context } from "@deepseek-ai/cordis";
 import { EnvError, EnvService, MemoryStateStore } from "dsh-env-core";
-import { envTools, type EnvToolOptions } from "../src/env-tools.js";
+import { envTools, parseBundleChanges, type EnvToolOptions } from "../src/env-tools.js";
 import { vaultRef } from "../src/vault.js";
 
 const temporary: string[] = [];
@@ -989,5 +989,50 @@ describe("input contract boundaries", () => {
     await expect(run("env_os", { action: "write" })).rejects.toMatchObject({
       code: "E_VALUE_INVALID",
     });
+  });
+
+  it("validates env_bundle row shapes before touching core state", async () => {
+    const { run, core } = await setup();
+    for (const changes of [
+      [null],
+      ["row"],
+      [{}],
+      [{ key: 1, value: "x" }],
+      [{ key: "FOO", value: 1 }],
+      [{ key: "FOO", value: { nested: true } }],
+    ]) {
+      await expect(run("env_bundle", { scope: "project", changes })).rejects.toMatchObject({
+        code: "INVALID_ARGS",
+      });
+    }
+    const masked = await run("env_bundle", {
+      scope: "project",
+      changes: [{ key: "HIDDEN", strategy: "mask", kind: "string" }],
+    });
+    expect(masked.planId).toBeTruthy();
+    expect(await core.list("project")).toMatchObject({ total: 0 });
+  });
+
+  it("parseBundleChanges guards direct callers without the tool schema layer", () => {
+    for (const changes of [
+      undefined,
+      null,
+      [],
+      [null],
+      ["row"],
+      [["row"]],
+      [{}],
+      [{ key: 1, value: "x" }],
+      [{ key: "FOO", value: 1 }],
+      [{ key: "FOO", value: null }],
+    ]) {
+      expect(() => parseBundleChanges(changes)).toThrow(
+        /changes|must be a string|value must be a string/,
+      );
+    }
+    expect(parseBundleChanges([{ key: "FOO" }])).toEqual([{ key: "FOO" }]);
+    expect(parseBundleChanges([{ key: "FOO", value: "bar", strategy: "mask" }])).toEqual([
+      { key: "FOO", value: "bar", strategy: "mask" },
+    ]);
   });
 });
