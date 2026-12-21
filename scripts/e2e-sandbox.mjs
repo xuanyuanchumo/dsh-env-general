@@ -820,14 +820,14 @@ async function main() {
     );
   }
   // The panel paints the summary payload first (no runtime rows) and swaps in
-  // the full payload after the backend probes every runtime family; wait for
-  // rows before typing a filter so the search is not sampled against the
-  // summary placeholder while the full response is still in flight.
-  await page
-    .locator(".dsh-env-runtime")
-    .first()
-    .waitFor({ state: "visible", timeout: 15_000 })
-    .catch(() => undefined);
+  // the full payload after the backend probes every runtime family. The card
+  // list can also remount during the swap, so sample until cards and version
+  // panels agree instead of reading both counts at one instant.
+  await waitUntil(async () => {
+    const cards = await page.locator(".dsh-env-runtime").count();
+    const panels = await page.locator(".dsh-env-runtime-version-panel").count();
+    return cards > 0 && panels === cards;
+  }, 15_000);
   const runtimeCardCount = await page.locator(".dsh-env-runtime").count();
   const versionPanelCount = await page.locator(".dsh-env-runtime-version-panel").count();
   check(
