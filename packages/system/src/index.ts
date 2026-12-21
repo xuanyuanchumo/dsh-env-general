@@ -182,6 +182,13 @@ export type {
   SystemScope,
   SystemTarget,
 } from "./sync.js";
+export { applyHostPathPlan, planHostPathSync, syncHostPath } from "./host-env.js";
+export type {
+  HostPathPlan,
+  HostPathPlanInput,
+  LivePathScope,
+  LivePathSyncReport,
+} from "./host-env.js";
 
 /** Plugin name used in logs. */
 export const name = "dsh-env-system";
@@ -203,6 +210,7 @@ export function apply(ctx: Context, config: Config): void {
   configureSettings(ctx, "dsh-env-system: settings page");
   const service = new EnvSystemService(ctx, config, {
     writeWindows: writeWindowsWithBroadcast,
+    hostEnv: process.env,
   });
   // Deferred and unref'd: registration returns before any registry query, and
   // an idle host can still exit without waiting for the inventory.

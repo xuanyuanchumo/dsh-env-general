@@ -6,7 +6,7 @@
 
 DeepSeek Harness（DSH）的统一环境与运行时管理器。用一个插件管理六层作用域的环境变量，以及 Node、npm、pnpm、Python、Java、Maven、Go、Rust 等运行时的版本安装与切换。
 
-> 当前状态：**v0.9.88 更新兼容与仓库根直装门面迭代版（R35，基于 v0.9.87；当前 npm/GitHub 已发布版本仍为 v0.9.84）**。R35 源于本机桌面 profile 的 `dsh-env-general` 更新失败：`dshmarket@1.88.8` 对 pnpm 11.28.5 写回的旧式 `git+https://github.com/xuanyuanchumo/dsh-env-general.git#<sha>&path:/github-package` 计算更新目标时丢失 `path:/github-package`，改为拉取仓库根包 `dsh-env-general-workspace@0.0.0`（无 `dsh.bundle`）；其回滚逻辑又将含子目录的 legacy `git+https` 视为不支持的泛型 Git 来源，因而无法自动回滚。优化：① 仓库根 `package.json` 升级为 `private` 的 `dsh-env-general@0.9.88` 兼容门面，声明 `dsh.bundle.patch=./github-package/cordis.patch.yml`，五个 `dependencies` 以 `file:github-package/vendor/dsh-env-*` 委托给已提交的自包含直装包；② 保留 `github:xuanyuanchumo/dsh-env-general#path:/github-package` 精简直装入口，同时支持 `github:xuanyuanchumo/dsh-env-general` 根入口，更新目标丢失 `path:` 时仍安装同一 bundle；③ `sync-version`、`check-doc-numbers`、`check-dsh-compat`、`check-publish-surface`、`build-github-package` 纳入根门面校验（版本、private、下限-only `engines.dsh`、bundle patch、五个 vendor 依赖、无 `workspace:` 协议）；④ `scripts/e2e-package.mjs` 支持 `--git <target>` 对 GitHub 目标做真实 DSH 装配与 Web 健康检查；⑤ 本机桌面 profile 已检查：失败更新残留的 `dsh-env-general-workspace` 已不存在；使用 DSH 随包 pnpm 11.28.5 在 profile 内以根入口 `github:xuanyuanchumo/dsh-env-general#e6ff8bd` 将 `dsh-env-general` 从 0.9.84 升级到 0.9.88（仅该依赖与 lockfile 变更，其余依赖与 `dsh.profile.bundles` 36 项不变），重启 DSH 后生效。R35 已合并到 `main` 并推送 GitHub（`e6ff8bd`）。Windows 验证：`pnpm gate` 通过（1334 测试 / 106 文件，文档硬数字同步）；DSH 0.3.0-rc.4 新 profile 通过 `github:xuanyuanchumo/dsh-env-general#<R35>` 装配 4/4（`dsh-env-client@0.9.88`、overview 六作用域）、本地 `github-package/` 装配 4/4。宿主复核仍为 0.3.0-rc.4，无新增破坏性变更，`engines.dsh` 保持 `>=0.2.3-alpha.2` 下限-only、不设上界，44 工具与 UI/i18n 不变。安全模型与残余风险见 [系统环境变量与PATH注入安全研究](./docs/research/10-系统环境变量与PATH注入安全研究.md)，修复回执见 [审计报告 §143](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)（R34 见 §142）。
+> 当前状态：**v0.9.89 用户环境变量 PATH 实时生效与 R36 闭环迭代版（基于 v0.9.88；当前 npm/GitHub 已发布版本仍为 v0.9.84）**。R36 针对反馈“用户环境变量 PATH 无用”：DSH 模型 Shell（`dsh-pwsh-local`/`dsh-bash-local`）每次以 profile-free 方式启动，`dsh-subprocess` 的 `scrubbedParentEnv()` 每次复制当前 DSH 进程 `process.env`（保留普通 `PATH`）后再合并 `spec.env`/`dshEnv`；宿主 `ctx.shellEnv` 只允许 `DSH_*`、启动 `.env` 禁止 `PATH`、0.3.0-rc.4 无更新 `process.env` 的官方 API，因此仅写 OS 注册表/profile 时当前 DSH 与重启继承的旧进程环境仍看不到新 PATH。优化：① 新增纯函数 `packages/system/src/host-env.ts`（`planHostPathSync`/`applyHostPathPlan`/`syncHostPath`）：仅在 OS PATH 经门禁写入并校验成功后，对当前 DSH 进程 `process.env.PATH` 做增量同步（只改 PATH，不整体重建、不触碰其他变量或密钥）；支持 Windows `%VAR%` / POSIX `$VAR` 有界展开与 `%PATH%`/`$PATH` 锚点定位，Windows user 追加、sys 前置、POSIX 按锚点前后放置；按 prior/next 计数差与尾部/头部扫描删除被移除段，保护系统关键段、另一作用域仍在提供的段与 launcher 注入段；未解析变量段跳过并告警，报告不含路径值；② `EnvSystemService` 仅在显式传入 `hostEnv`（插件 `apply()` 传 `process.env`）时同步，OS 写入失败/回滚不改宿主环境；`writeReport`/`restoreOsSnapshot` 返回 `livePath`；新增只读补缺的 `reconcileHostPath(scope)`，当请求的 PATH 与 OS 已一致但当前进程 PATH 过期（DSH 启动早于 OS 修改）时也能立即生效；③ `syncSystemScope`/`SystemTarget` 透传 `livePath` 与 warnings；④ `PATH_INJECTION_BOUNDARY.allowed` 仍为 `false`（`ctx.shellEnv` 仍拒绝 PATH），仅更新可行方式说明；终端页与 `env_apply` 计划完成提示同步展示 live PATH 结果；⑤ 新增 15 例单测、独立子进程 E2E `scripts/e2e-path-live.mjs`（`pnpm verify:path-live`，并纳入 `pnpm verify`）。安全模型与残余风险见 [系统环境变量与PATH注入安全研究](./docs/research/10-系统环境变量与PATH注入安全研究.md) §18，修复回执见 [审计报告 §144](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)（R35 见 §143）。R35 已合并并推送 GitHub（`e6ff8bd`）；本机桌面 profile 当前为 0.9.88，R36 合并推送后可按根入口升级到 0.9.89。宿主复核仍为 0.3.0-rc.4，无新增破坏性变更，`engines.dsh` 保持 `>=0.2.3-alpha.2` 下限-only、不设上界，44 工具与 UI 工具数量不变。
 >
 > 历史 npm 包说明：`dsh-env-core/system/runtime/tools/client` 五个 0.9.4 实现层包与 `dsh-env-general@0.9.4` 已 `deprecate` 并指向 `dsh-env-general@latest`。npm 自服务 `unpublish` 对超过 72 小时且存在 dependents/周下载 >300 的包返回 422 `{"success":false}`；本轮已通过网页登录 + WebAuthn 2FA 实测确认该策略阻塞；2026-12-16 已由账号所有者通过 npm support 表单提交删除请求并收到受理提示，等待 npm 邮件回复（见审计报告 §117.3），不会绕过 registry 策略。
 
@@ -28,11 +28,11 @@ DSH 的 profile、项目与会话各自有环境需求，但环境变量和运�
 | 作用域   | 六层：`sys` → `user` → `dshGlobal` → `profile` → `session` → `project`                                                                                                                                                                          |
 | 写入模型 | 工具只产出 plan 与 diff，确认后才由 Provider 落盘                                                                                                                                                                                               |
 | 存储     | `ctx.storage` KV + 原子写文档层，默认 JSON，无原生依赖                                                                                                                                                                                          |
-| 系统写入 | Windows 注册表 / POSIX shell rc，写前门禁（关键变量保护、PATH 不变量、注入字符与长度）+ 写后回读/回滚 + PATH 账本；机器级写入默认关闭，仅面板在管理员进程中显式开启；桌面端未提权时给出精确的管理员重启命令，不自动 UAC |
+| 系统写入 | Windows 注册表 / POSIX shell rc，写前门禁（关键变量保护、PATH 不变量、注入字符与长度）+ 写后回读/回滚 + PATH 账本；机器级写入默认关闭，仅面板在管理员进程中显式开启；桌面端未提权时给出精确的管理员重启命令，不自动 UAC；OS PATH 校验成功后增量同步当前 DSH 进程 PATH（仅 PATH、不触碰其他变量，模型 Shell/子进程立即生效） |
 | 运行时   | 适配器模式：native / nvm / sdkman / pyenv / gvm / rustup，统一 `list / install / remove / use / detect`；一个主安装根加多个只读附加根、每版本安装路径可见，切换写 home + 辅助变量 + PATH，PATH 分段探测、版本识别与冲突标记、读回校验与自动回滚 |
 | 密钥     | `ref` 值只存 vault refId，明文由 `ctx.credentials` 在写入/导出/显示时短暂解析                                                                                                                                                                   |
 | 前端     | 左侧边栏「环境与运行时」入口；同源回环 API，只转发已注册工具；PATH 页签可勾选探测来源                                                                                                                                                           |
-| 测试     | 1334 个单元/集成测试 + 五包覆盖率阈值；真实 Chrome 首屏基准 + 沙箱 E2E + 真实 Web 工具卡片 E2E + 真机只读校验 + 打包产物装配 |
+| 测试     | 1349 个单元/集成测试 + 五包覆盖率阈值；真实 Chrome 首屏基准 + 沙箱 E2E + 真实 Web 工具卡片 E2E + 真机只读校验 + PATH 热传播子进程 E2E + 打包产物装配 |
 | 版本     | 根目录 `VERSION` 单一来源，`pnpm version:check` 校验全部包                                                                                                                                                                                      |
 | 技术栈   | Vite+ 单链 + Node 24 + TypeScript 7 + Vitest 5                                                                                                                                                                                                  |
 
@@ -47,7 +47,7 @@ DSH 的 profile、项目与会话各自有环境需求，但环境变量和运�
 - [数据与存储设计](./docs/design/05-数据与存储设计.md)
 - [接口契约](./docs/design/06-接口契约.md)
 - [测试与验收](./docs/design/07-测试与验收.md) ｜ [实施计划](./docs/design/08-实施计划.md)
-- [实现说明（v0.9.88）](./docs/implementation/00-实现说明.md)
+- [实现说明（v0.9.89）](./docs/implementation/00-实现说明.md)
 - [终端环境与 Shell 兼容研究](./docs/research/09-终端环境与Shell兼容研究.md)
 - [一致性审计与优化建议](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)
 - 参考项目研究：[XuanSysEnv 研究](./docs/research/00-项目研究总览.md)
@@ -82,8 +82,8 @@ packages/
 pnpm install
 pnpm engine:check     # Node >=24.11.0；gate 首步也会执行
 pnpm -r run check     # 每个包格式 + Lint + 类型
-pnpm -r run test      # 1334 个测试
-pnpm test:coverage    # 1334 个测试 + 分包含覆盖率阈值
+pnpm -r run test      # 1349 个测试
+pnpm test:coverage    # 1349 个测试 + 分包含覆盖率阈值
 pnpm eol:check        # 校验 LF；.bat/.cmd 允许 CRLF
 pnpm docs:check       # 对照覆盖率和测试数，校验文档硬数字
 pnpm -r run build     # vp pack + tsc 声明
@@ -96,7 +96,8 @@ pnpm e2e:package      # 临时 DSH_HOME 装配 github-package 并启动 Web
 pnpm e2e:dsh-package  # 用 dsh plugin add 安装单包 tarball（走 pnpm）并启动 Web
 pnpm e2e:first-screen # 真实 Chrome 首屏基准（4 作用域×2000 条）
 pnpm verify:real      # 真机只读：注册表、shell profile、运行时探测
-pnpm verify           # gate + 沙箱 E2E + 工具卡片 E2E + 首屏基准 + 真机校验
+pnpm verify:path-live # 隔离 hostEnv + fake OS 适配器 + 真实子进程的 PATH 热传播 E2E
+pnpm verify           # gate + 沙箱 E2E + 工具卡片 E2E + 首屏基准 + 真机校验 + PATH 热传播 E2E
 pnpm i18n:coverage    # i18n 保守覆盖报告（静态未命中 + 模板字面量）
 pnpm i18n:check       # i18n 基线门禁：词条不减少、缺口不增长
 pnpm publish:check    # 校验公开发布面只有 dsh-env-general，五层均为 private

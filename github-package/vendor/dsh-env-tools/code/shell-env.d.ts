@@ -48,7 +48,7 @@ export declare const PATH_INJECTION_BOUNDARY: {
     readonly namespace: "DSH_*";
     readonly reasonCode: "host_managed_namespace";
     readonly reason: string;
-    readonly options: readonly ["Write OS user PATH or a POSIX shell profile managed block, then start DSH from the updated environment.", "Select the shell binary through DSH Settings -> Shell when the host executor exposes a path field.", "Expose managed runtime homes as DSH_* facts through ctx.shellEnv instead of rewriting PATH."];
+    readonly options: readonly ["Write OS user/system PATH or a POSIX shell managed block: after a verified write the plugin incrementally syncs only PATH into the running DSH process (and reconciles an already-matching PATH on request), so model shells and subprocesses see it without waiting for a restart. ctx.shellEnv still rejects PATH.", "Select the shell binary through DSH Settings -> Shell when the host executor exposes a path field.", "Expose managed runtime homes as DSH_* facts through ctx.shellEnv instead of rewriting PATH."];
 };
 /** Structural view of the host `ctx.shellEnv` registry used by this plugin. */
 export interface ShellEnvRegistryFace {

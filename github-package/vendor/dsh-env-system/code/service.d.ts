@@ -11,6 +11,7 @@ import { type ElevationStatus } from "./elevation.js";
 import { type StatPath, type SystemSafetyReport } from "./safety.js";
 import { type OsSnapshotMeta } from "./snapshot.js";
 import { type ScopeLockOptions } from "./scope-lock.js";
+import { type LivePathSyncReport } from "./host-env.js";
 /** Plugin configuration for system providers. */
 export interface Config {
     /**
@@ -102,6 +103,14 @@ export interface EnvSystemDeps {
     /** Tuning for the per-scope cross-process write lock (R3). */
     lockOptions?: ScopeLockOptions;
     isElevated?: () => Promise<boolean>;
+    /**
+     * R36: process environment to keep in step with successful OS PATH writes.
+     * The mounted plugin passes `process.env`; library embedders and hermetic
+     * tests leave it unset (or `false`) so no host environment is touched.
+     */
+    hostEnv?: NodeJS.ProcessEnv | false;
+    /** Opposite-scope reader used for PATH expansion and removal protection. */
+    readOtherScope?: (scope: "user" | "sys") => Promise<Record<string, string>>;
 }
 /** Report returned by {@link EnvSystemService.writeReport}. */
 export interface SystemWriteReport {
@@ -113,6 +122,8 @@ export interface SystemWriteReport {
     };
     /** Guard warnings and non-fatal hardening notes for the caller to surface. */
     warnings: string[];
+    /** R36: incremental PATH update applied to the running DSH process. */
+    livePath?: LivePathSyncReport;
 }
 /** Keys touched by a restore plan, without values. */
 export interface SystemRestoreChanges {
@@ -144,6 +155,8 @@ export interface SystemRestoreReport {
     warnings: string[];
     /** Credential-like keys whose redacted values could not be restored. */
     skippedRedacted: string[];
+    /** R36: incremental PATH update applied to the running DSH process. */
+    livePath?: LivePathSyncReport;
 }
 /** Read-only terminal management view returned by `envSystem.terminalInfo()`. */
 export interface TerminalSamplingView {
@@ -189,6 +202,8 @@ export interface ElevationDeps {
 export declare class EnvSystemService extends Service {
     readonly config: Config;
     private readonly deps;
+    private readonly hostEnv?;
+    private readonly readOtherScope?;
     private readonly statPath?;
     private readonly explicitDataDir?;
     private readonly lockOptions?;
@@ -290,6 +305,15 @@ export declare class EnvSystemService extends Service {
      * the same validation and guard run, but no OS value or snapshot is written.
      */
     restoreOsSnapshot(scope: "user" | "sys", revision?: number, options?: SystemRestoreOptions): Promise<SystemRestoreReport>;
+    /**
+     * R36: add any OS PATH segments missing from the running DSH process without
+     * writing the OS. Called by `syncSystemScope` when a requested PATH change
+     * already matches the registry/profile (so no OS write occurs) but the host
+     * process still carries a stale launch-time PATH.
+     */
+    reconcileHostPath(scope: "user" | "sys"): Promise<LivePathSyncReport | undefined>;
+    private otherScopeValues;
+    private syncLivePathAfterWrite;
     /** Values-free metadata of retained OS snapshots (optionally one scope). */
     osSnapshots(scope?: "user" | "sys"): Promise<OsSnapshotMeta[]>;
     /** Provider write with read-back verification and in-memory rollback. */

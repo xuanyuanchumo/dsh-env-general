@@ -494,3 +494,16 @@ v0.9.71 把“安全管理环境变量与 PATH”从**约定**变成**可执行�
 
 - `pnpm test:coverage`：**1269 测试 / 95 文件**（core 276、system 271（Windows 266 passed / 5 skipped）、runtime 425、tools 129、client 168）；覆盖率 core 95.28/88.77/95.84/96.86、system 93.12/86.67/96.42/95.59、runtime 95.24/90.29/95.06/96.32、tools 97.57/88.42/96.56/98.93、client 96.37/88.04/96.47/98.22（语句/分支/函数/行）；`i18n:check` 687/687、静态 0/0、模板 138/147。E2E：沙箱 95/95、工具卡片 17/17、真机只读 24/24、真实配置 11/11、宿主 rc.4 与 npm 单包装配各 4/4。
 - 仍接受边界（v0.9.80 更新）：Windows `sys`（HKLM）写入仍需管理员与机器级写入开关（安全边界，不绕过）；旧 `DSH_*_HOME` 变量值保留不自动删除；`runtime.json` 冗余 `envKeyOverrides` 静默剪除；§16.5 已登记的真实 `HKCU` PATH 历史损坏不自动还原等接受项继续有效；`engines.dsh` 仍只声明下限 `>=0.2.3-alpha.2`、不限制上界，无新增宿主 API 依赖。
+
+## 18. 宿主进程 PATH 增量同步的安全不变量与残余边界（v0.9.89 / R36）
+
+- **威胁变化与授权边界**：R36 为解决“用户环境变量 PATH 无用”，首次允许插件修改**自身宿主进程**的 `process.env.PATH`。该动作不扩大 OS 写入权限，也不新增宿主 API/工具入口：触发点被限定为已通过写前门禁、快照、Provider 写入、回读校验与失败回滚的 `user`/`sys` PATH 写入（或 `syncSystemScope` 的只读补缺 `reconcileHostPath`）；未显式传入 `hostEnv` 的库调用、测试、默认构造的服务均不触碰真实进程环境。
+- **安全不变量**：
+  1. **最小面**：仅写 PATH 键，不写入/修改其他变量、密钥、`DSH_*`；报告仅含计数、稳定 reason 与告警文本，不返回路径值；`ctx.shellEnv` 仍拒绝 PATH、启动 `.env` 禁止 PATH 的宿主边界不变。
+  2. **增量不重建**：在宿主现有 PATH 上叠加增量，保留 launcher 注入项、另一作用域与未知段；不整段替换，避免丢失宿主运行时/调试器/容器注入路径。
+  3. **成功后才同步**：OS 写入、校验或回滚任一失败时不改宿主环境；同步本身异常降级为 `livePath.reason="apply-failed"` 告警，不回滚已成功的 OS 写入，也不抛出中断主流程。
+  4. **有界展开**：Windows `%VAR%` / POSIX `$VAR` 展开最多 8 轮、结果 65536 字符上限；只读取 hostEnv/otherScope/目标作用域变量，未解析变量段不写入宿主 PATH 并产生告警，防止未知占位符被静默当作有效路径。
+  5. **删除保护与精确计数**：按 prior/next 计数差移除，仅从尾部（Windows `user`/POSIX）或头部（Windows `sys`）扫描；系统关键段（`%SystemRoot%\system32`、`C:\Windows`、`C:\Windows\System32\Wbem`、PowerShell 路径、`/bin`、`/usr/bin`、`/sbin`、`/usr/sbin`、`/usr/local/bin` 等）与另一作用域仍提供的段即使计数差 >0 也不移除；重复段按差值逐份移除，不误删无关副本。
+  6. **读取失败不扩大删除**：`otherScope` 读取失败时降级为 `undefined`，跳过 otherScope 保护但绝不因读取失败而多删；`reconcileHostPath` 以空 before 补缺，只增不删。
+  7. **既有安全边界不变**：PATH 删除仍只从插件作用域 detach，不清空 OS PATH；`guardSystemWrite` 仍拒绝新增含 `%` 的 Windows PATH 段；真实 `HKCU\Environment\Path` 历史缺失不自动还原；真机验证保持只读，不写入真实 HKCU/HKLM 做破坏性试验。
+- **生命周期与残余风险**：进程内 PATH 同步不落盘；插件卸载/禁用**不回滚**当前宿主进程 PATH（与 OS 实际值保持一致，避免留下半同步状态），进程退出后自然消失；`app.relaunch()` 继承已同步的 `process.env`，因此重启后的新宿主在加载前即携带正确 PATH，而之后 OS 再次被外部修改时仍需重新触发写入或 `reconcileHostPath`（宿主启动早于外部 OS 修改的 stale PATH 场景）。若用户在插件之外用其他工具修改 OS PATH，本插件不会轮询热更新宿主进程 PATH（无官方通知/API，避免后台改写进程环境）；其他用户环境变量不做热同步（`dsh-subprocess` 仅保留普通父进程变量，`DSH_*`/密钥会被清洗；如需即时传递请用项目/会话作用域或 `ctx.shellEnv` 的 `DSH_*` 桥）。`engines.dsh` 仍只声明下限 `>=0.2.3-alpha.2`、不限制上界。
