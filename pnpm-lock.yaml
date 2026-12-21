@@ -7,6 +7,22 @@ settings:
 importers:
 
   .:
+    dependencies:
+      dsh-env-client:
+        specifier: file:github-package/vendor/dsh-env-client
+        version: file:github-package/vendor/dsh-env-client(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-llm@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)))(@deepseek-ai/dsh-storage@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0))(@deepseek-ai/schemastery@3.19.0)(react@18.3.1)
+      dsh-env-core:
+        specifier: file:github-package/vendor/dsh-env-core
+        version: file:github-package/vendor/dsh-env-core(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-llm@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)))(@deepseek-ai/dsh-storage@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0))(@deepseek-ai/schemastery@3.19.0)
+      dsh-env-runtime:
+        specifier: file:github-package/vendor/dsh-env-runtime
+        version: file:github-package/vendor/dsh-env-runtime(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-llm@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)))(@deepseek-ai/dsh-storage@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0))(@deepseek-ai/schemastery@3.19.0)
+      dsh-env-system:
+        specifier: file:github-package/vendor/dsh-env-system
+        version: file:github-package/vendor/dsh-env-system(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-llm@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)))(@deepseek-ai/dsh-storage@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0))(@deepseek-ai/schemastery@3.19.0)
+      dsh-env-tools:
+        specifier: file:github-package/vendor/dsh-env-tools
+        version: file:github-package/vendor/dsh-env-tools(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-llm@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)))(@deepseek-ai/dsh-storage@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0))(@deepseek-ai/dsh-tools@0.2.3-alpha.4(41d310aee6dc519dee76fd65f22d5825))(@deepseek-ai/schemastery@3.19.0)
     devDependencies:
       '@deepseek-ai/cordis':
         specifier: ^4.1.0
@@ -1165,6 +1181,46 @@ packages:
   dom-accessibility-api@0.5.16:
     resolution: {integrity: sha512-X7BJ2yElsnOJ30pZF4uIIDfBEVgF4XEBxL9Bxhy6dnrm5hkzqmsWHGTiHqRiITNhMyFLyAiWndIJP7Z1NTteDg==}
 
+  dsh-env-client@file:github-package/vendor/dsh-env-client:
+    resolution: {directory: github-package/vendor/dsh-env-client, type: directory}
+    engines: {dsh: '>=0.2.3-alpha.2', node: '>=24.11.0'}
+    peerDependencies:
+      '@deepseek-ai/cordis': ^4.0.0
+      '@deepseek-ai/schemastery': ^3.18.5
+      react: ^18.2.0
+
+  dsh-env-core@file:github-package/vendor/dsh-env-core:
+    resolution: {directory: github-package/vendor/dsh-env-core, type: directory}
+    engines: {dsh: '>=0.2.3-alpha.2', node: '>=24.11.0'}
+    peerDependencies:
+      '@deepseek-ai/cordis': ^4.0.0
+      '@deepseek-ai/dsh-llm': '>=0.2.3-alpha.2'
+      '@deepseek-ai/dsh-storage': '>=0.2.3-alpha.2'
+      '@deepseek-ai/schemastery': ^3.18.5
+
+  dsh-env-runtime@file:github-package/vendor/dsh-env-runtime:
+    resolution: {directory: github-package/vendor/dsh-env-runtime, type: directory}
+    engines: {dsh: '>=0.2.3-alpha.2', node: '>=24.11.0'}
+    peerDependencies:
+      '@deepseek-ai/cordis': ^4.0.0
+      '@deepseek-ai/schemastery': ^3.18.5
+
+  dsh-env-system@file:github-package/vendor/dsh-env-system:
+    resolution: {directory: github-package/vendor/dsh-env-system, type: directory}
+    engines: {dsh: '>=0.2.3-alpha.2', node: '>=24.11.0'}
+    peerDependencies:
+      '@deepseek-ai/cordis': ^4.0.0
+      '@deepseek-ai/schemastery': ^3.18.5
+
+  dsh-env-tools@file:github-package/vendor/dsh-env-tools:
+    resolution: {directory: github-package/vendor/dsh-env-tools, type: directory}
+    engines: {dsh: '>=0.2.3-alpha.2', node: '>=24.11.0'}
+    peerDependencies:
+      '@deepseek-ai/cordis': ^4.0.0
+      '@deepseek-ai/dsh-llm': '>=0.2.3-alpha.2'
+      '@deepseek-ai/dsh-tools': '>=0.2.3-alpha.2'
+      '@deepseek-ai/schemastery': ^3.18.5
+
   es-module-lexer@2.3.2:
     resolution: {integrity: sha512-poHGpORABojJJucnV9KbOavETW8lBVnphkW77ER5/BQ5Fz7oXSoCNek7IH3vR5nRjdsEz926ibFYX8KtLQmdyw==}
 
@@ -2247,6 +2303,54 @@ snapshots:
   detect-libc@2.1.2: {}
 
   dom-accessibility-api@0.5.16: {}
+
+  dsh-env-client@file:github-package/vendor/dsh-env-client(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-llm@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)))(@deepseek-ai/dsh-storage@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0))(@deepseek-ai/schemastery@3.19.0)(react@18.3.1):
+    dependencies:
+      '@deepseek-ai/cordis': 4.1.0
+      '@deepseek-ai/schemastery': 3.19.0
+      dsh-env-core: file:github-package/vendor/dsh-env-core(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-llm@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)))(@deepseek-ai/dsh-storage@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0))(@deepseek-ai/schemastery@3.19.0)
+      react: 18.3.1
+    transitivePeerDependencies:
+      - '@deepseek-ai/dsh-llm'
+      - '@deepseek-ai/dsh-storage'
+
+  dsh-env-core@file:github-package/vendor/dsh-env-core(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-llm@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)))(@deepseek-ai/dsh-storage@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0))(@deepseek-ai/schemastery@3.19.0):
+    dependencies:
+      '@deepseek-ai/cordis': 4.1.0
+      '@deepseek-ai/dsh-llm': 0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0))
+      '@deepseek-ai/dsh-storage': 0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)
+      '@deepseek-ai/schemastery': 3.19.0
+
+  dsh-env-runtime@file:github-package/vendor/dsh-env-runtime(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-llm@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)))(@deepseek-ai/dsh-storage@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0))(@deepseek-ai/schemastery@3.19.0):
+    dependencies:
+      '@deepseek-ai/cordis': 4.1.0
+      '@deepseek-ai/schemastery': 3.19.0
+      dsh-env-core: file:github-package/vendor/dsh-env-core(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-llm@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)))(@deepseek-ai/dsh-storage@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0))(@deepseek-ai/schemastery@3.19.0)
+      dsh-env-system: file:github-package/vendor/dsh-env-system(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-llm@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)))(@deepseek-ai/dsh-storage@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0))(@deepseek-ai/schemastery@3.19.0)
+    transitivePeerDependencies:
+      - '@deepseek-ai/dsh-llm'
+      - '@deepseek-ai/dsh-storage'
+
+  dsh-env-system@file:github-package/vendor/dsh-env-system(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-llm@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)))(@deepseek-ai/dsh-storage@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0))(@deepseek-ai/schemastery@3.19.0):
+    dependencies:
+      '@deepseek-ai/cordis': 4.1.0
+      '@deepseek-ai/schemastery': 3.19.0
+      dsh-env-core: file:github-package/vendor/dsh-env-core(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-llm@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)))(@deepseek-ai/dsh-storage@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0))(@deepseek-ai/schemastery@3.19.0)
+    transitivePeerDependencies:
+      - '@deepseek-ai/dsh-llm'
+      - '@deepseek-ai/dsh-storage'
+
+  dsh-env-tools@file:github-package/vendor/dsh-env-tools(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-llm@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)))(@deepseek-ai/dsh-storage@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0))(@deepseek-ai/dsh-tools@0.2.3-alpha.4(41d310aee6dc519dee76fd65f22d5825))(@deepseek-ai/schemastery@3.19.0):
+    dependencies:
+      '@deepseek-ai/cordis': 4.1.0
+      '@deepseek-ai/dsh-llm': 0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0))
+      '@deepseek-ai/dsh-tools': 0.2.3-alpha.4(41d310aee6dc519dee76fd65f22d5825)
+      '@deepseek-ai/schemastery': 3.19.0
+      dsh-env-core: file:github-package/vendor/dsh-env-core(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-llm@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)))(@deepseek-ai/dsh-storage@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0))(@deepseek-ai/schemastery@3.19.0)
+      dsh-env-runtime: file:github-package/vendor/dsh-env-runtime(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-llm@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)))(@deepseek-ai/dsh-storage@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0))(@deepseek-ai/schemastery@3.19.0)
+      dsh-env-system: file:github-package/vendor/dsh-env-system(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-llm@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0)))(@deepseek-ai/dsh-storage@0.2.3-alpha.4(@deepseek-ai/cordis@4.1.0))(@deepseek-ai/schemastery@3.19.0)
+    transitivePeerDependencies:
+      - '@deepseek-ai/dsh-storage'
 
   es-module-lexer@2.3.2: {}
 

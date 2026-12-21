@@ -39,8 +39,15 @@ const contractFile = join(root, "packages", "core", "src", "host-contract.ts");
 const contractTest = join(root, "packages", "core", "test", "host-contract.test.ts");
 const failures = [];
 
-for (const name of packages) {
-  const manifest = JSON.parse(readFileSync(join(root, "packages", name, "package.json"), "utf8"));
+const manifestEntries = [
+  ["root", JSON.parse(readFileSync(join(root, "package.json"), "utf8"))],
+  ...packages.map((name) => [
+    name,
+    JSON.parse(readFileSync(join(root, "packages", name, "package.json"), "utf8")),
+  ]),
+];
+
+for (const [name, manifest] of manifestEntries) {
   const engine = manifest.engines?.dsh;
   if (engine !== expected) {
     failures.push(`${name}: engines.dsh=${String(engine)} != ${expected}`);
@@ -132,7 +139,7 @@ if (failures.length > 0) {
   process.exit(1);
 }
 console.log(
-  `dsh compatibility ok: ${packages.length} manifests use floor-only ${expected}; ` +
+  `dsh compatibility ok: root + ${packages.length} package manifests use floor-only ${expected}; ` +
     `tested ${tested.join(", ")}; forward ${forward.join(", ")}; ` +
     `future ${future.join(", ")} accepted; reject ${rejected.join(", ")}; capability probe present`,
 );

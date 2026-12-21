@@ -9,7 +9,7 @@ if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) {
   process.exit(1);
 }
 
-const files = [];
+const files = [join(root, "package.json")];
 for (const name of ["client", "core", "runtime", "system", "tools", "bundle"]) {
   files.push(join(root, "packages", name, "package.json"));
 }
