@@ -1,0 +1,9 @@
+# 兜底规则放在最前；匹配顺序为最后匹配优先（见 git-dev-kb review/codeowners）。
+* @xuanyuanchumo
+
+# 流水线、发布脚本与工程规范由维护者审阅。
+/.github/ @xuanyuanchumo
+/scripts/ @xuanyuanchumo
+/.dsh/git-dev-kb.yml @xuanyuanchumo
+/CONTRIBUTING.md @xuanyuanchumo
+/CHANGELOG.md @xuanyuanchumo

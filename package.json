@@ -55,6 +55,7 @@
     "package:github": "node scripts/build-github-package.mjs",
     "package:npm": "node scripts/build-npm-package.mjs",
     "publish:check": "node scripts/check-publish-surface.mjs",
+    "check:release": "node scripts/check-release.mjs",
     "e2e:sandbox": "pnpm -r run build && node scripts/e2e-sandbox.mjs",
     "e2e:tool-card": "pnpm -r run build && node scripts/e2e-tool-card.mjs",
     "e2e:package": "pnpm run package:github && node scripts/e2e-package.mjs",
@@ -71,7 +72,7 @@
     "docs:check": "node scripts/check-doc-numbers.mjs",
     "i18n:coverage": "node scripts/i18n-coverage.mjs",
     "i18n:check": "node scripts/i18n-coverage.mjs --check",
-    "gate": "node scripts/check-engines.mjs && node scripts/check-dsh-compat.mjs && node scripts/sync-version.mjs --check && node scripts/check-line-endings.mjs && node scripts/check-publish-surface.mjs && pnpm i18n:check && pnpm -r run build && pnpm -r run check && pnpm run test:coverage && pnpm run docs:check && pnpm run package:github"
+    "gate": "node scripts/check-engines.mjs && node scripts/check-dsh-compat.mjs && node scripts/sync-version.mjs --check && node scripts/check-line-endings.mjs && node scripts/check-publish-surface.mjs && node scripts/check-release.mjs && pnpm i18n:check && pnpm -r run build && pnpm -r run check && pnpm run test:coverage && pnpm run docs:check && pnpm run package:github"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "^4.1.0",
