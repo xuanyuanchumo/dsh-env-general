@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFileSync, rmSync } from "node:fs";
 import { mkdir, open, readFile, rm, stat } from "node:fs/promises";
@@ -12,6 +13,21 @@ const PROCESS_STARTED_AT = Math.round(Date.now() - process.uptime() * 1000);
 
 /** A malformed marker is not stolen until it is clearly not a partial write. */
 const INVALID_LOCK_GRACE_MS = 5_000;
+
+/** Tolerance between Node's process.uptime() estimate and OS process creation. */
+const PROCESS_START_TOLERANCE_MS = 5_000;
+
+/** Bound for the rare OS process-start probe run while resolving a live marker. */
+const PROCESS_PROBE_TIMEOUT_MS = 5_000;
+
+/** Resolves another live process's OS creation time in epoch milliseconds. */
+export type ProcessStartProbe = (pid: number) => Promise<number | undefined>;
+
+/** Optional acquisition hooks; production callers use the OS probe. */
+export interface OwnerAcquireOptions {
+  /** Test hook used to simulate a reused pid or an unavailable OS probe. */
+  processStartProbe?: ProcessStartProbe;
+}
 
 /** Contents of the owner marker. */
 export interface OwnerRecord {
@@ -86,6 +102,78 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
+function runProcessProbe(file: string, args: string[]): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      file,
+      args,
+      {
+        encoding: "utf8",
+        timeout: PROCESS_PROBE_TIMEOUT_MS,
+        windowsHide: true,
+        maxBuffer: 4_096,
+      },
+      (error, stdout) => {
+        if (error) reject(error);
+        else resolve(stdout);
+      },
+    );
+  });
+}
+
+async function windowsProcessStartedAt(pid: number): Promise<number | undefined> {
+  const root = process.env.SystemRoot ?? "C:\\Windows";
+  const shell = join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const command =
+    `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction Stop; ` +
+    `if ($p) { $p.CreationDate.ToUniversalTime().ToString("o") }`;
+  const stdout = await runProcessProbe(shell, [
+    "-NoLogo",
+    "-NoProfile",
+    "-NonInteractive",
+    "-Command",
+    command,
+  ]);
+  const startedAt = Date.parse(stdout.trim());
+  return Number.isFinite(startedAt) ? startedAt : undefined;
+}
+
+async function linuxProcessStartedAt(pid: number): Promise<number | undefined> {
+  const stat = await readFile(`/proc/${pid}/stat`, "utf8");
+  const close = stat.lastIndexOf(")");
+  if (close < 0) return undefined;
+  const fields = stat.slice(close + 2).split(" ");
+  const ticks = Number(fields[19]);
+  const uptime = Number((await readFile("/proc/uptime", "utf8")).split(" ")[0]);
+  if (!Number.isFinite(ticks) || !Number.isFinite(uptime)) return undefined;
+  return Date.now() - (uptime - ticks / 100) * 1000;
+}
+
+async function posixPsProcessStartedAt(pid: number): Promise<number | undefined> {
+  const stdout = await runProcessProbe("ps", ["-o", "lstart=", "-p", String(pid)]);
+  const startedAt = Date.parse(stdout.trim());
+  return Number.isFinite(startedAt) ? startedAt : undefined;
+}
+
+/**
+ * Best-effort OS start time (epoch milliseconds) for a live pid. When the
+ * probe cannot tell (unsupported platform, timeout, permissions), callers must
+ * stay conservative and treat the marker as live.
+ */
+export async function probeProcessStartedAt(pid: number): Promise<number | undefined> {
+  try {
+    if (process.platform === "win32") return await windowsProcessStartedAt(pid);
+    if (process.platform === "linux") return await linuxProcessStartedAt(pid);
+    return await posixPsProcessStartedAt(pid);
+  } catch {
+    return undefined;
+  }
+}
+
+function processStartMatches(recorded: number, actual: number): boolean {
+  return Number.isFinite(actual) && Math.abs(actual - recorded) <= PROCESS_START_TOLERANCE_MS;
+}
+
 async function observe(path: string): Promise<Observation> {
   let text: string;
   try {
@@ -109,10 +197,20 @@ async function observe(path: string): Promise<Observation> {
   }
 }
 
-function isStale(observation: Observation): boolean {
+async function isStale(observation: Observation, probe: ProcessStartProbe): Promise<boolean> {
   if (observation.kind === "missing") return true;
   if (observation.kind === "invalid") return observation.ageMs > INVALID_LOCK_GRACE_MS;
-  return isSameProcess(observation.record) || !isProcessAlive(observation.record.pid);
+  const { record } = observation;
+  if (isSameProcess(record) || !isProcessAlive(record.pid)) return true;
+  let actual: number | undefined;
+  try {
+    actual = await probe(record.pid);
+  } catch {
+    // An unavailable OS probe must never let a live owner be stolen.
+    return false;
+  }
+  if (actual === undefined) return false;
+  return !processStartMatches(record.startedAt, actual);
 }
 
 function lockedError(path: string, record?: OwnerRecord, cause?: unknown): EnvError {
@@ -140,7 +238,7 @@ async function createMarker(path: string, record: OwnerRecord): Promise<void> {
   }
 }
 
-async function acquireEntry(path: string): Promise<OwnerEntry> {
+async function acquireEntry(path: string, probe: ProcessStartProbe): Promise<OwnerEntry> {
   for (let attempt = 0; attempt < 4; attempt += 1) {
     const record = newRecord();
     try {
@@ -150,14 +248,14 @@ async function acquireEntry(path: string): Promise<OwnerEntry> {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       const observation = await observe(path);
       if (observation.kind === "missing") continue;
-      if (isStale(observation)) {
+      if (await isStale(observation, probe)) {
         // Best-effort recovery. Re-check before removing so a fresh marker
         // created by another process is not deleted by a slow stale reader.
         const current = await observe(path);
         if (current.kind === "record" && isSameProcess(current.record)) {
           return { path, record: current.record, refs: 0 };
         }
-        if (isStale(current)) {
+        if (await isStale(current, probe)) {
           await rm(path, { force: true });
           continue;
         }
@@ -232,9 +330,13 @@ function leaseFor(key: string, entry: OwnerEntry): OwnerLease {
  * the same process share one marker through a reference count; a second live
  * process receives `E_STATE_LOCKED` instead of silently overwriting state.
  */
-export async function acquireDataDirOwner(dataDir: string): Promise<OwnerLease> {
+export async function acquireDataDirOwner(
+  dataDir: string,
+  options: OwnerAcquireOptions = {},
+): Promise<OwnerLease> {
   const key = resolve(dataDir);
   const path = ownerPath(key);
+  const probe = options.processStartProbe ?? probeProcessStartedAt;
   for (;;) {
     const removal = releasing.get(key);
     if (removal) {
@@ -251,7 +353,7 @@ export async function acquireDataDirOwner(dataDir: string): Promise<OwnerLease> 
 
   let pending = acquiring.get(key);
   if (!pending) {
-    pending = acquireEntry(path);
+    pending = acquireEntry(path, probe);
     acquiring.set(key, pending);
   }
   try {

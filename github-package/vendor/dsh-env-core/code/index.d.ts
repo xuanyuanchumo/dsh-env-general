@@ -60,5 +60,10 @@ export declare function mountProjectAutoActivation(ctx: Context, service: EnvSer
 export declare function mountProjectDisposal(ctx: Context, service: EnvService, options?: {
     enabled?: boolean;
 }): boolean;
-/** Mount the engine service. */
+/**
+ * Mount the engine service. A live single-writer owner in another DSH window
+ * is a normal multi-window state, not a fatal mount error: keep this host
+ * alive in idle mode so its own tools/panel report `E_STATE_LOCKED` on use
+ * instead of making the whole DSH application fail to start.
+ */
 export declare function apply(ctx: Context, config: Config): Promise<void>;

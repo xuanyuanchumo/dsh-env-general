@@ -1,4 +1,5 @@
 import type { Context } from "@deepseek-ai/cordis";
+import { ErrorCode, isEnvError } from "./errors.js";
 import { runWithSession } from "./session.js";
 import { configureSettings } from "./live-config.js";
 import { assertHostContract, probeHostContract } from "./host-contract.js";
@@ -242,8 +243,13 @@ export function mountProjectDisposal(
   return true;
 }
 
-/** Mount the engine service. */
-export function apply(ctx: Context, config: Config): Promise<void> {
+/**
+ * Mount the engine service. A live single-writer owner in another DSH window
+ * is a normal multi-window state, not a fatal mount error: keep this host
+ * alive in idle mode so its own tools/panel report `E_STATE_LOCKED` on use
+ * instead of making the whole DSH application fail to start.
+ */
+export async function apply(ctx: Context, config: Config): Promise<void> {
   configureSettings(ctx, "dsh-env-core: settings page");
   // Fail fast only when a primitive every package depends on is gone. Optional
   // services are reported, never asserted: their absence must degrade features
@@ -255,5 +261,14 @@ export function apply(ctx: Context, config: Config): Promise<void> {
   ctx.effect(() => () => {
     void service.dispose();
   });
-  return service.ready();
+  try {
+    await service.ready();
+  } catch (error) {
+    if (isEnvError(error) && error.code === ErrorCode.stateLocked) {
+      const host = ctx as unknown as HostBridgeContext;
+      host.logger?.warn(`dsh-env: host stays idle; ${error.message}`);
+      return;
+    }
+    throw error;
+  }
 }

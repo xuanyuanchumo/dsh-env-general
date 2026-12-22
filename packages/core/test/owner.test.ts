@@ -6,10 +6,11 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { afterEach, describe, expect, it } from "vitest";
 import { Context } from "@deepseek-ai/cordis";
-import { EnvService } from "../src/service.js";
+import { apply as mountCore, EnvService } from "../src/index.js";
 import {
   acquireDataDirOwner,
   OWNER_LOCK_FILE,
+  probeProcessStartedAt,
   releaseAllOwnersSync,
   type OwnerRecord,
 } from "../src/owner.js";
@@ -49,6 +50,38 @@ function serviceConfig(dataDir: string, singleWriter = true) {
 async function stopChild(child: ReturnType<typeof spawn>): Promise<void> {
   if (child.exitCode === null) child.kill();
   if (child.exitCode === null) await once(child, "exit");
+}
+
+async function startLiveOwner(dir: string): Promise<ReturnType<typeof spawn>> {
+  const script = [
+    "const fs=require('node:fs');",
+    "const path=require('node:path');",
+    "const dir=process.env.OWNER_DIR;",
+    "fs.mkdirSync(dir,{recursive:true});",
+    "fs.writeFileSync(path.join(dir,'.dsh-env.owner'),JSON.stringify({",
+    "pid:process.pid,",
+    "startedAt:Math.round(Date.now()-process.uptime()*1000),",
+    "token:'child-owner',",
+    "createdAt:new Date().toISOString()",
+    "})+'\\n');",
+    "process.stdout.write('ready\\n');",
+    "setInterval(()=>{},1000);",
+  ].join("\n");
+  const child = spawn(process.execPath, ["-e", script], {
+    env: { ...process.env, OWNER_DIR: dir },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  await new Promise<void>((resolve, reject) => {
+    child.stdout?.once("data", (chunk: Buffer) => {
+      if (chunk.toString().includes("ready")) resolve();
+    });
+    child.once("error", reject);
+  });
+  return child;
+}
+
+async function writeRecord(dir: string, record: OwnerRecord): Promise<void> {
+  await writeFile(join(dir, OWNER_LOCK_FILE), `${JSON.stringify(record)}\n`, "utf8");
 }
 
 describe("data-directory owner lease", () => {
@@ -102,31 +135,8 @@ describe("data-directory owner lease", () => {
 
   it("rejects a live writer in another process", async () => {
     const dir = await tempDir();
-    const script = [
-      "const fs=require('node:fs');",
-      "const path=require('node:path');",
-      "const dir=process.env.OWNER_DIR;",
-      "fs.mkdirSync(dir,{recursive:true});",
-      "fs.writeFileSync(path.join(dir,'.dsh-env.owner'),JSON.stringify({",
-      "pid:process.pid,",
-      "startedAt:Math.round(Date.now()-process.uptime()*1000),",
-      "token:'child-owner',",
-      "createdAt:new Date().toISOString()",
-      "})+'\\n');",
-      "process.stdout.write('ready\\n');",
-      "setInterval(()=>{},1000);",
-    ].join("\n");
-    const child = spawn(process.execPath, ["-e", script], {
-      env: { ...process.env, OWNER_DIR: dir },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    const child = await startLiveOwner(dir);
     try {
-      await new Promise<void>((resolve, reject) => {
-        child.stdout?.once("data", (chunk: Buffer) => {
-          if (chunk.toString().includes("ready")) resolve();
-        });
-        child.once("error", reject);
-      });
       await expect(acquireDataDirOwner(dir)).rejects.toMatchObject({
         code: "E_STATE_LOCKED",
         message: expect.stringContaining("pid"),
@@ -135,6 +145,75 @@ describe("data-directory owner lease", () => {
       await stopChild(child);
     }
     const lease = await acquireDataDirOwner(dir);
+    await lease.release();
+  }, 20_000);
+
+  it("takes over a marker when the live pid was reused by another process", async () => {
+    const dir = await tempDir();
+    const child = await startLiveOwner(dir);
+    try {
+      const owner = await readOwner(dir);
+      // Same live pid, but the process started an hour after the recorded owner.
+      await writeRecord(dir, {
+        ...owner,
+        token: "reused-pid-owner",
+        startedAt: owner.startedAt - 3_600_000,
+      });
+      const lease = await acquireDataDirOwner(dir);
+      const current = await readOwner(dir);
+      expect(current.pid).toBe(process.pid);
+      expect(current.token).not.toBe("reused-pid-owner");
+      await lease.release();
+    } finally {
+      await stopChild(child);
+    }
+  }, 20_000);
+
+  it("probes the current process start time and tolerates an absent pid", async () => {
+    const startedAt = await probeProcessStartedAt(process.pid);
+    expect(startedAt).toBeTypeOf("number");
+    expect(Math.abs((startedAt ?? 0) - Date.now())).toBeLessThan(60_000);
+    expect(await probeProcessStartedAt(2_147_483_647)).toBeUndefined();
+  }, 20_000);
+
+  it("keeps a live marker conservative when the OS start-time probe is unavailable", async () => {
+    for (const probe of [async () => undefined, async () => Promise.reject(new Error("no os"))]) {
+      const dir = await tempDir();
+      const foreign: OwnerRecord = {
+        pid: process.pid,
+        startedAt: 1,
+        token: "unknown-start",
+        createdAt: new Date(0).toISOString(),
+      };
+      await writeRecord(dir, foreign);
+      await expect(acquireDataDirOwner(dir, { processStartProbe: probe })).rejects.toMatchObject({
+        code: "E_STATE_LOCKED",
+      });
+      expect((await readOwner(dir)).token).toBe("unknown-start");
+    }
+  });
+
+  it("treats OS start-time skew within the tolerance as live and larger drift as reused", async () => {
+    const within = await tempDir();
+    const same: OwnerRecord = {
+      pid: process.pid,
+      startedAt: 1,
+      token: "within-tolerance",
+      createdAt: new Date(0).toISOString(),
+    };
+    await writeRecord(within, same);
+    await expect(
+      acquireDataDirOwner(within, { processStartProbe: async () => 5_001 }),
+    ).rejects.toMatchObject({ code: "E_STATE_LOCKED" });
+    expect((await readOwner(within)).token).toBe("within-tolerance");
+
+    const beyond = await tempDir();
+    await writeRecord(beyond, { ...same, token: "beyond-tolerance" });
+    const lease = await acquireDataDirOwner(beyond, {
+      processStartProbe: async () => 5_002,
+    });
+    expect((await readOwner(beyond)).pid).toBe(process.pid);
+    expect((await readOwner(beyond)).token).not.toBe("beyond-tolerance");
     await lease.release();
   });
 
@@ -289,4 +368,18 @@ describe("EnvService single-writer integration", () => {
     expect((await readOwner(dir)).token).toBe("ignored");
     await core.dispose();
   });
+
+  it("keeps the host alive while another live owner holds the directory", async () => {
+    const dir = await tempDir();
+    const child = await startLiveOwner(dir);
+    const ctx = new Context();
+    try {
+      await expect(mountCore(ctx, serviceConfig(dir) as never)).resolves.toBeUndefined();
+      await expect(ctx.envCore.ready()).rejects.toMatchObject({ code: "E_STATE_LOCKED" });
+      expect((await readOwner(dir)).token).toBe("child-owner");
+    } finally {
+      await ctx.envCore?.dispose();
+      await stopChild(child);
+    }
+  }, 20_000);
 });

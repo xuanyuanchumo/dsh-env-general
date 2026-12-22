@@ -1552,6 +1552,14 @@ available → installing → installed → (mismatch | corrupted)
 - **FR-PKG-02（门禁与版本校验，v0.9.88 闭环）**：`sync-version` 与 `check-doc-numbers` 校验根清单 + 六个包清单版本一致；`check-dsh-compat` 将根门面纳入下限-only 与 peer 范围检查；`check-publish-surface` 与 `build-github-package` 校验根门面字段、bundle patch、五个 vendor 依赖及子目录产物一致性；`e2e-package` 支持 `--git <target>` 直接验证 GitHub 目标装配与健康接口。
 - **FR-HOST-06（宿主复核，v0.9.88 闭环）**：DSH 桌面版仍为 `0.3.0-rc.4`，无新增宿主 API 破坏性变更；`engines.dsh` 仍不限制上界，44 工具与 UI/i18n 不变。
 
+## 附录 W：v0.9.90 单写者锁 PID 复用自愈与宿主非致命降级（R37）
+
+- **FR-LOCK-01（PID 复用识别，v0.9.90 闭环）**：`packages/core/src/owner.ts` 判定 `.dsh-env.owner` 的 stale 状态时，若记录 pid 仍存在且非本进程，必须查询该 pid 的真实 OS 进程创建时间并与记录的 `startedAt` 比较（容差 5 秒）；两者不符即视为记录属主已退出且 pid 已被无关进程复用，删除陈旧标记并重新获取租约。OS 探测失败、超时、权限不足或平台不支持时返回“不确定”，必须保守视为仍存活（`E_STATE_LOCKED`），绝不能误抢活锁；同进程标记复用、pid 不存在与畸形标记宽限期语义保持不变。
+- **FR-LOCK-02（跨平台探测边界，v0.9.90 闭环）**：Windows 通过系统自带 Windows PowerShell（`Get-CimInstance Win32_Process` 的 `CreationDate`，UTC ISO 输出）读取；Linux 读取 `/proc/<pid>/stat` 与 `/proc/uptime`；其它 POSIX 平台用 `ps -o lstart= -p <pid>`。探测仅在标记 pid 存活且不是本进程时执行，使用 5 秒超时与 4 KiB 输出上限；调用失败不得中断锁获取，只能回落到保守存活判断。
+- **FR-HOST-08（宿主启动非致命降级，v0.9.90 闭环）**：DSH 会把插件 `apply()` 的 reject 当作 fatal load failure，导致整个桌面应用无法启动。`packages/core/src/index.ts` 的 `apply()` 仅捕获 `E_STATE_LOCKED`：记录不含敏感值的告警并返回成功，让宿主继续启动；`envCore` 保持未初始化，后续工具调用与面板请求统一返回 `E_STATE_LOCKED`（fail-closed，不提供读/写半可用状态）。其它初始化错误（如状态文档损坏、journal 断号）仍原样抛出，不掩盖真实损坏。
+- **FR-UX-03（多窗口提示与诊断回执，v0.9.90 闭环）**：错误消息保留持有者 pid、启动时间与标记路径，提示关闭另一个 DSH 窗口并在确认进程退出后删除标记；真实故障复盘：崩溃日志 `crash-2026-12-22T16-00-03-619Z-host.log` 显示旧标记 `pid=48948, startedAt=2026-12-22T12:09:31.507Z` 在系统重启复用后被 `ZFGameBrowser.exe`（创建于 14:42:37Z）占用，旧实现仅用 `process.kill(pid, 0)` 判活而误判为活锁，`EnvService.init` 抛出 `E_STATE_LOCKED` 使宿主 fatal；修复后同一真实记录在沙箱复现中可自动接管，陈旧标记已按 token 校验后清理。
+- **FR-HOST-09（兼容与安全边界，v0.9.90 闭环）**：不新增宿主 API、工具（仍 44）、工具 schema、错误码、诊断码、持久化格式或配置项；`engines.dsh` 保持下限-only `>=0.2.3-alpha.2`、不限制上界。`apply()` 只捕获 `E_STATE_LOCKED`，不放宽 `assertHostContract` 或其它初始化错误；探测命令不含用户输入（pid 为整数），不读取/输出环境变量或密钥；不改变 `singleWriter:false` 与 `deps.store` 逃生口语义。
+
 ## 附录 V：v0.9.89 用户环境变量 PATH 实时生效需求增补（R36）
 
 - **FR-PATH-01（用户/系统 PATH 写后实时生效，v0.9.89 闭环）**：当 `user` 或 `sys` 作用域的 PATH 经写前门禁、快照、Provider 写入、回读校验与失败回滚全部成功后，插件必须把本次变更增量同步到当前 DSH 进程的 `process.env.PATH`，使模型 Shell（`dsh-pwsh-local`/`dsh-bash-local`）与后续子进程无需重启即可继承新 PATH。同步必须满足：① 只写 PATH 键，不触碰其他变量、密钥或 `DSH_*`；② 不整体重建宿主 PATH，保留 launcher 注入项、另一作用域与未知段；③ 仅由显式传入 `hostEnv` 的插件 `apply()` 启用（库调用与单测默认不触碰真实进程环境）；④ OS 写入失败、回滚或异常时不得修改宿主环境，同步异常只降级为 `livePath.reason="apply-failed"` 告警。

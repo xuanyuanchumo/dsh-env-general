@@ -284,3 +284,10 @@ v0.9.62 把三条“已声明但未闭环”的边界补成实现事实。其一
 - **结论**：用户写 OS 用户/系统 PATH 后，注册表/广播只影响之后新启动的独立进程；已经运行的 DSH 进程及 profile-free 模型 Shell 每次继承的仍是启动时的旧 `process.env.PATH`，因此表现为“用户环境变量 PATH 无用”。由于 `ctx.shellEnv` 与 `.env` 都明确拒绝 PATH，插件唯一合规且能立即生效的通道，是在 OS PATH 经门禁写入并回读校验成功后，增量更新**自身宿主进程**的 `process.env.PATH`（不调用宿主内部 API、不绕过宿主契约）。
 - **社区分层经验落地**：把算法保持为 `packages/system/src/host-env.ts` 纯函数（无 I/O、可单测/性质验证），服务层只负责“校验写入成功后调用”和显式 `hostEnv` 注入，`syncSystemScope` 只做编排与结果透传，客户端只展示结果与边界文案；默认库/测试不触碰真实 `process.env`，只有插件入口 `apply()` 绑定 `process.env`。该分层保持低耦合高内聚，未来宿主若提供官方热更新 API 可仅替换服务层接线。
 - **验证与残余**：新增 15 例单测（`packages/system/test/path-live-r36.test.ts`）与 `scripts/e2e-path-live.mjs` 独立子进程 E2E（Windows 6/6）；测试总数 1349 / 107 文件。残余边界：进程内 PATH 同步不回写 OS、插件卸载不回滚（随宿主进程退出消失）；只同步 PATH，其他用户变量仍需新终端/重启或项目/会话作用域显式提供；`ctx.shellEnv` 仍拒绝 PATH；`engines.dsh` 保持下限-only、不限制上界。
+
+## 19. 宿主插件加载失败语义、单实例锁与 PID 复用取证（v0.9.90 / R37）
+
+- **宿主失败语义（事实，桌面版 0.3.0-rc.4）**：插件入口 `apply()` 返回的 Promise 被宿主 await；只要 reject，DSH 宿主就记录 `dsh: fatal load failure` 并以 1 退出，桌面外壳随即显示“DeepSeek Harness 无法使用 / 应用无法启动或已意外停止”。因此插件必须把“产品级可恢复状态”（如另一个 DSH 窗口正在占用共享数据目录）与“真正的加载/数据损坏”分开：前者不得从 `apply()` reject，而应让宿主保持可用并通过工具/面板错误反馈。
+- **崩溃复盘**：`crash-2026-12-22T16-00-03-619Z-host.log` 中 `EnvService.init` 调用 `acquireDataDirOwner` 抛出 `E_STATE_LOCKED`（标记 `pid=48948, startedAt=2026-12-22T12:09:31.507Z`，`code:'E_STATE_LOCKED'`）。核查 Windows 进程表发现 pid 48948 在崩溃时为 `ZFGameBrowser.exe`（创建于 14:42:37Z），并非 DSH；旧实现仅用 `process.kill(pid, 0)` 判活，把被复用的 pid 误认为原 DSH 仍持有租约。
+- **社区分层与插件最佳实践落地**：单写者租约仍由 `packages/core/src/owner.ts` 负责，新增 OS 进程创建时间探测（Windows PowerShell/CIM、Linux `/proc`、其它 POSIX `ps`）与 5 秒容差比对，探测不可用时保守判活；插件入口 `apply()` 只吞掉 `E_STATE_LOCKED` 并记录告警，不吞其它启动错误；不调用宿主内部 API、不新增宿主依赖；`engines.dsh` 维持下限-only，不因未来宿主版本增加上界。
+- **验证与残余**：新增 core 5 例并保留真实子进程锁测试；构建产物对真实崩溃记录的临时目录复现自动接管（`recovered:true`）；真实宿主进程检查确认无需杀掉任何 DSH 进程即可安全清理陈旧标记。残余边界：若另一 DSH 窗口真实存活且 OS 启动时间匹配，本窗口仍保持 fail-closed（工具/面板返回 `E_STATE_LOCKED`，不自动重试获取）；Windows 进程探测依赖系统 PowerShell（缺失/超时/权限不足时保守判活）；PID 复用识别依赖 OS 进程创建时间精度，5 秒容差内理论上存在极窄误判窗口。
