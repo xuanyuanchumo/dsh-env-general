@@ -1,13 +1,60 @@
+import { HarnessError } from "@deepseek-ai/dsh-llm";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createRequire } from "node:module";
 import { existsSync, readFileSync, rmSync, statSync, watch } from "node:fs";
-import { HarnessError } from "@deepseek-ai/dsh-llm";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFile, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute as isAbsolute$1, join, relative, resolve, sep } from "node:path";
 import { Service } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
+import { execFile } from "node:child_process";
 import { homedir } from "node:os";
+// src/errors.ts
+/** Stable failure codes of dsh-env-general. */
+const ErrorCode = {
+	scopeNotFound: "E_SCOPE_NOT_FOUND",
+	scopeNotWritable: "E_SCOPE_NOT_WRITABLE",
+	conflictRevision: "E_CONFLICT_REVISION",
+	strategyInvalid: "E_STRATEGY_INVALID",
+	valueInvalid: "E_VALUE_INVALID",
+	unsafeWrite: "E_UNSAFE_WRITE",
+	planExpired: "E_PLAN_EXPIRED",
+	secretUnavailable: "E_SECRET_UNAVAILABLE",
+	referenceCycle: "E_REFERENCE_CYCLE",
+	elevationRequired: "E_ELEVATION_REQUIRED",
+	providerFailed: "E_PROVIDER_FAILED",
+	verifyFailed: "E_VERIFY_FAILED",
+	checksumMismatch: "E_CHECKSUM_MISMATCH",
+	checksumRequired: "E_CHECKSUM_REQUIRED",
+	signatureInvalid: "E_SIGNATURE_INVALID",
+	archiveUnsafe: "E_ARCHIVE_UNSAFE",
+	network: "E_NETWORK",
+	versionNotFound: "E_VERSION_NOT_FOUND",
+	versionLocked: "E_VERSION_LOCKED",
+	diskFull: "E_DISK_FULL",
+	journalGap: "E_JOURNAL_GAP",
+	stateInconsistent: "E_STATE_INCONSISTENT",
+	stateLocked: "E_STATE_LOCKED",
+	snapshotMissing: "E_SNAPSHOT_MISSING",
+	fsRemoveFailed: "E_FS_REMOVE_FAILED",
+	fsWrite: "E_FS_WRITE_FAILED",
+	hostIncompatible: "E_HOST_INCOMPATIBLE",
+	aborted: "E_ABORTED"
+};
+/** Error type shared by every dsh-env-general package. */
+var EnvError = class extends HarnessError {
+	/** Structured, non-secret context for UI or callers that must decide. */
+	details;
+	constructor(code, message, options) {
+		super(message, code, options);
+		this.name = "EnvError";
+		if (options?.details !== void 0) this.details = options.details;
+	}
+};
+/** True when the value is an EnvError carrying a stable code. */
+function isEnvError(value) {
+	return value instanceof EnvError;
+}
 // src/session.ts
 /**
 * The host can run several sessions in one process. Project activation is a
@@ -171,52 +218,6 @@ async function updateOwnVolatileSettings(ctx, patch) {
 			};
 		}
 	}
-}
-// src/errors.ts
-/** Stable failure codes of dsh-env-general. */
-const ErrorCode = {
-	scopeNotFound: "E_SCOPE_NOT_FOUND",
-	scopeNotWritable: "E_SCOPE_NOT_WRITABLE",
-	conflictRevision: "E_CONFLICT_REVISION",
-	strategyInvalid: "E_STRATEGY_INVALID",
-	valueInvalid: "E_VALUE_INVALID",
-	unsafeWrite: "E_UNSAFE_WRITE",
-	planExpired: "E_PLAN_EXPIRED",
-	secretUnavailable: "E_SECRET_UNAVAILABLE",
-	referenceCycle: "E_REFERENCE_CYCLE",
-	elevationRequired: "E_ELEVATION_REQUIRED",
-	providerFailed: "E_PROVIDER_FAILED",
-	verifyFailed: "E_VERIFY_FAILED",
-	checksumMismatch: "E_CHECKSUM_MISMATCH",
-	checksumRequired: "E_CHECKSUM_REQUIRED",
-	signatureInvalid: "E_SIGNATURE_INVALID",
-	archiveUnsafe: "E_ARCHIVE_UNSAFE",
-	network: "E_NETWORK",
-	versionNotFound: "E_VERSION_NOT_FOUND",
-	versionLocked: "E_VERSION_LOCKED",
-	diskFull: "E_DISK_FULL",
-	journalGap: "E_JOURNAL_GAP",
-	stateInconsistent: "E_STATE_INCONSISTENT",
-	stateLocked: "E_STATE_LOCKED",
-	snapshotMissing: "E_SNAPSHOT_MISSING",
-	fsRemoveFailed: "E_FS_REMOVE_FAILED",
-	fsWrite: "E_FS_WRITE_FAILED",
-	hostIncompatible: "E_HOST_INCOMPATIBLE",
-	aborted: "E_ABORTED"
-};
-/** Error type shared by every dsh-env-general package. */
-var EnvError = class extends HarnessError {
-	/** Structured, non-secret context for UI or callers that must decide. */
-	details;
-	constructor(code, message, options) {
-		super(message, code, options);
-		this.name = "EnvError";
-		if (options?.details !== void 0) this.details = options.details;
-	}
-};
-/** True when the value is an EnvError carrying a stable code. */
-function isEnvError(value) {
-	return value instanceof EnvError;
 }
 // src/host-contract.ts
 /**
@@ -1523,6 +1524,10 @@ const OWNER_LOCK_FILE = ".dsh-env.owner";
 const PROCESS_STARTED_AT = Math.round(Date.now() - process.uptime() * 1e3);
 /** A malformed marker is not stolen until it is clearly not a partial write. */
 const INVALID_LOCK_GRACE_MS = 5e3;
+/** Tolerance between Node's process.uptime() estimate and OS process creation. */
+const PROCESS_START_TOLERANCE_MS = 5e3;
+/** Bound for the rare OS process-start probe run while resolving a live marker. */
+const PROCESS_PROBE_TIMEOUT_MS = 5e3;
 const owners = /* @__PURE__ */ new Map();
 const acquiring = /* @__PURE__ */ new Map();
 /** Removals in flight; a reacquire must wait so it cannot reuse a dying marker. */
@@ -1556,6 +1561,68 @@ function isProcessAlive(pid) {
 		return error.code === "EPERM";
 	}
 }
+function runProcessProbe(file, args) {
+	return new Promise((resolve, reject) => {
+		execFile(file, args, {
+			encoding: "utf8",
+			timeout: PROCESS_PROBE_TIMEOUT_MS,
+			windowsHide: true,
+			maxBuffer: 4096
+		}, (error, stdout) => {
+			if (error) reject(error);
+			else resolve(stdout);
+		});
+	});
+}
+async function windowsProcessStartedAt(pid) {
+	const root = process.env.SystemRoot ?? "C:\\Windows";
+	const stdout = await runProcessProbe(join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), [
+		"-NoLogo",
+		"-NoProfile",
+		"-NonInteractive",
+		"-Command",
+		`$p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction Stop; if ($p) { $p.CreationDate.ToUniversalTime().ToString("o") }`
+	]);
+	const startedAt = Date.parse(stdout.trim());
+	return Number.isFinite(startedAt) ? startedAt : void 0;
+}
+async function linuxProcessStartedAt(pid) {
+	const stat = await readFile(`/proc/${pid}/stat`, "utf8");
+	const close = stat.lastIndexOf(")");
+	if (close < 0) return void 0;
+	const fields = stat.slice(close + 2).split(" ");
+	const ticks = Number(fields[19]);
+	const uptime = Number((await readFile("/proc/uptime", "utf8")).split(" ")[0]);
+	if (!Number.isFinite(ticks) || !Number.isFinite(uptime)) return void 0;
+	return Date.now() - (uptime - ticks / 100) * 1e3;
+}
+async function posixPsProcessStartedAt(pid) {
+	const stdout = await runProcessProbe("ps", [
+		"-o",
+		"lstart=",
+		"-p",
+		String(pid)
+	]);
+	const startedAt = Date.parse(stdout.trim());
+	return Number.isFinite(startedAt) ? startedAt : void 0;
+}
+/**
+* Best-effort OS start time (epoch milliseconds) for a live pid. When the
+* probe cannot tell (unsupported platform, timeout, permissions), callers must
+* stay conservative and treat the marker as live.
+*/
+async function probeProcessStartedAt(pid) {
+	try {
+		if (process.platform === "win32") return await windowsProcessStartedAt(pid);
+		if (process.platform === "linux") return await linuxProcessStartedAt(pid);
+		return await posixPsProcessStartedAt(pid);
+	} catch {
+		return;
+	}
+}
+function processStartMatches(recorded, actual) {
+	return Number.isFinite(actual) && Math.abs(actual - recorded) <= PROCESS_START_TOLERANCE_MS;
+}
 async function observe(path) {
 	let text;
 	try {
@@ -1582,10 +1649,19 @@ async function observe(path) {
 		throw error;
 	}
 }
-function isStale(observation) {
+async function isStale(observation, probe) {
 	if (observation.kind === "missing") return true;
 	if (observation.kind === "invalid") return observation.ageMs > INVALID_LOCK_GRACE_MS;
-	return isSameProcess(observation.record) || !isProcessAlive(observation.record.pid);
+	const { record } = observation;
+	if (isSameProcess(record) || !isProcessAlive(record.pid)) return true;
+	let actual;
+	try {
+		actual = await probe(record.pid);
+	} catch {
+		return false;
+	}
+	if (actual === void 0) return false;
+	return !processStartMatches(record.startedAt, actual);
 }
 function lockedError(path, record, cause) {
 	const owner = record ? `pid ${record.pid}, started ${new Date(record.startedAt).toISOString()}` : "an unknown process";
@@ -1607,7 +1683,7 @@ async function createMarker(path, record) {
 		await handle.close();
 	}
 }
-async function acquireEntry(path) {
+async function acquireEntry(path, probe) {
 	for (let attempt = 0; attempt < 4; attempt += 1) {
 		const record = newRecord();
 		try {
@@ -1621,14 +1697,14 @@ async function acquireEntry(path) {
 			if (error.code !== "EEXIST") throw error;
 			const observation = await observe(path);
 			if (observation.kind === "missing") continue;
-			if (isStale(observation)) {
+			if (await isStale(observation, probe)) {
 				const current = await observe(path);
 				if (current.kind === "record" && isSameProcess(current.record)) return {
 					path,
 					record: current.record,
 					refs: 0
 				};
-				if (isStale(current)) {
+				if (await isStale(current, probe)) {
 					await rm(path, { force: true });
 					continue;
 				}
@@ -1684,9 +1760,10 @@ function leaseFor(key, entry) {
 * the same process share one marker through a reference count; a second live
 * process receives `E_STATE_LOCKED` instead of silently overwriting state.
 */
-async function acquireDataDirOwner(dataDir) {
+async function acquireDataDirOwner(dataDir, options = {}) {
 	const key = resolve(dataDir);
 	const path = ownerPath(key);
+	const probe = options.processStartProbe ?? probeProcessStartedAt;
 	for (;;) {
 		const removal = releasing.get(key);
 		if (removal) {
@@ -1702,7 +1779,7 @@ async function acquireDataDirOwner(dataDir) {
 	}
 	let pending = acquiring.get(key);
 	if (!pending) {
-		pending = acquireEntry(path);
+		pending = acquireEntry(path, probe);
 		acquiring.set(key, pending);
 	}
 	try {
@@ -4593,8 +4670,13 @@ function mountProjectDisposal(ctx, service, options = {}) {
 	});
 	return true;
 }
-/** Mount the engine service. */
-function apply(ctx, config) {
+/**
+* Mount the engine service. A live single-writer owner in another DSH window
+* is a normal multi-window state, not a fatal mount error: keep this host
+* alive in idle mode so its own tools/panel report `E_STATE_LOCKED` on use
+* instead of making the whole DSH application fail to start.
+*/
+async function apply(ctx, config) {
 	configureSettings(ctx, "dsh-env-core: settings page");
 	assertHostContract(probeHostContract(ctx));
 	const service = new EnvService(ctx, config);
@@ -4603,6 +4685,14 @@ function apply(ctx, config) {
 	ctx.effect(() => () => {
 		service.dispose();
 	});
-	return service.ready();
+	try {
+		await service.ready();
+	} catch (error) {
+		if (isEnvError(error) && error.code === ErrorCode.stateLocked) {
+			ctx.logger?.warn(`dsh-env: host stays idle; ${error.message}`);
+			return;
+		}
+		throw error;
+	}
 }
 export { CHANGE_MARKER, Config, DIAGNOSTIC_CODES, ENV_KINDS, EnvError, EnvService, ErrorCode, FORWARD_HOST_LINES, FileBlobStore, FileStateStore, HOST_FLOOR, KvStateStore, MAX_EXPANDED_CHARS, MemoryBlobStore, MemoryStateStore, SCOPE_ORDER, STRATEGIES, VERIFIED_HOSTS, apply, applyOps, assertHostContract, comparableValue, configureSettings, createEntry, createPlan, createState, currentSession, defaultDataDir, describeLaunchEnvironment, diagnoseAll, diagnoseScope, diffScopeWithOs, diffValues, discoverProjectFile, ensureScope, formatEnvExport, globToRegExp, hostContractSummary, hostTierOf, interpolateValues, isEnvError, isEnvKind, isPathKey, isStrategy, isValidKey, isValidValue, isWindowsPlatform, joinPath, keyId, liveConfig, matchProjectScope, mergeLayers, mountProjectAutoActivation, mountProjectDisposal, name, normalizeScopeId, normalizeSegment, normalizeState, openKvStore, ownSettingsNamespace, parseEnvFile, parseProjectFile, parseScopeId, previewPath, probeHostContract, projectMatches, readHostVersion, reconcilePath, resolveLayers, resolveScopeId, runWithSession, scopeChain, scopeRank, splitPath, toDotenv, toYaml, updateOwnVolatileSettings, validateKey, validateValue, watchProjectDirs };
