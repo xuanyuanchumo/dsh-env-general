@@ -8,12 +8,7 @@ name: release
 #   SHA256SUMS.txt                                   附件校验和
 #
 # 五个实现层是 private workspace 包，不再单独产出或发布 tarball。
-#
-# 安装方式（任选）：
-#   dsh plugin --profile desktop add dsh-env-general          （registry 安装单包）
-#   npm i ./dsh-env-general-<version>.tgz                     （离线安装单包）
-#   dsh plugin --profile desktop add github:xuanyuanchumo/dsh-env-general#path:/github-package
-#   dsh plugin --profile desktop add <解压后的 github-package 目录>
+# 发布纪律：tag 不可移动；已有 Release 只补传缺失资产，绝不覆盖（不使用 --clobber）。
 
 on:
   push:
@@ -22,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 要产出的标签名（例如 v0.9.16）
+        description: 要产出的标签名（例如 v0.9.90）
         required: true
         type: string
       prerelease:
@@ -32,7 +27,7 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.event.inputs.tag || github.ref_name }}
@@ -45,22 +40,29 @@ env:
 
 jobs:
   release:
+    name: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
+          persist-credentials: false
           ref: ${{ github.event.inputs.tag || github.ref }}
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
 
       - name: Setup Node
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "24"
+          package-manager-cache: false
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -81,17 +83,22 @@ jobs:
             echo "::error::tag $tag does not point at the checked-out commit"
             exit 1
           fi
+          prerelease="false"
+          case "$version" in
+            *-*) prerelease="true" ;;
+          esac
+          if [ "${{ github.event.inputs.prerelease || 'false' }}" = "true" ]; then
+            prerelease="true"
+          fi
           echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
           echo "PACKAGE_VERSION=$version" >> "$GITHUB_ENV"
+          echo "PRERELEASE=$prerelease" >> "$GITHUB_ENV"
+
+      - name: Release closure
+        run: pnpm check:release -- --tag "$RELEASE_TAG" --notes "$RUNNER_TEMP/release-notes.md"
 
       - name: Gate
         run: pnpm gate
-
-      - name: Build
-        run: pnpm -r build
-
-      - name: Build self-contained package
-        run: pnpm package:github
 
       - name: Build single npm package
         run: pnpm package:npm
@@ -142,6 +149,14 @@ jobs:
           done
           node -e "const fs=require('fs');const p=JSON.parse(fs.readFileSync('$work/github-package/package.json','utf8'));if(p.name!=='dsh-env-general')throw new Error('bad name');if(!Object.values(p.dependencies).every((v)=>String(v).startsWith('file:')))throw new Error('dependencies must stay file:');console.log('self-contained package OK', p.version)"
 
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-path: |
+            dist/dsh-env-general-*.tgz
+            dist/dsh-env-general-*-github-package.tar.gz
+            dist/SHA256SUMS.txt
+
       - name: Ensure release exists
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -150,27 +165,33 @@ jobs:
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             echo "release $RELEASE_TAG exists"
           else
-            flags=(--title "$RELEASE_TAG" --verify-tag)
-            if [ "${{ github.event.inputs.prerelease }}" = "true" ]; then
+            flags=(--title "$RELEASE_TAG" --verify-tag --notes-file "$RUNNER_TEMP/release-notes.md")
+            if [ "$PRERELEASE" = "true" ]; then
               flags+=(--prerelease)
             fi
-            gh release create "$RELEASE_TAG" "${flags[@]}" --notes "Release $RELEASE_TAG"
+            gh release create "$RELEASE_TAG" "${flags[@]}"
           fi
 
-      - name: Upload assets
+      - name: Upload missing assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          gh release upload "$RELEASE_TAG" \
+          for asset in \
             "dist/dsh-env-general-${PACKAGE_VERSION}.tgz" \
             "dist/dsh-env-general-${PACKAGE_VERSION}-github-package.tar.gz" \
-            "dist/SHA256SUMS.txt" \
-            --clobber
+            "dist/SHA256SUMS.txt"; do
+            name="$(basename "$asset")"
+            if gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' | grep -Fxq "$name"; then
+              echo "skip existing asset: $name"
+            else
+              gh release upload "$RELEASE_TAG" "$asset"
+            fi
+          done
 
       - name: Summarize
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          gh release view "$RELEASE_TAG" --json tagName,assets --jq '.tagName, (.assets[] | "\(.name) \(.size)")'
+          gh release view "$RELEASE_TAG" --json tagName,isPrerelease,assets --jq '.tagName, (.isPrerelease|tostring), (.assets[] | "\(.name) \(.size)")'

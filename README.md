@@ -101,6 +101,7 @@ pnpm verify           # gate + 沙箱 E2E + 工具卡片 E2E + 首屏基准 + �
 pnpm i18n:coverage    # i18n 保守覆盖报告（静态未命中 + 模板字面量）
 pnpm i18n:check       # i18n 基线门禁：词条不减少、缺口不增长
 pnpm publish:check    # 校验公开发布面只有 dsh-env-general，五层均为 private
+pnpm check:release    # 校验 VERSION/清单/CHANGELOG 与三个工作流的发布闭包
 pnpm version:check    # 校验 VERSION 与根 package.json + 六个包清单一致
 pnpm package:npm      # 生成唯一公开包 dist/dsh-env-general-<version>.tgz
 ```
@@ -109,8 +110,10 @@ pnpm package:npm      # 生成唯一公开包 dist/dsh-env-general-<version>.tgz
 
 - 代码、文档与配置统一使用 LF；Windows 专用 `.bat`/`.cmd` 以 CRLF 检出。规则由根目录 `.gitattributes` 固化，`pnpm eol:check`（以及 `pnpm gate`）会检查索引与工作区行尾。
 - 面板右上角「反馈」可复制版本、平台、作用域与界面语言诊断，并打开预填的 GitHub Issue；诊断不包含变量值或密钥。
+- Git/GitHub 工程管理遵循 `dsh-plugin-git-dev-kb`：禁止直推 `main`，分支按 `feature|bugfix|hotfix/<ISSUE>-<slug>` 或 `release/<x.y.z>` 命名，提交使用 `type(scope): subject`，PR 描述见 `.github/PULL_REQUEST_TEMPLATE.md`（必含「测试说明」「影响面」并关联 issue）。仓库级规则在 `.dsh/git-dev-kb.yml`，完整流程见 `CONTRIBUTING.md`，设计说明见 `docs/design/03-打包发布与装配.md` §12。
+- `main` 与 `v*` 标签由 GitHub Rulesets 保护：`main` 强制 PR、`verify (ubuntu-latest)`/`verify (windows-latest)` 必需 CI 与线性历史；`v*` 标签禁止更新、删除与强推。CI 只读并运行 `pnpm gate && pnpm check:release`。
 
-版本发布只改根目录 `VERSION`，再执行 `pnpm version:sync`；`gate` 会先跑 `version:check`。
+版本发布只改根目录 `VERSION`，同步 `CHANGELOG.md` 顶部版本段，再执行 `pnpm version:sync`；`gate` 会先跑 `version:check` 与 `check:release`。发布由 `v*` 标签驱动：`release.yml` 产出 GitHub Release 资产与 build provenance，`publish.yml` 通过 npm Trusted Publishing（OIDC + provenance）发布唯一公开包，稳定版发 `latest`、预发布发 `next`，已发布版本/资产保持不可变。
 
 单包构建在包目录执行 `pnpm exec vp pack`。
 

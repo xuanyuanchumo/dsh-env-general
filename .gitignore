@@ -5,7 +5,8 @@ coverage/
 *.tsbuildinfo
 *.log
 .DS_Store
-.dsh/
+.dsh/*
+!.dsh/git-dev-kb.yml
 .cycles/
 .env
 .env.*
