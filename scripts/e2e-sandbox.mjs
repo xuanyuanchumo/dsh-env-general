@@ -823,13 +823,13 @@ async function main() {
   // the full payload after the backend probes every runtime family. The card
   // list can also remount during the swap, so sample until cards and version
   // panels agree instead of reading both counts at one instant.
+  let runtimeCardCount = 0;
+  let versionPanelCount = 0;
   await waitUntil(async () => {
-    const cards = await page.locator(".dsh-env-runtime").count();
-    const panels = await page.locator(".dsh-env-runtime-version-panel").count();
-    return cards > 0 && panels === cards;
+    runtimeCardCount = await page.locator(".dsh-env-runtime").count();
+    versionPanelCount = await page.locator(".dsh-env-runtime-version-panel").count();
+    return runtimeCardCount > 0 && versionPanelCount === runtimeCardCount;
   }, 15_000);
-  const runtimeCardCount = await page.locator(".dsh-env-runtime").count();
-  const versionPanelCount = await page.locator(".dsh-env-runtime-version-panel").count();
   check(
     "runtime cards render dedicated version panels",
     runtimeCardCount > 0 && versionPanelCount === runtimeCardCount,
@@ -1022,8 +1022,15 @@ async function main() {
   }
   const customizeRuntime = page.getByText("自定义界面", { exact: true }).first();
   if (await customizeRuntime.count()) {
-    await customizeRuntime.click({ force: true });
-    await page.waitForTimeout(250);
+    let customizeOpened = false;
+    for (let attempt = 0; attempt < 3 && !customizeOpened; attempt += 1) {
+      await customizeRuntime.click({ force: true });
+      await waitUntil(
+        async () => (await page.locator("body").innerText()).includes("运行时界面自定义"),
+        2_000,
+      );
+      customizeOpened = (await page.locator("body").innerText()).includes("运行时界面自定义");
+    }
     const customizeBody = await page.locator("body").innerText();
     check(
       "runtime customize panel opens",

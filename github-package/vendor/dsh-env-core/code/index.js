@@ -3,7 +3,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createRequire } from "node:module";
 import { existsSync, readFileSync, rmSync, statSync, watch } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFile, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, open, readFile, readdir, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute as isAbsolute$1, join, relative, resolve, sep } from "node:path";
 import { Service } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
@@ -412,6 +412,394 @@ function assertHostContract(report) {
 	const detail = report.capabilities.filter((row) => row.required && !row.ok).map((row) => `${row.id} (${row.detail})`).join("; ");
 	throw new EnvError(ErrorCode.hostIncompatible, `dsh-env requires host capabilities that are missing: ${detail}. The running host may be newer than this plugin; update dsh-env-general or report the host version.`, { details: report });
 }
+// src/diagnostics.ts
+/**
+* Bounded, redacted runtime diagnostics for dsh-env-general.
+*
+* Two append-only streams complement the state journal:
+* - `logs/plugin-YYYY-MM-DD.ndjson`: operator-facing plugin diagnostic events.
+* - `audit/failures-YYYY-MM.ndjson`: rejected/failed operations with stable
+*   codes and trace ids, never variable values.
+*
+* Memory and disk queues are bounded. Write failures are reported through a
+* small error ring and retried with backoff; they never throw into business
+* calls. `dispose()` clears retry timers and awaits only the in-flight append
+* so plugin teardown stays fast.
+* @module dsh-env-core/diagnostics
+*/
+/**
+* File-backed sink rooted at the plugin data directory. Paths are constant
+* internal names validated segment-by-segment; new files are created 0600
+* (0700 parent directory) and `durable` adds an fsync for journal-grade disks.
+*/
+var FileDiagnosticSink = class {
+	root;
+	constructor(root) {
+		this.root = root;
+	}
+	resolve(name) {
+		const parts = name.split("/");
+		if (parts.length === 0 || parts.some((part) => part.length === 0 || part === "." || part === ".." || !/^[A-Za-z0-9._-]+$/u.test(part))) throw new Error("invalid diagnostic path");
+		return join(this.root, ...parts);
+	}
+	async append(name, text, options = {}) {
+		const file = this.resolve(name);
+		await mkdir(dirname(file), {
+			recursive: true,
+			mode: 448
+		});
+		const handle = await open(file, "a", 384);
+		try {
+			await handle.writeFile(text, "utf8");
+			if (options.durable === true) await handle.sync();
+		} finally {
+			await handle.close();
+		}
+	}
+	async list(prefix) {
+		const clean = prefix.replace(/\/+$/u, "");
+		const dir = this.resolve(clean);
+		try {
+			return (await readdir(dir)).filter((name) => /^[A-Za-z0-9._-]+$/u.test(name)).map((name) => `${clean}/${name}`);
+		} catch (error) {
+			if (error.code === "ENOENT") return [];
+			throw error;
+		}
+	}
+	async delete(name) {
+		await unlink(this.resolve(name));
+	}
+};
+const MAX_LOGS = 200;
+const MAX_FAILURES = 50;
+const MAX_QUEUE = 200;
+const MAX_ERRORS = 10;
+const MAX_KEYS = 20;
+const MAX_KEEP_LOG_FILES = 7;
+const TRACE_PATTERN = /^[A-Za-z0-9._:-]{1,64}$/u;
+const LOG_FILE_PATTERN = /^logs\/plugin-\d{4}-\d{2}-\d{2}\.ndjson$/u;
+/** Generate a short, log-safe trace id. */
+function createTraceId() {
+	return randomUUID().replace(/-/gu, "").slice(0, 16);
+}
+/** Return a valid supplied trace id or a fresh one. */
+function normalizeTraceId(value) {
+	return typeof value === "string" && TRACE_PATTERN.test(value) ? value : createTraceId();
+}
+/** True for a syntactically valid trace id. */
+function isTraceId(value) {
+	return typeof value === "string" && TRACE_PATTERN.test(value);
+}
+/**
+* Normalize free text for logs: collapse control characters and newlines,
+* mask common credential shapes, and enforce a hard character bound.
+*/
+function sanitizeDiagnosticText(value, max = 240) {
+	const limit = Math.max(24, Math.trunc(max));
+	let text = typeof value === "string" ? value : String(value ?? "");
+	let scrubbed = "";
+	for (const char of text) {
+		const code = char.codePointAt(0) ?? 0;
+		scrubbed += code === 127 || code === 8232 || code === 8233 || code < 32 && code !== 9 && code !== 10 && code !== 13 ? " " : char;
+	}
+	text = scrubbed;
+	text = text.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/giu, "Bearer [redacted]");
+	text = text.replace(/\b(authorization|token|secret|password|passwd|api[_-]?key|access[_-]?key|cookie|credential)\b\s*[:=]\s*(?!Bearer \[redacted\])(?:"[^"]*"|'[^']*'|[^\s,;]+)/giu, "$1=[redacted]");
+	text = text.replace(/\s+/gu, " ").trim();
+	if (text.length > limit) text = `${text.slice(0, limit - 3)}...`;
+	return text;
+}
+function safeField(value, fallback, max) {
+	const text = sanitizeDiagnosticText(value, max);
+	return text.length > 0 ? text : fallback;
+}
+function optionalField(value, max) {
+	if (value === void 0 || value === null) return void 0;
+	const text = sanitizeDiagnosticText(value, max);
+	return text.length > 0 ? text : void 0;
+}
+function safeKeys(keys) {
+	if (!keys || keys.length === 0) return void 0;
+	const out = [];
+	for (const key of keys.slice(0, MAX_KEYS)) {
+		const cleaned = optionalField(key, 80);
+		if (cleaned !== void 0 && !out.includes(cleaned)) out.push(cleaned);
+	}
+	return out.length > 0 ? out : void 0;
+}
+/** One diagnostic entry after normalization, omitting empty optional fields. */
+function normalizeEntry(input, ts) {
+	const entry = {
+		ts,
+		level: input.level === "error" || input.level === "info" ? input.level : "warn",
+		event: safeField(input.event, "event", 80)
+	};
+	const source = optionalField(input.source, 40);
+	const op = optionalField(input.op, 120);
+	const traceId = typeof input.traceId === "string" && TRACE_PATTERN.test(input.traceId) ? input.traceId : void 0;
+	const code = optionalField(input.code, 64);
+	const scope = optionalField(input.scope, 80);
+	const keys = safeKeys(input.keys);
+	const message = optionalField(input.message, 240);
+	if (source) entry.source = source;
+	if (op) entry.op = op;
+	if (traceId) entry.traceId = traceId;
+	if (code) entry.code = code;
+	if (scope) entry.scope = scope;
+	if (keys) entry.keys = keys;
+	if (message) entry.message = message;
+	return entry;
+}
+/**
+* In-memory rings plus bounded asynchronous append queues for logs and failure
+* audit. Storage is injected through `getBlobs()` because the engine may
+* switch from the file store to a host KV backend during initialization.
+*/
+var CoreDiagnostics = class {
+	options;
+	logs = [];
+	failures = [];
+	logErrors = [];
+	failureErrors = [];
+	queue = [];
+	writeChain = Promise.resolve();
+	retryTimer;
+	retryAttempt = 0;
+	disposed = false;
+	dropped = 0;
+	now;
+	getSink;
+	constructor(options = {}) {
+		this.options = options;
+		this.now = options.now ?? (() => /* @__PURE__ */ new Date());
+		this.getSink = options.getSink;
+	}
+	timestamp() {
+		const date = this.now();
+		return Number.isNaN(date.getTime()) ? (/* @__PURE__ */ new Date()).toISOString() : date.toISOString();
+	}
+	dayName() {
+		return `logs/plugin-${this.timestamp().slice(0, 10)}.ndjson`;
+	}
+	monthName() {
+		return `audit/failures-${this.timestamp().slice(0, 7)}.ndjson`;
+	}
+	clearRetry() {
+		if (this.retryTimer !== void 0) {
+			clearTimeout(this.retryTimer);
+			this.retryTimer = void 0;
+		}
+	}
+	scheduleWrite() {
+		this.writeChain = this.writeChain.then(() => this.flushQueue());
+	}
+	enqueue(item) {
+		if (this.disposed) return;
+		this.queue.push(item);
+		const overflow = this.queue.length - MAX_QUEUE;
+		if (overflow > 0) {
+			this.queue.splice(0, overflow);
+			this.dropped += overflow;
+		}
+		this.scheduleWrite();
+	}
+	/** Record one diagnostic event in memory and schedule a bounded append. */
+	record(input) {
+		const entry = normalizeEntry(input, this.timestamp());
+		this.logs.push(entry);
+		if (this.logs.length > MAX_LOGS) this.logs.shift();
+		try {
+			this.options.onEntry?.(entry);
+		} catch {}
+		this.enqueue({
+			name: this.dayName(),
+			line: `${JSON.stringify(entry)}\n`
+		});
+		return { ...entry };
+	}
+	/**
+	* Record one failed/rejected operation. Values are never accepted here:
+	* callers pass only metadata, stable code, sanitized message and keys.
+	*/
+	recordFailure(input) {
+		const traceId = normalizeTraceId(input.traceId);
+		const record = {
+			ts: this.timestamp(),
+			traceId,
+			source: safeField(input.source, "core", 40),
+			op: safeField(input.op, "operation", 120),
+			code: safeField(input.code, "E_PROVIDER_FAILED", 64),
+			message: safeField(input.message, "operation failed", 240)
+		};
+		const scope = optionalField(input.scope, 80);
+		const keys = safeKeys(input.keys);
+		if (scope) record.scope = scope;
+		if (keys) record.keys = keys;
+		this.failures.push(record);
+		if (this.failures.length > MAX_FAILURES) this.failures.shift();
+		this.record({
+			level: input.level ?? "warn",
+			event: "failure",
+			source: record.source,
+			op: record.op,
+			traceId: record.traceId,
+			code: record.code,
+			scope: record.scope,
+			keys: record.keys,
+			message: record.message
+		});
+		this.enqueue({
+			name: this.monthName(),
+			line: `${JSON.stringify(record)}\n`
+		});
+		return {
+			...record,
+			...record.keys ? { keys: [...record.keys] } : {}
+		};
+	}
+	/** Recent in-memory diagnostic entries, oldest first. */
+	recentLogs(limit = 20) {
+		const count = Math.max(1, Math.min(MAX_LOGS, Math.trunc(limit)));
+		return this.logs.slice(-count).map((entry) => ({
+			...entry,
+			...entry.keys ? { keys: [...entry.keys] } : {}
+		}));
+	}
+	/** Recent in-memory failure audit records, oldest first. */
+	recentFailures(limit = 20) {
+		const count = Math.max(1, Math.min(MAX_FAILURES, Math.trunc(limit)));
+		return this.failures.slice(-count).map((record) => ({
+			...record,
+			...record.keys ? { keys: [...record.keys] } : {}
+		}));
+	}
+	/** Compact health projection for `/health` and diagnostics tools. */
+	summary() {
+		let available = false;
+		try {
+			available = typeof this.getSink?.()?.append === "function";
+		} catch (error) {
+			this.pushError("logs/", safeField(error instanceof Error ? error.message : String(error), "diagnostic sink failed", 180));
+		}
+		const lastFailure = this.failures.at(-1);
+		return {
+			recentFailures: this.failures.length,
+			...lastFailure ? { lastFailure: {
+				...lastFailure,
+				...lastFailure.keys ? { keys: [...lastFailure.keys] } : {}
+			} } : {},
+			dropped: this.dropped,
+			logPersistence: {
+				available,
+				errors: this.logErrors.length,
+				...this.logErrors.length > 0 ? { lastError: this.logErrors.at(-1) } : {},
+				recentErrors: [...this.logErrors]
+			},
+			failureAudit: {
+				available,
+				errors: this.failureErrors.length,
+				...this.failureErrors.length > 0 ? { lastError: this.failureErrors.at(-1) } : {},
+				recentErrors: [...this.failureErrors]
+			}
+		};
+	}
+	pushError(name, message) {
+		const sink = name.startsWith("audit/failures-") ? this.failureErrors : this.logErrors;
+		sink.push(message);
+		if (sink.length > MAX_ERRORS) sink.shift();
+	}
+	scheduleRetry() {
+		if (this.disposed || this.retryTimer !== void 0) return;
+		const delay = Math.min(6e4, 1e3 * 2 ** Math.min(this.retryAttempt, 5));
+		this.retryAttempt += 1;
+		this.retryTimer = setTimeout(() => {
+			this.retryTimer = void 0;
+			if (this.disposed) return;
+			this.scheduleWrite();
+		}, delay);
+		this.retryTimer.unref?.();
+	}
+	/**
+	* Flush one bounded batch. Unexpected sink failures (for example a sink
+	* getter that throws) are contained so the write chain never rejects.
+	*/
+	async flushQueue() {
+		try {
+			await this.flushQueueStep();
+		} catch (error) {
+			const message = safeField(error instanceof Error ? error.message : String(error), "diagnostic append failed", 180);
+			this.pushError("logs/", message);
+			this.scheduleRetry();
+		}
+	}
+	/** Flush at most one bounded batch, requeueing failed lines for retry. */
+	async flushQueueStep() {
+		if (this.disposed || this.queue.length === 0) return;
+		const sink = this.getSink?.();
+		const append = sink?.append?.bind(sink);
+		if (!append) {
+			this.queue.length = 0;
+			return;
+		}
+		const batch = this.queue.splice(0, 100);
+		const groups = [];
+		for (const item of batch) {
+			const last = groups.at(-1);
+			if (last?.name === item.name) last.items.push(item);
+			else groups.push({
+				name: item.name,
+				items: [item]
+			});
+		}
+		for (let index = 0; index < groups.length; index += 1) {
+			const group = groups[index];
+			try {
+				await append(group.name, group.items.map((item) => item.line).join(""), { durable: this.options.durable === true });
+			} catch (error) {
+				const message = safeField(error instanceof Error ? error.message : String(error), "diagnostic append failed", 180);
+				this.pushError(group.name, message);
+				const remaining = [...group.items];
+				for (let next = index + 1; next < groups.length; next += 1) remaining.push(...groups[next].items);
+				const combined = [...remaining, ...this.queue];
+				const overflow = combined.length - MAX_QUEUE;
+				if (overflow > 0) {
+					combined.splice(0, overflow);
+					this.dropped += overflow;
+				}
+				this.queue = combined;
+				this.scheduleRetry();
+				return;
+			}
+		}
+		this.retryAttempt = 0;
+		this.clearRetry();
+		if (this.queue.length > 0 && !this.disposed) this.scheduleWrite();
+	}
+	/** Wait for the current append chain; useful for tests and orderly shutdown. */
+	async flush() {
+		await this.writeChain;
+	}
+	/** Keep the newest daily log files and delete older ones (best effort). */
+	async pruneLogs(keep = MAX_KEEP_LOG_FILES) {
+		const sink = this.getSink?.();
+		if (!sink?.delete) return;
+		try {
+			const files = (await sink.list("logs")).filter((name) => LOG_FILE_PATTERN.test(name)).sort();
+			for (const name of files.slice(0, Math.max(0, files.length - Math.max(1, keep)))) await sink.delete(name);
+		} catch (error) {
+			this.pushError("logs/", safeField(error instanceof Error ? error.message : String(error), "log prune failed", 180));
+		}
+	}
+	/**
+	* Stop accepting new writes, cancel retry timers, and wait for an in-flight
+	* append without blocking host teardown on optional diagnostic I/O.
+	*/
+	async dispose() {
+		this.disposed = true;
+		this.clearRetry();
+		await this.writeChain;
+	}
+};
 // src/path.ts
 /** PATH helpers shared by the engine and the system writers. */
 /** True when running on Windows. */
@@ -1581,7 +1969,7 @@ async function windowsProcessStartedAt(pid) {
 		"-NoProfile",
 		"-NonInteractive",
 		"-Command",
-		`$p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction Stop; if ($p) { $p.CreationDate.ToUniversalTime().ToString("o") }`
+		`$p = [System.Diagnostics.Process]::GetProcessById(${pid}); if ($p) { $p.StartTime.ToUniversalTime().ToString("o") }`
 	]);
 	const startedAt = Date.parse(stdout.trim());
 	return Number.isFinite(startedAt) ? startedAt : void 0;
@@ -2398,6 +2786,12 @@ var EnvService = class extends Service {
 	ownerLease;
 	/** True when the service owns the medium and may emit the change marker. */
 	ownsStore;
+	/** Bounded operational diagnostics and append-only failure audit. */
+	diagnostics;
+	diagnosticSink;
+	initState = "starting";
+	initError;
+	markerWarned = false;
 	constructor(ctx, config, deps = {}) {
 		super(ctx, "envCore");
 		this.config = liveConfig(config);
@@ -2408,11 +2802,29 @@ var EnvService = class extends Service {
 		this.dataDir = dataDir;
 		this.store = deps.store ?? new FileStateStore(dataDir, { fsync: config.journalFsync });
 		this.blobs = this.store.blobs;
+		this.diagnosticSink = deps.store !== void 0 && deps.persistDiagnostics !== true ? void 0 : new FileDiagnosticSink(this.dataDir);
+		this.diagnostics = new CoreDiagnostics({
+			now: this.now,
+			getSink: () => this.diagnosticSink,
+			durable: config.journalFsync === true,
+			onEntry: (entry) => this.forwardDiagnostic(entry)
+		});
 		this.initPromise = this.init(deps.store !== void 0, config.storageBackend);
 	}
+	/** Mirror normalized diagnostic events to the optional host logger. */
+	forwardDiagnostic(entry) {
+		const logger = this.ctx.logger;
+		const write = entry.level === "error" ? logger?.error : entry.level === "warn" ? logger?.warn : logger?.info;
+		if (typeof write !== "function") return;
+		const parts = [`dsh-env: ${entry.event}`];
+		if (entry.code) parts.push(`[${entry.code}]`);
+		if (entry.traceId) parts.push(`trace=${entry.traceId}`);
+		const head = parts.join(" ");
+		write.call(logger, entry.message ? `${head}: ${entry.message}` : head);
+	}
 	async init(hasExplicitStore, backendName) {
-		if (!hasExplicitStore && this.config.singleWriter !== false) this.ownerLease = await acquireDataDirOwner(this.dataDir);
 		try {
+			if (!hasExplicitStore && this.config.singleWriter !== false) this.ownerLease = await acquireDataDirOwner(this.dataDir);
 			if (!hasExplicitStore) {
 				const storage = this.ctx.get?.("storage");
 				if (storage) {
@@ -2432,7 +2844,28 @@ var EnvService = class extends Service {
 				await this.persist();
 			}
 			this.initialized = true;
+			this.initState = "ready";
+			this.diagnostics.record({
+				level: "info",
+				event: "core.ready",
+				source: "core"
+			});
+			this.diagnostics.pruneLogs();
 		} catch (error) {
+			const locked = isEnvError(error) && error.code === ErrorCode.stateLocked;
+			this.initState = locked ? "locked" : "failed";
+			const code = isEnvError(error) ? error.code : error?.code ?? "E_PROVIDER_FAILED";
+			this.initError = {
+				code: typeof code === "string" ? code : "E_PROVIDER_FAILED",
+				message: sanitizeDiagnosticText(error instanceof Error ? error.message : String(error), 240)
+			};
+			this.diagnostics.record({
+				level: locked ? "warn" : "error",
+				event: locked ? "core.locked" : "core.init_failed",
+				source: "core",
+				code: this.initError.code,
+				message: this.initError.message
+			});
 			const lease = this.ownerLease;
 			this.ownerLease = void 0;
 			await lease?.release();
@@ -2641,6 +3074,62 @@ var EnvService = class extends Service {
 		sys.readOnly = !this.machineWriteAllowed();
 		this.validateJournal();
 	}
+	/**
+	* Values-free health snapshot that also works while initialization failed
+	* or the data directory is locked by another live host. Never awaits ready
+	* and never throws, so `/health` and diagnostics can report the failure mode.
+	*/
+	healthSnapshot() {
+		const summary = this.diagnostics.summary();
+		const auditErrors = this.auditErrors.map((message) => sanitizeDiagnosticText(message, 180));
+		const warnings = [];
+		if (this.initError) warnings.push(this.initError.message);
+		else if (this.initState === "starting") warnings.push("core initializing");
+		for (const message of auditErrors.slice(-3)) warnings.push(`audit archive: ${message}`);
+		for (const message of summary.logPersistence.recentErrors.slice(-2)) warnings.push(`diagnostic log: ${message}`);
+		for (const message of summary.failureAudit.recentErrors.slice(-2)) warnings.push(`failure audit: ${message}`);
+		let status = this.initState === "locked" ? "locked" : this.initState === "ready" ? "ok" : "degraded";
+		if (this.initState === "ready" && this.config.auditArchive !== false && (!this.auditRestored || this.auditPending.length > 0)) status = "degraded";
+		if (status === "ok" && this.auditErrors.length > 0) status = "degraded";
+		if (status === "ok" && (summary.logPersistence.errors > 0 || summary.failureAudit.errors > 0)) status = "degraded";
+		return {
+			status,
+			state: this.initState,
+			ready: this.initialized,
+			warnings,
+			...this.initError ? { error: { ...this.initError } } : {},
+			auditArchive: {
+				enabled: this.config.auditArchive !== false,
+				restored: this.auditRestored,
+				pending: this.auditPending.length,
+				errors: auditErrors.slice(-5)
+			},
+			diagnostics: summary
+		};
+	}
+	/** Record one operational diagnostic event without awaiting state readiness. */
+	recordDiagnostic(input) {
+		return this.diagnostics.record(input);
+	}
+	/**
+	* Record one rejected/failed operation in the bounded in-memory ring and
+	* append-only failure audit. Never requires `ready()` and never throws.
+	*/
+	recordFailure(input) {
+		return this.diagnostics.recordFailure(input);
+	}
+	/** Recent in-memory diagnostic entries (oldest first). */
+	recentDiagnostics(limit = 20) {
+		return this.diagnostics.recentLogs(limit);
+	}
+	/** Recent in-memory failure audit records (oldest first). */
+	recentFailures(limit = 20) {
+		return this.diagnostics.recentFailures(limit);
+	}
+	/** Wait for queued diagnostic/failure audit appends (tests and diagnostics). */
+	async flushDiagnostics() {
+		await this.diagnostics.flush();
+	}
 	/** Whether machine-level writes are allowed in this session (panel opt-in only). */
 	machineWriteAllowed() {
 		return this.machineWrite === true;
@@ -2705,7 +3194,17 @@ var EnvService = class extends Service {
 					seq: this.state.seq,
 					at: this.now().toISOString()
 				})}\n`);
-			} catch {}
+			} catch (error) {
+				if (!this.markerWarned) {
+					this.markerWarned = true;
+					this.recordDiagnostic({
+						level: "warn",
+						event: "change_marker.write_failed",
+						source: "core",
+						message: sanitizeDiagnosticText(error instanceof Error ? error.message : String(error))
+					});
+				}
+			}
 		});
 	}
 	get entries() {
@@ -3652,8 +4151,15 @@ var EnvService = class extends Service {
 		}
 	}
 	recordAuditError(message) {
-		this.auditErrors.push(message);
+		const safe = sanitizeDiagnosticText(message, 240);
+		this.auditErrors.push(safe);
 		if (this.auditErrors.length > 20) this.auditErrors.shift();
+		this.diagnostics.record({
+			level: "warn",
+			event: "audit.archive_failed",
+			source: "core",
+			message: safe
+		});
 	}
 	clearAuditRetry() {
 		if (this.auditRetryTimer !== void 0) {
@@ -3865,7 +4371,16 @@ var EnvService = class extends Service {
 			});
 			try {
 				await this.persist();
-			} catch {
+			} catch (error) {
+				this.recordDiagnostic({
+					level: "warn",
+					event: "audit.reveal_persist_failed",
+					source: "core",
+					op: "reveal",
+					scope: id,
+					keys: normalized,
+					message: sanitizeDiagnosticText(error instanceof Error ? error.message : String(error))
+				});
 				return {
 					recorded: false,
 					keys: normalized,
@@ -4011,7 +4526,15 @@ var EnvService = class extends Service {
 		const ctx = this.ctx;
 		try {
 			ctx.emit?.(name, payload);
-		} catch {}
+		} catch (error) {
+			this.recordDiagnostic({
+				level: "warn",
+				event: "event.listener_failed",
+				source: "core",
+				op: name,
+				message: sanitizeDiagnosticText(error instanceof Error ? error.message : String(error))
+			});
+		}
 	}
 	snapshotBlob(snapshot) {
 		return `snapshots/${snapshot.digest ?? snapshot.ref}.json`;
@@ -4328,7 +4851,17 @@ var EnvService = class extends Service {
 			this.state.journalSegments = restore.segments;
 			try {
 				await this.persist();
-			} catch {}
+			} catch (restoreError) {
+				this.recordDiagnostic({
+					level: "warn",
+					event: "external.restore_persist_failed",
+					source: "core",
+					op: "external",
+					scope: id,
+					keys: Object.keys(entries),
+					message: sanitizeDiagnosticText(restoreError instanceof Error ? restoreError.message : String(restoreError))
+				});
+			}
 			throw error;
 		}
 		this.emit("env/changed", {
@@ -4354,6 +4887,7 @@ var EnvService = class extends Service {
 		this.projectWatches.clear();
 		try {
 			await this.auditWrites;
+			await this.diagnostics.dispose();
 			await this.store.close?.();
 		} finally {
 			const lease = this.ownerLease;
@@ -4625,6 +5159,12 @@ function mountProjectAutoActivation(ctx, service, options = {}) {
 			cwd = directory.get(session);
 		} catch (error) {
 			host.logger?.warn(`dsh-env: working directory read failed: ${String(error)}`);
+			service.recordDiagnostic?.({
+				level: "warn",
+				event: "project.working_directory_read_failed",
+				source: "host",
+				message: error instanceof Error ? error.message : String(error)
+			});
 			return next();
 		}
 		if (!cwd) return next();
@@ -4638,6 +5178,12 @@ function mountProjectAutoActivation(ctx, service, options = {}) {
 				seen.set(session, target);
 			} catch (error) {
 				host.logger?.warn(`dsh-env: project auto activation failed for ${target}: ${String(error)}`);
+				service.recordDiagnostic?.({
+					level: "warn",
+					event: "project.auto_activation_failed",
+					source: "host",
+					message: error instanceof Error ? error.message : String(error)
+				});
 			} finally {
 				if (pending.get(session) === target) pending.delete(session);
 			}
@@ -4666,6 +5212,12 @@ function mountProjectDisposal(ctx, service, options = {}) {
 		if (!session || typeof session !== "object") return;
 		runWithSession(session, () => service.deactivateProject()).catch((error) => {
 			host.logger?.warn(`dsh-env: project release on session disposal failed: ${String(error)}`);
+			service.recordDiagnostic?.({
+				level: "warn",
+				event: "project.dispose_release_failed",
+				source: "host",
+				message: error instanceof Error ? error.message : String(error)
+			});
 		});
 	});
 	return true;
@@ -4695,4 +5247,4 @@ async function apply(ctx, config) {
 		throw error;
 	}
 }
-export { CHANGE_MARKER, Config, DIAGNOSTIC_CODES, ENV_KINDS, EnvError, EnvService, ErrorCode, FORWARD_HOST_LINES, FileBlobStore, FileStateStore, HOST_FLOOR, KvStateStore, MAX_EXPANDED_CHARS, MemoryBlobStore, MemoryStateStore, SCOPE_ORDER, STRATEGIES, VERIFIED_HOSTS, apply, applyOps, assertHostContract, comparableValue, configureSettings, createEntry, createPlan, createState, currentSession, defaultDataDir, describeLaunchEnvironment, diagnoseAll, diagnoseScope, diffScopeWithOs, diffValues, discoverProjectFile, ensureScope, formatEnvExport, globToRegExp, hostContractSummary, hostTierOf, interpolateValues, isEnvError, isEnvKind, isPathKey, isStrategy, isValidKey, isValidValue, isWindowsPlatform, joinPath, keyId, liveConfig, matchProjectScope, mergeLayers, mountProjectAutoActivation, mountProjectDisposal, name, normalizeScopeId, normalizeSegment, normalizeState, openKvStore, ownSettingsNamespace, parseEnvFile, parseProjectFile, parseScopeId, previewPath, probeHostContract, projectMatches, readHostVersion, reconcilePath, resolveLayers, resolveScopeId, runWithSession, scopeChain, scopeRank, splitPath, toDotenv, toYaml, updateOwnVolatileSettings, validateKey, validateValue, watchProjectDirs };
+export { CHANGE_MARKER, Config, CoreDiagnostics, DIAGNOSTIC_CODES, ENV_KINDS, EnvError, EnvService, ErrorCode, FORWARD_HOST_LINES, FileBlobStore, FileDiagnosticSink, FileStateStore, HOST_FLOOR, KvStateStore, MAX_EXPANDED_CHARS, MemoryBlobStore, MemoryStateStore, SCOPE_ORDER, STRATEGIES, VERIFIED_HOSTS, apply, applyOps, assertHostContract, comparableValue, configureSettings, createEntry, createPlan, createState, createTraceId, currentSession, defaultDataDir, describeLaunchEnvironment, diagnoseAll, diagnoseScope, diffScopeWithOs, diffValues, discoverProjectFile, ensureScope, formatEnvExport, globToRegExp, hostContractSummary, hostTierOf, interpolateValues, isEnvError, isEnvKind, isPathKey, isStrategy, isTraceId, isValidKey, isValidValue, isWindowsPlatform, joinPath, keyId, liveConfig, matchProjectScope, mergeLayers, mountProjectAutoActivation, mountProjectDisposal, name, normalizeScopeId, normalizeSegment, normalizeState, normalizeTraceId, openKvStore, ownSettingsNamespace, parseEnvFile, parseProjectFile, parseScopeId, previewPath, probeHostContract, projectMatches, readHostVersion, reconcilePath, resolveLayers, resolveScopeId, runWithSession, sanitizeDiagnosticText, scopeChain, scopeRank, splitPath, toDotenv, toYaml, updateOwnVolatileSettings, validateKey, validateValue, watchProjectDirs };

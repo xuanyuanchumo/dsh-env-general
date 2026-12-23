@@ -1,5 +1,12 @@
 import type { ContentBlock } from "@deepseek-ai/dsh-llm";
-import { EnvError, ErrorCode, type EnvService } from "dsh-env-core";
+import {
+  EnvError,
+  ErrorCode,
+  createTraceId,
+  isEnvError,
+  isTraceId,
+  type EnvService,
+} from "dsh-env-core";
 import type { EnvRuntimeService } from "dsh-env-runtime";
 
 /** Open object output schema shared by every tool. */
@@ -74,4 +81,82 @@ export function runtimeOf(ctx: unknown): EnvRuntimeService {
   if (!runtime)
     throw new EnvError(ErrorCode.stateInconsistent, "envRuntime service is not available");
   return runtime;
+}
+
+/** Reuse the host call id as trace id when it is log-safe, else generate one. */
+export function traceIdForCall(exec: unknown): string {
+  const callId = (exec as { callId?: unknown } | null)?.callId;
+  return isTraceId(callId) ? callId : createTraceId();
+}
+
+/** Read a trace id already attached to an error (details first, then own field). */
+export function traceIdOfError(error: unknown): string | undefined {
+  if (!error || typeof error !== "object") return undefined;
+  const value = error as { traceId?: unknown; details?: unknown };
+  if (isTraceId(value.traceId)) return value.traceId;
+  if (value.details && typeof value.details === "object" && !Array.isArray(value.details)) {
+    const nested = (value.details as { traceId?: unknown }).traceId;
+    if (isTraceId(nested)) return nested;
+  }
+  return undefined;
+}
+
+/**
+ * Attach a trace id to an error without changing its stable code/message.
+ * `EnvError` is cloned so `details` stays immutable; other extensible errors
+ * receive an own `traceId` field. Unknown primitives are returned untouched.
+ */
+export function attachTraceId<T>(error: T, traceId: string): T {
+  if (isEnvError(error)) {
+    if (traceIdOfError(error)) return error;
+    const base = error.details;
+    const details =
+      base && typeof base === "object" && !Array.isArray(base)
+        ? { ...(base as Record<string, unknown>), traceId }
+        : base !== undefined
+          ? { traceId, detail: base }
+          : { traceId };
+    return new EnvError(error.code, error.message, {
+      cause: (error as { cause?: unknown }).cause ?? error,
+      details,
+    }) as unknown as T;
+  }
+  if (error && typeof error === "object" && Object.isExtensible(error)) {
+    if (!traceIdOfError(error)) {
+      try {
+        (error as { traceId?: string }).traceId = traceId;
+      } catch {
+        // Frozen objects keep their original shape.
+      }
+    }
+  }
+  return error;
+}
+
+/**
+ * Extract only non-value metadata from tool arguments for failure audit:
+ * scope and key names, never `value`, `lines`, commands or secrets.
+ */
+export function failureFields(args: unknown): { scope?: string; keys?: string[] } {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return {};
+  const record = args as Record<string, unknown>;
+  const keys: string[] = [];
+  const pushKey = (value: unknown): void => {
+    if (typeof value === "string" && value.trim().length > 0) keys.push(value);
+  };
+  const scope = typeof record.scope === "string" ? record.scope : undefined;
+  pushKey(record.key);
+  pushKey(record.name);
+  if (Array.isArray(record.keys)) for (const key of record.keys) pushKey(key);
+  if (Array.isArray(record.changes)) {
+    for (const change of record.changes) {
+      if (change && typeof change === "object" && !Array.isArray(change)) {
+        pushKey((change as { key?: unknown }).key);
+      }
+    }
+  }
+  return {
+    ...(scope !== undefined ? { scope } : {}),
+    ...(keys.length > 0 ? { keys } : {}),
+  };
 }

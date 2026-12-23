@@ -47,10 +47,30 @@ export type {
 export { currentSession, runWithSession } from "./session.js";
 export type {
   Config as EnvConfig,
+  CoreHealthStatus,
+  CoreHealthView,
   EnvServiceDeps,
   ProjectWatchView,
   ResolveView,
 } from "./service.js";
+export {
+  CoreDiagnostics,
+  FileDiagnosticSink,
+  createTraceId,
+  isTraceId,
+  normalizeTraceId,
+  sanitizeDiagnosticText,
+} from "./diagnostics.js";
+export type {
+  DiagnosticEntry,
+  DiagnosticInput,
+  DiagnosticLevel,
+  DiagnosticsFileSink,
+  DiagnosticsOptions,
+  DiagnosticsSummary,
+  FailureAuditInput,
+  FailureAuditRecord,
+} from "./diagnostics.js";
 export { EnvError, ErrorCode, isEnvError } from "./errors.js";
 export type { EnvErrorOptions } from "./errors.js";
 export { DIAGNOSTIC_CODES } from "./types.js";
@@ -182,6 +202,12 @@ export function mountProjectAutoActivation(
       cwd = directory.get(session);
     } catch (error) {
       host.logger?.warn(`dsh-env: working directory read failed: ${String(error)}`);
+      (service as Partial<Pick<EnvService, "recordDiagnostic">>).recordDiagnostic?.({
+        level: "warn",
+        event: "project.working_directory_read_failed",
+        source: "host",
+        message: error instanceof Error ? error.message : String(error),
+      });
       return next();
     }
     if (!cwd) return next();
@@ -203,6 +229,12 @@ export function mountProjectAutoActivation(
           host.logger?.warn(
             `dsh-env: project auto activation failed for ${target}: ${String(error)}`,
           );
+          (service as Partial<Pick<EnvService, "recordDiagnostic">>).recordDiagnostic?.({
+            level: "warn",
+            event: "project.auto_activation_failed",
+            source: "host",
+            message: error instanceof Error ? error.message : String(error),
+          });
         } finally {
           if (pending.get(session) === target) pending.delete(session);
         }
@@ -238,6 +270,12 @@ export function mountProjectDisposal(
     if (!session || typeof session !== "object") return;
     void runWithSession(session, () => service.deactivateProject()).catch((error: unknown) => {
       host.logger?.warn(`dsh-env: project release on session disposal failed: ${String(error)}`);
+      (service as Partial<Pick<EnvService, "recordDiagnostic">>).recordDiagnostic?.({
+        level: "warn",
+        event: "project.dispose_release_failed",
+        source: "host",
+        message: error instanceof Error ? error.message : String(error),
+      });
     });
   });
   return true;

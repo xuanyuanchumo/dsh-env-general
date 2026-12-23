@@ -6,18 +6,64 @@ import {
   REPO_URL,
   feedbackDiagnostics,
   feedbackIssueUrl,
+  type FeedbackHealthSummary,
 } from "../feedback.js";
+
+interface HealthPayload {
+  status?: unknown;
+  state?: unknown;
+  warnings?: unknown;
+  failures?: unknown;
+  runtime?: { status?: unknown };
+  lastFailure?: { code?: unknown; traceId?: unknown };
+}
+
+function toHealthSummary(data: unknown): FeedbackHealthSummary | undefined {
+  if (!data || typeof data !== "object") return undefined;
+  const payload = data as HealthPayload;
+  const summary: FeedbackHealthSummary = {
+    ...(typeof payload.status === "string" ? { status: payload.status } : {}),
+    ...(typeof payload.state === "string" ? { state: payload.state } : {}),
+    ...(Array.isArray(payload.warnings) ? { warnings: payload.warnings.length } : {}),
+    ...(typeof payload.failures === "number" ? { failures: payload.failures } : {}),
+    ...(typeof payload.runtime?.status === "string"
+      ? { runtimeStatus: payload.runtime.status }
+      : {}),
+    ...(typeof payload.lastFailure?.code === "string"
+      ? { lastErrorCode: payload.lastFailure.code }
+      : {}),
+    ...(typeof payload.lastFailure?.traceId === "string"
+      ? { lastErrorTraceId: payload.lastFailure.traceId }
+      : {}),
+  };
+  return Object.keys(summary).length > 0 ? summary : undefined;
+}
 
 export function createFeedbackModal(ui: Ui) {
   const { React, h, Modal, icon, badge, t, getLocale } = ui;
 
-  function FeedbackModal({ version, platform, scope, onClose, notify }: AnyProps) {
+  function FeedbackModal({ version, platform, scope, lastError, onClose, notify }: AnyProps) {
+    const [health, setHealth] = React.useState<FeedbackHealthSummary | undefined>(undefined);
+    React.useEffect(() => {
+      let alive = true;
+      Promise.resolve()
+        .then(() => ui.request<unknown>("api/dsh-env/health"))
+        .then((data) => {
+          if (alive) setHealth(toHealthSummary(data));
+        })
+        .catch(() => undefined);
+      return () => {
+        alive = false;
+      };
+    }, []);
     const context = {
       version,
       platform,
       scope,
       locale: getLocale(),
       userAgent: typeof navigator === "undefined" ? undefined : navigator.userAgent,
+      ...(health ? { health } : {}),
+      ...(typeof lastError === "string" && lastError.length > 0 ? { lastError } : {}),
     };
     const diagnostics = feedbackDiagnostics(context);
     const projectLinks = [

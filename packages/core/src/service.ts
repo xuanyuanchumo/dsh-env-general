@@ -4,7 +4,18 @@ import { writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { Service, type Context } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
-import { EnvError, ErrorCode } from "./errors.js";
+import { EnvError, ErrorCode, isEnvError } from "./errors.js";
+import {
+  CoreDiagnostics,
+  FileDiagnosticSink,
+  sanitizeDiagnosticText,
+  type DiagnosticEntry,
+  type DiagnosticInput,
+  type DiagnosticsFileSink,
+  type DiagnosticsSummary,
+  type FailureAuditInput,
+  type FailureAuditRecord,
+} from "./diagnostics.js";
 import { diagnoseAll, diagnoseScope } from "./diagnose.js";
 import { parseEnvFile } from "./envfile.js";
 import { resolveLayers } from "./merge.js";
@@ -162,8 +173,8 @@ export interface Config {
   /** Follow the host session working directory and bind/clear the active project automatically. */
   autoProjectActivation?: boolean;
   /**
-   * Refuse writes when another process owns the same data directory. Reads
-   * remain available; the second writer gets `E_STATE_LOCKED`.
+   * Refuse operations when another process owns the same data directory. The
+   * host stays alive, while core tools/panel fail closed with `E_STATE_LOCKED`.
    */
   singleWriter?: boolean;
 }
@@ -174,6 +185,25 @@ export interface Config {
  * backend-agnostic file whose metadata says "re-read your models".
  */
 export const CHANGE_MARKER = ".dsh-env-change.json";
+
+/** Public health status for the panel health endpoint and diagnostics tools. */
+export type CoreHealthStatus = "ok" | "degraded" | "locked";
+
+/** Public, values-free health snapshot of the engine. */
+export interface CoreHealthView {
+  status: CoreHealthStatus;
+  state: "starting" | "ready" | "locked" | "failed";
+  ready: boolean;
+  warnings: string[];
+  error?: { code: string; message: string };
+  auditArchive: {
+    enabled: boolean;
+    restored: boolean;
+    pending: number;
+    errors: string[];
+  };
+  diagnostics: DiagnosticsSummary;
+}
 
 /** Schemastery schema of {@link Config}. */
 export const Config: Schema<Config> = Schema.object({
@@ -217,6 +247,12 @@ export interface EnvServiceDeps {
   now?: () => Date;
   /** Base delay before retrying a failed audit archive append (default 5000 ms). */
   auditRetryMs?: number;
+  /**
+   * Persist diagnostics/failure audit files in `dataDir`. Defaults to true
+   * for the normal file-backed service and false for injected stores so unit
+   * tests and custom backends never get unexpected filesystem side effects.
+   */
+  persistDiagnostics?: boolean;
 }
 
 /** Resolved view of one scope. */
@@ -305,6 +341,12 @@ export class EnvService extends Service {
   private ownerLease: OwnerLease | undefined;
   /** True when the service owns the medium and may emit the change marker. */
   private readonly ownsStore: boolean;
+  /** Bounded operational diagnostics and append-only failure audit. */
+  private readonly diagnostics: CoreDiagnostics;
+  private readonly diagnosticSink?: DiagnosticsFileSink;
+  private initState: "starting" | "ready" | "locked" | "failed" = "starting";
+  private initError?: { code: string; message: string };
+  private markerWarned = false;
 
   constructor(ctx: Context, config: Config, deps: EnvServiceDeps = {}) {
     super(ctx, "envCore");
@@ -319,14 +361,49 @@ export class EnvService extends Service {
     this.dataDir = dataDir;
     this.store = deps.store ?? new FileStateStore(dataDir, { fsync: config.journalFsync });
     this.blobs = this.store.blobs;
+    this.diagnosticSink =
+      deps.store !== undefined && deps.persistDiagnostics !== true
+        ? undefined
+        : new FileDiagnosticSink(this.dataDir);
+    this.diagnostics = new CoreDiagnostics({
+      now: this.now,
+      getSink: () => this.diagnosticSink,
+      durable: config.journalFsync === true,
+      onEntry: (entry) => this.forwardDiagnostic(entry),
+    });
     this.initPromise = this.init(deps.store !== undefined, config.storageBackend);
   }
 
+  /** Mirror normalized diagnostic events to the optional host logger. */
+  private forwardDiagnostic(entry: DiagnosticEntry): void {
+    const logger = (
+      this.ctx as unknown as {
+        logger?: {
+          info?: (message: string) => void;
+          warn?: (message: string) => void;
+          error?: (message: string) => void;
+        };
+      }
+    ).logger;
+    const write =
+      entry.level === "error"
+        ? logger?.error
+        : entry.level === "warn"
+          ? logger?.warn
+          : logger?.info;
+    if (typeof write !== "function") return;
+    const parts = [`dsh-env: ${entry.event}`];
+    if (entry.code) parts.push(`[${entry.code}]`);
+    if (entry.traceId) parts.push(`trace=${entry.traceId}`);
+    const head = parts.join(" ");
+    write.call(logger, entry.message ? `${head}: ${entry.message}` : head);
+  }
+
   private async init(hasExplicitStore: boolean, backendName: string): Promise<void> {
-    if (!hasExplicitStore && this.config.singleWriter !== false) {
-      this.ownerLease = await acquireDataDirOwner(this.dataDir);
-    }
     try {
+      if (!hasExplicitStore && this.config.singleWriter !== false) {
+        this.ownerLease = await acquireDataDirOwner(this.dataDir);
+      }
       if (!hasExplicitStore) {
         const ctx = this.ctx as unknown as {
           get?: (name: string) => Parameters<typeof openKvStore>[0] | undefined;
@@ -355,7 +432,29 @@ export class EnvService extends Service {
         await this.persist();
       }
       this.initialized = true;
+      this.initState = "ready";
+      this.diagnostics.record({ level: "info", event: "core.ready", source: "core" });
+      void this.diagnostics.pruneLogs();
     } catch (error) {
+      const locked = isEnvError(error) && error.code === ErrorCode.stateLocked;
+      this.initState = locked ? "locked" : "failed";
+      const code = isEnvError(error)
+        ? error.code
+        : ((error as { code?: unknown } | undefined)?.code ?? "E_PROVIDER_FAILED");
+      this.initError = {
+        code: typeof code === "string" ? code : "E_PROVIDER_FAILED",
+        message: sanitizeDiagnosticText(
+          error instanceof Error ? error.message : String(error),
+          240,
+        ),
+      };
+      this.diagnostics.record({
+        level: locked ? "warn" : "error",
+        event: locked ? "core.locked" : "core.init_failed",
+        source: "core",
+        code: this.initError.code,
+        message: this.initError.message,
+      });
       const lease = this.ownerLease;
       this.ownerLease = undefined;
       await lease?.release();
@@ -597,6 +696,81 @@ export class EnvService extends Service {
     this.validateJournal();
   }
 
+  /**
+   * Values-free health snapshot that also works while initialization failed
+   * or the data directory is locked by another live host. Never awaits ready
+   * and never throws, so `/health` and diagnostics can report the failure mode.
+   */
+  healthSnapshot(): CoreHealthView {
+    const summary = this.diagnostics.summary();
+    const auditErrors = this.auditErrors.map((message) => sanitizeDiagnosticText(message, 180));
+    const warnings: string[] = [];
+    if (this.initError) warnings.push(this.initError.message);
+    else if (this.initState === "starting") warnings.push("core initializing");
+    for (const message of auditErrors.slice(-3)) warnings.push(`audit archive: ${message}`);
+    for (const message of summary.logPersistence.recentErrors.slice(-2)) {
+      warnings.push(`diagnostic log: ${message}`);
+    }
+    for (const message of summary.failureAudit.recentErrors.slice(-2)) {
+      warnings.push(`failure audit: ${message}`);
+    }
+    let status: CoreHealthStatus =
+      this.initState === "locked" ? "locked" : this.initState === "ready" ? "ok" : "degraded";
+    if (
+      this.initState === "ready" &&
+      this.config.auditArchive !== false &&
+      (!this.auditRestored || this.auditPending.length > 0)
+    ) {
+      status = "degraded";
+    }
+    if (status === "ok" && this.auditErrors.length > 0) status = "degraded";
+    if (status === "ok" && (summary.logPersistence.errors > 0 || summary.failureAudit.errors > 0)) {
+      status = "degraded";
+    }
+    return {
+      status,
+      state: this.initState,
+      ready: this.initialized,
+      warnings,
+      ...(this.initError ? { error: { ...this.initError } } : {}),
+      auditArchive: {
+        enabled: this.config.auditArchive !== false,
+        restored: this.auditRestored,
+        pending: this.auditPending.length,
+        errors: auditErrors.slice(-5),
+      },
+      diagnostics: summary,
+    };
+  }
+
+  /** Record one operational diagnostic event without awaiting state readiness. */
+  recordDiagnostic(input: DiagnosticInput): DiagnosticEntry {
+    return this.diagnostics.record(input);
+  }
+
+  /**
+   * Record one rejected/failed operation in the bounded in-memory ring and
+   * append-only failure audit. Never requires `ready()` and never throws.
+   */
+  recordFailure(input: FailureAuditInput): FailureAuditRecord {
+    return this.diagnostics.recordFailure(input);
+  }
+
+  /** Recent in-memory diagnostic entries (oldest first). */
+  recentDiagnostics(limit = 20): DiagnosticEntry[] {
+    return this.diagnostics.recentLogs(limit);
+  }
+
+  /** Recent in-memory failure audit records (oldest first). */
+  recentFailures(limit = 20): FailureAuditRecord[] {
+    return this.diagnostics.recentFailures(limit);
+  }
+
+  /** Wait for queued diagnostic/failure audit appends (tests and diagnostics). */
+  async flushDiagnostics(): Promise<void> {
+    await this.diagnostics.flush();
+  }
+
   /** Whether machine-level writes are allowed in this session (panel opt-in only). */
   machineWriteAllowed(): boolean {
     return this.machineWrite === true;
@@ -684,8 +858,18 @@ export class EnvService extends Service {
           join(this.dataDir, CHANGE_MARKER),
           `${JSON.stringify({ seq: this.state.seq, at: this.now().toISOString() })}\n`,
         );
-      } catch {
+      } catch (error) {
         // Advisory only; a read-only data directory must not fail the write.
+        // Record the first failure once so repeated commits do not spam logs.
+        if (!this.markerWarned) {
+          this.markerWarned = true;
+          this.recordDiagnostic({
+            level: "warn",
+            event: "change_marker.write_failed",
+            source: "core",
+            message: sanitizeDiagnosticText(error instanceof Error ? error.message : String(error)),
+          });
+        }
       }
     });
   }
@@ -1953,8 +2137,15 @@ export class EnvService extends Service {
   }
 
   private recordAuditError(message: string): void {
-    this.auditErrors.push(message);
+    const safe = sanitizeDiagnosticText(message, 240);
+    this.auditErrors.push(safe);
     if (this.auditErrors.length > 20) this.auditErrors.shift();
+    this.diagnostics.record({
+      level: "warn",
+      event: "audit.archive_failed",
+      source: "core",
+      message: safe,
+    });
   }
 
   private clearAuditRetry(): void {
@@ -2221,9 +2412,18 @@ export class EnvService extends Service {
       });
       try {
         await this.persist();
-      } catch {
+      } catch (error) {
         // The in-memory row stays and rides the next successful save; the caller
         // still gets the values and a warning that durability was not confirmed.
+        this.recordDiagnostic({
+          level: "warn",
+          event: "audit.reveal_persist_failed",
+          source: "core",
+          op: "reveal",
+          scope: id,
+          keys: normalized,
+          message: sanitizeDiagnosticText(error instanceof Error ? error.message : String(error)),
+        });
         return { recorded: false, keys: normalized, seq, reason: "persist-failed" };
       }
       return { recorded: true, keys: normalized, seq };
@@ -2387,8 +2587,15 @@ export class EnvService extends Service {
     const ctx = this.ctx as unknown as { emit?: (name: string, payload: unknown) => void };
     try {
       ctx.emit?.(name, payload);
-    } catch {
+    } catch (error) {
       // Events are advisory; a listener failure must not fail a committed write.
+      this.recordDiagnostic({
+        level: "warn",
+        event: "event.listener_failed",
+        source: "core",
+        op: name,
+        message: sanitizeDiagnosticText(error instanceof Error ? error.message : String(error)),
+      });
     }
   }
 
@@ -2783,9 +2990,20 @@ export class EnvService extends Service {
       this.state.journalSegments = restore.segments;
       try {
         await this.persist();
-      } catch {
+      } catch (restoreError) {
         // The original failure stays authoritative; restored memory is the
         // shape the next successful write will persist.
+        this.recordDiagnostic({
+          level: "warn",
+          event: "external.restore_persist_failed",
+          source: "core",
+          op: "external",
+          scope: id,
+          keys: Object.keys(entries),
+          message: sanitizeDiagnosticText(
+            restoreError instanceof Error ? restoreError.message : String(restoreError),
+          ),
+        });
       }
       throw error;
     }
@@ -2817,6 +3035,10 @@ export class EnvService extends Service {
       // queued retry was already cancelled above and the state journal lets
       // the next start backfill whatever was not confirmed yet.
       await this.auditWrites;
+      // Flush only in-flight diagnostic appends, clear retry timers, then
+      // release the store. Pending advisory lines are dropped by design so a
+      // read-only/full disk can never hold up host teardown.
+      await this.diagnostics.dispose();
       await this.store.close?.();
     } finally {
       const lease = this.ownerLease;

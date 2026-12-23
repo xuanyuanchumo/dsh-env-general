@@ -6,6 +6,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { sanitizeDiagnosticText } from "dsh-env-core";
 import { isProcessAlive } from "./file-lock.js";
 
 /** Lifecycle of one background runtime job. */
@@ -31,6 +32,8 @@ export interface RuntimeJobView {
   label: string;
   status: RuntimeJobStatus;
   progress?: string;
+  /** Bounded, sanitized tail of recent progress lines for failure triage. */
+  logTail?: string[];
   result?: unknown;
   error?: { code: string; message: string };
   startedAt: number;
@@ -56,6 +59,28 @@ export interface RuntimeJobPersistence {
 }
 
 const JOB_STATUSES = new Set<string>(["running", "completed", "failed", "killed", "interrupted"]);
+const MAX_LOG_TAIL = 24;
+const MAX_LOG_LINE = 300;
+
+function appendJobLog(record: { logTail?: string[] }, line: string): void {
+  const clean = sanitizeDiagnosticText(line, MAX_LOG_LINE);
+  if (!clean) return;
+  const next = [...(record.logTail ?? []), clean];
+  if (next.length > MAX_LOG_TAIL) next.splice(0, next.length - MAX_LOG_TAIL);
+  record.logTail = next;
+}
+
+function validLogTail(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out: string[] = [];
+  for (const line of value) {
+    if (typeof line !== "string") continue;
+    const clean = sanitizeDiagnosticText(line, MAX_LOG_LINE);
+    if (clean) out.push(clean);
+  }
+  const tail = out.slice(-MAX_LOG_TAIL);
+  return tail.length > 0 ? tail : undefined;
+}
 
 /** Keep only a well-formed retry request; older or hand-edited records lose it. */
 function validRequest(value: unknown): RuntimeJobRequest | undefined {
@@ -78,6 +103,7 @@ export class RuntimeJobs {
   constructor(
     private readonly retain = 20,
     private readonly persistence?: RuntimeJobPersistence,
+    private readonly onFailure?: (view: RuntimeJobView) => void,
   ) {}
 
   /**
@@ -109,6 +135,7 @@ export class RuntimeJobs {
         label: view.label,
         status: interrupted ? "interrupted" : view.status,
         progress: undefined,
+        logTail: validLogTail(view.logTail),
         result: interrupted ? undefined : view.result,
         error: interrupted
           ? { code: "E_JOB_INTERRUPTED", message: "host restarted before the job finished" }
@@ -151,7 +178,10 @@ export class RuntimeJobs {
     record.promise = runner({
       signal: controller.signal,
       progress: (line) => {
-        if (record.status === "running") record.progress = line;
+        if (record.status === "running") {
+          record.progress = line;
+          appendJobLog(record, line);
+        }
       },
     }).then(
       (result) => {
@@ -172,11 +202,13 @@ export class RuntimeJobs {
             code: typeof value?.code === "string" ? value.code : "E_PROVIDER_FAILED",
             message: typeof value?.message === "string" ? value.message : String(error),
           };
+          appendJobLog(record, `${record.error.code}: ${record.error.message}`);
         }
         record.finishedAt = Date.now();
         record.progress = undefined;
         this.trim();
         this.notify();
+        this.notifyFailure(record);
       },
     );
     this.records.set(id, record);
@@ -219,6 +251,7 @@ export class RuntimeJobs {
         const external: JobRecord = {
           ...source,
           status,
+          logTail: validLogTail(source.logTail),
           request: validRequest(source.request),
           controller: new AbortController(),
           promise: Promise.resolve(),
@@ -238,6 +271,7 @@ export class RuntimeJobs {
       if (
         record.status === status &&
         record.progress === source.progress &&
+        JSON.stringify(record.logTail) === JSON.stringify(validLogTail(source.logTail)) &&
         record.finishedAt === source.finishedAt &&
         JSON.stringify(record.result) === JSON.stringify(source.result) &&
         JSON.stringify(record.error) === JSON.stringify(source.error)
@@ -246,6 +280,7 @@ export class RuntimeJobs {
       }
       record.status = status;
       record.progress = source.progress;
+      record.logTail = validLogTail(source.logTail);
       record.result = source.result;
       record.error =
         status === "interrupted" && !source.error
@@ -290,6 +325,7 @@ export class RuntimeJobs {
     if (!record || record.status !== "running" || !record.owned) return false;
     record.status = "killed";
     record.progress = undefined;
+    appendJobLog(record, `cancelled: ${reason}`);
     record.finishedAt = Date.now();
     record.error = undefined;
     record.result = reason;
@@ -319,6 +355,15 @@ export class RuntimeJobs {
     }
   }
 
+  private notifyFailure(record: JobRecord): void {
+    if (!this.onFailure || record.status !== "failed") return;
+    try {
+      this.onFailure(this.view(record));
+    } catch {
+      // Failure telemetry is advisory; the persisted job view stays authoritative.
+    }
+  }
+
   private view(record: JobRecord): RuntimeJobView {
     return {
       id: record.id,
@@ -326,6 +371,7 @@ export class RuntimeJobs {
       label: record.label,
       status: record.status,
       progress: record.progress,
+      logTail: record.logTail ? [...record.logTail] : undefined,
       result: record.result,
       error: record.error,
       startedAt: record.startedAt,

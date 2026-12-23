@@ -1,11 +1,19 @@
 import type { Context } from "@deepseek-ai/cordis";
 import type { ToolDefinition, ToolRunContext } from "@deepseek-ai/dsh-tools";
 import Schema from "@deepseek-ai/schemastery";
-import { runWithSession, configureSettings, liveConfig, type EnvService } from "dsh-env-core";
+import {
+  runWithSession,
+  configureSettings,
+  liveConfig,
+  ErrorCode,
+  isEnvError,
+  type EnvService,
+} from "dsh-env-core";
 import type { EnvRuntimeService } from "dsh-env-runtime";
 import { envTools } from "./env-tools.js";
 import { runtimeTools } from "./runtime-tools.js";
 import { createShellEnvBridge, type RuntimeShellEnvBridge } from "./shell-env.js";
+import { attachTraceId, failureFields, traceIdForCall } from "./helpers.js";
 
 /** Plugin configuration for the tool surface. */
 export interface Config {
@@ -74,8 +82,38 @@ export function apply(ctx: Context, config: Config): void {
       ...definition,
       execute(args: unknown, exec: ToolRunContext) {
         const session = (exec as { agent?: { session?: unknown } }).agent?.session;
-        return runWithSession(session && typeof session === "object" ? session : undefined, () =>
-          execute(args, exec),
+        const traceId = traceIdForCall(exec);
+        return runWithSession(
+          session && typeof session === "object" ? session : undefined,
+          async () => {
+            try {
+              return await execute(args, exec);
+            } catch (error) {
+              const code = isEnvError(error)
+                ? error.code
+                : typeof (error as { code?: unknown } | null)?.code === "string"
+                  ? String((error as { code: string }).code)
+                  : ErrorCode.providerFailed;
+              const message = error instanceof Error ? error.message : String(error);
+              const fields = failureFields(args);
+              try {
+                const core = optionalCore(ctx);
+                core?.recordFailure?.({
+                  traceId,
+                  source: "tool",
+                  op: definition.name,
+                  code,
+                  message,
+                  ...(fields.scope !== undefined ? { scope: fields.scope } : {}),
+                  ...(fields.keys ? { keys: fields.keys } : {}),
+                  level: code === ErrorCode.aborted ? "info" : "warn",
+                });
+              } catch {
+                // Diagnostics must never mask the original tool failure.
+              }
+              throw attachTraceId(error, traceId);
+            }
+          },
         );
       },
     };
@@ -90,6 +128,11 @@ export function apply(ctx: Context, config: Config): void {
       for (const dispose of disposers) dispose();
     };
   });
+}
+
+function optionalCore(ctx: Context): EnvService | undefined {
+  const host = ctx as unknown as { get?: (name: string) => unknown; envCore?: unknown };
+  return (host.envCore ?? host.get?.("envCore")) as EnvService | undefined;
 }
 
 function liveCore(ctx: Context): EnvService {

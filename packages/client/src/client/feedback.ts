@@ -8,6 +8,17 @@ export const MARKETPLACE_URL = "https://github.com/awesome-dsh-plugin/awesome-ds
 
 export type FeedbackKind = "bug" | "feature";
 
+/** Values-free health/failure summary safe to attach to a public issue. */
+export interface FeedbackHealthSummary {
+  status?: string;
+  state?: string;
+  warnings?: number;
+  failures?: number;
+  runtimeStatus?: string;
+  lastErrorCode?: string;
+  lastErrorTraceId?: string;
+}
+
 export interface FeedbackContext {
   version?: string;
   platform?: string;
@@ -15,6 +26,10 @@ export interface FeedbackContext {
   locale: Locale;
   userAgent?: string;
   now?: Date;
+  /** Values-free engine health summary; never include values or file contents. */
+  health?: FeedbackHealthSummary;
+  /** Last formatted UI error; only its stable code/trace id are extracted. */
+  lastError?: string;
 }
 
 /** Environment-only diagnostics. Never pass variable values or credentials here. */
@@ -30,6 +45,31 @@ export function feedbackDiagnostics(context: FeedbackContext): string {
     `- Time: ${time}`,
   ];
   if (context.userAgent) lines.push(`- User agent: ${context.userAgent}`);
+  if (context.health) {
+    const parts = [
+      context.health.status ? `status=${context.health.status}` : undefined,
+      context.health.state ? `state=${context.health.state}` : undefined,
+      typeof context.health.warnings === "number"
+        ? `warnings=${context.health.warnings}`
+        : undefined,
+      typeof context.health.failures === "number"
+        ? `recentFailures=${context.health.failures}`
+        : undefined,
+      context.health.runtimeStatus ? `runtime=${context.health.runtimeStatus}` : undefined,
+    ].filter(Boolean);
+    if (parts.length > 0) lines.push(`- Health: ${parts.join(", ")}`);
+  }
+  const match =
+    typeof context.lastError === "string"
+      ? /\[(E_[A-Z0-9_]+)(?:, trace ([A-Za-z0-9._:-]+))?\]/u.exec(context.lastError)
+      : null;
+  const code = match?.[1] ?? context.health?.lastErrorCode;
+  const traceId = match?.[2] ?? context.health?.lastErrorTraceId;
+  if (code || traceId) {
+    lines.push(
+      `- Last error: ${[code, traceId ? `trace ${traceId}` : undefined].filter(Boolean).join(", ")}`,
+    );
+  }
   return lines.join("\n");
 }
 

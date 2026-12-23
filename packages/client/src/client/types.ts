@@ -354,8 +354,30 @@ export interface Ui {
   ACCENT: string;
 }
 
+/**
+ * Human-readable error line that keeps the stable code and trace id visible.
+ * Plain errors keep their original message; already-decorated messages are
+ * left untouched so repeated formatting cannot stack suffixes.
+ */
 export function errorText(reason: unknown): string {
-  return reason instanceof Error ? reason.message : String(reason);
+  const message = reason instanceof Error ? reason.message : String(reason);
+  const value = reason as { code?: unknown; traceId?: unknown; details?: unknown } | null;
+  const details =
+    value?.details && typeof value.details === "object" && !Array.isArray(value.details)
+      ? (value.details as { traceId?: unknown })
+      : undefined;
+  const code = typeof value?.code === "string" && value.code.length > 0 ? value.code : undefined;
+  const traceId =
+    typeof value?.traceId === "string" && value.traceId.length > 0
+      ? value.traceId
+      : typeof details?.traceId === "string" && details.traceId.length > 0
+        ? details.traceId
+        : undefined;
+  if (!code && !traceId) return message;
+  const suffix = [code, traceId ? `trace ${traceId}` : undefined].filter(Boolean).join(", ");
+  if (message.includes(suffix)) return message;
+  if (code && traceId && message.includes(code) && message.includes(traceId)) return message;
+  return `${message} [${suffix}]`;
 }
 
 export interface ConfigConflictFieldView {

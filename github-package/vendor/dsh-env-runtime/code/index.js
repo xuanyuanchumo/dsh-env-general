@@ -1,4 +1,4 @@
-import { EnvError, ErrorCode, configureSettings, defaultDataDir, joinPath, keyId, liveConfig, normalizeSegment, splitPath } from "dsh-env-core";
+import { EnvError, ErrorCode, configureSettings, defaultDataDir, joinPath, keyId, liveConfig, normalizeSegment, sanitizeDiagnosticText, splitPath } from "dsh-env-core";
 import { execFile } from "node:child_process";
 import { chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, rename, rm, stat, statfs, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
@@ -2771,6 +2771,26 @@ const JOB_STATUSES = /* @__PURE__ */ new Set([
 	"killed",
 	"interrupted"
 ]);
+const MAX_LOG_TAIL = 24;
+const MAX_LOG_LINE = 300;
+function appendJobLog(record, line) {
+	const clean = sanitizeDiagnosticText(line, MAX_LOG_LINE);
+	if (!clean) return;
+	const next = [...record.logTail ?? [], clean];
+	if (next.length > MAX_LOG_TAIL) next.splice(0, next.length - MAX_LOG_TAIL);
+	record.logTail = next;
+}
+function validLogTail(value) {
+	if (!Array.isArray(value)) return void 0;
+	const out = [];
+	for (const line of value) {
+		if (typeof line !== "string") continue;
+		const clean = sanitizeDiagnosticText(line, MAX_LOG_LINE);
+		if (clean) out.push(clean);
+	}
+	const tail = out.slice(-24);
+	return tail.length > 0 ? tail : void 0;
+}
 /** Keep only a well-formed retry request; older or hand-edited records lose it. */
 function validRequest(value) {
 	const request = value;
@@ -2785,11 +2805,13 @@ function validRequest(value) {
 var RuntimeJobs = class {
 	retain;
 	persistence;
+	onFailure;
 	records = /* @__PURE__ */ new Map();
 	seq = 0;
-	constructor(retain = 20, persistence) {
+	constructor(retain = 20, persistence, onFailure) {
 		this.retain = retain;
 		this.persistence = persistence;
+		this.onFailure = onFailure;
 	}
 	/**
 	* Repopulate from a previous process. A job still marked `running` is only
@@ -2813,6 +2835,7 @@ var RuntimeJobs = class {
 				label: view.label,
 				status: interrupted ? "interrupted" : view.status,
 				progress: void 0,
+				logTail: validLogTail(view.logTail),
 				result: interrupted ? void 0 : view.result,
 				error: interrupted ? {
 					code: "E_JOB_INTERRUPTED",
@@ -2850,7 +2873,10 @@ var RuntimeJobs = class {
 		record.promise = runner({
 			signal: controller.signal,
 			progress: (line) => {
-				if (record.status === "running") record.progress = line;
+				if (record.status === "running") {
+					record.progress = line;
+					appendJobLog(record, line);
+				}
 			}
 		}).then((result) => {
 			if (record.status !== "killed") {
@@ -2869,11 +2895,13 @@ var RuntimeJobs = class {
 					code: typeof value?.code === "string" ? value.code : "E_PROVIDER_FAILED",
 					message: typeof value?.message === "string" ? value.message : String(error)
 				};
+				appendJobLog(record, `${record.error.code}: ${record.error.message}`);
 			}
 			record.finishedAt = Date.now();
 			record.progress = void 0;
 			this.trim();
 			this.notify();
+			this.notifyFailure(record);
 		});
 		this.records.set(id, record);
 		this.trim();
@@ -2901,6 +2929,7 @@ var RuntimeJobs = class {
 				const external = {
 					...source,
 					status,
+					logTail: validLogTail(source.logTail),
 					request: validRequest(source.request),
 					controller: new AbortController(),
 					promise: Promise.resolve(),
@@ -2915,9 +2944,10 @@ var RuntimeJobs = class {
 				changed = true;
 				continue;
 			}
-			if (record.status === status && record.progress === source.progress && record.finishedAt === source.finishedAt && JSON.stringify(record.result) === JSON.stringify(source.result) && JSON.stringify(record.error) === JSON.stringify(source.error)) continue;
+			if (record.status === status && record.progress === source.progress && JSON.stringify(record.logTail) === JSON.stringify(validLogTail(source.logTail)) && record.finishedAt === source.finishedAt && JSON.stringify(record.result) === JSON.stringify(source.result) && JSON.stringify(record.error) === JSON.stringify(source.error)) continue;
 			record.status = status;
 			record.progress = source.progress;
+			record.logTail = validLogTail(source.logTail);
 			record.result = source.result;
 			record.error = status === "interrupted" && !source.error ? {
 				code: "E_JOB_INTERRUPTED",
@@ -2955,6 +2985,7 @@ var RuntimeJobs = class {
 		if (!record || record.status !== "running" || !record.owned) return false;
 		record.status = "killed";
 		record.progress = void 0;
+		appendJobLog(record, `cancelled: ${reason}`);
 		record.finishedAt = Date.now();
 		record.error = void 0;
 		record.result = reason;
@@ -2975,6 +3006,12 @@ var RuntimeJobs = class {
 			this.persistence.save(this.list());
 		} catch {}
 	}
+	notifyFailure(record) {
+		if (!this.onFailure || record.status !== "failed") return;
+		try {
+			this.onFailure(this.view(record));
+		} catch {}
+	}
 	view(record) {
 		return {
 			id: record.id,
@@ -2982,6 +3019,7 @@ var RuntimeJobs = class {
 			label: record.label,
 			status: record.status,
 			progress: record.progress,
+			logTail: record.logTail ? [...record.logTail] : void 0,
 			result: record.result,
 			error: record.error,
 			startedAt: record.startedAt,
@@ -4613,7 +4651,20 @@ var EnvRuntimeService = class extends Service {
 				this.doc.jobs = [...views];
 				return this.saveDoc();
 			}).catch(() => void 0);
-		} });
+		} }, (view) => {
+			try {
+				const host = this.ctx;
+				const core = host.envCore ?? host.get?.("envCore");
+				const keys = [view.request?.runtimeId, view.request?.version].filter((value) => typeof value === "string" && value.length > 0);
+				core?.recordFailure?.({
+					source: "runtime-job",
+					op: `job:${view.kind}`,
+					code: view.error?.code ?? "E_PROVIDER_FAILED",
+					message: view.error?.message ?? `background job ${view.id} failed`,
+					...keys.length > 0 ? { keys } : {}
+				});
+			} catch {}
+		});
 		this.loaded = this.loadDoc();
 	}
 	/**
@@ -4761,6 +4812,21 @@ var EnvRuntimeService = class extends Service {
 	/** Last persistence failure, surfaced through `runtime_job list`. */
 	persistenceWarning() {
 		return this.persistenceFailure;
+	}
+	/** Values-free runtime health snapshot consumed by the panel `/health` route. */
+	healthSnapshot() {
+		const jobs = this.jobs.list();
+		const failure = this.persistenceFailure ? sanitizeDiagnosticText(this.persistenceFailure, 240) : void 0;
+		return {
+			status: failure ? "degraded" : "ok",
+			...failure ? { persistenceFailure: failure } : {},
+			jobs: {
+				total: jobs.length,
+				running: jobs.filter((job) => job.status === "running").length,
+				failed: jobs.filter((job) => job.status === "failed").length,
+				interrupted: jobs.filter((job) => job.status === "interrupted").length
+			}
+		};
 	}
 	/** Cancel any pending or in-flight save retry chain before conflict actions. */
 	cancelSaveRetry() {

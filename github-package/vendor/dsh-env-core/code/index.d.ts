@@ -13,7 +13,9 @@ export type { HostCapability, HostContractReport, HostTier } from "./host-contra
 export { describeLaunchEnvironment } from "./launch-env.js";
 export type { DescribeLaunchEnvironmentOptions, LaunchEnvironmentKeyView, LaunchEnvironmentSnapshotLike, LaunchEnvironmentSource, LaunchEnvironmentUnavailableReason, LaunchEnvironmentView, } from "./launch-env.js";
 export { currentSession, runWithSession } from "./session.js";
-export type { Config as EnvConfig, EnvServiceDeps, ProjectWatchView, ResolveView, } from "./service.js";
+export type { Config as EnvConfig, CoreHealthStatus, CoreHealthView, EnvServiceDeps, ProjectWatchView, ResolveView, } from "./service.js";
+export { CoreDiagnostics, FileDiagnosticSink, createTraceId, isTraceId, normalizeTraceId, sanitizeDiagnosticText, } from "./diagnostics.js";
+export type { DiagnosticEntry, DiagnosticInput, DiagnosticLevel, DiagnosticsFileSink, DiagnosticsOptions, DiagnosticsSummary, FailureAuditInput, FailureAuditRecord, } from "./diagnostics.js";
 export { EnvError, ErrorCode, isEnvError } from "./errors.js";
 export type { EnvErrorOptions } from "./errors.js";
 export { DIAGNOSTIC_CODES } from "./types.js";

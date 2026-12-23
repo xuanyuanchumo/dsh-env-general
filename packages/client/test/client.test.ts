@@ -1,7 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Context } from "@deepseek-ai/cordis";
 import { buildOverview, createRoutes, invokeTool, type ToolFace } from "../src/index.js";
-import { abortableDelay, apiUrl, createApiClient, sessionIdFromBase } from "../src/client/api.js";
+import {
+  ApiError,
+  abortableDelay,
+  apiUrl,
+  createApiClient,
+  sessionIdFromBase,
+} from "../src/client/api.js";
+import { errorText } from "../src/client/types.js";
 import { runtimeUseArgs } from "../src/client/runtime-use.js";
 
 const calls: Array<{ name: string; args: unknown }> = [];
@@ -628,5 +635,39 @@ describe("api client", () => {
       fetch: async () => new Response(JSON.stringify([1, 2]), { status: 200 }),
     });
     await expect(arrayApi.request("/api/x")).rejects.toThrow("非对象");
+  });
+
+  it("preserves trace ids from API errors and keeps code/trace in errorText", async () => {
+    const errorApi = createApiClient({
+      base: () => "https://host.example/",
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            ok: false,
+            error: {
+              code: "E_UNSAFE_WRITE",
+              message: "protected key refused",
+              details: { field: "PATH", traceId: "9f3c2a1b" },
+            },
+          }),
+          { status: 400 },
+        ),
+    });
+    let caught: unknown;
+    try {
+      await errorApi.request("/api/x");
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(ApiError);
+    expect(caught).toMatchObject({
+      code: "E_UNSAFE_WRITE",
+      details: { field: "PATH", traceId: "9f3c2a1b" },
+      traceId: "9f3c2a1b",
+    });
+    expect(errorText(caught)).toBe("protected key refused [E_UNSAFE_WRITE, trace 9f3c2a1b]");
+    // Formatting is idempotent for already-decorated messages.
+    expect(errorText(new Error(errorText(caught)))).toBe(errorText(caught));
+    expect(errorText(new Error("plain"))).toBe("plain");
   });
 });

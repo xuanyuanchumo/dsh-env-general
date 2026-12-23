@@ -124,9 +124,12 @@ function runProcessProbe(file: string, args: string[]): Promise<string> {
 async function windowsProcessStartedAt(pid: number): Promise<number | undefined> {
   const root = process.env.SystemRoot ?? "C:\\Windows";
   const shell = join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  // .NET Process.StartTime reads the kernel start timestamp directly and avoids
+  // the cold CIM/WMI session overhead that can exceed the probe budget on busy
+  // Windows hosts; access errors still degrade to `undefined` (conservative).
   const command =
-    `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction Stop; ` +
-    `if ($p) { $p.CreationDate.ToUniversalTime().ToString("o") }`;
+    `$p = [System.Diagnostics.Process]::GetProcessById(${pid}); ` +
+    `if ($p) { $p.StartTime.ToUniversalTime().ToString("o") }`;
   const stdout = await runProcessProbe(shell, [
     "-NoLogo",
     "-NoProfile",
