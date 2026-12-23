@@ -368,7 +368,7 @@ describe("core diagnostics and failure audit", () => {
       await core.dispose();
       await stopChild(child);
     }
-  });
+  }, 20_000);
 
   it("reports degraded health when initialization fails for a non-lock reason", async () => {
     const dir = await tempDir();

@@ -1969,7 +1969,7 @@ async function windowsProcessStartedAt(pid) {
 		"-NoProfile",
 		"-NonInteractive",
 		"-Command",
-		`$p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction Stop; if ($p) { $p.CreationDate.ToUniversalTime().ToString("o") }`
+		`$p = [System.Diagnostics.Process]::GetProcessById(${pid}); if ($p) { $p.StartTime.ToUniversalTime().ToString("o") }`
 	]);
 	const startedAt = Date.parse(stdout.trim());
 	return Number.isFinite(startedAt) ? startedAt : void 0;

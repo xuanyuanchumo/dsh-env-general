@@ -19,6 +19,7 @@
 ### Fixed
 
 - 修复面板路由本地校验失败（非布尔 enabled、缺 name、非法 args/choices/action、未知工具）误用普通 `Error` 导致响应缺少稳定错误码与追踪 id 的问题，统一归类为 `E_VALUE_INVALID` 或 `E_STATE_INCONSISTENT`。
+- 将 Windows 单写者锁 PID 启动时间探测从 PowerShell CIM/WMI 查询优化为 .NET `Process.GetProcessById(pid).StartTime`，避免繁忙 Windows 主机上 WMI 冷启动超过 5 秒探测预算而退化为保守判活；R39 诊断锁态测试显式设置 20 秒超时，消除 CI 并发负载下的超时波动。
 - 修复诊断落盘异常（包括 `getSink` 抛错、日志裁剪失败）可能逃逸到健康检查或写链的问题；所有诊断路径失败均降级记录到有界错误环并保持业务/健康响应可用，`summary()` 不再抛错。
 - 控制字符清洗改为按码点扫描，避免 `no-control-regex` 告警并同时处理 `U+007F/U+2028/U+2029`。
 
