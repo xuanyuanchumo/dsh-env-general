@@ -6,7 +6,7 @@
 
 DeepSeek Harness（DSH）的统一环境与运行时管理器。用一个插件管理六层作用域的环境变量，以及 Node、npm、pnpm、Python、Java、Maven、Go、Rust 等运行时的版本安装与切换。
 
-> 当前状态：**v0.9.90 单写者锁 PID 复用自愈与宿主非致命降级迭代版（R37；当前 npm/GitHub 已发布版本仍为 v0.9.84）**。R37 针对用户升级后遇到的 DeepSeek Harness 启动崩溃：`acquireDataDirOwner` 发现 `.dsh-env.owner` 记录的 pid 48948 仍存活而抛出 `E_STATE_LOCKED`，但核查发现该 pid 已被系统复用为 `ZFGameBrowser.exe`（创建时间比记录晚 2 小时 33 分），且 `core` 插件 `apply()` 直接返回 `service.ready()`，DSH 将插件加载失败视为 fatal，整个桌面应用无法启动。优化：① `packages/core/src/owner.ts` 新增 OS 进程创建时间探测 `probeProcessStartedAt`（Windows PowerShell/CIM、Linux `/proc`、其它 POSIX `ps`，5 秒超时、4 KiB 上限），判 stale 时比较真实创建时间与记录 `startedAt`（5 秒容差），PID 被无关进程复用时自动删除陈旧标记并接管；探测失败/超时/权限不足时保守判活，绝不误抢活锁；② `packages/core/src/index.ts` 的 `apply()` 仅捕获 `E_STATE_LOCKED`：记录告警后 resolve，让 DSH 宿主继续启动，`envCore` 保持未初始化，工具/面板统一 fail-closed 返回 `E_STATE_LOCKED`；其它初始化错误仍原样抛出；③ 新增 core 5 例测试（真实子进程 PID 复用接管、OS 探测正/负向、探测不可用保守判活、5 秒容差边界、真实 live holder 下 `apply()` 非致命且 `envCore.ready()` 仍拒绝），并用构建产物对真实崩溃记录在临时目录复现自动接管；已按 token 校验清理本机陈旧标记（未误伤任何 DSH 进程）。安全模型与残余风险见 [审计报告 §145](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)（R36 见 §144）。宿主复核仍为 0.3.0-rc.4，无新增破坏性变更，`engines.dsh` 保持 `>=0.2.3-alpha.2` 下限-only、不设上界，44 工具与 UI 工具数量不变。验证：Windows 与 Linux VM 的 `pnpm gate` 均通过（1354 测试 / 107 文件，文档硬数字同步）；沙箱 E2E 97/97、工具卡片 17/17、真机只读 24/24、DSH 0.3.0-rc.4 打包装配 4/4（`dsh-env-client@0.9.90`、六作用域）、首屏 `errors=0`、PATH 热传播 Windows/Linux 各 6/6。
+> 当前状态：**v0.9.91 统一诊断日志、失败审计、健康检查与错误追踪迭代版（R39；当前 npm/GitHub 已发布版本仍为 v0.9.84）**。R39 补齐日志与错误体系缺口：① `packages/core/src/diagnostics.ts` 新增 `CoreDiagnostics` 与 `FileDiagnosticSink`，内存日志环 200/失败 50/错误 10、异步队列 200、每批 100 行、1s–60s 指数退避（timer `unref()`）、写链永不 reject；日志落盘 `<dataDir>/logs/plugin-YYYY-MM-DD.ndjson`（保留最新 7 个日文件）、失败审计落 `<dataDir>/audit/failures-YYYY-MM.ndjson`（仅元数据与键名，绝不记录变量值）；② `EnvService.healthSnapshot()`、`EnvRuntimeService.healthSnapshot()` 与 `/api/dsh-env/health` 增量输出 `ok|degraded|locked`、审计归档/诊断落盘/任务摘要，`env_diagnose` 增量返回 `health/failures/logs`；③ 工具包装器、HTTP 路由与运行时后台任务统一失败审计与 `traceId`（优先复用宿主 `exec.callId`，否则 16 位十六进制），`EnvError.details.traceId` 幂等合并，面板 `ApiError`/`errorText` 与反馈诊断展示 `[code, trace <id>]`，不复制原始错误或敏感值；④ 脱敏折叠控制字符并遮蔽 Bearer 与常见 `key[:=]value` 密文，诊断文件父目录 `0700`/新文件 `0600`、路径段白名单防穿越；显式注入 store 默认不落盘诊断（`persistDiagnostics:true` 可开启），核心 disposer 仍同步且仅清理 timer/等待在途写入，不拖住宿主 teardown。同步补齐 docs 错误码表与 `traceId` 语义，安全与残余边界见 [审计报告 §147](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)（R38 见 §146、R37 见 §145）。宿主复核仍为 0.3.0-rc.4，无新增破坏性变更，`engines.dsh` 保持 `>=0.2.3-alpha.2` 下限-only、不设上界，44 工具与成功结果 schema 不变。验证：1382 测试 / 109 文件（Windows 执行 1377 通过 + 5 skip），Windows/Linux `pnpm gate` 与沙箱/工具卡片/首屏/真机/打包/PATH 热传播 E2E 回执见 [测试报告 §2.109](./docs/testing/00-测试报告.md)。
 >
 > 历史 npm 包说明：`dsh-env-core/system/runtime/tools/client` 五个 0.9.4 实现层包与 `dsh-env-general@0.9.4` 已 `deprecate` 并指向 `dsh-env-general@latest`。npm 自服务 `unpublish` 对超过 72 小时且存在 dependents/周下载 >300 的包返回 422 `{"success":false}`；本轮已通过网页登录 + WebAuthn 2FA 实测确认该策略阻塞；2026-12-16 已由账号所有者通过 npm support 表单提交删除请求并收到受理提示，等待 npm 邮件回复（见审计报告 §117.3），不会绕过 registry 策略。
 
@@ -32,7 +32,7 @@ DSH 的 profile、项目与会话各自有环境需求，但环境变量和运�
 | 运行时   | 适配器模式：native / nvm / sdkman / pyenv / gvm / rustup，统一 `list / install / remove / use / detect`；一个主安装根加多个只读附加根、每版本安装路径可见，切换写 home + 辅助变量 + PATH，PATH 分段探测、版本识别与冲突标记、读回校验与自动回滚 |
 | 密钥     | `ref` 值只存 vault refId，明文由 `ctx.credentials` 在写入/导出/显示时短暂解析                                                                                                                                                                   |
 | 前端     | 左侧边栏「环境与运行时」入口；同源回环 API，只转发已注册工具；PATH 页签可勾选探测来源                                                                                                                                                           |
-| 测试     | 1354 个单元/集成测试 + 五包覆盖率阈值；真实 Chrome 首屏基准 + 沙箱 E2E + 真实 Web 工具卡片 E2E + 真机只读校验 + PATH 热传播子进程 E2E + 打包产物装配 |
+| 测试     | 1382 个单元/集成测试 + 五包覆盖率阈值；真实 Chrome 首屏基准 + 沙箱 E2E + 真实 Web 工具卡片 E2E + 真机只读校验 + PATH 热传播子进程 E2E + 打包产物装配 |
 | 版本     | 根目录 `VERSION` 单一来源，`pnpm version:check` 校验全部包                                                                                                                                                                                      |
 | 技术栈   | Vite+ 单链 + Node 24 + TypeScript 7 + Vitest 5                                                                                                                                                                                                  |
 
@@ -47,7 +47,7 @@ DSH 的 profile、项目与会话各自有环境需求，但环境变量和运�
 - [数据与存储设计](./docs/design/05-数据与存储设计.md)
 - [接口契约](./docs/design/06-接口契约.md)
 - [测试与验收](./docs/design/07-测试与验收.md) ｜ [实施计划](./docs/design/08-实施计划.md)
-- [实现说明（v0.9.90）](./docs/implementation/00-实现说明.md)
+- [实现说明（v0.9.91）](./docs/implementation/00-实现说明.md)
 - [终端环境与 Shell 兼容研究](./docs/research/09-终端环境与Shell兼容研究.md)
 - [一致性审计与优化建议](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)
 - 参考项目研究：[XuanSysEnv 研究](./docs/research/00-项目研究总览.md)
@@ -82,8 +82,8 @@ packages/
 pnpm install
 pnpm engine:check     # Node >=24.11.0；gate 首步也会执行
 pnpm -r run check     # 每个包格式 + Lint + 类型
-pnpm -r run test      # 1354 个测试
-pnpm test:coverage    # 1354 个测试 + 分包含覆盖率阈值
+pnpm -r run test      # 1382 个测试
+pnpm test:coverage    # 1382 个测试 + 分包含覆盖率阈值
 pnpm eol:check        # 校验 LF；.bat/.cmd 允许 CRLF
 pnpm docs:check       # 对照覆盖率和测试数，校验文档硬数字
 pnpm -r run build     # vp pack + tsc 声明

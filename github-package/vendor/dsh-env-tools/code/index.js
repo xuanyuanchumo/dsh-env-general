@@ -1,5 +1,5 @@
 import Schema from "@deepseek-ai/schemastery";
-import { EnvError, ErrorCode, configureSettings, createEntry, defaultDataDir, describeLaunchEnvironment, diffScopeWithOs, formatEnvExport, isPathKey, keyId, liveConfig, runWithSession, toDotenv, updateOwnVolatileSettings, validateKey } from "dsh-env-core";
+import { EnvError, ErrorCode, configureSettings, createEntry, createTraceId, defaultDataDir, describeLaunchEnvironment, diffScopeWithOs, formatEnvExport, isEnvError, isPathKey, isTraceId, keyId, liveConfig, runWithSession, toDotenv, updateOwnVolatileSettings, validateKey } from "dsh-env-core";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { defineTool } from "@deepseek-ai/dsh-tools";
@@ -134,6 +134,72 @@ function runtimeOf(ctx) {
 	const runtime = ctx.envRuntime;
 	if (!runtime) throw new EnvError(ErrorCode.stateInconsistent, "envRuntime service is not available");
 	return runtime;
+}
+/** Reuse the host call id as trace id when it is log-safe, else generate one. */
+function traceIdForCall(exec) {
+	const callId = exec?.callId;
+	return isTraceId(callId) ? callId : createTraceId();
+}
+/** Read a trace id already attached to an error (details first, then own field). */
+function traceIdOfError(error) {
+	if (!error || typeof error !== "object") return void 0;
+	const value = error;
+	if (isTraceId(value.traceId)) return value.traceId;
+	if (value.details && typeof value.details === "object" && !Array.isArray(value.details)) {
+		const nested = value.details.traceId;
+		if (isTraceId(nested)) return nested;
+	}
+}
+/**
+* Attach a trace id to an error without changing its stable code/message.
+* `EnvError` is cloned so `details` stays immutable; other extensible errors
+* receive an own `traceId` field. Unknown primitives are returned untouched.
+*/
+function attachTraceId(error, traceId) {
+	if (isEnvError(error)) {
+		if (traceIdOfError(error)) return error;
+		const base = error.details;
+		const details = base && typeof base === "object" && !Array.isArray(base) ? {
+			...base,
+			traceId
+		} : base !== void 0 ? {
+			traceId,
+			detail: base
+		} : { traceId };
+		return new EnvError(error.code, error.message, {
+			cause: error.cause ?? error,
+			details
+		});
+	}
+	if (error && typeof error === "object" && Object.isExtensible(error)) {
+		if (!traceIdOfError(error)) try {
+			error.traceId = traceId;
+		} catch {}
+	}
+	return error;
+}
+/**
+* Extract only non-value metadata from tool arguments for failure audit:
+* scope and key names, never `value`, `lines`, commands or secrets.
+*/
+function failureFields(args) {
+	if (!args || typeof args !== "object" || Array.isArray(args)) return {};
+	const record = args;
+	const keys = [];
+	const pushKey = (value) => {
+		if (typeof value === "string" && value.trim().length > 0) keys.push(value);
+	};
+	const scope = typeof record.scope === "string" ? record.scope : void 0;
+	pushKey(record.key);
+	pushKey(record.name);
+	if (Array.isArray(record.keys)) for (const key of record.keys) pushKey(key);
+	if (Array.isArray(record.changes)) {
+		for (const change of record.changes) if (change && typeof change === "object" && !Array.isArray(change)) pushKey(change.key);
+	}
+	return {
+		...scope !== void 0 ? { scope } : {},
+		...keys.length > 0 ? { keys } : {}
+	};
 }
 // src/shell-env.ts
 /** Contributor name registered with `ctx.shellEnv`. */
@@ -1512,7 +1578,7 @@ function envTools(ctx, options, shellEnv) {
 		}),
 		defineTool({
 			name: "env_diagnose",
-			description: "Report shadowed keys, case collisions, PATH duplicates, missing paths and runtime PATH version conflicts (C_ver). With fix=true, stage a plan that removes case duplicates and dangling PATH segments.",
+			description: "Report shadowed keys, case collisions, PATH duplicates, missing paths, runtime PATH version conflicts (C_ver), engine health and recent failure/diagnostic summaries. With fix=true, stage a plan that removes case duplicates and dangling PATH segments.",
 			parameters: {
 				scope: {
 					type: "string",
@@ -1571,10 +1637,22 @@ function envTools(ctx, options, shellEnv) {
 				} catch {
 					host = void 0;
 				}
+				let health;
+				let failures;
+				let logs;
+				try {
+					const capability = core;
+					health = typeof capability.healthSnapshot === "function" ? capability.healthSnapshot() : void 0;
+					failures = typeof capability.recentFailures === "function" ? capability.recentFailures(10) : void 0;
+					logs = typeof capability.recentDiagnostics === "function" ? capability.recentDiagnostics(10) : void 0;
+				} catch {}
 				return asJson({
 					diagnostics,
 					runtime: runtimeView,
 					host,
+					health,
+					failures,
+					logs,
 					plan: repair?.plan ? {
 						planId: repair.plan.id,
 						diff: repair.plan.diff,
@@ -3189,7 +3267,29 @@ function apply(ctx, config) {
 			...definition,
 			execute(args, exec) {
 				const session = exec.agent?.session;
-				return runWithSession(session && typeof session === "object" ? session : void 0, () => execute(args, exec));
+				const traceId = traceIdForCall(exec);
+				return runWithSession(session && typeof session === "object" ? session : void 0, async () => {
+					try {
+						return await execute(args, exec);
+					} catch (error) {
+						const code = isEnvError(error) ? error.code : typeof error?.code === "string" ? String(error.code) : ErrorCode.providerFailed;
+						const message = error instanceof Error ? error.message : String(error);
+						const fields = failureFields(args);
+						try {
+							optionalCore(ctx)?.recordFailure?.({
+								traceId,
+								source: "tool",
+								op: definition.name,
+								code,
+								message,
+								...fields.scope !== void 0 ? { scope: fields.scope } : {},
+								...fields.keys ? { keys: fields.keys } : {},
+								level: code === ErrorCode.aborted ? "info" : "warn"
+							});
+						} catch {}
+						throw attachTraceId(error, traceId);
+					}
+				});
 			}
 		};
 	};
@@ -3200,6 +3300,10 @@ function apply(ctx, config) {
 			for (const dispose of disposers) dispose();
 		};
 	});
+}
+function optionalCore(ctx) {
+	const host = ctx;
+	return host.envCore ?? host.get?.("envCore");
 }
 function liveCore(ctx) {
 	const host = ctx;

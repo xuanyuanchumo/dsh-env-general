@@ -35,4 +35,40 @@ describe("feedback diagnostics", () => {
     expect(url.searchParams.get("body")).toContain("### Problem to solve");
     expect(url.searchParams.get("body")).toContain("- Locale: en");
   });
+
+  it("adds a values-free health summary and only the code/trace id of the last error", () => {
+    const text = feedbackDiagnostics({
+      ...context,
+      health: {
+        status: "degraded",
+        state: "locked",
+        warnings: 2,
+        failures: 3,
+        runtimeStatus: "degraded",
+        lastErrorCode: "E_STATE_LOCKED",
+        lastErrorTraceId: "9f3c2a1b",
+      },
+      lastError: "protected key refused [E_UNSAFE_WRITE, trace 9f3c2a1b]",
+    });
+    expect(text).toContain(
+      "- Health: status=degraded, state=locked, warnings=2, recentFailures=3, runtime=degraded",
+    );
+    expect(text).toContain("- Last error: E_UNSAFE_WRITE, trace 9f3c2a1b");
+    expect(text).not.toContain("protected key refused");
+  });
+
+  it("falls back to the health last-failure fields when no UI error is present", () => {
+    const text = feedbackDiagnostics({
+      ...context,
+      health: {
+        status: "degraded",
+        lastErrorCode: "E_FS_WRITE_FAILED",
+        lastErrorTraceId: "abc123",
+      },
+      lastError: "unformatted error text should not be copied",
+    });
+    expect(text).toContain("- Health: status=degraded");
+    expect(text).toContain("- Last error: E_FS_WRITE_FAILED, trace abc123");
+    expect(text).not.toContain("unformatted error text");
+  });
 });

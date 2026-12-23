@@ -3,7 +3,7 @@ import { readFileSync, watch } from "node:fs";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import Schema from "@deepseek-ai/schemastery";
-import { configureSettings, liveConfig } from "dsh-env-core";
+import { EnvError, ErrorCode, configureSettings, createTraceId, isTraceId, liveConfig, sanitizeDiagnosticText } from "dsh-env-core";
 // src/change-feed.ts
 /**
 * Cross-process change feed for the panel.
@@ -579,12 +579,24 @@ function conditionalJson(req, res, data) {
 	}
 	json(res, 200, body, { etag: tag });
 }
-function errorBody(error) {
+/** Extract a trace id already attached by the tool wrapper, if any. */
+function traceIdFromError(error) {
+	if (!error || typeof error !== "object") return void 0;
 	const value = error;
+	if (isTraceId(value.traceId)) return value.traceId;
+	if (value.details && typeof value.details === "object" && !Array.isArray(value.details)) {
+		const nested = value.details.traceId;
+		if (isTraceId(nested)) return nested;
+	}
+}
+function errorBody(error, traceId) {
+	const value = error;
+	const trace = traceId ?? traceIdFromError(error);
 	return {
 		code: typeof value?.code === "string" ? value.code : "E_CLIENT_FAILED",
 		message: typeof value?.message === "string" ? value.message : String(error),
-		...value?.details === void 0 ? {} : { details: value.details }
+		...value?.details === void 0 ? {} : { details: value.details },
+		...trace === void 0 ? {} : { traceId: trace }
 	};
 }
 /**
@@ -713,9 +725,9 @@ function isNamedProjectScope(value) {
 }
 /** Invoke one of the plugin's registered tools by its wire name. */
 async function invokeTool(tools, toolName, args, signal) {
-	if (!TOOL_NAMES.has(toolName)) throw new Error(`tool is not exposed by the panel: ${toolName}`);
+	if (!TOOL_NAMES.has(toolName)) throw new EnvError(ErrorCode.valueInvalid, `tool is not exposed by the panel: ${toolName}`);
 	const tool = tools.get?.(toolName);
-	if (!tool?.execute) throw new Error(`tool is not registered: ${toolName}`);
+	if (!tool?.execute) throw new EnvError(ErrorCode.stateInconsistent, `tool is not registered: ${toolName}`);
 	return tool.execute(args, {
 		signal: signal ?? AbortSignal.timeout(6e4),
 		callId: randomUUID()
@@ -1145,6 +1157,35 @@ function createRoutes(ctx, config, lifecycle) {
 		if (id && co?.runInSession) return co.runInSession(id, run);
 		return Promise.resolve().then(run);
 	};
+	/**
+	* Build one structured failure response. Errors that already carry a trace
+	* id (from the tool wrapper) were audited at their source; local validation
+	* and HTTP failures are appended here exactly once.
+	*/
+	const recordRouteFailure = (op, error, traceId) => {
+		try {
+			const co = liveCore();
+			if (typeof co?.recordFailure !== "function") return;
+			const code = error?.code ?? (error instanceof EnvError ? error.code : ErrorCode.providerFailed);
+			co.recordFailure({
+				traceId,
+				source: "http",
+				op,
+				code: typeof code === "string" && code.length > 0 ? code : ErrorCode.providerFailed,
+				message: error instanceof Error ? error.message : String(error),
+				level: code === ErrorCode.aborted ? "info" : "warn"
+			});
+		} catch {}
+	};
+	const sendFailure = (res, error, status, op) => {
+		const existing = traceIdFromError(error);
+		const traceId = existing ?? createTraceId();
+		if (existing === void 0) recordRouteFailure(op, error, traceId);
+		if (!res.destroyed) json(res, status, {
+			ok: false,
+			error: errorBody(error, traceId)
+		});
+	};
 	return [
 		{
 			kind: "exact",
@@ -1152,19 +1193,79 @@ function createRoutes(ctx, config, lifecycle) {
 			auth: "anonymous",
 			handler: (req, res) => {
 				if (!guard(req, res, "GET", config)) return;
+				const traceId = createTraceId();
+				const warnings = [];
+				const co = liveCore();
+				const rt = liveRuntime();
 				let host;
 				try {
-					host = liveCore()?.hostContract?.();
-				} catch {
+					host = co?.hostContract?.();
+				} catch (error) {
 					host = void 0;
+					warnings.push("host capability probe unavailable");
+					try {
+						co?.recordDiagnostic?.({
+							level: "warn",
+							event: "health.host_probe_failed",
+							source: "http",
+							traceId,
+							message: sanitizeDiagnosticText(error instanceof Error ? error.message : String(error))
+						});
+					} catch {}
 				}
+				let coreHealth;
+				try {
+					coreHealth = typeof co?.healthSnapshot === "function" ? co.healthSnapshot() : void 0;
+				} catch (error) {
+					warnings.push("core health snapshot unavailable");
+					try {
+						co?.recordDiagnostic?.({
+							level: "warn",
+							event: "health.core_snapshot_failed",
+							source: "http",
+							traceId,
+							message: sanitizeDiagnosticText(error instanceof Error ? error.message : String(error))
+						});
+					} catch {}
+				}
+				for (const warning of coreHealth?.warnings ?? []) warnings.push(warning);
+				let runtimeHealth;
+				try {
+					runtimeHealth = typeof rt?.healthSnapshot === "function" ? rt.healthSnapshot() : void 0;
+				} catch (error) {
+					warnings.push("runtime health snapshot unavailable");
+					try {
+						co?.recordDiagnostic?.({
+							level: "warn",
+							event: "health.runtime_snapshot_failed",
+							source: "http",
+							traceId,
+							message: sanitizeDiagnosticText(error instanceof Error ? error.message : String(error))
+						});
+					} catch {}
+				}
+				if (runtimeHealth?.persistenceFailure) warnings.push(`runtime persistence: ${runtimeHealth.persistenceFailure}`);
+				let status = coreHealth?.status === "locked" ? "locked" : coreHealth?.status === "degraded" ? "degraded" : "ok";
+				if (status === "ok" && (runtimeHealth?.status === "degraded" || warnings.length > 0)) status = "degraded";
+				const safeWarnings = [...new Set(warnings.map((item) => sanitizeDiagnosticText(item, 240)))].filter((item) => item.length > 0).slice(0, 12);
 				json(res, 200, {
 					ok: true,
 					data: {
 						name,
 						version: VERSION,
 						platform: process.platform,
-						host
+						host,
+						status,
+						degraded: status !== "ok",
+						ready: coreHealth?.ready ?? true,
+						state: coreHealth?.state ?? (co ? "unknown" : "absent"),
+						warnings: safeWarnings,
+						auditArchiveErrors: coreHealth?.auditArchive?.errors ?? [],
+						auditArchive: coreHealth?.auditArchive,
+						failures: coreHealth?.diagnostics?.recentFailures ?? 0,
+						lastFailure: coreHealth?.diagnostics?.lastFailure,
+						runtime: runtimeHealth,
+						traceId
 					}
 				});
 			}
@@ -1182,17 +1283,14 @@ function createRoutes(ctx, config, lifecycle) {
 							data: await buildMachineStatus(ctx)
 						});
 					} catch (error) {
-						json(res, 500, {
-							ok: false,
-							error: errorBody(error)
-						});
+						sendFailure(res, error, 500, "http:GET /api/dsh-env/machine");
 					}
 					return;
 				}
 				if (!guard(req, res, "POST", config)) return;
 				try {
 					const body = JSON.parse(await readBody(req, panelBodyLimit(config.maxBodyBytes)));
-					if (typeof body.enabled !== "boolean") throw new Error("enabled must be a boolean");
+					if (typeof body.enabled !== "boolean") throw new EnvError(ErrorCode.valueInvalid, "enabled must be a boolean");
 					const core = coreOf(ctx);
 					const system = systemOf(ctx);
 					if (!core?.setMachineWriteEnabled || !system?.isElevated) {
@@ -1244,10 +1342,7 @@ function createRoutes(ctx, config, lifecycle) {
 						data: await buildMachineStatus(ctx)
 					});
 				} catch (error) {
-					json(res, requestErrorStatus(error), {
-						ok: false,
-						error: errorBody(error)
-					});
+					sendFailure(res, error, requestErrorStatus(error), "http:POST /api/dsh-env/machine");
 				}
 			}
 		},
@@ -1278,10 +1373,7 @@ function createRoutes(ctx, config, lifecycle) {
 						stamp
 					})));
 				} catch (error) {
-					json(res, 500, {
-						ok: false,
-						error: errorBody(error)
-					});
+					sendFailure(res, error, 500, "http:GET /api/dsh-env/overview");
 				}
 			}
 		},
@@ -1302,10 +1394,7 @@ function createRoutes(ctx, config, lifecycle) {
 						runtimeId: url.searchParams.get("runtimeId") ?? void 0
 					})));
 				} catch (error) {
-					json(res, 500, {
-						ok: false,
-						error: errorBody(error)
-					});
+					sendFailure(res, error, 500, "http:GET /api/dsh-env/paths");
 				}
 			}
 		},
@@ -1329,10 +1418,7 @@ function createRoutes(ctx, config, lifecycle) {
 						system: systemOf(ctx)
 					})));
 				} catch (error) {
-					json(res, 500, {
-						ok: false,
-						error: errorBody(error)
-					});
+					sendFailure(res, error, 500, "http:GET /api/dsh-env/os");
 				}
 			}
 		},
@@ -1345,9 +1431,9 @@ function createRoutes(ctx, config, lifecycle) {
 				const abort = requestAbortSignal(req, res, panelTimeoutMs(config.timeoutMs));
 				try {
 					const body = JSON.parse(await readBody(req, panelBodyLimit(config.maxBodyBytes)));
-					if (typeof body.name !== "string") throw new Error("name is required");
+					if (typeof body.name !== "string") throw new EnvError(ErrorCode.valueInvalid, "name is required");
 					const args = body.args === void 0 ? {} : body.args;
-					if (args === null || typeof args !== "object" || Array.isArray(args)) throw new Error("args must be an object");
+					if (args === null || typeof args !== "object" || Array.isArray(args)) throw new EnvError(ErrorCode.valueInvalid, "args must be an object");
 					const data = await inSession(req, () => invokeTool(tools, body.name, args, abort.signal));
 					overviewCache.clear();
 					if (!res.destroyed) json(res, 200, {
@@ -1355,10 +1441,7 @@ function createRoutes(ctx, config, lifecycle) {
 						data
 					});
 				} catch (error) {
-					if (!res.destroyed) json(res, requestErrorStatus(error), {
-						ok: false,
-						error: errorBody(error)
-					});
+					sendFailure(res, error, requestErrorStatus(error), "http:POST /api/dsh-env/tool");
 				} finally {
 					abort.dispose();
 				}
@@ -1373,11 +1456,15 @@ function createRoutes(ctx, config, lifecycle) {
 				const url = new URL(req.url ?? "/", "http://localhost");
 				const cursor = Number(url.searchParams.get("cursor") ?? "0");
 				if (!Number.isSafeInteger(cursor) || cursor < 0) {
+					const traceId = createTraceId();
+					const invalid = new EnvError(ErrorCode.valueInvalid, "cursor must be a non-negative integer");
+					recordRouteFailure("http:GET /api/dsh-env/changes", invalid, traceId);
 					json(res, 400, {
 						ok: false,
 						error: {
 							code: "E_VALUE_INVALID",
-							message: "cursor must be a non-negative integer"
+							message: invalid.message,
+							traceId
 						}
 					});
 					return;
@@ -1448,24 +1535,21 @@ function createRoutes(ctx, config, lifecycle) {
 						await rt.discardConfigChanges();
 						data = { discarded: true };
 					} else if (body.action === "resolve") {
-						if (!body.choices || typeof body.choices !== "object" || Array.isArray(body.choices)) throw new Error("choices must be an object");
+						if (!body.choices || typeof body.choices !== "object" || Array.isArray(body.choices)) throw new EnvError(ErrorCode.valueInvalid, "choices must be an object");
 						const choices = Object.create(null);
 						for (const [path, value] of Object.entries(body.choices)) {
-							if (value !== "mine" && value !== "disk") throw new Error(`invalid conflict choice for ${path}`);
+							if (value !== "mine" && value !== "disk") throw new EnvError(ErrorCode.valueInvalid, `invalid conflict choice for ${path}`);
 							choices[path] = value;
 						}
 						data = await rt.resolveConfigConflict(choices);
-					} else throw new Error("action must be resolve or discard");
+					} else throw new EnvError(ErrorCode.valueInvalid, "action must be resolve or discard");
 					overviewCache.clear();
 					if (!res.destroyed) json(res, 200, {
 						ok: true,
 						data
 					});
 				} catch (error) {
-					if (!res.destroyed) json(res, requestErrorStatus(error), {
-						ok: false,
-						error: errorBody(error)
-					});
+					sendFailure(res, error, requestErrorStatus(error), "http:POST /api/dsh-env/conflict");
 				} finally {
 					abort.dispose();
 				}
@@ -1489,4 +1573,4 @@ function apply(ctx, config) {
 		};
 	}, "dsh-env-client: routes");
 }
-export { Config, apply, buildEffectiveEntries, buildOsView, buildOverview, buildPaths, createRoutes, inject, invokeTool, name, panelBodyLimit, panelTimeoutMs, requestAbortSignal };
+export { Config, apply, buildEffectiveEntries, buildOsView, buildOverview, buildPaths, createRoutes, inject, invokeTool, name, panelBodyLimit, panelTimeoutMs, requestAbortSignal, traceIdFromError };

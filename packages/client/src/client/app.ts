@@ -1163,6 +1163,7 @@ export function createApp(ui: Ui, parts: ClientParts) {
             version: data?.version,
             platform: data?.platform,
             scope,
+            lastError: error || undefined,
             onClose: () => setModal(null),
             notify,
           })

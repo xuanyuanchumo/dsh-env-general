@@ -186,4 +186,62 @@ describe("runtime service activation", () => {
       code: "E_VERSION_NOT_FOUND",
     });
   });
+
+  it("reports runtime health and audits background job failures through envCore", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-rt-health-"));
+    temporary.push(dataDir);
+    const ctx = new Context();
+    const failures: unknown[] = [];
+    ctx.provide("envCore", {
+      ledger: async () => ({ managed: {} }),
+      recordFailure: (input: unknown) => failures.push(input),
+    } as never);
+    const service = new EnvRuntimeService(ctx, Config({ dataDir, offline: true, runtimes: [] }));
+    const empty = service.healthSnapshot();
+    expect(empty).toMatchObject({
+      status: "ok",
+      jobs: { total: 0, running: 0, failed: 0, interrupted: 0 },
+    });
+
+    const jobs = (
+      service as unknown as {
+        jobs: {
+          start(
+            kind: "install",
+            label: string,
+            runner: (context: { progress(line: string): void }) => Promise<unknown>,
+            request?: { runtimeId?: string; version?: string },
+          ): string;
+          wait(id: string): Promise<unknown>;
+        };
+      }
+    ).jobs;
+    const id = jobs.start(
+      "install",
+      "offline install",
+      async () => {
+        throw Object.assign(new Error("network unreachable"), { code: "E_NETWORK" });
+      },
+      { runtimeId: "node", version: "22.0.0" },
+    );
+    await jobs.wait(id);
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toMatchObject({
+      source: "runtime-job",
+      op: "job:install",
+      code: "E_NETWORK",
+      keys: ["node", "22.0.0"],
+    });
+    expect(service.healthSnapshot()).toMatchObject({
+      status: "ok",
+      jobs: { total: 1, running: 0, failed: 1, interrupted: 0 },
+    });
+
+    (service as unknown as { persistenceFailure?: string }).persistenceFailure =
+      "disk full token=secret-value";
+    const degraded = service.healthSnapshot();
+    expect(degraded.status).toBe("degraded");
+    expect(degraded.persistenceFailure).toContain("token=[redacted]");
+    expect(degraded.persistenceFailure).not.toContain("secret-value");
+  });
 });

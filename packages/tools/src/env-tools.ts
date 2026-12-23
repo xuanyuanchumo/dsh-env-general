@@ -1452,9 +1452,9 @@ export function envTools(
     defineTool({
       name: "env_diagnose",
       description:
-        "Report shadowed keys, case collisions, PATH duplicates, missing paths and runtime PATH " +
-        "version conflicts (C_ver). With fix=true, stage a plan that removes case duplicates and " +
-        "dangling PATH segments.",
+        "Report shadowed keys, case collisions, PATH duplicates, missing paths, runtime PATH " +
+        "version conflicts (C_ver), engine health and recent failure/diagnostic summaries. With " +
+        "fix=true, stage a plan that removes case duplicates and dangling PATH segments.",
       parameters: {
         scope: { type: "string", description: "Scope to inspect. Omit to check every scope." },
         fix: {
@@ -1512,10 +1512,39 @@ export function envTools(
         } catch {
           host = undefined;
         }
+        // Health and bounded diagnostic/failure rings are optional capabilities
+        // so older cores or test doubles keep answering with the base payload.
+        let health: unknown;
+        let failures: unknown;
+        let logs: unknown;
+        try {
+          const capability = core as unknown as {
+            healthSnapshot?: () => unknown;
+            recentFailures?: (limit: number) => unknown;
+            recentDiagnostics?: (limit: number) => unknown;
+          };
+          health =
+            typeof capability.healthSnapshot === "function"
+              ? capability.healthSnapshot()
+              : undefined;
+          failures =
+            typeof capability.recentFailures === "function"
+              ? capability.recentFailures(10)
+              : undefined;
+          logs =
+            typeof capability.recentDiagnostics === "function"
+              ? capability.recentDiagnostics(10)
+              : undefined;
+        } catch {
+          // Diagnostic projections never block the core diagnose result.
+        }
         return asJson({
           diagnostics,
           runtime: runtimeView,
           host,
+          health,
+          failures,
+          logs,
           plan: repair?.plan
             ? { planId: repair.plan.id, diff: repair.plan.diff, actions: repair.actions }
             : repair

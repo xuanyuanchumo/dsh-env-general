@@ -160,6 +160,17 @@ export declare class EnvRuntimeService extends Service {
     discardConfigChanges(): Promise<void>;
     /** Last persistence failure, surfaced through `runtime_job list`. */
     persistenceWarning(): string | undefined;
+    /** Values-free runtime health snapshot consumed by the panel `/health` route. */
+    healthSnapshot(): {
+        status: "ok" | "degraded";
+        persistenceFailure?: string;
+        jobs: {
+            total: number;
+            running: number;
+            failed: number;
+            interrupted: number;
+        };
+    };
     /** Cancel any pending or in-flight save retry chain before conflict actions. */
     private cancelSaveRetry;
     /** Retry a transient save failure with bounded exponential backoff. */

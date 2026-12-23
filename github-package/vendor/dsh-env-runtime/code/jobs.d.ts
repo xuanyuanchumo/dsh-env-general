@@ -25,6 +25,8 @@ export interface RuntimeJobView {
     label: string;
     status: RuntimeJobStatus;
     progress?: string;
+    /** Bounded, sanitized tail of recent progress lines for failure triage. */
+    logTail?: string[];
     result?: unknown;
     error?: {
         code: string;
@@ -45,9 +47,10 @@ export interface RuntimeJobPersistence {
 export declare class RuntimeJobs {
     private readonly retain;
     private readonly persistence?;
+    private readonly onFailure?;
     private readonly records;
     private seq;
-    constructor(retain?: number, persistence?: RuntimeJobPersistence | undefined);
+    constructor(retain?: number, persistence?: RuntimeJobPersistence | undefined, onFailure?: ((view: RuntimeJobView) => void) | undefined);
     /**
      * Repopulate from a previous process. A job still marked `running` is only
      * interrupted when its owner is gone; a live foreign owner keeps it running
@@ -78,5 +81,6 @@ export declare class RuntimeJobs {
     private trim;
     /** Persist the current projection; a storage failure never fails the job. */
     private notify;
+    private notifyFailure;
     private view;
 }

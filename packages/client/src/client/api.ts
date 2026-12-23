@@ -40,7 +40,7 @@ export interface ApiClient {
 
 interface ApiEnvelope {
   ok?: boolean;
-  error?: { code?: string; message?: string; details?: unknown };
+  error?: { code?: string; message?: string; details?: unknown; traceId?: string };
   data?: unknown;
 }
 
@@ -48,12 +48,14 @@ interface ApiEnvelope {
 export class ApiError extends Error {
   readonly code?: string;
   readonly details?: unknown;
+  readonly traceId?: string;
 
-  constructor(message: string, code?: string, details?: unknown) {
+  constructor(message: string, code?: string, details?: unknown, traceId?: string) {
     super(message);
     this.name = "ApiError";
     this.code = code;
     this.details = details;
+    this.traceId = traceId;
   }
 }
 
@@ -347,10 +349,22 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
       throw new Error(`接口返回了非 JSON 内容（HTTP ${response.status}）`);
     }
     if (!response.ok || body?.ok === false) {
+      const details = body?.error?.details;
+      const nested =
+        details && typeof details === "object" && !Array.isArray(details)
+          ? (details as { traceId?: unknown }).traceId
+          : undefined;
+      const traceId =
+        typeof body?.error?.traceId === "string"
+          ? body.error.traceId
+          : typeof nested === "string"
+            ? nested
+            : undefined;
       throw new ApiError(
         body?.error?.message || `请求失败（HTTP ${response.status}）`,
         body?.error?.code,
-        body?.error?.details,
+        details,
+        traceId,
       );
     }
     const etag = response.headers.get("etag");

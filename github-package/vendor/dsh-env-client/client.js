@@ -3,8 +3,30 @@
   var __DSH_ENV_CLIENT_BUNDLE__ = (function (exports) {
     Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
     // src/client/types.ts
+    /**
+     * Human-readable error line that keeps the stable code and trace id visible.
+     * Plain errors keep their original message; already-decorated messages are
+     * left untouched so repeated formatting cannot stack suffixes.
+     */
     function errorText(reason) {
-      return reason instanceof Error ? reason.message : String(reason);
+      const message = reason instanceof Error ? reason.message : String(reason);
+      const value = reason;
+      const details =
+        value?.details && typeof value.details === "object" && !Array.isArray(value.details)
+          ? value.details
+          : void 0;
+      const code = typeof value?.code === "string" && value.code.length > 0 ? value.code : void 0;
+      const traceId =
+        typeof value?.traceId === "string" && value.traceId.length > 0
+          ? value.traceId
+          : typeof details?.traceId === "string" && details.traceId.length > 0
+            ? details.traceId
+            : void 0;
+      if (!code && !traceId) return message;
+      const suffix = [code, traceId ? `trace ${traceId}` : void 0].filter(Boolean).join(", ");
+      if (message.includes(suffix)) return message;
+      if (code && traceId && message.includes(code) && message.includes(traceId)) return message;
+      return `${message} [${suffix}]`;
     }
     /** True when the server rejected a save because another window changed the same fields. */
     function isConfigConflict(message) {
@@ -50,6 +72,30 @@
         `- Time: ${time}`,
       ];
       if (context.userAgent) lines.push(`- User agent: ${context.userAgent}`);
+      if (context.health) {
+        const parts = [
+          context.health.status ? `status=${context.health.status}` : void 0,
+          context.health.state ? `state=${context.health.state}` : void 0,
+          typeof context.health.warnings === "number"
+            ? `warnings=${context.health.warnings}`
+            : void 0,
+          typeof context.health.failures === "number"
+            ? `recentFailures=${context.health.failures}`
+            : void 0,
+          context.health.runtimeStatus ? `runtime=${context.health.runtimeStatus}` : void 0,
+        ].filter(Boolean);
+        if (parts.length > 0) lines.push(`- Health: ${parts.join(", ")}`);
+      }
+      const match =
+        typeof context.lastError === "string"
+          ? /\[(E_[A-Z0-9_]+)(?:, trace ([A-Za-z0-9._:-]+))?\]/u.exec(context.lastError)
+          : null;
+      const code = match?.[1] ?? context.health?.lastErrorCode;
+      const traceId = match?.[2] ?? context.health?.lastErrorTraceId;
+      if (code || traceId)
+        lines.push(
+          `- Last error: ${[code, traceId ? `trace ${traceId}` : void 0].filter(Boolean).join(", ")}`,
+        );
       return lines.join("\n");
     }
     function bodyFor(kind, context) {
@@ -2182,6 +2228,7 @@
                 version: data?.version,
                 platform: data?.platform,
                 scope,
+                lastError: error || void 0,
                 onClose: () => setModal(null),
                 notify,
               })
@@ -2456,15 +2503,50 @@
       return { EditModal };
     }
     // src/client/components/feedback.ts
+    function toHealthSummary(data) {
+      if (!data || typeof data !== "object") return void 0;
+      const payload = data;
+      const summary = {
+        ...(typeof payload.status === "string" ? { status: payload.status } : {}),
+        ...(typeof payload.state === "string" ? { state: payload.state } : {}),
+        ...(Array.isArray(payload.warnings) ? { warnings: payload.warnings.length } : {}),
+        ...(typeof payload.failures === "number" ? { failures: payload.failures } : {}),
+        ...(typeof payload.runtime?.status === "string"
+          ? { runtimeStatus: payload.runtime.status }
+          : {}),
+        ...(typeof payload.lastFailure?.code === "string"
+          ? { lastErrorCode: payload.lastFailure.code }
+          : {}),
+        ...(typeof payload.lastFailure?.traceId === "string"
+          ? { lastErrorTraceId: payload.lastFailure.traceId }
+          : {}),
+      };
+      return Object.keys(summary).length > 0 ? summary : void 0;
+    }
     function createFeedbackModal(ui) {
       const { React, h, Modal, icon, badge, t, getLocale } = ui;
-      function FeedbackModal({ version, platform, scope, onClose, notify }) {
+      function FeedbackModal({ version, platform, scope, lastError, onClose, notify }) {
+        const [health, setHealth] = React.useState(void 0);
+        React.useEffect(() => {
+          let alive = true;
+          Promise.resolve()
+            .then(() => ui.request("api/dsh-env/health"))
+            .then((data) => {
+              if (alive) setHealth(toHealthSummary(data));
+            })
+            .catch(() => void 0);
+          return () => {
+            alive = false;
+          };
+        }, []);
         const context = {
           version,
           platform,
           scope,
           locale: getLocale(),
           userAgent: typeof navigator === "undefined" ? void 0 : navigator.userAgent,
+          ...(health ? { health } : {}),
+          ...(typeof lastError === "string" && lastError.length > 0 ? { lastError } : {}),
         };
         const diagnostics = feedbackDiagnostics(context);
         const projectLinks = [
@@ -15821,11 +15903,13 @@ button.dsh-env-chip:focus-visible,.dsh-env-use-option:focus-visible,.dsh-env-mor
     var ApiError = class extends Error {
       code;
       details;
-      constructor(message, code, details) {
+      traceId;
+      constructor(message, code, details, traceId) {
         super(message);
         this.name = "ApiError";
         this.code = code;
         this.details = details;
+        this.traceId = traceId;
       }
     };
     /** Resolve an API path against the app origin, never the current route. */
@@ -16073,12 +16157,25 @@ button.dsh-env-chip:focus-visible,.dsh-env-use-option:focus-visible,.dsh-env-mor
             throw reason;
           throw new Error(`接口返回了非 JSON 内容（HTTP ${response.status}）`);
         }
-        if (!response.ok || body?.ok === false)
+        if (!response.ok || body?.ok === false) {
+          const details = body?.error?.details;
+          const nested =
+            details && typeof details === "object" && !Array.isArray(details)
+              ? details.traceId
+              : void 0;
+          const traceId =
+            typeof body?.error?.traceId === "string"
+              ? body.error.traceId
+              : typeof nested === "string"
+                ? nested
+                : void 0;
           throw new ApiError(
             body?.error?.message || `请求失败（HTTP ${response.status}）`,
             body?.error?.code,
-            body?.error?.details,
+            details,
+            traceId,
           );
+        }
         const etag = response.headers.get("etag");
         if (method === "GET" && etag)
           cache.set(cacheKey, {

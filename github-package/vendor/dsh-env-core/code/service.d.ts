@@ -1,5 +1,6 @@
 import { Service, type Context } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
+import { type DiagnosticEntry, type DiagnosticInput, type DiagnosticsSummary, type FailureAuditInput, type FailureAuditRecord } from "./diagnostics.js";
 import { type ProjectFileInfo } from "./project-file.js";
 import { type HostContractReport } from "./host-contract.js";
 import { type StateStore } from "./store.js";
@@ -44,8 +45,8 @@ export interface Config {
     /** Follow the host session working directory and bind/clear the active project automatically. */
     autoProjectActivation?: boolean;
     /**
-     * Refuse writes when another process owns the same data directory. Reads
-     * remain available; the second writer gets `E_STATE_LOCKED`.
+     * Refuse operations when another process owns the same data directory. The
+     * host stays alive, while core tools/panel fail closed with `E_STATE_LOCKED`.
      */
     singleWriter?: boolean;
 }
@@ -55,6 +56,26 @@ export interface Config {
  * backend-agnostic file whose metadata says "re-read your models".
  */
 export declare const CHANGE_MARKER = ".dsh-env-change.json";
+/** Public health status for the panel health endpoint and diagnostics tools. */
+export type CoreHealthStatus = "ok" | "degraded" | "locked";
+/** Public, values-free health snapshot of the engine. */
+export interface CoreHealthView {
+    status: CoreHealthStatus;
+    state: "starting" | "ready" | "locked" | "failed";
+    ready: boolean;
+    warnings: string[];
+    error?: {
+        code: string;
+        message: string;
+    };
+    auditArchive: {
+        enabled: boolean;
+        restored: boolean;
+        pending: number;
+        errors: string[];
+    };
+    diagnostics: DiagnosticsSummary;
+}
 /** Schemastery schema of {@link Config}. */
 export declare const Config: Schema<Config>;
 /** Where the engine keeps state. */
@@ -63,6 +84,12 @@ export interface EnvServiceDeps {
     now?: () => Date;
     /** Base delay before retrying a failed audit archive append (default 5000 ms). */
     auditRetryMs?: number;
+    /**
+     * Persist diagnostics/failure audit files in `dataDir`. Defaults to true
+     * for the normal file-backed service and false for injected stores so unit
+     * tests and custom backends never get unexpected filesystem side effects.
+     */
+    persistDiagnostics?: boolean;
 }
 /** Resolved view of one scope. */
 export interface ResolveView {
@@ -140,7 +167,15 @@ export declare class EnvService extends Service {
     private ownerLease;
     /** True when the service owns the medium and may emit the change marker. */
     private readonly ownsStore;
+    /** Bounded operational diagnostics and append-only failure audit. */
+    private readonly diagnostics;
+    private readonly diagnosticSink?;
+    private initState;
+    private initError?;
+    private markerWarned;
     constructor(ctx: Context, config: Config, deps?: EnvServiceDeps);
+    /** Mirror normalized diagnostic events to the optional host logger. */
+    private forwardDiagnostic;
     private init;
     /** Drop plans whose TTL elapsed before this process started. */
     private prunePlans;
@@ -183,6 +218,25 @@ export declare class EnvService extends Service {
     private purgeSessions;
     /** Resolve after the state document is loaded. */
     ready(): Promise<void>;
+    /**
+     * Values-free health snapshot that also works while initialization failed
+     * or the data directory is locked by another live host. Never awaits ready
+     * and never throws, so `/health` and diagnostics can report the failure mode.
+     */
+    healthSnapshot(): CoreHealthView;
+    /** Record one operational diagnostic event without awaiting state readiness. */
+    recordDiagnostic(input: DiagnosticInput): DiagnosticEntry;
+    /**
+     * Record one rejected/failed operation in the bounded in-memory ring and
+     * append-only failure audit. Never requires `ready()` and never throws.
+     */
+    recordFailure(input: FailureAuditInput): FailureAuditRecord;
+    /** Recent in-memory diagnostic entries (oldest first). */
+    recentDiagnostics(limit?: number): DiagnosticEntry[];
+    /** Recent in-memory failure audit records (oldest first). */
+    recentFailures(limit?: number): FailureAuditRecord[];
+    /** Wait for queued diagnostic/failure audit appends (tests and diagnostics). */
+    flushDiagnostics(): Promise<void>;
     /** Whether machine-level writes are allowed in this session (panel opt-in only). */
     machineWriteAllowed(): boolean;
     /** Whether the session-only panel opt-in is active. */

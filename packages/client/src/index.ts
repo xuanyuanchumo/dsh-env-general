@@ -5,7 +5,17 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { join } from "node:path";
 import type { Context } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
-import { configureSettings, liveConfig } from "dsh-env-core";
+import {
+  configureSettings,
+  liveConfig,
+  EnvError,
+  ErrorCode,
+  createTraceId,
+  isTraceId,
+  sanitizeDiagnosticText,
+  type CoreHealthView,
+  type FailureAuditInput,
+} from "dsh-env-core";
 import { createChangeFeed, type ChangeFeed } from "./change-feed.js";
 
 /** Plugin name used in logs. */
@@ -209,6 +219,22 @@ export interface CoreFace {
    * core predates the probe; health omits the field instead of failing.
    */
   hostContract?: () => unknown;
+  /** Values-free engine health snapshot; optional for older cores. */
+  healthSnapshot?: () => CoreHealthView;
+  /** Append one values-free failure audit entry; optional for older cores. */
+  recordFailure?: (input: FailureAuditInput) => unknown;
+  /** Append one operational diagnostic event; optional for older cores. */
+  recordDiagnostic?: (input: {
+    level?: "info" | "warn" | "error";
+    event: string;
+    source?: string;
+    op?: string;
+    traceId?: string;
+    code?: string;
+    scope?: string;
+    keys?: readonly string[];
+    message?: string;
+  }) => unknown;
 }
 
 /** Optional face of the system provider used for capability checks. */
@@ -266,6 +292,13 @@ export interface ElevationView {
   reason?: string;
 }
 
+/** Values-free runtime health shape; mirrored structurally for old cores. */
+export interface RuntimeHealthFace {
+  status?: "ok" | "degraded" | string;
+  persistenceFailure?: string;
+  jobs?: { total?: number; running?: number; failed?: number; interrupted?: number };
+}
+
 /** Optional runtime control face used by the conflict resolver. */
 interface RuntimeFace {
   /** Effective data directory, including the service default. */
@@ -275,6 +308,8 @@ interface RuntimeFace {
     choices: Record<string, "mine" | "disk">,
   ) => Promise<{ resolved: string[] }>;
   discardConfigChanges?: () => Promise<void>;
+  /** Values-free runtime persistence/job health; optional for older runtimes. */
+  healthSnapshot?: () => RuntimeHealthFace;
 }
 
 /** One exact HTTP route accepted by the host web server. */
@@ -365,12 +400,29 @@ function conditionalJson(req: IncomingMessage, res: ServerResponse, data: unknow
   json(res, 200, body, { etag: tag });
 }
 
-function errorBody(error: unknown): { code: string; message: string; details?: unknown } {
+/** Extract a trace id already attached by the tool wrapper, if any. */
+export function traceIdFromError(error: unknown): string | undefined {
+  if (!error || typeof error !== "object") return undefined;
+  const value = error as { traceId?: unknown; details?: unknown };
+  if (isTraceId(value.traceId)) return value.traceId;
+  if (value.details && typeof value.details === "object" && !Array.isArray(value.details)) {
+    const nested = (value.details as { traceId?: unknown }).traceId;
+    if (isTraceId(nested)) return nested;
+  }
+  return undefined;
+}
+
+function errorBody(
+  error: unknown,
+  traceId?: string,
+): { code: string; message: string; details?: unknown; traceId?: string } {
   const value = error as { code?: unknown; message?: unknown; details?: unknown };
+  const trace = traceId ?? traceIdFromError(error);
   return {
     code: typeof value?.code === "string" ? value.code : "E_CLIENT_FAILED",
     message: typeof value?.message === "string" ? value.message : String(error),
     ...(value?.details === undefined ? {} : { details: value.details }),
+    ...(trace === undefined ? {} : { traceId: trace }),
   };
 }
 
@@ -531,9 +583,13 @@ export async function invokeTool(
   args: unknown,
   signal?: AbortSignal,
 ): Promise<unknown> {
-  if (!TOOL_NAMES.has(toolName)) throw new Error(`tool is not exposed by the panel: ${toolName}`);
+  if (!TOOL_NAMES.has(toolName)) {
+    throw new EnvError(ErrorCode.valueInvalid, `tool is not exposed by the panel: ${toolName}`);
+  }
   const tool = tools.get?.(toolName);
-  if (!tool?.execute) throw new Error(`tool is not registered: ${toolName}`);
+  if (!tool?.execute) {
+    throw new EnvError(ErrorCode.stateInconsistent, `tool is not registered: ${toolName}`);
+  }
   return tool.execute(args, {
     signal: signal ?? AbortSignal.timeout(60_000),
     callId: randomUUID(),
@@ -1130,6 +1186,38 @@ export function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSign
     if (id && co?.runInSession) return co.runInSession(id, run);
     return Promise.resolve().then(run);
   };
+  /**
+   * Build one structured failure response. Errors that already carry a trace
+   * id (from the tool wrapper) were audited at their source; local validation
+   * and HTTP failures are appended here exactly once.
+   */
+  const recordRouteFailure = (op: string, error: unknown, traceId: string): void => {
+    try {
+      const co = liveCore();
+      if (typeof co?.recordFailure !== "function") return;
+      const code =
+        (error as { code?: unknown } | undefined)?.code ??
+        (error instanceof EnvError ? error.code : ErrorCode.providerFailed);
+      co.recordFailure({
+        traceId,
+        source: "http",
+        op,
+        code: typeof code === "string" && code.length > 0 ? code : ErrorCode.providerFailed,
+        message: error instanceof Error ? error.message : String(error),
+        level: code === ErrorCode.aborted ? "info" : "warn",
+      });
+    } catch {
+      // Failure audit is advisory and must never replace the HTTP error body.
+    }
+  };
+  const sendFailure = (res: ServerResponse, error: unknown, status: number, op: string): void => {
+    const existing = traceIdFromError(error);
+    const traceId = existing ?? createTraceId();
+    if (existing === undefined) recordRouteFailure(op, error, traceId);
+    if (!res.destroyed) {
+      json(res, status, { ok: false, error: errorBody(error, traceId) });
+    }
+  };
   return [
     {
       kind: "exact",
@@ -1137,16 +1225,106 @@ export function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSign
       auth: "anonymous",
       handler: (req, res) => {
         if (!guard(req, res, "GET", config)) return;
+        const traceId = createTraceId();
+        const warnings: string[] = [];
+        const co = liveCore();
+        const rt = liveRuntime();
         let host: unknown;
         try {
-          host = liveCore()?.hostContract?.();
-        } catch {
-          // A health probe must never fail because a diagnostic did.
+          host = co?.hostContract?.();
+        } catch (error) {
+          // A health probe must never fail because a diagnostic did; keep the
+          // raw exception out of the HTTP body and record it in the log ring.
           host = undefined;
+          warnings.push("host capability probe unavailable");
+          try {
+            co?.recordDiagnostic?.({
+              level: "warn",
+              event: "health.host_probe_failed",
+              source: "http",
+              traceId,
+              message: sanitizeDiagnosticText(
+                error instanceof Error ? error.message : String(error),
+              ),
+            });
+          } catch {
+            // Diagnostics are optional on older cores.
+          }
         }
+        let coreHealth: CoreHealthView | undefined;
+        try {
+          coreHealth = typeof co?.healthSnapshot === "function" ? co.healthSnapshot() : undefined;
+        } catch (error) {
+          warnings.push("core health snapshot unavailable");
+          try {
+            co?.recordDiagnostic?.({
+              level: "warn",
+              event: "health.core_snapshot_failed",
+              source: "http",
+              traceId,
+              message: sanitizeDiagnosticText(
+                error instanceof Error ? error.message : String(error),
+              ),
+            });
+          } catch {
+            // Diagnostics are optional on older cores.
+          }
+        }
+        for (const warning of coreHealth?.warnings ?? []) warnings.push(warning);
+        let runtimeHealth: RuntimeHealthFace | undefined;
+        try {
+          runtimeHealth =
+            typeof rt?.healthSnapshot === "function" ? rt.healthSnapshot() : undefined;
+        } catch (error) {
+          warnings.push("runtime health snapshot unavailable");
+          try {
+            co?.recordDiagnostic?.({
+              level: "warn",
+              event: "health.runtime_snapshot_failed",
+              source: "http",
+              traceId,
+              message: sanitizeDiagnosticText(
+                error instanceof Error ? error.message : String(error),
+              ),
+            });
+          } catch {
+            // Diagnostics are optional on older cores.
+          }
+        }
+        if (runtimeHealth?.persistenceFailure) {
+          warnings.push(`runtime persistence: ${runtimeHealth.persistenceFailure}`);
+        }
+        let status: "ok" | "degraded" | "locked" =
+          coreHealth?.status === "locked"
+            ? "locked"
+            : coreHealth?.status === "degraded"
+              ? "degraded"
+              : "ok";
+        if (status === "ok" && (runtimeHealth?.status === "degraded" || warnings.length > 0)) {
+          status = "degraded";
+        }
+        const safeWarnings = [...new Set(warnings.map((item) => sanitizeDiagnosticText(item, 240)))]
+          .filter((item) => item.length > 0)
+          .slice(0, 12);
         json(res, 200, {
           ok: true,
-          data: { name, version: VERSION, platform: process.platform, host },
+          data: {
+            name,
+            version: VERSION,
+            platform: process.platform,
+            host,
+            status,
+            degraded: status !== "ok",
+            ready: coreHealth?.ready ?? true,
+            state: coreHealth?.state ?? (co ? "unknown" : "absent"),
+            warnings: safeWarnings,
+            auditArchiveErrors: coreHealth?.auditArchive?.errors ?? [],
+            auditArchive: coreHealth?.auditArchive,
+            failures: coreHealth?.diagnostics?.recentFailures ?? 0,
+            lastFailure: coreHealth?.diagnostics?.lastFailure,
+            runtime: runtimeHealth,
+            traceId,
+          },
         });
       },
     },
@@ -1160,7 +1338,7 @@ export function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSign
           try {
             json(res, 200, { ok: true, data: await buildMachineStatus(ctx) });
           } catch (error) {
-            json(res, 500, { ok: false, error: errorBody(error) });
+            sendFailure(res, error, 500, "http:GET /api/dsh-env/machine");
           }
           return;
         }
@@ -1170,7 +1348,9 @@ export function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSign
             enabled?: unknown;
             confirm?: unknown;
           };
-          if (typeof body.enabled !== "boolean") throw new Error("enabled must be a boolean");
+          if (typeof body.enabled !== "boolean") {
+            throw new EnvError(ErrorCode.valueInvalid, "enabled must be a boolean");
+          }
           const core = coreOf(ctx);
           const system = systemOf(ctx);
           if (!core?.setMachineWriteEnabled || !system?.isElevated) {
@@ -1223,7 +1403,7 @@ export function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSign
           overviewCache.clear();
           json(res, 200, { ok: true, data: await buildMachineStatus(ctx) });
         } catch (error) {
-          json(res, requestErrorStatus(error), { ok: false, error: errorBody(error) });
+          sendFailure(res, error, requestErrorStatus(error), "http:POST /api/dsh-env/machine");
         }
       },
     },
@@ -1257,7 +1437,7 @@ export function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSign
           );
           conditionalJson(req, res, data);
         } catch (error) {
-          json(res, 500, { ok: false, error: errorBody(error) });
+          sendFailure(res, error, 500, "http:GET /api/dsh-env/overview");
         }
       },
     },
@@ -1285,7 +1465,7 @@ export function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSign
           );
           conditionalJson(req, res, data);
         } catch (error) {
-          json(res, 500, { ok: false, error: errorBody(error) });
+          sendFailure(res, error, 500, "http:GET /api/dsh-env/paths");
         }
       },
     },
@@ -1317,7 +1497,7 @@ export function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSign
           );
           conditionalJson(req, res, data);
         } catch (error) {
-          json(res, 500, { ok: false, error: errorBody(error) });
+          sendFailure(res, error, 500, "http:GET /api/dsh-env/os");
         }
       },
     },
@@ -1333,10 +1513,12 @@ export function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSign
             name?: unknown;
             args?: unknown;
           };
-          if (typeof body.name !== "string") throw new Error("name is required");
+          if (typeof body.name !== "string") {
+            throw new EnvError(ErrorCode.valueInvalid, "name is required");
+          }
           const args = body.args === undefined ? {} : body.args;
           if (args === null || typeof args !== "object" || Array.isArray(args)) {
-            throw new Error("args must be an object");
+            throw new EnvError(ErrorCode.valueInvalid, "args must be an object");
           }
           const data = await inSession(req, () =>
             invokeTool(tools, body.name as string, args, abort.signal),
@@ -1346,9 +1528,7 @@ export function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSign
           overviewCache.clear();
           if (!res.destroyed) json(res, 200, { ok: true, data });
         } catch (error) {
-          if (!res.destroyed) {
-            json(res, requestErrorStatus(error), { ok: false, error: errorBody(error) });
-          }
+          sendFailure(res, error, requestErrorStatus(error), "http:POST /api/dsh-env/tool");
         } finally {
           abort.dispose();
         }
@@ -1363,9 +1543,15 @@ export function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSign
         const url = new URL(req.url ?? "/", "http://localhost");
         const cursor = Number(url.searchParams.get("cursor") ?? "0");
         if (!Number.isSafeInteger(cursor) || cursor < 0) {
+          const traceId = createTraceId();
+          const invalid = new EnvError(
+            ErrorCode.valueInvalid,
+            "cursor must be a non-negative integer",
+          );
+          recordRouteFailure("http:GET /api/dsh-env/changes", invalid, traceId);
           json(res, 400, {
             ok: false,
-            error: { code: "E_VALUE_INVALID", message: "cursor must be a non-negative integer" },
+            error: { code: "E_VALUE_INVALID", message: invalid.message, traceId },
           });
           return;
         }
@@ -1444,25 +1630,23 @@ export function createRoutes(ctx: Context, config: Config, lifecycle?: AbortSign
             data = { discarded: true };
           } else if (body.action === "resolve") {
             if (!body.choices || typeof body.choices !== "object" || Array.isArray(body.choices)) {
-              throw new Error("choices must be an object");
+              throw new EnvError(ErrorCode.valueInvalid, "choices must be an object");
             }
             const choices: Record<string, "mine" | "disk"> = Object.create(null);
             for (const [path, value] of Object.entries(body.choices as Record<string, unknown>)) {
               if (value !== "mine" && value !== "disk") {
-                throw new Error(`invalid conflict choice for ${path}`);
+                throw new EnvError(ErrorCode.valueInvalid, `invalid conflict choice for ${path}`);
               }
               choices[path] = value;
             }
             data = await rt.resolveConfigConflict(choices);
           } else {
-            throw new Error("action must be resolve or discard");
+            throw new EnvError(ErrorCode.valueInvalid, "action must be resolve or discard");
           }
           overviewCache.clear();
           if (!res.destroyed) json(res, 200, { ok: true, data });
         } catch (error) {
-          if (!res.destroyed) {
-            json(res, requestErrorStatus(error), { ok: false, error: errorBody(error) });
-          }
+          sendFailure(res, error, requestErrorStatus(error), "http:POST /api/dsh-env/conflict");
         } finally {
           abort.dispose();
         }

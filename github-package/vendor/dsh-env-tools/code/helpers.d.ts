@@ -14,3 +14,21 @@ export declare function asJson<T>(value: T): never;
 export declare function coreOf(ctx: unknown): EnvService;
 /** Runtime service or a loud failure. */
 export declare function runtimeOf(ctx: unknown): EnvRuntimeService;
+/** Reuse the host call id as trace id when it is log-safe, else generate one. */
+export declare function traceIdForCall(exec: unknown): string;
+/** Read a trace id already attached to an error (details first, then own field). */
+export declare function traceIdOfError(error: unknown): string | undefined;
+/**
+ * Attach a trace id to an error without changing its stable code/message.
+ * `EnvError` is cloned so `details` stays immutable; other extensible errors
+ * receive an own `traceId` field. Unknown primitives are returned untouched.
+ */
+export declare function attachTraceId<T>(error: T, traceId: string): T;
+/**
+ * Extract only non-value metadata from tool arguments for failure audit:
+ * scope and key names, never `value`, `lines`, commands or secrets.
+ */
+export declare function failureFields(args: unknown): {
+    scope?: string;
+    keys?: string[];
+};

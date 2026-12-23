@@ -2,6 +2,31 @@
 
 本文件记录面向使用者的版本变化，格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [SemVer](https://semver.org/lang/zh-CN/)。发布门禁要求顶部版本段与 `VERSION`、发布标签 `v<version>` 一致，并由 `release.yml` 提取为 GitHub Release 说明。
 
+## [0.9.91] - 2026-12-23
+
+### Added
+
+- 新增 `CoreDiagnostics` 与 `FileDiagnosticSink`：有界内存日志环（200 条）、失败环（50 条）、错误环（10 条）与异步待写队列（200 条），异步追加 `logs/plugin-YYYY-MM-DD.ndjson`（保留最新 7 个日文件）与 `audit/failures-YYYY-MM.ndjson`（仅元数据，不含变量值），写失败按 1s–60s 指数退避且不向业务抛错。
+- 新增 `healthSnapshot()`（core、runtime 与 `/api/dsh-env/health`），返回 `ok|degraded|locked` 状态、初始化/审计归档/诊断落盘/运行时任务摘要；新增 `env_diagnose` 可选 `health`/`failures`/`logs` 视图与运行时任务 `logTail`（24 行 × 300 字符，脱敏截断）。
+- 新增失败审计闭环：工具包装器、HTTP 路由与运行时后台任务失败统一记录 `source/op/code/message/traceId/scope/keys`；`traceId` 优先复用宿主 `exec.callId`，否则生成 16 位十六进制 id，并随错误响应、反馈诊断文本与心跳清单输出。
+
+### Changed
+
+- `packages/core/src/service.ts` 初始化/持久化/事件监听/审计/外部恢复失败接入统一诊断；`ctx.logger` 可选转发脱敏诊断行；`dispose()` 先清理诊断重试计时器并仅等待在途写入，保持同步 disposer 不拖住宿主 teardown。
+- 面板 `/api/dsh-env/health` 在保留旧字段（`name/version/platform/host`）的基础上增量返回健康状态与诊断摘要；旧 core/runtime/test double 缺方法时结构化降级；`env_diagnose` 成功结果保持既有 schema。
+- 文档补齐错误码表（`E_UNSAFE_WRITE`、`E_CHECKSUM_REQUIRED`、`E_SIGNATURE_INVALID`、`E_ARCHIVE_UNSAFE`、`E_FS_REMOVE_FAILED`、`E_HOST_INCOMPATIBLE`）并同步 `traceId` 语义与 R39 设计/契约/存储/测试记录。
+
+### Fixed
+
+- 修复面板路由本地校验失败（非布尔 enabled、缺 name、非法 args/choices/action、未知工具）误用普通 `Error` 导致响应缺少稳定错误码与追踪 id 的问题，统一归类为 `E_VALUE_INVALID` 或 `E_STATE_INCONSISTENT`。
+- 修复诊断落盘异常（包括 `getSink` 抛错、日志裁剪失败）可能逃逸到健康检查或写链的问题；所有诊断路径失败均降级记录到有界错误环并保持业务/健康响应可用，`summary()` 不再抛错。
+- 控制字符清洗改为按码点扫描，避免 `no-control-regex` 告警并同时处理 `U+007F/U+2028/U+2029`。
+
+### Security
+
+- 诊断文本先折叠控制字符/换行并截断，再脱敏 Bearer 令牌与 `authorization/token/secret/password/passwd/api_key/access_key/cookie/credential` 的 `key[:=]value` 形态；失败审计只接受稳定字段与键名（最多 20 个），不接受变量值。
+- 诊断文件位于 `<dataDir>` 下，路径逐段白名单校验防目录穿越，新文件 `0600`、父目录 `0700`；显式注入 store 的测试/自定义后端默认不落盘诊断（可用 `persistDiagnostics:true` 开启），避免意外副作用。
+
 ## [0.9.90] - 2026-12-23
 
 ### Added

@@ -13,6 +13,7 @@ import {
   keyId,
   liveConfig,
   normalizeSegment,
+  sanitizeDiagnosticText,
   splitPath,
   type ApplyResult,
   type EnvService,
@@ -887,20 +888,46 @@ export class EnvRuntimeService extends Service {
     this.specs =
       this.config.runtimes.length > 0 ? this.config.runtimes : defaultRuntimes(this.config.dataDir);
     this.docPath = join(this.config.dataDir ?? defaultDataDir(), "runtime.json");
-    this.jobs = new RuntimeJobs(20, {
-      // Persist a projection on every transition. Wait for the document to
-      // load first, otherwise an early job would save the empty defaults over
-      // the real runtime.json. A failed save stays advisory and never turns a
-      // completed install into a failure.
-      save: (views) => {
-        void this.loaded
-          .then(() => {
-            this.doc.jobs = [...views];
-            return this.saveDoc();
-          })
-          .catch(() => undefined);
+    this.jobs = new RuntimeJobs(
+      20,
+      {
+        // Persist a projection on every transition. Wait for the document to
+        // load first, otherwise an early job would save the empty defaults over
+        // the real runtime.json. A failed save stays advisory and never turns a
+        // completed install into a failure.
+        save: (views) => {
+          void this.loaded
+            .then(() => {
+              this.doc.jobs = [...views];
+              return this.saveDoc();
+            })
+            .catch(() => undefined);
+        },
       },
-    });
+      // Background failures bypass the tool wrapper; record a values-free
+      // failure audit entry when the core diagnostics surface is available.
+      (view) => {
+        try {
+          const host = this.ctx as unknown as {
+            envCore?: EnvService;
+            get?: (name: string) => unknown;
+          };
+          const core = (host.envCore ?? host.get?.("envCore")) as EnvService | undefined;
+          const keys = [view.request?.runtimeId, view.request?.version].filter(
+            (value): value is string => typeof value === "string" && value.length > 0,
+          );
+          core?.recordFailure?.({
+            source: "runtime-job",
+            op: `job:${view.kind}`,
+            code: view.error?.code ?? "E_PROVIDER_FAILED",
+            message: view.error?.message ?? `background job ${view.id} failed`,
+            ...(keys.length > 0 ? { keys } : {}),
+          });
+        } catch {
+          // Failure telemetry must never affect job settlement or persistence.
+        }
+      },
+    );
     this.loaded = this.loadDoc();
   }
 
@@ -1100,6 +1127,28 @@ export class EnvRuntimeService extends Service {
   /** Last persistence failure, surfaced through `runtime_job list`. */
   persistenceWarning(): string | undefined {
     return this.persistenceFailure;
+  }
+
+  /** Values-free runtime health snapshot consumed by the panel `/health` route. */
+  healthSnapshot(): {
+    status: "ok" | "degraded";
+    persistenceFailure?: string;
+    jobs: { total: number; running: number; failed: number; interrupted: number };
+  } {
+    const jobs = this.jobs.list();
+    const failure = this.persistenceFailure
+      ? sanitizeDiagnosticText(this.persistenceFailure, 240)
+      : undefined;
+    return {
+      status: failure ? "degraded" : "ok",
+      ...(failure ? { persistenceFailure: failure } : {}),
+      jobs: {
+        total: jobs.length,
+        running: jobs.filter((job) => job.status === "running").length,
+        failed: jobs.filter((job) => job.status === "failed").length,
+        interrupted: jobs.filter((job) => job.status === "interrupted").length,
+      },
+    };
   }
 
   /** Cancel any pending or in-flight save retry chain before conflict actions. */

@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Context } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
+import { type CoreHealthView, type FailureAuditInput } from "dsh-env-core";
 /** Plugin name used in logs. */
 export declare const name = "dsh-env-client";
 /** The panel needs the tool registry; the web server is optional for headless hosts. */
@@ -80,6 +81,22 @@ export interface CoreFace {
      * core predates the probe; health omits the field instead of failing.
      */
     hostContract?: () => unknown;
+    /** Values-free engine health snapshot; optional for older cores. */
+    healthSnapshot?: () => CoreHealthView;
+    /** Append one values-free failure audit entry; optional for older cores. */
+    recordFailure?: (input: FailureAuditInput) => unknown;
+    /** Append one operational diagnostic event; optional for older cores. */
+    recordDiagnostic?: (input: {
+        level?: "info" | "warn" | "error";
+        event: string;
+        source?: string;
+        op?: string;
+        traceId?: string;
+        code?: string;
+        scope?: string;
+        keys?: readonly string[];
+        message?: string;
+    }) => unknown;
 }
 /** Optional face of the system provider used for capability checks. */
 export interface SystemFace {
@@ -148,6 +165,17 @@ export interface ElevationView {
     command?: string;
     reason?: string;
 }
+/** Values-free runtime health shape; mirrored structurally for old cores. */
+export interface RuntimeHealthFace {
+    status?: "ok" | "degraded" | string;
+    persistenceFailure?: string;
+    jobs?: {
+        total?: number;
+        running?: number;
+        failed?: number;
+        interrupted?: number;
+    };
+}
 /** One exact HTTP route accepted by the host web server. */
 interface Route {
     kind: "exact";
@@ -155,6 +183,8 @@ interface Route {
     auth: "anonymous";
     handler: (req: IncomingMessage, res: ServerResponse) => Promise<void> | void;
 }
+/** Extract a trace id already attached by the tool wrapper, if any. */
+export declare function traceIdFromError(error: unknown): string | undefined;
 /**
  * Bridge an HTTP disconnect (or the configured timeout) to a tool AbortSignal.
  * The panel must stop work when the browser closes the request; otherwise a

@@ -1213,6 +1213,8 @@ Agent 通过工具调用时，默认可写范围仅 `session` 与 `project`。�
 
 ```
 
+- 追踪语义（v0.9.91）：成功工具结果保持各工具既有 `asJson` 数据 schema，不强制追加顶层 `traceId`；失败/拒绝响应（工具异常、HTTP 错误体、面板 `ApiError`）携带 `traceId`，健康检查、失败审计与诊断日志同样携带或记录 `traceId`。`traceId` 优先复用宿主 `exec.callId`（满足 `^[A-Za-z0-9._:-]{1,64}$`），否则生成 16 位小写十六进制 id；同一错误从工具包装器到 HTTP 响应保持幂等，不重复记账。诊断摘要/反馈文本仅保留错误码与 trace，不复制原始错误文本或变量值。
+
 ## 13.2 Client 通道
 
 - 只允许调用已注册工具。
@@ -1567,3 +1569,12 @@ available → installing → installed → (mismatch | corrupted)
 - **FR-PATH-03（OS 已一致时的补缺与同步链路透传，v0.9.89 闭环）**：`EnvSystemService.reconcileHostPath(scope)` 读取当前 OS PATH，以空 before 补缺方式同步到宿主进程，不写 OS；`syncSystemScope` 在本次请求了有效 PATH 且 OS 无需写入（已一致或合并告警）时调用它，使 DSH 启动早于 OS 修改的过期 PATH 也能补回。`SystemWriteReport`、`SystemRestoreReport` 与 `ScopeSyncResult` 新增可选 `livePath`；`SystemTarget` 新增可选 `reconcileHostPath?`，保持旧目标与旧宿主能力探测的结构化降级。PATH 删除仍只从插件作用域 detach、不清空 OS PATH（R23 边界不变）；历史真实 `HKCU\Environment\Path` 缺失不自动还原。
 - **FR-UX-02（边界说明与完成提示，v0.9.89 闭环）**：`PATH_INJECTION_BOUNDARY.allowed` 保持 `false`（针对 `ctx.shellEnv`，仍拒绝 PATH），仅更新 `options[0]` 说明“校验写入后增量同步当前 DSH 进程 PATH，无需等待重启”；终端页 `terminal.path.reason/opt1` 中英文同步；`env_apply` 计划完成 Toast 展示“已同步当前 DSH 进程 PATH”（`plan.committed`/`plan.livePathSynced` i18n 键，中英双语）与最多 2 条告警，不新增工具、不改工具 schema。
 - **FR-HOST-07（宿主能力复核与兼容边界，v0.9.89 闭环）**：复核 DSH 0.3.0-rc.4 源码：模型 Shell 工具每次把 `ctx.shellEnv.collect(exec)` 作为 `dshEnv`（仅允许 `DSH_[A-Z][A-Z0-9_]*`，PATH 被拒）；`dsh-app-boot` 的 `.env` 禁止名单含 PATH；`dsh-pwsh-local`/`dsh-bash-local` 合并 `scrubbedParentEnv()` + `spec.env` + `spec.dshEnv`，`dsh-subprocess` 每次 spawn 从 `process.env` 复制并保留普通 PATH；`dsh-launch-environment` 是不可变启动快照；宿主没有更新 `process.env` 的官方 API，`app.relaunch()` 继承当前 `process.env`。因此插件不调用宿主内部 API、不注入 `.env`、不绕过 `ctx.shellEnv`，仅维护自身宿主进程的 PATH。`engines.dsh` 保持仅下限 `>=0.2.3-alpha.2`、不限制宿主上界；无新增错误码、诊断码、持久化格式或宿主依赖。
+
+## 附录 X：v0.9.91 统一诊断日志、失败审计、健康检查与错误追踪（R39）
+
+- **FR-OBS-01（统一诊断与有界资源，v0.9.91 闭环）**：`packages/core/src/diagnostics.ts` 提供 `CoreDiagnostics` 与 `FileDiagnosticSink`：内存环形缓冲日志 200 条、失败 50 条、错误 10 条，异步待写队列 200 条（溢出计入 `dropped`）；落盘到 `<dataDir>/logs/plugin-YYYY-MM-DD.ndjson`（初始化成功后裁剪保留最新 7 个日文件）与 `<dataDir>/audit/failures-YYYY-MM.ndjson`。所有落盘为尽力追加：写入失败记录到有界错误环并按 1s–60s 指数退避重试（timer `unref()`），不向业务调用抛错，`dispose()` 清理计时器且仅等待在途写入，不拖住宿主 teardown。
+- **FR-OBS-02（失败审计与 traceId 闭环，v0.9.91 闭环）**：工具包装器、HTTP 路由、运行时后台任务与核心生命周期失败统一写入失败审计，仅含 `ts/traceId/source/op/code/message/scope/keys`（键名去重、最多 20 个，绝不接受变量值）。`traceId` 优先复用宿主 `exec.callId` 并校验格式，否则生成 16 位小写十六进制；`EnvError` 以幂等方式合并 `details.traceId`（保留 code/message/cause/details）；错误响应、健康检查、失败审计、诊断日志与反馈诊断文本使用同一 trace 语义；同一错误经工具到 HTTP 不重复记录。
+- **FR-OBS-03（健康检查与降级语义，v0.9.91 闭环）**：`EnvService.healthSnapshot()` 返回 `status: ok|degraded|locked`、`state: starting|ready|locked|failed`、`ready/warnings/error/auditArchive/diagnostics`；`E_STATE_LOCKED` 保持 `locked`，其它初始化失败为 `failed` 且状态 `degraded`，审计归档未恢复/pending/错误或诊断落盘错误时降级。`EnvRuntimeService.healthSnapshot()` 返回任务计数与脱敏后的持久化告警。`/api/dsh-env/health` 保留旧字段并增量返回健康/诊断摘要（HTTP 200、顶层 `ok:true`）；host 能力探测失败只返回通用告警并写脱敏诊断，不向 HTTP body 泄漏原始错误；旧 core/runtime/test double 缺少可选方法时结构化降级。
+- **FR-OBS-04（诊断脱敏与文件权限，v0.9.91 闭环）**：诊断文本先按码点去除/折叠控制字符与换行并截断，先脱敏 `Bearer <token>`，再脱敏 `authorization/token/secret/password/passwd/api_key/access_key/cookie/credential` 的 `key[:=]value` 形态；`FileDiagnosticSink` 路径逐段校验白名单防目录穿越，新文件 `0600`、父目录 `0700`，`durable` 选项支持 fsync。显式注入 store 的测试/自定义后端默认不落盘诊断，真实宿主服务默认启用，可用 `persistDiagnostics:true` 显式开启。
+- **FR-OBS-05（工具、运行时与 UI 诊断体验，v0.9.91 闭环）**：`env_diagnose` 在保持原返回 schema 的前提下增量提供可选 `health`/`failures`/`logs`；`RuntimeJobView.logTail` 最多 24 行 × 300 字符（进度/失败/取消追加并脱敏截断，恢复与外部同步同样校验截断）；反馈弹窗异步读取 `/health` 展示健康摘要，诊断文本仅追加 `Health` 与 `Last error: <code>, trace <id>` 行，不复制原始错误或敏感值。
+- **FR-HOST-10（兼容与安全边界，v0.9.91 闭环）**：不新增工具/schema/错误码/诊断码/持久化状态字段/配置项；`engines.dsh` 保持下限-only `>=0.2.3-alpha.2`、不限制宿主上界；核心 disposer 仍为同步且不新增阻塞性异步 I/O；诊断流与状态 journal/audit 归档分离，不影响快照/日志段语义。

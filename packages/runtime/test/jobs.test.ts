@@ -276,3 +276,64 @@ describe("runtime background jobs", () => {
     jobs.cancel(owned);
   });
 });
+
+describe("R39 runtime job log tail", () => {
+  it("bounds and sanitizes progress lines and reports failures once", async () => {
+    const failures: Array<{
+      id: string;
+      status: string;
+      error?: { code: string };
+      logTail?: string[];
+    }> = [];
+    const jobs = new RuntimeJobs(20, undefined, (view) => failures.push(view));
+    const id = jobs.start("install", "install node", async (context) => {
+      for (let index = 0; index < 30; index += 1) {
+        context.progress(`step ${index} token=secret-${index}`);
+      }
+      context.progress("multi\nline");
+      throw Object.assign(new Error("download failed password=hidden"), { code: "E_NETWORK" });
+    });
+    await jobs.wait(id);
+    const view = jobs.get(id)!;
+    expect(view.status).toBe("failed");
+    expect(view.logTail).toHaveLength(24);
+    expect(view.logTail?.every((line) => !line.includes("secret-"))).toBe(true);
+    expect(view.logTail?.some((line) => line.includes("token=[redacted]"))).toBe(true);
+    expect(view.logTail?.at(-1)).toContain("E_NETWORK");
+    expect(view.logTail?.at(-1)).not.toContain("hidden");
+    expect(JSON.stringify(view.logTail)).not.toContain("\n");
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toMatchObject({
+      id,
+      status: "failed",
+      error: { code: "E_NETWORK" },
+    });
+    expect(failures[0]?.logTail).toHaveLength(24);
+  });
+
+  it("validates restored tails and appends a cancellation line", async () => {
+    const jobs = new RuntimeJobs();
+    jobs.restore([
+      {
+        id: "install-tail",
+        kind: "install",
+        label: "tail",
+        status: "completed",
+        startedAt: 1,
+        logTail: Array.from({ length: 30 }, (_, index) => `line ${index} secret=abc${index}\u0007`),
+      },
+    ]);
+    const restored = jobs.get("install-tail")!;
+    expect(restored.logTail).toHaveLength(24);
+    expect(restored.logTail?.every((line) => line.includes("secret=[redacted]"))).toBe(true);
+
+    const id = jobs.start("install", "slow", async (context) => {
+      context.progress("waiting");
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      return "done";
+    });
+    expect(jobs.cancel(id, "stop now")).toBe(true);
+    const cancelled = jobs.get(id)!;
+    expect(cancelled.logTail?.at(-1)).toBe("cancelled: stop now");
+  });
+});
