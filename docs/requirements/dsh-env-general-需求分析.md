@@ -1217,6 +1217,8 @@ Agent 通过工具调用时，默认可写范围仅 `session` 与 `project`。�
 
 - 诊断与审计边界（v0.9.92）：诊断日志、失败审计、运行时 `logTail` 与持久化告警中的敏感值一律脱敏（覆盖复合密钥名、JSON 引号键、短 Bearer 与 URL 内嵌凭据，保留键名、不误伤普通单词）；失败审计月度文件仅保留最新 12 份；运行时服务卸载后拒绝写入并中断自有后台任务。
 
+- 模块边界与规模治理（v0.9.93）：配置、平台/HTTP/视图/路由与工具支撑按领域职责分模块维护，公共导出与工具 schema 保持兼容；源码单文件行数纳入 `pnpm gate`（`size:check`），默认预算 1400 行，既有两个状态编排器基线只减不增；运行时卸载后同步释放读侧缓存，不继续持有可回收对象引用。
+
 ## 13.2 Client 通道
 
 - 只允许调用已注册工具。
@@ -1588,3 +1590,10 @@ available → installing → installed → (mismatch | corrupted)
 - **FR-RT-30（运行时服务卸载生命周期与持久化收敛，v0.9.92 闭环）**：`RuntimeJobs.shutdown(reason)` 必须中止并标记本进程拥有的运行中任务为 `interrupted`（错误码 `E_JOB_INTERRUPTED`，清空进度，logTail 追加脱敏的 `interrupted: <reason>`），迟到的成功/失败结算仅在 `status === "running"` 时才可改写状态，不得覆盖 `interrupted`/`killed`，也不得触发失败审计；恢复的外来任务不受影响。`EnvRuntimeService.dispose()` 幂等且同步：置 `disposed`、取消保存重试计时器、调用 `jobs.shutdown("plugin unloaded")`，之后 `saveDoc()` 以 `E_ABORTED` 拒绝写入；`packages/runtime/src/index.ts` 通过 `ctx.effect` 绑定插件纤维清理，避免热重载后旧实例覆盖新实例 `runtime.json`。持久化写入/改名失败必须清理 `.tmp-*` 临时文件；损坏 `runtime.json` 时 `loaded` 拒绝不得产生 `unhandledRejection`，首个等待方仍收到原始 `SyntaxError`。
 - **FR-PROJ-12（项目文件 `[env]` 原型安全与合法键支持，v0.9.92 闭环）**：`parseProjectFile` 内部使用空原型映射判重与写入，使 `constructor`/`toString`/`hasOwnProperty`/`__proto__` 等合法 POSIX 环境变量名可正常解析、不被误报 duplicate、不被静默丢弃；返回的 `env` 为普通对象且字面 `__proto__` 作为自有数据属性保留，不改变 `Object.prototype`、不产生原型污染；真实重复键（含上述名称）仍以 `E_VALUE_INVALID` 拒绝。
 - **FR-HOST-11（兼容与安全边界，v0.9.92 闭环）**：不新增工具（仍 44）、工具 schema、错误码、诊断码、状态持久化字段、配置项或 UI/i18n 改动；`engines.dsh` 保持 `>=0.2.3-alpha.2` 下限-only、不限制宿主上界；脱敏仅增强日志/审计可读性与安全性，不改变诊断文件路径与 NDJSON 字段；v0.9.92 仅按分支规范推送/合并，不发布 npm/GitHub Release/tag。
+
+## 附录 Z：v0.9.93 模块边界拆分、文件规模门禁与运行时缓存释放（R41）
+
+- **FR-ARCH-01（职责边界与模块拆分，v0.9.93 闭环）**：`packages/runtime/src/service.ts` 必须把配置 Schema、默认运行时、配置三方合并/冲突解析拆至 `config.ts`，把跨平台常量与进程探测工具拆至 `platform.ts`；`packages/client/src/index.ts` 只保留配置、兼容导出与 `apply()`，HTTP、视图、路由、结构接口、版本与配置分别落在 `http.ts`/`views.ts`/`routes.ts`/`faces.ts`/`meta.ts`/`config.ts`；`packages/tools/src/env-tools.ts` 的共享支撑函数与项目/vault 工具分别拆至 `env-tool-support.ts`/`env-project-vault-tools.ts`。拆分必须保留原模块导出面与既有导入路径，工具数量（44）、名称、顺序与参数 schema 不变，面板行为与 HTTP 路由契约不变。
+- **FR-ARCH-02（文件规模回归门禁，v0.9.93 闭环）**：`scripts/check-file-sizes.mjs`（`pnpm size:check`）对 `packages/*/src/**/*.ts(x)` 统计物理行数并纳入 `pnpm gate`；默认预算 1400 行，超限必须沿职责边界拆分模块；`runtime/src/service.ts` 与 `core/src/service.ts` 作为有状态编排器登记过渡基线（只减不增，调整须在设计与审计文档记录理由）；`--report` 提供 Top 15 与基线余量；构建产物 `packages/client/client.js`、测试文件、`node_modules`/`lib`/`coverage` 不纳入守卫。
+- **FR-RT-31（运行时卸载缓存释放，v0.9.93 闭环）**：`EnvRuntimeService.dispose()` 除幂等置 disposed、取消保存重试计时器与 `jobs.shutdown("plugin unloaded")` 外，必须同步清空 `adapterCache`/`rootCache`/`installedCache`/`locationCache`/`versionPathCache`/`indexCache`/`indexInflight`/`sourceHealth` 等读侧缓存，防止热重载/卸载后旧实例继续持有探针、安装目录、索引与健康记录；自清理的串行锁队列不在 dispose 时破坏。
+- **FR-HOST-12（兼容与安全边界，v0.9.93 闭环）**：不新增工具（仍 44）、工具 schema、错误码、诊断码、状态持久化字段、配置项或 UI/i18n；不改变宿主安全/性能/渲染边界，不新增宿主内部 API 依赖；`engines.dsh` 保持 `>=0.2.3-alpha.2` 下限-only、不限制宿主上界；`scripts/check-doc-numbers.mjs` 的 `TOOL_NAMES` 白名单校验随模块拆分同步指向 `packages/client/src/http.ts`；v0.9.93 仅按分支规范推送/合并，不发布 npm/GitHub Release/tag。

@@ -2,6 +2,21 @@
 
 本文件记录面向使用者的版本变化，格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [SemVer](https://semver.org/lang/zh-CN/)。发布门禁要求顶部版本段与 `VERSION`、发布标签 `v<version>` 一致，并由 `release.yml` 提取为 GitHub Release 说明。
 
+## [0.9.93] - 2026-12-24
+
+### Added
+
+- 新增 `scripts/check-file-sizes.mjs` 与 `pnpm size:check`，并纳入 `pnpm gate`：`packages/*/src/**/*.ts(x)` 默认单文件预算 1400 行，超限即失败并提示沿职责边界拆分；`packages/runtime/src/service.ts`（4620）与 `packages/core/src/service.ts`（3120）登记过渡基线，`--report` 可查看 Top 15 与基线余量。
+- 新增 `packages/runtime/test/architecture-r41.test.ts` 2 例：验证 `service.ts` 的 `Config` re-export 与包入口一致，以及 `dispose()` 清空 8 个读侧缓存 Map。
+
+### Changed
+
+- `packages/runtime/src/service.ts` 拆分配置 Schema、默认运行时、配置三方合并/冲突解析到 `config.ts`，平台常量与 `execFileAsync`/`majorOf` 到 `platform.ts`；`service.ts` 显式 re-export 原有 `Config` 与冲突/版本文件类型，`index.ts` 公共 API 不变。
+- `packages/client/src/index.ts` 拆分为 `config.ts`/`meta.ts`/`faces.ts`/`http.ts`/`views.ts`/`routes.ts`，入口只保留 `name`/`inject`、兼容 re-export 与 `apply()`；HTTP 路由、ETag/SSE、安全守卫与视图行为不变。
+- `packages/tools/src/env-tools.ts` 的共享支撑函数迁至 `env-tool-support.ts`，`env_project` 与 4 个 `env_vault_*` 工具迁至 `env-project-vault-tools.ts`，19 个环境工具名称、顺序与 schema 不变，既有公共符号继续从 `env-tools.ts` 导出。
+- `EnvRuntimeService.dispose()` 同步清空 `adapterCache`/`rootCache`/`installedCache`/`locationCache`/`versionPathCache`/`indexCache`/`indexInflight`/`sourceHealth`，卸载/热重载后不再由旧实例持有读侧缓存引用。
+- `scripts/check-doc-numbers.mjs` 的 `TOOL_NAMES` 白名单校验来源同步指向 `packages/client/src/http.ts`；文档集（需求/设计/实现/测试/审计/README）与版本 `0.9.93` 同步。
+
 ## [0.9.92] - 2026-12-24
 
 ### Added

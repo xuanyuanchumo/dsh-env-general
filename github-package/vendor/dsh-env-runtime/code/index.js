@@ -1,16 +1,16 @@
 import { EnvError, ErrorCode, configureSettings, defaultDataDir, joinPath, keyId, liveConfig, normalizeSegment, sanitizeDiagnosticText, splitPath } from "dsh-env-core";
-import { execFile } from "node:child_process";
 import { chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, rename, rm, stat, statfs, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
-import { promisify } from "node:util";
 import { Service } from "@deepseek-ai/cordis";
-import Schema from "@deepseek-ai/schemastery";
 import { sanitizeEnv, syncSystemScope } from "dsh-env-system";
 import { createReadStream, createWriteStream } from "node:fs";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { homedir, tmpdir } from "node:os";
+import Schema from "@deepseek-ai/schemastery";
 // src/metrics.ts
 const counters = {
 	signatureAttempts: 0,
@@ -4099,12 +4099,10 @@ function parseRuntimeLock(text) {
 function serializeRuntimeLock(lock) {
 	return `${JSON.stringify(lock, null, 2)}\n`;
 }
-// src/service.ts
+// src/platform.ts
 const execFileAsync = promisify(execFile);
 const WINDOWS = process.platform === "win32";
 const EXE = WINDOWS ? ".exe" : "";
-/** Upper bound on manual probe directories kept in `runtime.json`. */
-const MAX_MANUAL_ROOTS = 64;
 /** Numeric major component of a semantic version, if one can be parsed. */
 function majorOf(version) {
 	if (!version) return void 0;
@@ -4113,6 +4111,7 @@ function majorOf(version) {
 	const major = Number.parseInt(parsed.split(".")[0] ?? "", 10);
 	return Number.isFinite(major) ? major : void 0;
 }
+// src/config.ts
 function defaultRuntimes(dataDir) {
 	const home = dataDir ?? defaultDataDir();
 	const adoptOs = WINDOWS ? "windows" : process.platform === "darwin" ? "mac" : "linux";
@@ -4618,12 +4617,13 @@ function mergeConfig(base, memory, disk, choices) {
 		conflicts
 	};
 }
-/** Pick the more advanced record when merging job history from two processes. */ function preferredJob(left, right) {
+/** Pick the more advanced record when merging job history from two processes. */
+function preferredJob(left, right) {
 	const leftRunning = left.status === "running";
 	if (leftRunning !== (right.status === "running")) return leftRunning ? right : left;
 	return (right.finishedAt ?? 0) > (left.finishedAt ?? 0) ? right : left;
 }
-/** Runtime version manager exposed as `ctx.envRuntime`. */
+// src/service.ts
 var EnvRuntimeService = class extends Service {
 	config;
 	specs;
@@ -4705,6 +4705,23 @@ var EnvRuntimeService = class extends Service {
 		this.disposed = true;
 		this.cancelSaveRetry();
 		this.jobs.shutdown("plugin unloaded");
+		this.clearCaches();
+	}
+	/**
+	* Drop read-side caches so a hot-reloaded or unloaded instance stops holding
+	* adapter probes, install directories, source indexes and health records.
+	* The lock queue is intentionally left alone: it self-cleans once its
+	* in-flight promise settles.
+	*/
+	clearCaches() {
+		this.adapterCache.clear();
+		this.rootCache.clear();
+		this.installedCache.clear();
+		this.locationCache.clear();
+		this.versionPathCache.clear();
+		this.indexCache.clear();
+		this.indexInflight.clear();
+		this.sourceHealth.clear();
 	}
 	/**
 	* Normalize a parsed document the same way for load, disk merge and save.
@@ -6877,7 +6894,7 @@ var EnvRuntimeService = class extends Service {
 		await this.loaded;
 		const settings = this.pathSettingsNow();
 		const sources = this.normalizeSources(options.sources ?? settings.sources);
-		const roots = (options.roots ?? settings.roots).slice(0, MAX_MANUAL_ROOTS);
+		const roots = (options.roots ?? settings.roots).slice(0, 64);
 		const specs = options.runtimeIds && options.runtimeIds.length > 0 ? options.runtimeIds.map((id) => this.spec(id)) : this.allSpecs();
 		const read = await this.readPathScopes(sources, options.scope);
 		const managed = await this.core().ledger(options.scope ?? "user").then((ledger) => ledger.managed).catch(() => ({}));
@@ -6908,7 +6925,7 @@ var EnvRuntimeService = class extends Service {
 		const sources = (stored?.sources ?? ["process", "user"]).filter((item) => PATH_SCOPES.includes(item));
 		return {
 			sources: sources.length > 0 ? [...new Set(sources)] : ["process", "user"],
-			roots: [...new Set((stored?.roots ?? []).map((root) => root.trim()).filter(Boolean).slice(0, MAX_MANUAL_ROOTS))],
+			roots: [...new Set((stored?.roots ?? []).map((root) => root.trim()).filter(Boolean).slice(0, 64))],
 			verify: stored?.verify !== false
 		};
 	}
@@ -6930,7 +6947,7 @@ var EnvRuntimeService = class extends Service {
 			const dir = resolve(text);
 			const key = normalizeSegment(dir, WINDOWS);
 			if (kept.some((item) => normalizeSegment(item, WINDOWS) === key)) continue;
-			if (kept.length >= MAX_MANUAL_ROOTS) throw new EnvError(ErrorCode.valueInvalid, `manual directories are capped at ${MAX_MANUAL_ROOTS}; remove one first`);
+			if (kept.length >= 64) throw new EnvError(ErrorCode.valueInvalid, `manual directories are capped at 64; remove one first`);
 			kept.push(dir);
 		}
 		return kept;
