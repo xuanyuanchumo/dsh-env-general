@@ -1,9 +1,7 @@
 import { type WriteStream } from "node:fs";
 import { Readable, Transform } from "node:stream";
-import { execFile } from "node:child_process";
-import { EnvError } from "dsh-env-core";
 import type { SourceSignatureSpec } from "./types.js";
-declare const execFileAsync: typeof execFile.__promisify__;
+export { isDiskFullError, isFatalTransferError, localWriteError } from "./download-errors.js";
 /** Hash one file with SHA-256. */
 export declare function sha256File(file: string): Promise<string>;
 /** Hash one file with SHA-512, used by npm registry integrity metadata. */
@@ -28,26 +26,6 @@ export declare function sweepPartials(dir: string, options?: {
     maxAgeMs?: number;
     maxBytes?: number;
 }): Promise<number>;
-/**
- * Whether an error reports exhausted storage, either as an errno code or as
- * text printed by `tar` on stderr.
- */
-export declare function isDiskFullError(error: unknown): boolean;
-/**
- * Classify a failure raised while writing or publishing the local target file.
- *
- * Returns `E_DISK_FULL` for exhausted storage, `E_FS_WRITE_FAILED` for other
- * local write errors (permissions, a directory in the way, a writer closed
- * before finish), and `undefined` for network/stream errors that must keep the
- * retryable `E_NETWORK` meaning.
- */
-export declare function localWriteError(error: unknown): EnvError | undefined;
-/**
- * Whether a failed source attempt ends the whole install instead of falling
- * through to the next mirror: a cancelled caller, a full disk, or an unwritable
- * local destination would fail identically for every remaining source.
- */
-export declare function isFatalTransferError(error: unknown, aborted: boolean): boolean;
 /**
  * Move a finished `.part` file onto its final target, replacing an older file.
  * Failures from the local rename are classified like write failures (a missing
@@ -128,19 +106,4 @@ export declare function sweepCache(dir: string, options?: {
     maxTotalBytes?: number;
     minAgeMs?: number;
 }): Promise<CacheSweepResult>;
-/**
- * Reject archive member names that could escape the staging directory or, on
- * Windows, resolve to a device/alternate-data-stream path. The `windows` flag
- * is injectable so POSIX tests can exercise the Windows rules deterministically.
- */
-export declare function assertSafeEntryName(name: string, windows?: boolean): void;
-/** Whether a link at `linkPath` whose raw target is `link` leaves `root`. */
-export declare function symlinkEscapes(root: string, linkPath: string, link: string): boolean;
-/** Reject symlinks whose resolved target lies outside the staging directory. */
-export declare function assertContainedSymlinks(root: string): Promise<void>;
-/** Extract an archive into `target` and strip a single top-level directory. */
-export declare function extractArchive(archive: string, target: string, options?: {
-    run?: typeof execFileAsync;
-    remove?: (path: string) => Promise<void>;
-}): Promise<void>;
-export {};
+export { assertContainedSymlinks, assertSafeEntryName, extractArchive, symlinkEscapes, } from "./archive.js";

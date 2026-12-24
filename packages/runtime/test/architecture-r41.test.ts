@@ -22,9 +22,11 @@ interface CacheView {
   installedCache: Map<string, unknown>;
   locationCache: Map<string, unknown>;
   versionPathCache: Map<string, unknown>;
-  indexCache: Map<string, unknown>;
-  indexInflight: Map<string, unknown>;
-  sourceHealth: Map<string, unknown>;
+  sourceIndex: {
+    cache: Map<string, unknown>;
+    inflight: Map<string, unknown>;
+    health: Map<string, unknown>;
+  };
 }
 
 describe("R41 runtime module boundaries", () => {
@@ -49,9 +51,13 @@ describe("R41 runtime module boundaries", () => {
     caches.installedCache.set("node", { at: Date.now(), versions: ["24.0.0"] });
     caches.locationCache.set("node", { at: Date.now(), locations: new Map() });
     caches.versionPathCache.set("node|24.0.0", dir);
-    caches.indexCache.set("node|official", { at: Date.now(), rows: [] });
-    caches.indexInflight.set("node|official", Promise.resolve([]));
-    caches.sourceHealth.set("node|official", { ok: true, failures: 0, checkedAt: 0 } as never);
+    caches.sourceIndex.cache.set("node|official", { at: Date.now(), rows: [] });
+    caches.sourceIndex.inflight.set("node|official", Promise.resolve([]));
+    caches.sourceIndex.health.set("node|official", {
+      ok: true,
+      failures: 0,
+      checkedAt: 0,
+    } as never);
 
     service.dispose();
 
@@ -61,13 +67,13 @@ describe("R41 runtime module boundaries", () => {
       "installedCache",
       "locationCache",
       "versionPathCache",
-      "indexCache",
-      "indexInflight",
-      "sourceHealth",
     ] as const;
     for (const name of cacheNames) {
       expect(caches[name]).toBeInstanceOf(Map);
       expect(caches[name].size).toBe(0);
     }
+    expect(caches.sourceIndex.cache.size).toBe(0);
+    expect(caches.sourceIndex.inflight.size).toBe(0);
+    expect(caches.sourceIndex.health.size).toBe(0);
   });
 });

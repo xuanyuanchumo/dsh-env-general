@@ -8,8 +8,8 @@ import { createReadStream, createWriteStream } from "node:fs";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { homedir, tmpdir } from "node:os";
+import { promisify } from "node:util";
 import Schema from "@deepseek-ai/schemastery";
 // src/metrics.ts
 const counters = {
@@ -138,7 +138,7 @@ async function removeFile(target, remover = rm) {
 	}
 }
 // src/signature.ts
-const execFileAsync$3 = promisify(execFile);
+const execFileAsync$2 = promisify(execFile);
 /** Size cap for a detached signature file or base64 payload. */
 const MAX_SOURCE_SIGNATURE_BYTES = 65536;
 /** Hard cap for one signature keyring; bounds per-archive verify attempts. */
@@ -523,7 +523,7 @@ function verifyThresholdBundle(payload, digest, keys, targetUrl, threshold) {
 /** Default GPG runner: system `gpg` with a sanitized environment. */
 const defaultGpgRunner = async (args, timeoutMs, signal) => {
 	try {
-		const { stdout, stderr } = await execFileAsync$3("gpg", [...args], {
+		const { stdout, stderr } = await execFileAsync$2("gpg", [...args], {
 			timeout: timeoutMs,
 			signal,
 			windowsHide: true,
@@ -666,8 +666,467 @@ function hasControlCharacters(value) {
 	}
 	return false;
 }
+// src/download-errors.ts
+/** Thrown when a response body exceeds the caller's byte cap. */
+var DownloadTooLarge = class extends Error {
+	cap;
+	constructor(cap) {
+		super(`download exceeded ${cap} bytes`);
+		this.cap = cap;
+		this.name = "DownloadTooLarge";
+	}
+};
+/** Retryable network failures; a checksum or size failure is decided, not flaky. */
+function retryable(error) {
+	if (!(error instanceof EnvError)) return false;
+	if (error.code === ErrorCode.aborted) return false;
+	if (error.code !== ErrorCode.network) return false;
+	const details = error.details;
+	if (details?.retryable === false) return false;
+	const status = details?.status;
+	if (typeof status === "number" && status !== 429 && status < 500) return false;
+	return true;
+}
+/** Wait between attempts without ignoring a cancelled caller. */
+function pause(ms, signal) {
+	return new Promise((resolve, reject) => {
+		if (signal?.aborted) {
+			reject(new EnvError(ErrorCode.aborted, "download aborted"));
+			return;
+		}
+		const timer = setTimeout(() => {
+			signal?.removeEventListener("abort", onAbort);
+			resolve();
+		}, ms);
+		const onAbort = () => {
+			clearTimeout(timer);
+			reject(new EnvError(ErrorCode.aborted, "download aborted"));
+		};
+		signal?.addEventListener("abort", onAbort, { once: true });
+	});
+}
+/** Message used when the destination stream closes before it finished flushing. */
+const WRITE_CLOSED_MESSAGE = "write stream closed before finish";
+/**
+* Errno codes produced by local file operations while a transfer is written.
+* Socket/DNS codes (ECONNRESET, ETIMEDOUT, ...) stay network failures; only
+* codes a write stream or rename can raise appear here.
+*/
+const LOCAL_WRITE_CODES = /* @__PURE__ */ new Set([
+	"ENOSPC",
+	"EDQUOT",
+	"EACCES",
+	"EPERM",
+	"EISDIR",
+	"EROFS",
+	"ENOENT",
+	"ENOTDIR",
+	"EEXIST",
+	"EIO",
+	"EMFILE",
+	"ENFILE",
+	"EFBIG",
+	"ENAMETOOLONG",
+	"ELOOP",
+	"EBADF",
+	"EINVAL",
+	"EXDEV",
+	"EBUSY"
+]);
+const DISK_FULL_PATTERN = /no space left on device|not enough space on the disk|enospc|disk full|磁盘空间不足/iu;
+/**
+* Whether an error reports exhausted storage, either as an errno code or as
+* text printed by `tar` on stderr.
+*/
+function isDiskFullError(error) {
+	const code = error?.code;
+	if (code === "ENOSPC" || code === "EDQUOT") return true;
+	const stderr = error?.stderr;
+	const message = error instanceof Error ? error.message : "";
+	return DISK_FULL_PATTERN.test(`${message}\n${typeof stderr === "string" ? stderr : ""}`);
+}
+/**
+* Classify a failure raised while writing or publishing the local target file.
+*
+* Returns `E_DISK_FULL` for exhausted storage, `E_FS_WRITE_FAILED` for other
+* local write errors (permissions, a directory in the way, a writer closed
+* before finish), and `undefined` for network/stream errors that must keep the
+* retryable `E_NETWORK` meaning.
+*/
+function localWriteError(error) {
+	if (error instanceof Error && error.message === "write stream closed before finish") return new EnvError(ErrorCode.fsWrite, `download could not write the local file: ${error.message}`);
+	const code = error?.code;
+	if (typeof code !== "string" || !LOCAL_WRITE_CODES.has(code)) return void 0;
+	if (isDiskFullError(error)) return new EnvError(ErrorCode.diskFull, `download failed: no space left on device (${code})`, { cause: error });
+	return new EnvError(ErrorCode.fsWrite, `download could not write the local file (${code}): ${error.message}`, { cause: error });
+}
+/**
+* Whether a failed source attempt ends the whole install instead of falling
+* through to the next mirror: a cancelled caller, a full disk, or an unwritable
+* local destination would fail identically for every remaining source.
+*/
+function isFatalTransferError(error, aborted) {
+	if (aborted) return true;
+	if (!(error instanceof EnvError)) return false;
+	return error.code === ErrorCode.aborted || error.code === ErrorCode.diskFull || error.code === ErrorCode.fsWrite;
+}
+// src/versions.ts
+const SEMVER = /v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\+[0-9A-Za-z.-]+)?/;
+/** Extract the first semantic version from text. */
+function parseVersion(text) {
+	return text.match(SEMVER)?.[1];
+}
+const NAME_PATTERNS = {
+	java: /(?:jdk|java)[-_\s]?v?(\d+(?:\.\d+){0,2})(?:$|[-_\s])/iu,
+	python: /^python[-_\s]?v?((?:\d+\.\d+(?:\.\d+)?)|\d{2,3})(?:$|[-_\s])/iu,
+	go: /^go[-_\s]?v?(\d+(?:\.\d+){0,2})(?:$|[-_\s])/iu,
+	gradle: /^gradle[-_\s]?v?(\d+(?:\.\d+){1,2})(?:$|[-_\s])/iu,
+	maven: /^(?:apache-)?maven[-_\s]?v?(\d+(?:\.\d+){1,2})(?:$|[-_\s])/iu
+};
+/**
+* Read a version from a vendor directory name that is not full semver.
+* Java `jdk-17`, Python `python310`/`python27` and Go `go1.22` are common
+* layouts; the family is explicit so arbitrary numeric folder names are never
+* guessed as versions. Full semver always wins and is handled by
+* {@link parseVersion}.
+*/
+function parseVersionName(name, runtimeId) {
+	const exact = parseVersion(name);
+	if (exact) return exact;
+	if (!runtimeId) return void 0;
+	const match = NAME_PATTERNS[runtimeId.toLowerCase()]?.exec(name.trim());
+	if (!match?.[1]) return void 0;
+	const raw = match[1];
+	const parts = raw.split(".");
+	if (parts.length === 3) return raw;
+	if (parts.length === 2) return `${raw}.0`;
+	if (runtimeId.toLowerCase() === "python") {
+		if (raw.length === 2) return `${raw[0]}.${raw[1]}.0`;
+		if (raw.length === 3) return `${raw[0]}.${raw.slice(1)}.0`;
+	}
+	return `${raw}.0.0`;
+}
+/** Compare two semantic versions; returns -1, 0 or 1. */
+function compareVersions(a, b) {
+	const split = (value) => {
+		let text = value.trim().replace(/^v/iu, "");
+		const plus = text.indexOf("+");
+		if (plus >= 0) text = text.slice(0, plus);
+		const dash = text.indexOf("-");
+		const coreText = dash >= 0 ? text.slice(0, dash) : text;
+		const preText = dash >= 0 ? text.slice(dash + 1) : "";
+		return {
+			core: coreText.split(".").map((part) => Number.parseInt(part, 10) || 0),
+			pre: preText ? preText.split(".") : []
+		};
+	};
+	const compareIdentifier = (left, right) => {
+		const leftNumeric = /^\d+$/u.test(left);
+		const rightNumeric = /^\d+$/u.test(right);
+		if (leftNumeric && rightNumeric) {
+			const diff = Number(left) - Number(right);
+			return diff === 0 ? 0 : diff > 0 ? 1 : -1;
+		}
+		if (leftNumeric !== rightNumeric) return leftNumeric ? -1 : 1;
+		if (left === right) return 0;
+		return left > right ? 1 : -1;
+	};
+	const left = split(a);
+	const right = split(b);
+	for (let index = 0; index < 3; index += 1) {
+		const diff = (left.core[index] ?? 0) - (right.core[index] ?? 0);
+		if (diff !== 0) return diff > 0 ? 1 : -1;
+	}
+	if (left.pre.length === 0 && right.pre.length === 0) return 0;
+	if (left.pre.length === 0) return 1;
+	if (right.pre.length === 0) return -1;
+	for (let index = 0; index < Math.max(left.pre.length, right.pre.length); index += 1) {
+		const leftPart = left.pre[index];
+		const rightPart = right.pre[index];
+		if (leftPart === void 0) return -1;
+		if (rightPart === void 0) return 1;
+		const diff = compareIdentifier(leftPart, rightPart);
+		if (diff !== 0) return diff;
+	}
+	return 0;
+}
+/** Sort versions from newest to oldest. */
+function sortVersions(rows) {
+	return [...rows].sort((a, b) => compareVersions(b.version, a.version));
+}
+function padVersion(value) {
+	const parts = value.replace(/^v/iu, "").split(".");
+	if (parts.length > 3 || parts.some((part) => !/^\d+$/u.test(part))) return void 0;
+	while (parts.length < 3) parts.push("0");
+	return parts.join(".");
+}
+/** Parse one npm-style range token; `undefined` means the token is not a range. */
+function rangeToken(token) {
+	const wildcard = /^(\d+)(?:\.(\d+))?\.[x*]$/iu.exec(token);
+	if (wildcard) {
+		const major = Number(wildcard[1]);
+		const minor = wildcard[2];
+		const low = `${major}.${minor ?? "0"}.0`;
+		const high = minor === void 0 ? `${major + 1}.0.0` : `${major}.${Number(minor) + 1}.0`;
+		return [{
+			op: ">=",
+			version: low
+		}, {
+			op: "<",
+			version: high
+		}];
+	}
+	if (token === "*" || token === "x") return [];
+	const caret = /^(\^|~)(\d+(?:\.\d+){0,2})$/u.exec(token);
+	if (caret) {
+		const low = padVersion(caret[2]);
+		if (!low) return void 0;
+		const [major, minor, patch] = low.split(".").map(Number);
+		const specified = caret[2].split(".").length;
+		let high;
+		if (caret[1] === "~") high = specified >= 2 ? `${major}.${minor + 1}.0` : `${major + 1}.0.0`;
+		else if (major > 0) high = `${major + 1}.0.0`;
+		else if (minor > 0) high = `0.${minor + 1}.0`;
+		else if (specified >= 3) high = `0.0.${patch + 1}`;
+		else if (specified === 2) high = "0.1.0";
+		else high = "1.0.0";
+		return [{
+			op: ">=",
+			version: low
+		}, {
+			op: "<",
+			version: high
+		}];
+	}
+	const comparator = /^(>=|<=|>|<|=)?v?(\d+(?:\.\d+){0,2})$/u.exec(token);
+	if (!comparator) return void 0;
+	const version = padVersion(comparator[2]);
+	if (!version) return void 0;
+	return [{
+		op: comparator[1] ?? "=",
+		version
+	}];
+}
+/** compile a whitespace/comma separated range, or `undefined` when malformed. */
+function compileRange(request) {
+	const hyphen = /^(\d+(?:\.\d+){0,2})\s+-\s+(\d+(?:\.\d+){0,2})$/u.exec(request);
+	let tokens;
+	if (hyphen) {
+		const upper = hyphen[2].split(".").map(Number);
+		const major = upper[0];
+		const minor = upper[1];
+		const upperComparator = upper.length === 3 ? `<=${hyphen[2]}` : upper.length === 2 ? `<${major}.${(minor ?? 0) + 1}.0` : `<${major + 1}.0.0`;
+		tokens = [`>=${hyphen[1]}`, upperComparator];
+	} else tokens = request.split(/[\s,]+/u).filter(Boolean);
+	if (tokens.length === 0) return void 0;
+	const comparators = [];
+	for (const token of tokens) {
+		const parsed = rangeToken(token);
+		if (!parsed) return void 0;
+		comparators.push(...parsed);
+	}
+	return (version) => comparators.every(({ op, version: target }) => {
+		const diff = compareVersions(version, target);
+		if (op === ">=") return diff >= 0;
+		if (op === ">") return diff > 0;
+		if (op === "<=") return diff <= 0;
+		if (op === "<") return diff < 0;
+		return diff === 0;
+	});
+}
+/** Resolve `20.11.0`, `20.x`, `lts`, `latest` or a channel against candidate rows. */
+function selectVersion(rows, request, options = {}) {
+	const wanted = request.trim().toLowerCase();
+	if (!wanted) return void 0;
+	const sorted = sortVersions([...rows]);
+	const stable = (row) => options.prerelease === true || !row.version.includes("-");
+	const exact = /^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/.exec(wanted);
+	if (exact) {
+		const version = exact[1];
+		const row = sorted.find((item) => item.version === version);
+		return row ? {
+			row,
+			matchedBy: "exact"
+		} : void 0;
+	}
+	if (wanted === "latest") {
+		const row = sorted.find((item) => stable(item) && (!item.channel || item.channel === "latest"));
+		return row ? {
+			row,
+			matchedBy: "latest"
+		} : void 0;
+	}
+	if (wanted === "lts" || wanted === "lts/*") {
+		const row = sorted.find((item) => stable(item) && item.lts !== void 0 && item.lts !== false);
+		return row ? {
+			row,
+			matchedBy: "lts"
+		} : void 0;
+	}
+	if (wanted === "stable") {
+		const row = sorted.find((item) => stable(item));
+		return row ? {
+			row,
+			matchedBy: "stable"
+		} : void 0;
+	}
+	if (/^[a-z][a-z0-9-]*$/.test(wanted) && wanted !== "x") {
+		const row = sorted.find((item) => (item.channel ?? "").toLowerCase() === wanted);
+		return row ? {
+			row,
+			matchedBy: "channel"
+		} : void 0;
+	}
+	const prefix = wanted.replace(/^v/, "").replace(/[.*x]$/, "").replace(/\.$/, "");
+	if (/^\d+(?:\.\d+)?$/.test(prefix)) {
+		const row = sorted.find((item) => stable(item) && item.version.startsWith(`${prefix}.`));
+		if (row) return {
+			row,
+			matchedBy: "prefix"
+		};
+		return;
+	}
+	const range = compileRange(wanted);
+	if (range) {
+		const row = sorted.find((item) => stable(item) && range(item.version));
+		if (row) return {
+			row,
+			matchedBy: "range"
+		};
+	}
+}
+// src/platform.ts
+const execFileAsync$1 = promisify(execFile);
+const WINDOWS = process.platform === "win32";
+const EXE = WINDOWS ? ".exe" : "";
+/** Numeric major component of a semantic version, if one can be parsed. */
+function majorOf(version) {
+	if (!version) return void 0;
+	const parsed = parseVersion(version);
+	if (!parsed) return void 0;
+	const major = Number.parseInt(parsed.split(".")[0] ?? "", 10);
+	return Number.isFinite(major) ? major : void 0;
+}
+// src/archive.ts
+const WINDOWS_RESERVED_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/iu;
+/**
+* Reject archive member names that could escape the staging directory or, on
+* Windows, resolve to a device/alternate-data-stream path. The `windows` flag
+* is injectable so POSIX tests can exercise the Windows rules deterministically.
+*/
+function assertSafeEntryName(name, windows = process.platform === "win32") {
+	const normalized = name.replace(/\\/g, "/");
+	if (!normalized || normalized.includes("\0")) throw new EnvError(ErrorCode.archiveUnsafe, `unsafe archive entry: ${JSON.stringify(name)}`);
+	if (hasControlCharacters(normalized)) throw new EnvError(ErrorCode.archiveUnsafe, `unsafe archive entry with control characters: ${JSON.stringify(name)}`);
+	if (normalized.startsWith("/") || /^[A-Za-z]:/.test(normalized)) throw new EnvError(ErrorCode.archiveUnsafe, `absolute archive entry: ${name}`);
+	const parts = normalized.split("/");
+	if (parts.some((part) => part === "..")) throw new EnvError(ErrorCode.archiveUnsafe, `parent-directory entry: ${name}`);
+	if (!windows) return;
+	for (const part of parts) {
+		if (!part || part === ".") continue;
+		if (part.endsWith(".") || part.endsWith(" ")) throw new EnvError(ErrorCode.archiveUnsafe, `unsafe archive entry (Windows trailing dot or space): ${JSON.stringify(name)}`);
+		if (part.includes(":")) throw new EnvError(ErrorCode.archiveUnsafe, `unsafe archive entry (Windows drive or alternate data stream): ${JSON.stringify(name)}`);
+		const dot = part.indexOf(".");
+		const base = (dot < 0 ? part : part.slice(0, dot)).trimEnd();
+		if (WINDOWS_RESERVED_NAME.test(base)) throw new EnvError(ErrorCode.archiveUnsafe, `unsafe archive entry (Windows reserved device name): ${JSON.stringify(name)}`);
+	}
+}
+async function listArchiveEntries(archive, run = execFileAsync$1) {
+	const args = archive.endsWith(".zip") ? ["-tf", archive] : ["-tzf", archive];
+	try {
+		const { stdout } = await run("tar", args, {
+			windowsHide: true,
+			timeout: 3e5,
+			maxBuffer: 16777216,
+			env: sanitizeEnv(process.env)
+		});
+		return stdout.split(/\r?\n/).filter((line) => line.length > 0);
+	} catch (error) {
+		if (error instanceof EnvError) throw error;
+		throw new EnvError(ErrorCode.providerFailed, `cannot list archive ${basename(archive)}: ${error.message}`, { cause: error });
+	}
+}
+async function assertSafeArchive(archive, run = execFileAsync$1) {
+	for (const name of await listArchiveEntries(archive, run)) assertSafeEntryName(name);
+}
+/** Whether a link at `linkPath` whose raw target is `link` leaves `root`. */
+function symlinkEscapes(root, linkPath, link) {
+	if (isAbsolute(link)) return true;
+	const base = resolve(root);
+	const target = resolve(dirname(linkPath), link);
+	return target === base || !target.startsWith(`${base}${sep}`);
+}
+/** Reject symlinks whose resolved target lies outside the staging directory. */
+async function assertContainedSymlinks(root) {
+	const base = resolve(root);
+	const walk = async (dir) => {
+		for (const name of await readdir(dir)) {
+			const full = join(dir, name);
+			const info = await lstat(full);
+			if (info.isSymbolicLink()) {
+				const link = await readlink(full);
+				if (symlinkEscapes(base, full, link)) throw new EnvError(ErrorCode.archiveUnsafe, `symlink escapes staging directory: ${name} -> ${link}`);
+				continue;
+			}
+			if (info.isDirectory()) await walk(full);
+		}
+	};
+	await walk(base);
+}
+/** Extract an archive into `target` and strip a single top-level directory. */
+async function extractArchive(archive, target, options = {}) {
+	const run = options.run ?? execFileAsync$1;
+	const remove = options.remove ?? removeTree;
+	await assertSafeArchive(archive, run);
+	await mkdir(dirname(target), { recursive: true });
+	const staging = await mkdtemp(join(dirname(target), `.${basename(target)}.staging-`));
+	try {
+		await run("tar", archive.endsWith(".zip") ? [
+			"-xf",
+			archive,
+			"-C",
+			staging
+		] : [
+			"-xzf",
+			archive,
+			"-C",
+			staging
+		], {
+			windowsHide: true,
+			timeout: 3e5,
+			env: sanitizeEnv(process.env)
+		});
+		await assertContainedSymlinks(staging);
+		const entries = await readdir(staging);
+		if (entries.length === 1 && entries[0]) {
+			const inner = join(staging, entries[0]);
+			if ((await stat(inner)).isDirectory()) {
+				await rename(inner, target);
+				await remove(staging).catch(() => void 0);
+				return;
+			}
+		}
+		await rename(staging, target);
+	} catch (error) {
+		let cleanupError;
+		try {
+			await remove(staging);
+		} catch (cleanup) {
+			cleanupError = cleanup;
+		}
+		const cleanupNote = cleanupError === void 0 ? "" : `; staging cleanup failed: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`;
+		if (error instanceof EnvError) {
+			if (cleanupNote === "") throw error;
+			throw new EnvError(error.code, `${error.message}${cleanupNote}`, {
+				...error.details === void 0 ? {} : { details: error.details },
+				cause: error
+			});
+		}
+		if (isDiskFullError(error)) throw new EnvError(ErrorCode.diskFull, `extract failed: no space left on device (${basename(archive)})${cleanupNote}`, { cause: error instanceof Error ? error : void 0 });
+		throw new EnvError(ErrorCode.providerFailed, `extract failed: ${error.message}${cleanupNote}`);
+	}
+}
 // src/download.ts
-const execFileAsync$2 = promisify(execFile);
 /**
 * Free-space reserve for chunked responses whose total size is unknown.
 * Known-length downloads compare against the announced length; unknown ones
@@ -757,109 +1216,6 @@ async function sweepPartials(dir, options = {}) {
 		} catch {}
 	}));
 	return removed;
-}
-/** Thrown when a response body exceeds the caller's byte cap. */
-var DownloadTooLarge = class extends Error {
-	cap;
-	constructor(cap) {
-		super(`download exceeded ${cap} bytes`);
-		this.cap = cap;
-		this.name = "DownloadTooLarge";
-	}
-};
-/** Retryable network failures; a checksum or size failure is decided, not flaky. */
-function retryable(error) {
-	if (!(error instanceof EnvError)) return false;
-	if (error.code === ErrorCode.aborted) return false;
-	if (error.code !== ErrorCode.network) return false;
-	const details = error.details;
-	if (details?.retryable === false) return false;
-	const status = details?.status;
-	if (typeof status === "number" && status !== 429 && status < 500) return false;
-	return true;
-}
-/** Wait between attempts without ignoring a cancelled caller. */
-function pause(ms, signal) {
-	return new Promise((resolve, reject) => {
-		if (signal?.aborted) {
-			reject(new EnvError(ErrorCode.aborted, "download aborted"));
-			return;
-		}
-		const timer = setTimeout(() => {
-			signal?.removeEventListener("abort", onAbort);
-			resolve();
-		}, ms);
-		const onAbort = () => {
-			clearTimeout(timer);
-			reject(new EnvError(ErrorCode.aborted, "download aborted"));
-		};
-		signal?.addEventListener("abort", onAbort, { once: true });
-	});
-}
-/** Message used when the destination stream closes before it finished flushing. */
-const WRITE_CLOSED_MESSAGE = "write stream closed before finish";
-/**
-* Errno codes produced by local file operations while a transfer is written.
-* Socket/DNS codes (ECONNRESET, ETIMEDOUT, ...) stay network failures; only
-* codes a write stream or rename can raise appear here.
-*/
-const LOCAL_WRITE_CODES = /* @__PURE__ */ new Set([
-	"ENOSPC",
-	"EDQUOT",
-	"EACCES",
-	"EPERM",
-	"EISDIR",
-	"EROFS",
-	"ENOENT",
-	"ENOTDIR",
-	"EEXIST",
-	"EIO",
-	"EMFILE",
-	"ENFILE",
-	"EFBIG",
-	"ENAMETOOLONG",
-	"ELOOP",
-	"EBADF",
-	"EINVAL",
-	"EXDEV",
-	"EBUSY"
-]);
-const DISK_FULL_PATTERN = /no space left on device|not enough space on the disk|enospc|disk full|磁盘空间不足/iu;
-/**
-* Whether an error reports exhausted storage, either as an errno code or as
-* text printed by `tar` on stderr.
-*/
-function isDiskFullError(error) {
-	const code = error?.code;
-	if (code === "ENOSPC" || code === "EDQUOT") return true;
-	const stderr = error?.stderr;
-	const message = error instanceof Error ? error.message : "";
-	return DISK_FULL_PATTERN.test(`${message}\n${typeof stderr === "string" ? stderr : ""}`);
-}
-/**
-* Classify a failure raised while writing or publishing the local target file.
-*
-* Returns `E_DISK_FULL` for exhausted storage, `E_FS_WRITE_FAILED` for other
-* local write errors (permissions, a directory in the way, a writer closed
-* before finish), and `undefined` for network/stream errors that must keep the
-* retryable `E_NETWORK` meaning.
-*/
-function localWriteError(error) {
-	if (error instanceof Error && error.message === WRITE_CLOSED_MESSAGE) return new EnvError(ErrorCode.fsWrite, `download could not write the local file: ${error.message}`);
-	const code = error?.code;
-	if (typeof code !== "string" || !LOCAL_WRITE_CODES.has(code)) return void 0;
-	if (isDiskFullError(error)) return new EnvError(ErrorCode.diskFull, `download failed: no space left on device (${code})`, { cause: error });
-	return new EnvError(ErrorCode.fsWrite, `download could not write the local file (${code}): ${error.message}`, { cause: error });
-}
-/**
-* Whether a failed source attempt ends the whole install instead of falling
-* through to the next mirror: a cancelled caller, a full disk, or an unwritable
-* local destination would fail identically for every remaining source.
-*/
-function isFatalTransferError(error, aborted) {
-	if (aborted) return true;
-	if (!(error instanceof EnvError)) return false;
-	return error.code === ErrorCode.aborted || error.code === ErrorCode.diskFull || error.code === ErrorCode.fsWrite;
 }
 /**
 * Create the destination directory before a transfer starts. Pure local
@@ -1260,124 +1616,6 @@ async function sweepCache(dir, options = {}) {
 		removed,
 		bytes
 	};
-}
-const WINDOWS_RESERVED_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/iu;
-/**
-* Reject archive member names that could escape the staging directory or, on
-* Windows, resolve to a device/alternate-data-stream path. The `windows` flag
-* is injectable so POSIX tests can exercise the Windows rules deterministically.
-*/
-function assertSafeEntryName(name, windows = process.platform === "win32") {
-	const normalized = name.replace(/\\/g, "/");
-	if (!normalized || normalized.includes("\0")) throw new EnvError(ErrorCode.archiveUnsafe, `unsafe archive entry: ${JSON.stringify(name)}`);
-	if (hasControlCharacters(normalized)) throw new EnvError(ErrorCode.archiveUnsafe, `unsafe archive entry with control characters: ${JSON.stringify(name)}`);
-	if (normalized.startsWith("/") || /^[A-Za-z]:/.test(normalized)) throw new EnvError(ErrorCode.archiveUnsafe, `absolute archive entry: ${name}`);
-	const parts = normalized.split("/");
-	if (parts.some((part) => part === "..")) throw new EnvError(ErrorCode.archiveUnsafe, `parent-directory entry: ${name}`);
-	if (!windows) return;
-	for (const part of parts) {
-		if (!part || part === ".") continue;
-		if (part.endsWith(".") || part.endsWith(" ")) throw new EnvError(ErrorCode.archiveUnsafe, `unsafe archive entry (Windows trailing dot or space): ${JSON.stringify(name)}`);
-		if (part.includes(":")) throw new EnvError(ErrorCode.archiveUnsafe, `unsafe archive entry (Windows drive or alternate data stream): ${JSON.stringify(name)}`);
-		const dot = part.indexOf(".");
-		const base = (dot < 0 ? part : part.slice(0, dot)).trimEnd();
-		if (WINDOWS_RESERVED_NAME.test(base)) throw new EnvError(ErrorCode.archiveUnsafe, `unsafe archive entry (Windows reserved device name): ${JSON.stringify(name)}`);
-	}
-}
-async function listArchiveEntries(archive, run = execFileAsync$2) {
-	const args = archive.endsWith(".zip") ? ["-tf", archive] : ["-tzf", archive];
-	try {
-		const { stdout } = await run("tar", args, {
-			windowsHide: true,
-			timeout: 3e5,
-			maxBuffer: 16777216,
-			env: sanitizeEnv(process.env)
-		});
-		return stdout.split(/\r?\n/).filter((line) => line.length > 0);
-	} catch (error) {
-		if (error instanceof EnvError) throw error;
-		throw new EnvError(ErrorCode.providerFailed, `cannot list archive ${basename(archive)}: ${error.message}`, { cause: error });
-	}
-}
-async function assertSafeArchive(archive, run = execFileAsync$2) {
-	for (const name of await listArchiveEntries(archive, run)) assertSafeEntryName(name);
-}
-/** Whether a link at `linkPath` whose raw target is `link` leaves `root`. */
-function symlinkEscapes(root, linkPath, link) {
-	if (isAbsolute(link)) return true;
-	const base = resolve(root);
-	const target = resolve(dirname(linkPath), link);
-	return target === base || !target.startsWith(`${base}${sep}`);
-}
-/** Reject symlinks whose resolved target lies outside the staging directory. */
-async function assertContainedSymlinks(root) {
-	const base = resolve(root);
-	const walk = async (dir) => {
-		for (const name of await readdir(dir)) {
-			const full = join(dir, name);
-			const info = await lstat(full);
-			if (info.isSymbolicLink()) {
-				const link = await readlink(full);
-				if (symlinkEscapes(base, full, link)) throw new EnvError(ErrorCode.archiveUnsafe, `symlink escapes staging directory: ${name} -> ${link}`);
-				continue;
-			}
-			if (info.isDirectory()) await walk(full);
-		}
-	};
-	await walk(base);
-}
-/** Extract an archive into `target` and strip a single top-level directory. */
-async function extractArchive(archive, target, options = {}) {
-	const run = options.run ?? execFileAsync$2;
-	const remove = options.remove ?? removeTree;
-	await assertSafeArchive(archive, run);
-	await mkdir(dirname(target), { recursive: true });
-	const staging = await mkdtemp(join(dirname(target), `.${basename(target)}.staging-`));
-	try {
-		await run("tar", archive.endsWith(".zip") ? [
-			"-xf",
-			archive,
-			"-C",
-			staging
-		] : [
-			"-xzf",
-			archive,
-			"-C",
-			staging
-		], {
-			windowsHide: true,
-			timeout: 3e5,
-			env: sanitizeEnv(process.env)
-		});
-		await assertContainedSymlinks(staging);
-		const entries = await readdir(staging);
-		if (entries.length === 1 && entries[0]) {
-			const inner = join(staging, entries[0]);
-			if ((await stat(inner)).isDirectory()) {
-				await rename(inner, target);
-				await remove(staging).catch(() => void 0);
-				return;
-			}
-		}
-		await rename(staging, target);
-	} catch (error) {
-		let cleanupError;
-		try {
-			await remove(staging);
-		} catch (cleanup) {
-			cleanupError = cleanup;
-		}
-		const cleanupNote = cleanupError === void 0 ? "" : `; staging cleanup failed: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`;
-		if (error instanceof EnvError) {
-			if (cleanupNote === "") throw error;
-			throw new EnvError(error.code, `${error.message}${cleanupNote}`, {
-				...error.details === void 0 ? {} : { details: error.details },
-				cause: error
-			});
-		}
-		if (isDiskFullError(error)) throw new EnvError(ErrorCode.diskFull, `extract failed: no space left on device (${basename(archive)})${cleanupNote}`, { cause: error instanceof Error ? error : void 0 });
-		throw new EnvError(ErrorCode.providerFailed, `extract failed: ${error.message}${cleanupNote}`);
-	}
 }
 // src/adapters.ts
 const COMMANDS = {
@@ -1821,231 +2059,6 @@ const SOURCE_FORMATS = [
 const SOURCE_SIGNATURE_ALGORITHMS = ["ed25519-sha256", "gpg"];
 /** Payload shape of a detached source signature. */
 const SOURCE_SIGNATURE_FORMATS = ["raw", "manifest"];
-// src/versions.ts
-const SEMVER = /v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\+[0-9A-Za-z.-]+)?/;
-/** Extract the first semantic version from text. */
-function parseVersion(text) {
-	return text.match(SEMVER)?.[1];
-}
-const NAME_PATTERNS = {
-	java: /(?:jdk|java)[-_\s]?v?(\d+(?:\.\d+){0,2})(?:$|[-_\s])/iu,
-	python: /^python[-_\s]?v?((?:\d+\.\d+(?:\.\d+)?)|\d{2,3})(?:$|[-_\s])/iu,
-	go: /^go[-_\s]?v?(\d+(?:\.\d+){0,2})(?:$|[-_\s])/iu,
-	gradle: /^gradle[-_\s]?v?(\d+(?:\.\d+){1,2})(?:$|[-_\s])/iu,
-	maven: /^(?:apache-)?maven[-_\s]?v?(\d+(?:\.\d+){1,2})(?:$|[-_\s])/iu
-};
-/**
-* Read a version from a vendor directory name that is not full semver.
-* Java `jdk-17`, Python `python310`/`python27` and Go `go1.22` are common
-* layouts; the family is explicit so arbitrary numeric folder names are never
-* guessed as versions. Full semver always wins and is handled by
-* {@link parseVersion}.
-*/
-function parseVersionName(name, runtimeId) {
-	const exact = parseVersion(name);
-	if (exact) return exact;
-	if (!runtimeId) return void 0;
-	const match = NAME_PATTERNS[runtimeId.toLowerCase()]?.exec(name.trim());
-	if (!match?.[1]) return void 0;
-	const raw = match[1];
-	const parts = raw.split(".");
-	if (parts.length === 3) return raw;
-	if (parts.length === 2) return `${raw}.0`;
-	if (runtimeId.toLowerCase() === "python") {
-		if (raw.length === 2) return `${raw[0]}.${raw[1]}.0`;
-		if (raw.length === 3) return `${raw[0]}.${raw.slice(1)}.0`;
-	}
-	return `${raw}.0.0`;
-}
-/** Compare two semantic versions; returns -1, 0 or 1. */
-function compareVersions(a, b) {
-	const split = (value) => {
-		let text = value.trim().replace(/^v/iu, "");
-		const plus = text.indexOf("+");
-		if (plus >= 0) text = text.slice(0, plus);
-		const dash = text.indexOf("-");
-		const coreText = dash >= 0 ? text.slice(0, dash) : text;
-		const preText = dash >= 0 ? text.slice(dash + 1) : "";
-		return {
-			core: coreText.split(".").map((part) => Number.parseInt(part, 10) || 0),
-			pre: preText ? preText.split(".") : []
-		};
-	};
-	const compareIdentifier = (left, right) => {
-		const leftNumeric = /^\d+$/u.test(left);
-		const rightNumeric = /^\d+$/u.test(right);
-		if (leftNumeric && rightNumeric) {
-			const diff = Number(left) - Number(right);
-			return diff === 0 ? 0 : diff > 0 ? 1 : -1;
-		}
-		if (leftNumeric !== rightNumeric) return leftNumeric ? -1 : 1;
-		if (left === right) return 0;
-		return left > right ? 1 : -1;
-	};
-	const left = split(a);
-	const right = split(b);
-	for (let index = 0; index < 3; index += 1) {
-		const diff = (left.core[index] ?? 0) - (right.core[index] ?? 0);
-		if (diff !== 0) return diff > 0 ? 1 : -1;
-	}
-	if (left.pre.length === 0 && right.pre.length === 0) return 0;
-	if (left.pre.length === 0) return 1;
-	if (right.pre.length === 0) return -1;
-	for (let index = 0; index < Math.max(left.pre.length, right.pre.length); index += 1) {
-		const leftPart = left.pre[index];
-		const rightPart = right.pre[index];
-		if (leftPart === void 0) return -1;
-		if (rightPart === void 0) return 1;
-		const diff = compareIdentifier(leftPart, rightPart);
-		if (diff !== 0) return diff;
-	}
-	return 0;
-}
-/** Sort versions from newest to oldest. */
-function sortVersions(rows) {
-	return [...rows].sort((a, b) => compareVersions(b.version, a.version));
-}
-function padVersion(value) {
-	const parts = value.replace(/^v/iu, "").split(".");
-	if (parts.length > 3 || parts.some((part) => !/^\d+$/u.test(part))) return void 0;
-	while (parts.length < 3) parts.push("0");
-	return parts.join(".");
-}
-/** Parse one npm-style range token; `undefined` means the token is not a range. */
-function rangeToken(token) {
-	const wildcard = /^(\d+)(?:\.(\d+))?\.[x*]$/iu.exec(token);
-	if (wildcard) {
-		const major = Number(wildcard[1]);
-		const minor = wildcard[2];
-		const low = `${major}.${minor ?? "0"}.0`;
-		const high = minor === void 0 ? `${major + 1}.0.0` : `${major}.${Number(minor) + 1}.0`;
-		return [{
-			op: ">=",
-			version: low
-		}, {
-			op: "<",
-			version: high
-		}];
-	}
-	if (token === "*" || token === "x") return [];
-	const caret = /^(\^|~)(\d+(?:\.\d+){0,2})$/u.exec(token);
-	if (caret) {
-		const low = padVersion(caret[2]);
-		if (!low) return void 0;
-		const [major, minor, patch] = low.split(".").map(Number);
-		const specified = caret[2].split(".").length;
-		let high;
-		if (caret[1] === "~") high = specified >= 2 ? `${major}.${minor + 1}.0` : `${major + 1}.0.0`;
-		else if (major > 0) high = `${major + 1}.0.0`;
-		else if (minor > 0) high = `0.${minor + 1}.0`;
-		else if (specified >= 3) high = `0.0.${patch + 1}`;
-		else if (specified === 2) high = "0.1.0";
-		else high = "1.0.0";
-		return [{
-			op: ">=",
-			version: low
-		}, {
-			op: "<",
-			version: high
-		}];
-	}
-	const comparator = /^(>=|<=|>|<|=)?v?(\d+(?:\.\d+){0,2})$/u.exec(token);
-	if (!comparator) return void 0;
-	const version = padVersion(comparator[2]);
-	if (!version) return void 0;
-	return [{
-		op: comparator[1] ?? "=",
-		version
-	}];
-}
-/** compile a whitespace/comma separated range, or `undefined` when malformed. */
-function compileRange(request) {
-	const hyphen = /^(\d+(?:\.\d+){0,2})\s+-\s+(\d+(?:\.\d+){0,2})$/u.exec(request);
-	let tokens;
-	if (hyphen) {
-		const upper = hyphen[2].split(".").map(Number);
-		const major = upper[0];
-		const minor = upper[1];
-		const upperComparator = upper.length === 3 ? `<=${hyphen[2]}` : upper.length === 2 ? `<${major}.${(minor ?? 0) + 1}.0` : `<${major + 1}.0.0`;
-		tokens = [`>=${hyphen[1]}`, upperComparator];
-	} else tokens = request.split(/[\s,]+/u).filter(Boolean);
-	if (tokens.length === 0) return void 0;
-	const comparators = [];
-	for (const token of tokens) {
-		const parsed = rangeToken(token);
-		if (!parsed) return void 0;
-		comparators.push(...parsed);
-	}
-	return (version) => comparators.every(({ op, version: target }) => {
-		const diff = compareVersions(version, target);
-		if (op === ">=") return diff >= 0;
-		if (op === ">") return diff > 0;
-		if (op === "<=") return diff <= 0;
-		if (op === "<") return diff < 0;
-		return diff === 0;
-	});
-}
-/** Resolve `20.11.0`, `20.x`, `lts`, `latest` or a channel against candidate rows. */
-function selectVersion(rows, request, options = {}) {
-	const wanted = request.trim().toLowerCase();
-	if (!wanted) return void 0;
-	const sorted = sortVersions([...rows]);
-	const stable = (row) => options.prerelease === true || !row.version.includes("-");
-	const exact = /^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/.exec(wanted);
-	if (exact) {
-		const version = exact[1];
-		const row = sorted.find((item) => item.version === version);
-		return row ? {
-			row,
-			matchedBy: "exact"
-		} : void 0;
-	}
-	if (wanted === "latest") {
-		const row = sorted.find((item) => stable(item) && (!item.channel || item.channel === "latest"));
-		return row ? {
-			row,
-			matchedBy: "latest"
-		} : void 0;
-	}
-	if (wanted === "lts" || wanted === "lts/*") {
-		const row = sorted.find((item) => stable(item) && item.lts !== void 0 && item.lts !== false);
-		return row ? {
-			row,
-			matchedBy: "lts"
-		} : void 0;
-	}
-	if (wanted === "stable") {
-		const row = sorted.find((item) => stable(item));
-		return row ? {
-			row,
-			matchedBy: "stable"
-		} : void 0;
-	}
-	if (/^[a-z][a-z0-9-]*$/.test(wanted) && wanted !== "x") {
-		const row = sorted.find((item) => (item.channel ?? "").toLowerCase() === wanted);
-		return row ? {
-			row,
-			matchedBy: "channel"
-		} : void 0;
-	}
-	const prefix = wanted.replace(/^v/, "").replace(/[.*x]$/, "").replace(/\.$/, "");
-	if (/^\d+(?:\.\d+)?$/.test(prefix)) {
-		const row = sorted.find((item) => stable(item) && item.version.startsWith(`${prefix}.`));
-		if (row) return {
-			row,
-			matchedBy: "prefix"
-		};
-		return;
-	}
-	const range = compileRange(wanted);
-	if (range) {
-		const row = sorted.find((item) => stable(item) && range(item.version));
-		if (row) return {
-			row,
-			matchedBy: "range"
-		};
-	}
-}
 // src/sources.ts
 /** Hard cap for one index response body; protects memory from runaway indexes. */
 const MAX_SOURCE_INDEX_BYTES = 16777216;
@@ -2635,6 +2648,1299 @@ async function fetchIndexMeta(source, timeoutMs, signal, etag) {
 async function fetchIndex(source, timeoutMs, signal) {
 	return (await fetchIndexMeta(source, timeoutMs, signal)).rows;
 }
+// src/source-index.ts
+/**
+* TTL cache, in-flight deduplication, health records and sequence replay
+* protection for runtime version source indexes. Keeping these concerns in one
+* store lets the runtime service dispose them with a single `clear()` call.
+*/
+var SourceIndexStore = class {
+	host;
+	cache = /* @__PURE__ */ new Map();
+	/**
+	* Concurrent no-signal reads of one source share a single fetch. Signals are
+	* caller-owned, so a caller that can abort never joins another caller's
+	* request.
+	*/
+	inflight = /* @__PURE__ */ new Map();
+	health = /* @__PURE__ */ new Map();
+	constructor(host) {
+		this.host = host;
+	}
+	/** Stable cache key: runtime, source identity and index trust root. */
+	key(runtimeId, source) {
+		const spec = source.indexSignature;
+		const signature = spec ? createHash("sha256").update([`${spec.algorithm}\0${spec.format ?? "raw"}\0${spec.url}\0${spec.publicKey ?? ""}`, ...(spec.publicKeys ?? []).map((key) => `${key.id ?? ""}\0${key.publicKey}`)].join("\0")).digest("hex") : "unsigned";
+		return `${runtimeId}|${source.id}|${source.url}|${source.format}|${signature}`;
+	}
+	/** Drop manifest sequence records that can no longer match any source. */
+	forgetSequences(runtimeId, sourceId) {
+		const doc = this.host.document();
+		if (!doc.indexSequences) return;
+		const prefix = `${runtimeId}|${sourceId ?? ""}`;
+		for (const key of Object.keys(doc.indexSequences)) if (key.startsWith(prefix)) delete doc.indexSequences[key];
+	}
+	/** Fetch one index through the TTL cache. Errors are not cached. */
+	async indexFor(runtimeId, source, signal, force = false) {
+		const key = this.key(runtimeId, source);
+		const cached = this.cache.get(key);
+		if (!force && cached && this.fresh(cached)) {
+			recordMetric("indexCacheHits");
+			return cached.rows;
+		}
+		recordMetric("indexCacheMisses");
+		const pending = !force && signal === void 0 ? this.inflight.get(key) : void 0;
+		if (pending) return pending;
+		const task = this.loadIndex(key, source, signal, cached);
+		if (!force && signal === void 0) {
+			this.inflight.set(key, task);
+			const cleanup = () => {
+				if (this.inflight.get(key) === task) this.inflight.delete(key);
+			};
+			task.then(cleanup, cleanup);
+		}
+		return task;
+	}
+	/** A signed index cache entry is only fresh until its manifest expires. */
+	fresh(entry) {
+		if (Date.now() - entry.at >= this.host.config.indexCacheMs) return false;
+		return !entry.expiresAt || Date.parse(entry.expiresAt) > Date.now();
+	}
+	/** Run one index request and update the cache and source health. */
+	async loadIndex(key, source, signal, cached) {
+		const expiredCache = cached?.expiresAt !== void 0 && Date.parse(cached.expiresAt) <= Date.now();
+		const conditional = expiredCache ? void 0 : cached?.etag;
+		try {
+			const result = await fetchIndexMeta(source, this.host.config.indexTimeoutMs, signal, conditional);
+			if (result.signature) await this.acceptSequence(key, result.signature);
+			const at = Date.now();
+			if (result.notModified && cached && !expiredCache) {
+				this.cache.set(key, {
+					at,
+					rows: cached.rows,
+					etag: result.etag,
+					...cached.expiresAt ? { expiresAt: cached.expiresAt } : {}
+				});
+				this.health.set(key, {
+					ok: true,
+					at,
+					etag: result.etag,
+					confidence: this.nextConfidence(key, true)
+				});
+				return cached.rows;
+			}
+			if (result.notModified) throw new EnvError(ErrorCode.signatureInvalid, "signed index cache expired and the server returned 304 without a fresh manifest");
+			this.cache.set(key, {
+				at,
+				rows: result.rows,
+				etag: result.etag,
+				...result.signature?.expiresAt ? { expiresAt: result.signature.expiresAt } : {}
+			});
+			this.health.set(key, {
+				ok: true,
+				at,
+				etag: result.etag,
+				confidence: this.nextConfidence(key, true)
+			});
+			return result.rows;
+		} catch (error) {
+			const at = Date.now();
+			const hardFailure = error instanceof EnvError && (error.code === ErrorCode.signatureInvalid || error.code === ErrorCode.stateInconsistent);
+			this.health.set(key, {
+				ok: false,
+				at,
+				error: error.message,
+				stale: cached !== void 0 && !hardFailure && !expiredCache,
+				confidence: this.nextConfidence(key, false)
+			});
+			if (cached && !hardFailure && !expiredCache) return cached.rows;
+			throw error;
+		}
+	}
+	/**
+	* Accept a signed manifest only when its sequence advances, or repeats the
+	* exact digest already accepted. The record is persisted before the index is
+	* cached, so a restart cannot forget the last seen sequence.
+	*/
+	async acceptSequence(key, meta) {
+		await this.host.lock("index-sequences", async () => {
+			const doc = this.host.document();
+			const previous = doc.indexSequences?.[key];
+			if (previous) {
+				if (meta.sequence < previous.sequence) {
+					recordMetric("indexReplayRejected");
+					throw new EnvError(ErrorCode.signatureInvalid, `index sequence ${meta.sequence} is older than accepted sequence ${previous.sequence}`);
+				}
+				if (meta.sequence === previous.sequence && meta.digest !== previous.digest) {
+					recordMetric("indexReplayRejected");
+					throw new EnvError(ErrorCode.signatureInvalid, `index sequence ${meta.sequence} was already used by another digest`);
+				}
+				if (meta.sequence === previous.sequence && meta.digest === previous.digest) return;
+			}
+			doc.indexSequences ??= {};
+			doc.indexSequences[key] = { ...meta };
+			try {
+				await this.host.saveDocument();
+			} catch (error) {
+				if (previous) doc.indexSequences[key] = previous;
+				else delete doc.indexSequences[key];
+				throw new EnvError(ErrorCode.stateInconsistent, `cannot persist index sequence state: ${error.message}`);
+			}
+		});
+	}
+	/** Drop cached indexes and health records of one family. */
+	invalidate(runtimeId) {
+		for (const key of this.cache.keys()) if (key.startsWith(`${runtimeId}|`)) this.cache.delete(key);
+		for (const key of this.health.keys()) if (key.startsWith(`${runtimeId}|`)) this.health.delete(key);
+	}
+	/** Read the health record of one source key. */
+	healthByKey(key) {
+		return this.health.get(key);
+	}
+	/** Health record of one configured source. */
+	healthFor(runtimeId, source) {
+		return this.health.get(this.key(runtimeId, source));
+	}
+	/** Exponential moving average of successful index fetches. */
+	nextConfidence(key, ok) {
+		const next = (this.health.get(key)?.confidence ?? .5) * .7 + (ok ? .3 : 0);
+		return Math.round(next * 1e3) / 1e3;
+	}
+	/**
+	* Health-aware source ordering. A failed index drops below an untested one,
+	* a stale cache sits between them, and `defaultMirror` breaks ties between
+	* official and custom sources. Priority remains an explicit multiplier so
+	* operators can still force a preference. A latency probe adds a bounded
+	* bonus (full 5 points at or below 100 ms, fading linearly to 0 at 2 s) only
+	* after `source_test` measured it, so unprobed ordering is unchanged and
+	* priority (10 points per level) still dominates.
+	*/
+	score(source, health) {
+		const confidence = health?.confidence;
+		const availability = health ? health.stale ? 55 : health.ok ? confidence === void 0 ? 100 : 20 + 80 * confidence : 20 : 70;
+		const priority = Math.max(0, Math.min(100, source.priority ?? 0)) * 10;
+		const preferred = source.kind === "official" && this.host.config.defaultMirror === "official" || source.kind === "custom" && this.host.config.defaultMirror === "custom" ? 10 : 0;
+		const latency = health?.ok && !health.stale ? health.latencyMs : void 0;
+		const speed = latency === void 0 ? 0 : Math.round(Math.max(0, Math.min(1, (2e3 - latency) / 1900)) * 50) / 10;
+		return availability + priority + preferred + speed;
+	}
+	/** Exponential moving average of probe latencies, rounded to whole ms. */
+	nextLatency(key, sampleMs) {
+		const previous = this.health.get(key)?.latencyMs;
+		if (previous === void 0) return sampleMs;
+		return Math.round(previous * .7 + sampleMs * .3);
+	}
+	/** Probe one source, update its latency EMA and return a values-free row. */
+	async probe(runtimeId, source) {
+		const key = this.key(runtimeId, source);
+		try {
+			const started = Date.now();
+			const entries = await this.indexFor(runtimeId, source, void 0, true);
+			const sample = Math.max(1, Date.now() - started);
+			const health = this.health.get(key) ?? {
+				ok: true,
+				at: Date.now()
+			};
+			const latencyMs = health.ok && !health.stale ? this.nextLatency(key, sample) : void 0;
+			if (latencyMs !== void 0) this.health.set(key, {
+				...health,
+				latencyMs
+			});
+			return {
+				id: source.id,
+				ok: health.ok,
+				count: entries.length,
+				...latencyMs !== void 0 ? { latencyMs } : {},
+				...health.error ? { error: health.error } : {},
+				...health.stale ? { stale: true } : {}
+			};
+		} catch (error) {
+			return {
+				id: source.id,
+				ok: false,
+				count: 0,
+				error: error.message
+			};
+		}
+	}
+	/** Drop all cache, in-flight and health references on unload/hot reload. */
+	clear() {
+		this.cache.clear();
+		this.inflight.clear();
+		this.health.clear();
+	}
+	/** Number of live cache entries; used by architecture and unload tests. */
+	get cacheSize() {
+		return this.cache.size;
+	}
+	/** Number of live health entries; used by architecture and unload tests. */
+	get healthSize() {
+		return this.health.size;
+	}
+};
+// src/config.ts
+function defaultRuntimes(dataDir) {
+	const home = dataDir ?? defaultDataDir();
+	const adoptOs = WINDOWS ? "windows" : process.platform === "darwin" ? "mac" : "linux";
+	const adoptArch = process.arch === "arm64" ? "aarch64" : "x64";
+	const adoptium = (feature) => ({
+		id: `java-${feature}`,
+		kind: "official",
+		url: `https://api.adoptium.net/v3/assets/latest/${feature}/hotspot?architecture=${adoptArch}&image_type=jdk&os=${adoptOs}&vendor=eclipse`,
+		format: "adoptium"
+	});
+	return [
+		{
+			id: "node",
+			displayName: "Node.js",
+			adapter: "auto",
+			envKey: "NODE_HOME",
+			root: join(home, "runtimes", "node"),
+			binSubdir: WINDOWS ? "" : "bin",
+			exe: `node${EXE}`,
+			versionArgs: ["--version"],
+			sources: [{
+				id: "node-official",
+				kind: "official",
+				url: "https://nodejs.org/dist/index.json",
+				format: "node"
+			}]
+		},
+		{
+			id: "npm",
+			displayName: "npm",
+			adapter: "native",
+			envKey: "NPM_HOME",
+			root: join(home, "runtimes", "npm"),
+			binSubdir: "",
+			exe: WINDOWS ? "npm.cmd" : "npm",
+			versionArgs: ["--version"],
+			pathPriority: 100,
+			launchers: [{
+				name: "npm",
+				script: "bin/npm-cli.js"
+			}, {
+				name: "npx",
+				script: "bin/npx-cli.js"
+			}],
+			sources: [{
+				id: "npm-registry",
+				kind: "official",
+				url: "https://registry.npmjs.org/npm",
+				format: "npm"
+			}]
+		},
+		{
+			id: "pnpm",
+			displayName: "pnpm",
+			adapter: "native",
+			envKey: "PNPM_HOME",
+			root: join(home, "runtimes", "pnpm"),
+			binSubdir: "",
+			exe: WINDOWS ? "pnpm.cmd" : "pnpm",
+			versionArgs: ["--version"],
+			pathPriority: 100,
+			launchers: [
+				{
+					name: "pnpm",
+					script: "bin/pnpm.mjs"
+				},
+				{
+					name: "pnpx",
+					script: "bin/pnpx.mjs"
+				},
+				{
+					name: "pn",
+					script: "bin/pnpm.mjs"
+				},
+				{
+					name: "pnx",
+					script: "bin/pnpx.mjs"
+				}
+			],
+			sources: [{
+				id: "pnpm-registry",
+				kind: "official",
+				url: "https://registry.npmjs.org/pnpm",
+				format: "npm"
+			}]
+		},
+		{
+			id: "python",
+			displayName: "Python",
+			adapter: "auto",
+			envKey: "PYTHON_HOME",
+			root: join(home, "runtimes", "python"),
+			binSubdir: WINDOWS ? "" : "bin",
+			exe: WINDOWS ? "python.exe" : "python3",
+			versionArgs: ["--version"],
+			probeUnknown: true,
+			pathSegments: WINDOWS ? ["{env}", "{env}/Scripts"] : ["{env}/{bin}"],
+			sources: [{
+				id: "python-standalone",
+				kind: "official",
+				url: "https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest",
+				format: "python"
+			}]
+		},
+		{
+			id: "java",
+			displayName: "Java (Temurin JDK)",
+			adapter: "auto",
+			envKey: "JAVA_HOME",
+			root: join(home, "runtimes", "java"),
+			binSubdir: "bin",
+			exe: `java${EXE}`,
+			versionArgs: ["-version"],
+			probeUnknown: true,
+			sources: [
+				8,
+				17,
+				21,
+				25
+			].map(adoptium)
+		},
+		{
+			id: "maven",
+			displayName: "Maven",
+			adapter: "native",
+			envKey: "MAVEN_HOME",
+			root: join(home, "runtimes", "maven"),
+			binSubdir: "bin",
+			exe: WINDOWS ? "mvn.cmd" : "mvn",
+			versionArgs: ["--version"],
+			env: [{
+				key: "M2_HOME",
+				value: "{home}"
+			}],
+			sources: [{
+				id: "maven-central",
+				kind: "official",
+				url: "https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/maven-metadata.xml",
+				format: "maven"
+			}]
+		},
+		{
+			id: "gradle",
+			displayName: "Gradle",
+			adapter: "native",
+			envKey: "GRADLE_HOME",
+			root: join(home, "runtimes", "gradle"),
+			binSubdir: "bin",
+			exe: WINDOWS ? "gradle.bat" : "gradle",
+			versionArgs: ["--version"],
+			sources: [{
+				id: "gradle-services",
+				kind: "official",
+				url: "https://services.gradle.org/versions/all",
+				format: "gradle"
+			}]
+		},
+		{
+			id: "go",
+			displayName: "Go",
+			adapter: "auto",
+			envKey: "GO_HOME",
+			root: join(home, "runtimes", "go"),
+			binSubdir: "bin",
+			exe: `go${EXE}`,
+			versionArgs: ["version"],
+			probeUnknown: true,
+			env: [{
+				key: "GOROOT",
+				value: "{home}"
+			}],
+			sources: [{
+				id: "go-official",
+				kind: "official",
+				url: "https://go.dev/dl/?mode=json",
+				format: "go"
+			}]
+		},
+		{
+			id: "rust",
+			displayName: "Rust",
+			adapter: "auto",
+			envKey: "RUST_HOME",
+			root: join(home, "runtimes", "rust"),
+			binSubdir: "bin",
+			exe: `rustc${EXE}`,
+			versionArgs: ["--version"],
+			pathSegments: ["{env}/{bin}", "{env:CARGO_HOME}/{bin}"],
+			sources: []
+		}
+	];
+}
+/**
+* Default `<TOOL>_HOME` variables used before R27. They stay in the removable
+* PATH set so re-activating a runtime clears `%DSH_NODE_HOME%\bin`-style
+* segments left by earlier releases without touching user-owned variables.
+*/
+const LEGACY_DEFAULT_ENV_KEYS = {
+	node: "DSH_NODE_HOME",
+	npm: "DSH_NPM_HOME",
+	pnpm: "DSH_PNPM_HOME",
+	python: "DSH_PYTHON_HOME",
+	go: "DSH_GO_HOME",
+	rust: "DSH_RUST_HOME"
+};
+/**
+* Family aliases allowed to name a PATH directory segment for each built-in
+* runtime. Keeping the list per family prevents a Node/nvm directory on PATH
+* from being reported as the active version of npm, Python, Maven or any other
+* runtime (R27).
+*/
+const RUNTIME_FAMILY_ALIASES = {
+	node: [
+		"node",
+		"nodejs",
+		"nvm",
+		"fnm",
+		"volta"
+	],
+	npm: ["npm"],
+	pnpm: ["pnpm"],
+	python: [
+		"python",
+		"python3",
+		"cpython",
+		"pyenv",
+		"py"
+	],
+	java: [
+		"java",
+		"jdk",
+		"jre",
+		"temurin",
+		"corretto",
+		"zulu",
+		"sdkman",
+		"graalvm"
+	],
+	maven: [
+		"maven",
+		"apache-maven",
+		"m2"
+	],
+	gradle: ["gradle"],
+	go: ["go", "golang"],
+	rust: [
+		"rust",
+		"rustup",
+		"rustc",
+		"cargo"
+	]
+};
+function escapeRegExp(value) {
+	return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+function legacyEnvKeys(spec) {
+	const legacy = LEGACY_DEFAULT_ENV_KEYS[spec.id];
+	return legacy && legacy !== spec.envKey ? [legacy] : [];
+}
+function runtimeFamilyPattern(spec) {
+	const body = (RUNTIME_FAMILY_ALIASES[spec.id.toLowerCase()] ?? [spec.id]).map((alias) => escapeRegExp(alias)).join("|");
+	return new RegExp(`^(?:${body})(?:$|[-_.\\d])`, "i");
+}
+const SignatureKeySchema = Schema.object({
+	id: Schema.string(),
+	publicKey: Schema.string().required(),
+	notAfter: Schema.string(),
+	revoked: Schema.boolean()
+});
+/** Shared shape of the archive and index signature configuration. */
+const SignatureSchema = Schema.object({
+	algorithm: Schema.union([...SOURCE_SIGNATURE_ALGORITHMS]).required(),
+	publicKey: Schema.string(),
+	publicKeys: Schema.array(SignatureKeySchema),
+	url: Schema.string().required(),
+	format: Schema.union([...SOURCE_SIGNATURE_FORMATS]).default("raw"),
+	maxValidityMs: Schema.natural(),
+	revokedKeyIds: Schema.array(Schema.string()),
+	threshold: Schema.natural(),
+	gpgKeyring: Schema.string(),
+	gpgHome: Schema.string()
+});
+const SourceSchema = Schema.object({
+	id: Schema.string().required(),
+	kind: Schema.union([
+		"official",
+		"custom",
+		"mirror"
+	]).default("custom"),
+	url: Schema.string().required(),
+	/** Higher values are tried first during install; defaults to 0. */
+	priority: Schema.number().default(0),
+	format: Schema.union([...SOURCE_FORMATS]).default("json"),
+	/** Per-source override; inherit keeps the service-wide policy. */
+	checksumPolicy: Schema.union([
+		"inherit",
+		"off",
+		"warn",
+		"require"
+	]).default("inherit"),
+	/** Optional detached signature; every archive must verify when present. */
+	signature: SignatureSchema.required(false).default(void 0),
+	/** Optional detached signature over the raw index body. */
+	indexSignature: SignatureSchema.required(false).default(void 0)
+});
+const RuntimeEnvSchema = Schema.object({
+	key: Schema.string().required(),
+	value: Schema.string().required()
+});
+const LauncherSchema = Schema.object({
+	name: Schema.string().required(),
+	script: Schema.string().required()
+});
+const RuntimeSchema = Schema.object({
+	id: Schema.string().required(),
+	displayName: Schema.string().required(),
+	adapter: Schema.union([
+		"native",
+		"auto",
+		"nvm",
+		"fnm",
+		"volta",
+		"sdkman",
+		"pyenv",
+		"pyenv-win",
+		"gvm",
+		"rustup"
+	]).default("auto"),
+	envKey: Schema.string().required(),
+	root: Schema.string().required(),
+	installRoots: Schema.array(Schema.string()).default([]),
+	binSubdir: Schema.string().default(""),
+	exe: Schema.string().required(),
+	versionArgs: Schema.array(Schema.string()).default(["--version"]),
+	sources: Schema.array(SourceSchema).default([]),
+	env: Schema.array(RuntimeEnvSchema).default([]),
+	pathTemplate: Schema.string(),
+	pathSegments: Schema.array(Schema.string()).default([]),
+	pathPriority: Schema.natural().default(0),
+	launchers: Schema.array(LauncherSchema).default([]),
+	probeHidden: Schema.boolean().default(true),
+	probeUnknown: Schema.boolean().default(false)
+});
+/** Schemastery schema of {@link Config}. */
+const Config = Schema.object({
+	runtimes: Schema.array(RuntimeSchema).default([]),
+	defaultMirror: Schema.union(["official", "custom"]).default("official"),
+	offline: Schema.boolean().default(false).volatile().description("Refuse all network access"),
+	dataDir: Schema.string(),
+	downloadTimeoutMs: Schema.natural().default(18e4).volatile().description("Archive download inactivity timeout in milliseconds (reset on progress)"),
+	partialMaxAgeMs: Schema.natural().default(864e5).volatile().description("Discard a .part file older than this (0 disables)"),
+	partialMaxBytes: Schema.natural().default(0x40000000).volatile().description("Discard a .part file larger than this (0 disables)"),
+	downloadMaxBytes: Schema.natural().default(0x80000000).volatile().description("Hard cap on one archive download in bytes (0 disables)"),
+	downloadRetries: Schema.natural().default(1).volatile().description("Extra attempts after a retryable download failure"),
+	cacheMaxBytes: Schema.natural().default(0x80000000).volatile().description("Download-cache budget per runtime; oldest archives evicted first (0 disables)"),
+	indexTimeoutMs: Schema.natural().default(3e4).volatile().description("Version index inactivity timeout in milliseconds (reset on progress)"),
+	probeTimeoutMs: Schema.natural().default(1e4).volatile().description("One version probe timeout in milliseconds"),
+	probeBudgetMs: Schema.natural().default(15e3).volatile().description("Wall-clock budget of one PATH probe in milliseconds"),
+	checksumPolicy: Schema.union([
+		"off",
+		"warn",
+		"require"
+	]).default("warn"),
+	runtimeCacheMs: Schema.natural().default(6e4).volatile().description("Installed-version cache TTL in milliseconds"),
+	lockTimeoutMs: Schema.natural().default(5e3).volatile().description("runtime.json lock wait in milliseconds"),
+	lockStaleMs: Schema.natural().default(3e4).volatile().description("Age after which an abandoned runtime.json lock may be removed"),
+	lockRetryMs: Schema.natural().default(25).volatile().description("Poll interval while another process holds the runtime.json lock"),
+	indexCacheMs: Schema.natural().default(6e5).volatile().description("Remote index cache TTL in milliseconds")
+});
+/** Bounded backoff for a failed `runtime.json` save; exhausted stays visible. */
+const SAVE_RETRY_DELAYS = [
+	500,
+	1e3,
+	2e3,
+	4e3,
+	8e3
+];
+/** Canonical JSON so key order from disk or memory cannot fake a change. */
+function canonicalJson(value) {
+	if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+	if (value && typeof value === "object") return `{${Object.entries(value).sort(([left], [right]) => left.localeCompare(right)).map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(",")}}`;
+	return JSON.stringify(value) ?? "null";
+}
+function conflictPreview(value) {
+	let text;
+	try {
+		text = JSON.stringify(value) ?? "null";
+	} catch {
+		text = String(value);
+	}
+	return text.length > 2e3 ? `${text.slice(0, 1997)}...` : text;
+}
+function configConflictField(path, base, mine, disk) {
+	return {
+		path: path || "<root>",
+		base: conflictPreview(base),
+		mine: conflictPreview(mine),
+		disk: conflictPreview(disk)
+	};
+}
+/** Apply a panel choice or record the field for a later decision. */
+function resolveConflict(path, base, mine, disk, conflicts, choices) {
+	const key = path || "<root>";
+	if (choices?.[key] === "disk") return {
+		resolved: true,
+		value: disk
+	};
+	if (choices?.[key] === "mine") return {
+		resolved: true,
+		value: mine
+	};
+	conflicts.push(configConflictField(key, base, mine, disk));
+	return {
+		resolved: false,
+		value: mine
+	};
+}
+function isRecord(value) {
+	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+/** Deep, JSON-safe copy of the configuration half of a runtime document. */
+function configOf(doc) {
+	const copy = { ...doc };
+	delete copy.jobs;
+	return JSON.parse(JSON.stringify(copy));
+}
+/** Fingerprint everything except the mergeable job history. */
+function configFingerprint(doc) {
+	return canonicalJson(configOf(doc));
+}
+/**
+* Merge arrays of records that carry a unique string `id` (source lists). The
+* id is the identity, so two windows adding different sources do not conflict.
+* Arrays without ids, or with duplicate ids, stay conservative and conflict.
+*/
+function mergeConfigArray(base, memory, disk, path, conflicts, choices) {
+	const keyed = (value) => isRecord(value) && typeof value.id === "string";
+	if (![
+		...base,
+		...memory,
+		...disk
+	].every(keyed)) return resolveConflict(path, base, memory, disk, conflicts, choices).value;
+	const index = (items) => {
+		const map = /* @__PURE__ */ new Map();
+		for (const item of items) {
+			if (!keyed(item) || map.has(item.id)) return /* @__PURE__ */ new Map();
+			map.set(item.id, item);
+		}
+		return map;
+	};
+	const baseItems = index(base);
+	const memoryItems = index(memory);
+	const diskItems = index(disk);
+	if (baseItems.size !== base.length || memoryItems.size !== memory.length || diskItems.size !== disk.length) return resolveConflict(path, base, memory, disk, conflicts, choices).value;
+	const ids = /* @__PURE__ */ new Set([
+		...baseItems.keys(),
+		...memoryItems.keys(),
+		...diskItems.keys()
+	]);
+	const merged = [];
+	for (const id of ids) {
+		const value = mergeConfigValue(baseItems.get(id), memoryItems.get(id), diskItems.get(id), `${path}[${id}]`, conflicts, choices);
+		if (value !== void 0) merged.push(value);
+	}
+	return merged;
+}
+/**
+* Three-way merge one configuration value. If only one side moved from the
+* baseline, that side wins. If both moved identically, the value is stable.
+* Plain records merge recursively and id-keyed arrays merge by id, so two
+* windows editing different runtimes, fields or sources do not discard each
+* other; arrays and scalars that both moved differently are genuine conflicts.
+*/
+function mergeConfigValue(base, memory, disk, path, conflicts, choices) {
+	const memoryJson = canonicalJson(memory);
+	const diskJson = canonicalJson(disk);
+	const baseJson = canonicalJson(base);
+	if (memoryJson === diskJson) return memory;
+	if (memoryJson === baseJson) return disk;
+	if (diskJson === baseJson) return memory;
+	if (Array.isArray(memory) && Array.isArray(disk) && (base === void 0 || Array.isArray(base))) return mergeConfigArray(Array.isArray(base) ? base : [], memory, disk, path, conflicts, choices);
+	if (isRecord(memory) && isRecord(disk) && (base === void 0 || isRecord(base))) {
+		const baseRecord = isRecord(base) ? base : {};
+		const merged = {};
+		const keys = /* @__PURE__ */ new Set([
+			...Object.keys(baseRecord),
+			...Object.keys(memory),
+			...Object.keys(disk)
+		]);
+		for (const key of keys) {
+			const value = mergeConfigValue(baseRecord[key], memory[key], disk[key], path ? `${path}.${key}` : key, conflicts, choices);
+			if (value !== void 0) merged[key] = value;
+		}
+		return merged;
+	}
+	return resolveConflict(path, base, memory, disk, conflicts, choices).value;
+}
+/** Merge the configuration halves; conflicts list overlapping field paths. */
+function mergeConfig(base, memory, disk, choices) {
+	const conflicts = [];
+	return {
+		value: mergeConfigValue(base, memory, disk, "", conflicts, choices),
+		conflicts
+	};
+}
+/** Pick the more advanced record when merging job history from two processes. */
+function preferredJob(left, right) {
+	const leftRunning = left.status === "running";
+	if (leftRunning !== (right.status === "running")) return leftRunning ? right : left;
+	return (right.finishedAt ?? 0) > (left.finishedAt ?? 0) ? right : left;
+}
+// src/pathprobe.ts
+const execFileAsync = promisify(execFile);
+/** Every scope a probe may read. */
+const PATH_SCOPES = [
+	"process",
+	"user",
+	"sys"
+];
+/** Run one version command and return the combined output. */
+async function runVersionCommand(binary, args, timeoutMs, options = {}) {
+	const needsShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(binary);
+	const command = needsShell ? process.env.ComSpec ?? "cmd.exe" : binary;
+	const argv = needsShell ? [
+		"/d",
+		"/s",
+		"/c",
+		`""${binary}" ${args.map((arg) => `"${arg}"`).join(" ")}"`
+	] : [...args];
+	const { stdout, stderr } = await execFileAsync(command, argv, {
+		windowsHide: options.hidden !== false,
+		windowsVerbatimArguments: needsShell,
+		timeout: timeoutMs,
+		maxBuffer: 4194304,
+		env: sanitizeEnv(process.env)
+	});
+	return `${stdout}\n${stderr}`.trim();
+}
+/** Expand `%VAR%` on Windows and `$VAR` / `${VAR}` elsewhere. */
+function expandPathValue(value, env = process.env, windows = process.platform === "win32") {
+	if (!windows) return value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/gu, (match, braced, plain) => env[braced ?? plain ?? ""] ?? match);
+	const lookup = (name) => {
+		const wanted = name.toUpperCase();
+		for (const key of Object.keys(env)) if (key.toUpperCase() === wanted) return env[key];
+	};
+	return value.replace(/%([^%]+)%/gu, (match, name) => lookup(name) ?? match);
+}
+/**
+* Drop the quote pair some legacy PATH writers wrap around one segment.
+* `"C:\Program Files\x"` and `'~/bin'` both reach the prober as raw text.
+*/
+function cleanPathSegment(segment) {
+	const value = segment.trim();
+	const head = value[0];
+	if (value.length >= 2 && (head === "\"" || head === "'") && value.endsWith(head)) return value.slice(1, -1).trim();
+	return value;
+}
+/** Version carried by a directory name, or by its parent for `bin` folders. */
+function folderVersion(dir) {
+	for (const candidate of [basename(dir), basename(dirname(dir))]) {
+		const parsed = parseVersion(candidate);
+		if (parsed) return parsed;
+		const loose = candidate.match(/(\d+(?:\.\d+){1,3})/u);
+		if (loose?.[1]) return loose[1];
+	}
+}
+/** Executable names a directory may contain for one runtime family. */
+function exeNames(spec, windows) {
+	const base = basename(spec.exe);
+	const stem = base.replace(/\.(exe|cmd|bat|ps1)$/iu, "");
+	const names = /* @__PURE__ */ new Set([base]);
+	if (windows) for (const ext of [
+		".exe",
+		".cmd",
+		".bat",
+		".ps1"
+	]) names.add(`${stem}${ext}`);
+	else names.add(stem);
+	return [...names];
+}
+/** Directory that a runtime's executables live in below one version root. */
+function exeDirOf(versionPath, binSubdir) {
+	return binSubdir ? join(versionPath, binSubdir) : versionPath;
+}
+/** Executable subdirectory inferred from the spec when none is configured. */
+function exeSubdirOf(spec, kindSubdir = "") {
+	const configured = kindSubdir.trim() || spec.binSubdir?.trim() || "";
+	if (configured) return configured;
+	const dir = dirname(spec.exe);
+	return dir === "." || dir === "" ? "" : dir;
+}
+/**
+* Render the PATH segment for one runtime. The default keeps the variable
+* reference instead of the absolute install path, so PATH reads as
+* `%JAVA_HOME%\bin` (Windows) or `$JAVA_HOME/bin` (POSIX) and the install
+* location stays in one place: the home variable.
+*
+* Custom templates accept `{env}` / `{home}` (variable reference), `{bin}`
+* (executable subdirectory), `{env:NAME}` (reference to another variable) and
+* literal separators.
+*/
+function renderPathSegment(envKey, binSubdir, windows, template) {
+	const env = windows ? `%${envKey}%` : `$${envKey}`;
+	const bin = binSubdir.trim().replace(/^[\\/]+|[\\/]+$/gu, "");
+	const sep = windows ? "\\" : "/";
+	const custom = template?.trim();
+	if (!custom) return bin ? `${env}${sep}${bin}` : env;
+	let text = custom.replace(/\{env:([A-Za-z_][A-Za-z0-9_]*)\}/giu, (_match, name) => windows ? `%${name}%` : `$${name}`).replace(/\{env\}/giu, env).replace(/\{home\}/giu, env).replace(/\{bin\}/giu, bin);
+	text = text.replace(/\\+/gu, "\\").replace(/\/+/gu, "/");
+	if (windows) text = text.replace(/\//gu, "\\").replace(/\\+/gu, "\\");
+	text = text.replace(/[\\/]+$/gu, "");
+	return text;
+}
+async function isDirectory(path) {
+	try {
+		return (await stat(path)).isDirectory();
+	} catch {
+		return false;
+	}
+}
+async function exists(path) {
+	try {
+		await stat(path);
+		return true;
+	} catch {
+		return false;
+	}
+}
+/** Find the runtime executables that a directory contains. */
+async function matchExecutables(dir, specs, windows) {
+	let entries;
+	try {
+		entries = (await readdir(dir, { withFileTypes: true })).filter((entry) => !entry.isDirectory()).map((entry) => entry.name);
+	} catch {
+		return [];
+	}
+	const present = new Map(entries.map((name) => [name.toLowerCase(), name]));
+	const found = [];
+	for (const spec of specs) for (const name of exeNames(spec, windows)) {
+		const actual = present.get(name.toLowerCase());
+		if (actual) {
+			found.push({
+				spec,
+				exe: actual
+			});
+			break;
+		}
+	}
+	return found;
+}
+/** Probe one directory: existence plus every runtime executable inside it. */
+async function probeDirectory(dir, specs, options = {}) {
+	const windows = options.windows ?? process.platform === "win32";
+	const runner = options.runner ?? runVersionCommand;
+	const timeoutMs = options.timeoutMs ?? 1e4;
+	const present = await exists(dir);
+	const directory = present && await isDirectory(dir);
+	if (!directory) return {
+		exists: present,
+		isDirectory: directory,
+		hits: []
+	};
+	const hits = [];
+	const inferred = folderVersion(dir);
+	for (const { spec, exe } of await matchExecutables(dir, specs, windows)) {
+		const hit = {
+			runtimeId: spec.id,
+			exe,
+			shadowed: false,
+			verified: false
+		};
+		if (inferred) hit.folderVersion = inferred;
+		if (options.verify !== false && (options.verifyGuard?.() ?? true)) try {
+			const raw = await runner(join(dir, exe), spec.versionArgs, timeoutMs, { hidden: spec.probeHidden !== false });
+			const detected = parseVersion(raw);
+			if (detected) {
+				hit.version = detected;
+				hit.verified = true;
+			} else {
+				hit.version = inferred;
+				hit.error = `无法从输出中识别版本: ${raw.slice(0, 120)}`;
+			}
+		} catch (error) {
+			hit.version = inferred;
+			hit.error = error.message.slice(0, 120);
+		}
+		else hit.version = inferred;
+		hits.push(hit);
+	}
+	return {
+		exists: present,
+		isDirectory: directory,
+		hits
+	};
+}
+function normalize(dir, windows) {
+	return normalizeSegment(dir, windows);
+}
+function managedByOf(dir, managed, windows) {
+	if (!managed) return void 0;
+	const target = normalize(dir, windows);
+	for (const [runtimeId, segment] of Object.entries(managed)) {
+		const base = normalize(segment, windows);
+		if (!base) continue;
+		if (target === base || target.startsWith(`${base}${windows ? "\\" : "/"}`)) return runtimeId;
+	}
+}
+/**
+* Probe the selected PATH scopes and manual roots, then report per-runtime
+* shadowing and multi-version conflicts.
+*/
+async function probePath(input) {
+	const windows = input.windows ?? process.platform === "win32";
+	const env = input.env ?? process.env;
+	const warnings = [];
+	const segments = [];
+	const sourceCounts = /* @__PURE__ */ new Map();
+	const seen = /* @__PURE__ */ new Map();
+	const timeoutMs = input.timeoutMs ?? 1e4;
+	const maxVerifyRuns = input.maxVerifyRuns ?? 40;
+	const budget = input.budgetMs ?? 2e4;
+	const deadline = input.verify === false ? Number.POSITIVE_INFINITY : Date.now() + budget;
+	let verifyRuns = 0;
+	let verifySkipped = 0;
+	const allowVerify = () => {
+		if (input.verify === false) return false;
+		if (verifyRuns >= maxVerifyRuns || Date.now() >= deadline) {
+			verifySkipped += 1;
+			return false;
+		}
+		verifyRuns += 1;
+		return true;
+	};
+	const push = async (raw, source) => {
+		const text = raw.trim();
+		if (!text) return;
+		const dir = cleanPathSegment(text);
+		if (!dir) return;
+		if (source !== "manual") sourceCounts.set(source, (sourceCounts.get(source) ?? 0) + 1);
+		const key = normalize(dir, windows);
+		const existing = seen.get(key);
+		if (existing) {
+			const sameSource = existing.source === source;
+			segments.push({
+				index: segments.length,
+				source,
+				raw: text,
+				dir,
+				exists: segments[existing.index]?.exists ?? false,
+				isDirectory: segments[existing.index]?.isDirectory ?? false,
+				duplicate: sameSource,
+				sharedWith: sameSource ? void 0 : [existing.source],
+				hits: []
+			});
+			if (sameSource) warnings.push(`同一来源内重复出现：${dir}`);
+			else {
+				const owner = segments[existing.index];
+				if (owner) owner.sharedWith = [.../* @__PURE__ */ new Set([...owner.sharedWith ?? [], source])];
+			}
+			return;
+		}
+		seen.set(key, {
+			index: segments.length,
+			source
+		});
+		const probed = await probeDirectory(dir, input.specs, {
+			verify: input.verify,
+			timeoutMs,
+			windows,
+			runner: input.runner,
+			verifyGuard: allowVerify
+		});
+		if (!probed.exists) warnings.push(`PATH 目录不存在：${dir}`);
+		const companionFor = Object.entries(input.companions ?? {}).find(([, dirs]) => dirs.some((item) => normalizeSegment(item, windows) === normalizeSegment(dir, windows)))?.[0];
+		segments.push({
+			index: segments.length,
+			source,
+			raw,
+			dir,
+			exists: probed.exists,
+			isDirectory: probed.isDirectory,
+			duplicate: false,
+			managedBy: managedByOf(dir, input.managed, windows) ?? companionFor,
+			companion: Boolean(companionFor),
+			hits: probed.hits
+		});
+	};
+	const ordered = [...input.paths];
+	for (const value of ordered) {
+		if (value.available === false) continue;
+		if (!value.value) continue;
+		const expanded = expandPathValue(value.value, env, windows);
+		for (const segment of splitPath(expanded, windows)) await push(segment, value.source);
+	}
+	for (const root of input.manualRoots ?? []) await push(root, "manual");
+	if (verifySkipped > 0) warnings.push(`执行校验已达上限（${maxVerifyRuns} 次 / ${Math.round(budget / 1e3)} 秒），${verifySkipped} 个命中改用目录名推断版本`);
+	const firstHit = /* @__PURE__ */ new Map();
+	for (const segment of segments) {
+		if (segment.duplicate || segment.source === "manual" || segment.companion) continue;
+		for (const hit of segment.hits) if (firstHit.get(hit.runtimeId) === void 0) firstHit.set(hit.runtimeId, segment.index);
+		else hit.shadowed = true;
+	}
+	const conflicts = [];
+	for (const spec of input.specs) {
+		const rows = segments.filter((segment) => !segment.duplicate && !segment.companion && segment.source !== "manual" && segment.hits.some((hit) => hit.runtimeId === spec.id));
+		if (rows.length < 2) continue;
+		const versions = rows.map((segment) => segment.hits.find((hit) => hit.runtimeId === spec.id)?.version).filter((value) => Boolean(value));
+		const first = rows[0].hits.find((hit) => hit.runtimeId === spec.id);
+		const highest = versions.length ? [...versions].sort((a, b) => compareVersions(b, a))[0] : void 0;
+		const autoFixable = Boolean(highest && first?.version && compareVersions(first.version, highest) === 0);
+		conflicts.push({
+			runtimeId: spec.id,
+			code: new Set(versions).size > 1 ? "C_ver" : "C_dup",
+			segments: rows.map((segment) => segment.index),
+			versions,
+			autoFixable,
+			message: `${spec.displayName || spec.id}：PATH 中有 ${rows.length} 个目录提供 ${spec.id}（${rows.map((segment) => `#${segment.index + 1}`).join("、")}），` + (versions.length ? `版本 ${versions.join(" / ")}；` : "") + "只有最靠前的目录生效"
+		});
+	}
+	const runtimes = new Set(segments.flatMap((segment) => segment.hits.map((hit) => hit.runtimeId)));
+	const summary = {
+		segments: segments.length,
+		missing: segments.filter((segment) => !segment.exists).length,
+		duplicates: segments.filter((segment) => segment.duplicate).length,
+		runtimes: runtimes.size,
+		shadowed: segments.reduce((total, segment) => total + segment.hits.filter((hit) => hit.shadowed).length, 0)
+	};
+	const scopeRows = ordered.map((value) => ({
+		source: value.source,
+		available: value.available !== false,
+		reason: value.reason,
+		count: sourceCounts.get(value.source) ?? 0
+	}));
+	return {
+		platform: windows ? "win32" : "posix",
+		sources: scopeRows,
+		segments,
+		conflicts,
+		warnings,
+		summary
+	};
+}
+// src/activation-path.ts
+/** Executable subdirectory of one runtime on this platform. */
+function exeSubdir(spec, kind) {
+	return exeSubdirOf(spec, kind === "native" ? "" : adapterBinSubdir(kind));
+}
+/**
+* Managed PATH segments of every runtime: the literal home, the executable
+* directory and every rendered reference (primary plus secondary segments
+* such as CARGO_HOME/bin). Callers expand these against the activation env.
+*/
+function managedSegments(specs, managed, env) {
+	return Object.entries(managed).flatMap(([id, segment]) => {
+		const spec = specs.find((item) => item.id === id);
+		if (!spec) return [segment];
+		const kind = spec.adapter && spec.adapter !== "auto" ? spec.adapter : "native";
+		const sub = exeSubdirOf(spec, kind === "native" ? "" : adapterBinSubdir(kind));
+		const templates = spec.pathSegments && spec.pathSegments.length > 0 ? spec.pathSegments : [spec.pathTemplate ?? ""];
+		const rendered = templates.map((template) => renderPathSegment(spec.envKey, sub, WINDOWS, template));
+		const legacy = spec.pathTemplate ? [renderPathSegment(spec.envKey, sub, WINDOWS, spec.pathTemplate)] : [];
+		const legacyDefault = legacyEnvKeys(spec).flatMap((key) => {
+			const refs = templates.map((template) => renderPathSegment(key, sub, WINDOWS, template));
+			if (spec.pathTemplate) refs.push(renderPathSegment(key, sub, WINDOWS, spec.pathTemplate));
+			return [
+				...refs,
+				...refs.map((reference) => expandPathValue(reference, env, WINDOWS)),
+				...refs.map((reference) => expandPathValue(reference, {
+					...env,
+					[key]: segment
+				}, WINDOWS))
+			];
+		});
+		return [
+			segment,
+			exeDirOf(segment, sub),
+			...rendered,
+			...legacy,
+			...rendered.map((reference) => expandPathValue(reference, env, WINDOWS)),
+			...legacy.map((reference) => expandPathValue(reference, env, WINDOWS)),
+			...legacyDefault
+		];
+	});
+}
+/** Expanded secondary segments (Rust cargo bin, Python Scripts) per family. */
+function companionSegments(specs, managed, env) {
+	const out = {};
+	for (const [id, home] of Object.entries(managed)) {
+		const spec = specs.find((item) => item.id === id);
+		if (!spec?.pathSegments || spec.pathSegments.length < 2) continue;
+		const kind = spec.adapter && spec.adapter !== "auto" ? spec.adapter : "native";
+		const sub = exeSubdirOf(spec, kind === "native" ? "" : adapterBinSubdir(kind));
+		const scoped = {
+			...env,
+			[spec.envKey]: home
+		};
+		const list = [];
+		for (const [index, template] of spec.pathSegments.entries()) {
+			if (index === 0) continue;
+			const ref = renderPathSegment(spec.envKey, sub, WINDOWS, template);
+			const expanded = expandPathValue(ref, scoped, WINDOWS);
+			if (!expanded || expanded === ref) continue;
+			list.push(expanded);
+		}
+		if (list.length > 0) out[id] = list;
+	}
+	return out;
+}
+/**
+* Environment used to expand PATH references: process env first, then every
+* managed home as a fallback, then the authoritative scope view, then adapter
+* extras and the activation home. The scope wins over stale ledger homes so
+* `%VAR%\bin` expands to the value the user actually has.
+*/
+function activationEnv(specs, values, managed, spec, home, extra) {
+	const env = { ...process.env };
+	for (const [id, dir] of Object.entries(managed)) {
+		const target = specs.find((item) => item.id === id);
+		if (target) env[target.envKey] = dir;
+	}
+	for (const [key, entry] of Object.entries(values)) if (entry?.value !== void 0) env[key] = entry.value;
+	Object.assign(env, extra);
+	env[spec.envKey] = home;
+	return env;
+}
+/** Drop managed/duplicate entries, then prepend every new segment in order. */
+function composePath(current, next, own, env) {
+	const keyOf = (segment) => {
+		const expanded = expandPathValue(cleanPathSegment(segment), env, WINDOWS);
+		return normalizeSegment(expanded, WINDOWS);
+	};
+	const ownKeys = new Set(own.map(keyOf).filter(Boolean));
+	const nextList = [];
+	const seen = /* @__PURE__ */ new Set();
+	for (const segment of next) {
+		const key = keyOf(segment);
+		if (!key || seen.has(key)) continue;
+		seen.add(key);
+		nextList.push(segment);
+	}
+	const kept = [];
+	for (const segment of splitPath(current, WINDOWS)) {
+		const key = keyOf(segment);
+		if (!key || ownKeys.has(key) || seen.has(key)) continue;
+		seen.add(key);
+		kept.push(segment);
+	}
+	return joinPath([...nextList, ...kept], WINDOWS);
+}
+/**
+* Keep package-manager shims ahead of the Node segment and keep ordinary
+* runtimes behind higher-priority managed segments. Unmanaged PATH entries
+* always stay after the managed block.
+*/
+function orderPath(specs, current, spec, managed, env) {
+	const priority = spec.pathPriority ?? 0;
+	const priorities = /* @__PURE__ */ new Map();
+	for (const [id, home] of Object.entries(managed)) {
+		const owner = specs.find((item) => item.id === id);
+		if (!owner) continue;
+		const ownerPriority = owner.pathPriority ?? 0;
+		for (const segment of managedSegments(specs, { [id]: home }, env)) {
+			const key = normalizeSegment(expandPathValue(cleanPathSegment(segment), env, WINDOWS), WINDOWS);
+			if (key) priorities.set(key, ownerPriority);
+		}
+	}
+	const segments = splitPath(current, WINDOWS);
+	if (segments.length < 2) return current;
+	const primary = segments[0];
+	const rest = segments.slice(1);
+	const keyOf = (segment) => normalizeSegment(expandPathValue(cleanPathSegment(segment), env, WINDOWS), WINDOWS);
+	let index = 0;
+	if (priority > 0) {
+		const firstLower = rest.findIndex((segment) => {
+			const ownerPriority = priorities.get(keyOf(segment));
+			return ownerPriority !== void 0 && ownerPriority < priority;
+		});
+		if (firstLower >= 0) index = firstLower;
+	} else {
+		let lastHigher = -1;
+		for (const [indexInRest, segment] of rest.entries()) {
+			const ownerPriority = priorities.get(keyOf(segment));
+			if (ownerPriority !== void 0 && ownerPriority > priority) lastHigher = indexInRest;
+		}
+		if (lastHigher >= 0) index = lastHigher + 1;
+	}
+	return joinPath([
+		...rest.slice(0, index),
+		primary,
+		...rest.slice(index)
+	], WINDOWS);
+}
+// src/source-validation.ts
+/**
+* Validate and normalize one user-supplied custom source before it is persisted.
+* Built-in source ids are rejected because those must be overridden in Config.
+* Signature key material and keyring structure keep the established
+* `E_SIGNATURE_INVALID` contract: a bad trust root is a configuration error,
+* not a generic value error.
+*/
+function normalizeSourceInput(runtimeId, source, builtinSources) {
+	let parsedUrl;
+	try {
+		parsedUrl = new URL(source.url);
+	} catch {
+		parsedUrl = void 0;
+	}
+	if (!parsedUrl || parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") throw new EnvError(ErrorCode.valueInvalid, "source URL must use http or https");
+	if (!isSourceFormat(source.format)) throw new EnvError(ErrorCode.valueInvalid, `unsupported source format: ${String(source.format)}; expected ${SOURCE_FORMATS.join(", ")}`);
+	if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(source.id)) throw new EnvError(ErrorCode.valueInvalid, "source id must be 1-64 letters, digits, dots, underscores or dashes");
+	const priority = source.priority ?? 0;
+	if (!Number.isFinite(priority)) throw new EnvError(ErrorCode.valueInvalid, "source priority must be a finite number");
+	const checksumPolicy = source.checksumPolicy ?? "inherit";
+	if (![
+		"inherit",
+		"off",
+		"warn",
+		"require"
+	].includes(checksumPolicy)) throw new EnvError(ErrorCode.valueInvalid, `unsupported checksum policy: ${String(checksumPolicy)}; expected inherit, off, warn or require`);
+	if (builtinSources.some((item) => item.id === source.id)) throw new EnvError(ErrorCode.valueInvalid, `source ${source.id} is built into ${runtimeId}; override it in Config`);
+	if (source.signature || source.indexSignature) {
+		if ((source.signature?.format ?? "raw") === "manifest") throw new EnvError(ErrorCode.valueInvalid, "manifest signature format is only supported for indexSignature");
+		for (const signature of [source.signature, source.indexSignature]) {
+			if (!signature) continue;
+			if (!SOURCE_SIGNATURE_ALGORITHMS.includes(signature.algorithm)) throw new EnvError(ErrorCode.valueInvalid, `unsupported signature algorithm: ${String(signature.algorithm)}`);
+			const format = signature.format ?? "raw";
+			if (!SOURCE_SIGNATURE_FORMATS.includes(format)) throw new EnvError(ErrorCode.valueInvalid, `unsupported signature format: ${String(format)}`);
+			if (signature.algorithm === "gpg") {
+				if (signature !== source.signature) throw new EnvError(ErrorCode.valueInvalid, "gpg signatures are only supported for archive signatures, not indexSignature");
+				if (format !== "raw") throw new EnvError(ErrorCode.valueInvalid, "gpg signatures must use the raw format");
+				if (signature.threshold !== void 0 && signature.threshold > 1) throw new EnvError(ErrorCode.valueInvalid, "gpg signatures do not support a threshold above 1");
+				if (!signature.gpgKeyring?.trim()) throw new EnvError(ErrorCode.signatureInvalid, "gpg signature requires a gpgKeyring");
+				signatureUrlFor(signature, "https://example.test/archive");
+				continue;
+			}
+			if (signature.maxValidityMs !== void 0) {
+				if (signature !== source.indexSignature || format !== "manifest") throw new EnvError(ErrorCode.valueInvalid, "maxValidityMs is only valid for a manifest index signature");
+				if (!Number.isSafeInteger(signature.maxValidityMs) || signature.maxValidityMs < 0) throw new EnvError(ErrorCode.valueInvalid, "maxValidityMs must be a non-negative safe integer");
+			}
+			const threshold = signature.threshold ?? 1;
+			if (!Number.isInteger(threshold) || threshold < 1 || threshold > 8) throw new EnvError(ErrorCode.signatureInvalid, `threshold must be an integer between 1 and 8`);
+			if (threshold > 1 && format !== "raw") throw new EnvError(ErrorCode.signatureInvalid, "threshold above 1 is only valid for raw Ed25519 signatures");
+			const parsedKeys = signatureKeyList(signature);
+			if (parsedKeys.every((key) => key.revoked)) throw new EnvError(ErrorCode.signatureInvalid, "all signature keys are revoked");
+			if (threshold > parsedKeys.length) throw new EnvError(ErrorCode.signatureInvalid, `threshold ${threshold} exceeds the ${parsedKeys.length} configured keys`);
+			signatureUrlFor(signature, "https://example.test/archive");
+		}
+	}
+	return {
+		...source,
+		priority,
+		checksumPolicy,
+		...source.signature ? { signature: {
+			...source.signature,
+			format: source.signature.format ?? "raw"
+		} } : {},
+		...source.indexSignature ? { indexSignature: {
+			...source.indexSignature,
+			format: source.indexSignature.format ?? "raw"
+		} } : {}
+	};
+}
 // src/file-lock.ts
 /**
 * Advisory cross-process lock for one file.
@@ -3053,337 +4359,6 @@ var RuntimeJobs = class {
 		};
 	}
 };
-// src/pathprobe.ts
-const execFileAsync$1 = promisify(execFile);
-/** Every scope a probe may read. */
-const PATH_SCOPES = [
-	"process",
-	"user",
-	"sys"
-];
-/** Run one version command and return the combined output. */
-async function runVersionCommand(binary, args, timeoutMs, options = {}) {
-	const needsShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(binary);
-	const command = needsShell ? process.env.ComSpec ?? "cmd.exe" : binary;
-	const argv = needsShell ? [
-		"/d",
-		"/s",
-		"/c",
-		`""${binary}" ${args.map((arg) => `"${arg}"`).join(" ")}"`
-	] : [...args];
-	const { stdout, stderr } = await execFileAsync$1(command, argv, {
-		windowsHide: options.hidden !== false,
-		windowsVerbatimArguments: needsShell,
-		timeout: timeoutMs,
-		maxBuffer: 4194304,
-		env: sanitizeEnv(process.env)
-	});
-	return `${stdout}\n${stderr}`.trim();
-}
-/** Expand `%VAR%` on Windows and `$VAR` / `${VAR}` elsewhere. */
-function expandPathValue(value, env = process.env, windows = process.platform === "win32") {
-	if (!windows) return value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/gu, (match, braced, plain) => env[braced ?? plain ?? ""] ?? match);
-	const lookup = (name) => {
-		const wanted = name.toUpperCase();
-		for (const key of Object.keys(env)) if (key.toUpperCase() === wanted) return env[key];
-	};
-	return value.replace(/%([^%]+)%/gu, (match, name) => lookup(name) ?? match);
-}
-/**
-* Drop the quote pair some legacy PATH writers wrap around one segment.
-* `"C:\Program Files\x"` and `'~/bin'` both reach the prober as raw text.
-*/
-function cleanPathSegment(segment) {
-	const value = segment.trim();
-	const head = value[0];
-	if (value.length >= 2 && (head === "\"" || head === "'") && value.endsWith(head)) return value.slice(1, -1).trim();
-	return value;
-}
-/** Version carried by a directory name, or by its parent for `bin` folders. */
-function folderVersion(dir) {
-	for (const candidate of [basename(dir), basename(dirname(dir))]) {
-		const parsed = parseVersion(candidate);
-		if (parsed) return parsed;
-		const loose = candidate.match(/(\d+(?:\.\d+){1,3})/u);
-		if (loose?.[1]) return loose[1];
-	}
-}
-/** Executable names a directory may contain for one runtime family. */
-function exeNames(spec, windows) {
-	const base = basename(spec.exe);
-	const stem = base.replace(/\.(exe|cmd|bat|ps1)$/iu, "");
-	const names = /* @__PURE__ */ new Set([base]);
-	if (windows) for (const ext of [
-		".exe",
-		".cmd",
-		".bat",
-		".ps1"
-	]) names.add(`${stem}${ext}`);
-	else names.add(stem);
-	return [...names];
-}
-/** Directory that a runtime's executables live in below one version root. */
-function exeDirOf(versionPath, binSubdir) {
-	return binSubdir ? join(versionPath, binSubdir) : versionPath;
-}
-/** Executable subdirectory inferred from the spec when none is configured. */
-function exeSubdirOf(spec, kindSubdir = "") {
-	const configured = kindSubdir.trim() || spec.binSubdir?.trim() || "";
-	if (configured) return configured;
-	const dir = dirname(spec.exe);
-	return dir === "." || dir === "" ? "" : dir;
-}
-/**
-* Render the PATH segment for one runtime. The default keeps the variable
-* reference instead of the absolute install path, so PATH reads as
-* `%JAVA_HOME%\bin` (Windows) or `$JAVA_HOME/bin` (POSIX) and the install
-* location stays in one place: the home variable.
-*
-* Custom templates accept `{env}` / `{home}` (variable reference), `{bin}`
-* (executable subdirectory), `{env:NAME}` (reference to another variable) and
-* literal separators.
-*/
-function renderPathSegment(envKey, binSubdir, windows, template) {
-	const env = windows ? `%${envKey}%` : `$${envKey}`;
-	const bin = binSubdir.trim().replace(/^[\\/]+|[\\/]+$/gu, "");
-	const sep = windows ? "\\" : "/";
-	const custom = template?.trim();
-	if (!custom) return bin ? `${env}${sep}${bin}` : env;
-	let text = custom.replace(/\{env:([A-Za-z_][A-Za-z0-9_]*)\}/giu, (_match, name) => windows ? `%${name}%` : `$${name}`).replace(/\{env\}/giu, env).replace(/\{home\}/giu, env).replace(/\{bin\}/giu, bin);
-	text = text.replace(/\\+/gu, "\\").replace(/\/+/gu, "/");
-	if (windows) text = text.replace(/\//gu, "\\").replace(/\\+/gu, "\\");
-	text = text.replace(/[\\/]+$/gu, "");
-	return text;
-}
-async function isDirectory(path) {
-	try {
-		return (await stat(path)).isDirectory();
-	} catch {
-		return false;
-	}
-}
-async function exists(path) {
-	try {
-		await stat(path);
-		return true;
-	} catch {
-		return false;
-	}
-}
-/** Find the runtime executables that a directory contains. */
-async function matchExecutables(dir, specs, windows) {
-	let entries;
-	try {
-		entries = (await readdir(dir, { withFileTypes: true })).filter((entry) => !entry.isDirectory()).map((entry) => entry.name);
-	} catch {
-		return [];
-	}
-	const present = new Map(entries.map((name) => [name.toLowerCase(), name]));
-	const found = [];
-	for (const spec of specs) for (const name of exeNames(spec, windows)) {
-		const actual = present.get(name.toLowerCase());
-		if (actual) {
-			found.push({
-				spec,
-				exe: actual
-			});
-			break;
-		}
-	}
-	return found;
-}
-/** Probe one directory: existence plus every runtime executable inside it. */
-async function probeDirectory(dir, specs, options = {}) {
-	const windows = options.windows ?? process.platform === "win32";
-	const runner = options.runner ?? runVersionCommand;
-	const timeoutMs = options.timeoutMs ?? 1e4;
-	const present = await exists(dir);
-	const directory = present && await isDirectory(dir);
-	if (!directory) return {
-		exists: present,
-		isDirectory: directory,
-		hits: []
-	};
-	const hits = [];
-	const inferred = folderVersion(dir);
-	for (const { spec, exe } of await matchExecutables(dir, specs, windows)) {
-		const hit = {
-			runtimeId: spec.id,
-			exe,
-			shadowed: false,
-			verified: false
-		};
-		if (inferred) hit.folderVersion = inferred;
-		if (options.verify !== false && (options.verifyGuard?.() ?? true)) try {
-			const raw = await runner(join(dir, exe), spec.versionArgs, timeoutMs, { hidden: spec.probeHidden !== false });
-			const detected = parseVersion(raw);
-			if (detected) {
-				hit.version = detected;
-				hit.verified = true;
-			} else {
-				hit.version = inferred;
-				hit.error = `无法从输出中识别版本: ${raw.slice(0, 120)}`;
-			}
-		} catch (error) {
-			hit.version = inferred;
-			hit.error = error.message.slice(0, 120);
-		}
-		else hit.version = inferred;
-		hits.push(hit);
-	}
-	return {
-		exists: present,
-		isDirectory: directory,
-		hits
-	};
-}
-function normalize(dir, windows) {
-	return normalizeSegment(dir, windows);
-}
-function managedByOf(dir, managed, windows) {
-	if (!managed) return void 0;
-	const target = normalize(dir, windows);
-	for (const [runtimeId, segment] of Object.entries(managed)) {
-		const base = normalize(segment, windows);
-		if (!base) continue;
-		if (target === base || target.startsWith(`${base}${windows ? "\\" : "/"}`)) return runtimeId;
-	}
-}
-/**
-* Probe the selected PATH scopes and manual roots, then report per-runtime
-* shadowing and multi-version conflicts.
-*/
-async function probePath(input) {
-	const windows = input.windows ?? process.platform === "win32";
-	const env = input.env ?? process.env;
-	const warnings = [];
-	const segments = [];
-	const sourceCounts = /* @__PURE__ */ new Map();
-	const seen = /* @__PURE__ */ new Map();
-	const timeoutMs = input.timeoutMs ?? 1e4;
-	const maxVerifyRuns = input.maxVerifyRuns ?? 40;
-	const budget = input.budgetMs ?? 2e4;
-	const deadline = input.verify === false ? Number.POSITIVE_INFINITY : Date.now() + budget;
-	let verifyRuns = 0;
-	let verifySkipped = 0;
-	const allowVerify = () => {
-		if (input.verify === false) return false;
-		if (verifyRuns >= maxVerifyRuns || Date.now() >= deadline) {
-			verifySkipped += 1;
-			return false;
-		}
-		verifyRuns += 1;
-		return true;
-	};
-	const push = async (raw, source) => {
-		const text = raw.trim();
-		if (!text) return;
-		const dir = cleanPathSegment(text);
-		if (!dir) return;
-		if (source !== "manual") sourceCounts.set(source, (sourceCounts.get(source) ?? 0) + 1);
-		const key = normalize(dir, windows);
-		const existing = seen.get(key);
-		if (existing) {
-			const sameSource = existing.source === source;
-			segments.push({
-				index: segments.length,
-				source,
-				raw: text,
-				dir,
-				exists: segments[existing.index]?.exists ?? false,
-				isDirectory: segments[existing.index]?.isDirectory ?? false,
-				duplicate: sameSource,
-				sharedWith: sameSource ? void 0 : [existing.source],
-				hits: []
-			});
-			if (sameSource) warnings.push(`同一来源内重复出现：${dir}`);
-			else {
-				const owner = segments[existing.index];
-				if (owner) owner.sharedWith = [.../* @__PURE__ */ new Set([...owner.sharedWith ?? [], source])];
-			}
-			return;
-		}
-		seen.set(key, {
-			index: segments.length,
-			source
-		});
-		const probed = await probeDirectory(dir, input.specs, {
-			verify: input.verify,
-			timeoutMs,
-			windows,
-			runner: input.runner,
-			verifyGuard: allowVerify
-		});
-		if (!probed.exists) warnings.push(`PATH 目录不存在：${dir}`);
-		const companionFor = Object.entries(input.companions ?? {}).find(([, dirs]) => dirs.some((item) => normalizeSegment(item, windows) === normalizeSegment(dir, windows)))?.[0];
-		segments.push({
-			index: segments.length,
-			source,
-			raw,
-			dir,
-			exists: probed.exists,
-			isDirectory: probed.isDirectory,
-			duplicate: false,
-			managedBy: managedByOf(dir, input.managed, windows) ?? companionFor,
-			companion: Boolean(companionFor),
-			hits: probed.hits
-		});
-	};
-	const ordered = [...input.paths];
-	for (const value of ordered) {
-		if (value.available === false) continue;
-		if (!value.value) continue;
-		const expanded = expandPathValue(value.value, env, windows);
-		for (const segment of splitPath(expanded, windows)) await push(segment, value.source);
-	}
-	for (const root of input.manualRoots ?? []) await push(root, "manual");
-	if (verifySkipped > 0) warnings.push(`执行校验已达上限（${maxVerifyRuns} 次 / ${Math.round(budget / 1e3)} 秒），${verifySkipped} 个命中改用目录名推断版本`);
-	const firstHit = /* @__PURE__ */ new Map();
-	for (const segment of segments) {
-		if (segment.duplicate || segment.source === "manual" || segment.companion) continue;
-		for (const hit of segment.hits) if (firstHit.get(hit.runtimeId) === void 0) firstHit.set(hit.runtimeId, segment.index);
-		else hit.shadowed = true;
-	}
-	const conflicts = [];
-	for (const spec of input.specs) {
-		const rows = segments.filter((segment) => !segment.duplicate && !segment.companion && segment.source !== "manual" && segment.hits.some((hit) => hit.runtimeId === spec.id));
-		if (rows.length < 2) continue;
-		const versions = rows.map((segment) => segment.hits.find((hit) => hit.runtimeId === spec.id)?.version).filter((value) => Boolean(value));
-		const first = rows[0].hits.find((hit) => hit.runtimeId === spec.id);
-		const highest = versions.length ? [...versions].sort((a, b) => compareVersions(b, a))[0] : void 0;
-		const autoFixable = Boolean(highest && first?.version && compareVersions(first.version, highest) === 0);
-		conflicts.push({
-			runtimeId: spec.id,
-			code: new Set(versions).size > 1 ? "C_ver" : "C_dup",
-			segments: rows.map((segment) => segment.index),
-			versions,
-			autoFixable,
-			message: `${spec.displayName || spec.id}：PATH 中有 ${rows.length} 个目录提供 ${spec.id}（${rows.map((segment) => `#${segment.index + 1}`).join("、")}），` + (versions.length ? `版本 ${versions.join(" / ")}；` : "") + "只有最靠前的目录生效"
-		});
-	}
-	const runtimes = new Set(segments.flatMap((segment) => segment.hits.map((hit) => hit.runtimeId)));
-	const summary = {
-		segments: segments.length,
-		missing: segments.filter((segment) => !segment.exists).length,
-		duplicates: segments.filter((segment) => segment.duplicate).length,
-		runtimes: runtimes.size,
-		shadowed: segments.reduce((total, segment) => total + segment.hits.filter((hit) => hit.shadowed).length, 0)
-	};
-	const scopeRows = ordered.map((value) => ({
-		source: value.source,
-		available: value.available !== false,
-		reason: value.reason,
-		count: sourceCounts.get(value.source) ?? 0
-	}));
-	return {
-		platform: windows ? "win32" : "posix",
-		sources: scopeRows,
-		segments,
-		conflicts,
-		warnings,
-		summary
-	};
-}
 // src/version-files.ts
 /**
 * Read-only import of ecosystem version files.
@@ -4099,530 +5074,6 @@ function parseRuntimeLock(text) {
 function serializeRuntimeLock(lock) {
 	return `${JSON.stringify(lock, null, 2)}\n`;
 }
-// src/platform.ts
-const execFileAsync = promisify(execFile);
-const WINDOWS = process.platform === "win32";
-const EXE = WINDOWS ? ".exe" : "";
-/** Numeric major component of a semantic version, if one can be parsed. */
-function majorOf(version) {
-	if (!version) return void 0;
-	const parsed = parseVersion(version);
-	if (!parsed) return void 0;
-	const major = Number.parseInt(parsed.split(".")[0] ?? "", 10);
-	return Number.isFinite(major) ? major : void 0;
-}
-// src/config.ts
-function defaultRuntimes(dataDir) {
-	const home = dataDir ?? defaultDataDir();
-	const adoptOs = WINDOWS ? "windows" : process.platform === "darwin" ? "mac" : "linux";
-	const adoptArch = process.arch === "arm64" ? "aarch64" : "x64";
-	const adoptium = (feature) => ({
-		id: `java-${feature}`,
-		kind: "official",
-		url: `https://api.adoptium.net/v3/assets/latest/${feature}/hotspot?architecture=${adoptArch}&image_type=jdk&os=${adoptOs}&vendor=eclipse`,
-		format: "adoptium"
-	});
-	return [
-		{
-			id: "node",
-			displayName: "Node.js",
-			adapter: "auto",
-			envKey: "NODE_HOME",
-			root: join(home, "runtimes", "node"),
-			binSubdir: WINDOWS ? "" : "bin",
-			exe: `node${EXE}`,
-			versionArgs: ["--version"],
-			sources: [{
-				id: "node-official",
-				kind: "official",
-				url: "https://nodejs.org/dist/index.json",
-				format: "node"
-			}]
-		},
-		{
-			id: "npm",
-			displayName: "npm",
-			adapter: "native",
-			envKey: "NPM_HOME",
-			root: join(home, "runtimes", "npm"),
-			binSubdir: "",
-			exe: WINDOWS ? "npm.cmd" : "npm",
-			versionArgs: ["--version"],
-			pathPriority: 100,
-			launchers: [{
-				name: "npm",
-				script: "bin/npm-cli.js"
-			}, {
-				name: "npx",
-				script: "bin/npx-cli.js"
-			}],
-			sources: [{
-				id: "npm-registry",
-				kind: "official",
-				url: "https://registry.npmjs.org/npm",
-				format: "npm"
-			}]
-		},
-		{
-			id: "pnpm",
-			displayName: "pnpm",
-			adapter: "native",
-			envKey: "PNPM_HOME",
-			root: join(home, "runtimes", "pnpm"),
-			binSubdir: "",
-			exe: WINDOWS ? "pnpm.cmd" : "pnpm",
-			versionArgs: ["--version"],
-			pathPriority: 100,
-			launchers: [
-				{
-					name: "pnpm",
-					script: "bin/pnpm.mjs"
-				},
-				{
-					name: "pnpx",
-					script: "bin/pnpx.mjs"
-				},
-				{
-					name: "pn",
-					script: "bin/pnpm.mjs"
-				},
-				{
-					name: "pnx",
-					script: "bin/pnpx.mjs"
-				}
-			],
-			sources: [{
-				id: "pnpm-registry",
-				kind: "official",
-				url: "https://registry.npmjs.org/pnpm",
-				format: "npm"
-			}]
-		},
-		{
-			id: "python",
-			displayName: "Python",
-			adapter: "auto",
-			envKey: "PYTHON_HOME",
-			root: join(home, "runtimes", "python"),
-			binSubdir: WINDOWS ? "" : "bin",
-			exe: WINDOWS ? "python.exe" : "python3",
-			versionArgs: ["--version"],
-			probeUnknown: true,
-			pathSegments: WINDOWS ? ["{env}", "{env}/Scripts"] : ["{env}/{bin}"],
-			sources: [{
-				id: "python-standalone",
-				kind: "official",
-				url: "https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest",
-				format: "python"
-			}]
-		},
-		{
-			id: "java",
-			displayName: "Java (Temurin JDK)",
-			adapter: "auto",
-			envKey: "JAVA_HOME",
-			root: join(home, "runtimes", "java"),
-			binSubdir: "bin",
-			exe: `java${EXE}`,
-			versionArgs: ["-version"],
-			probeUnknown: true,
-			sources: [
-				8,
-				17,
-				21,
-				25
-			].map(adoptium)
-		},
-		{
-			id: "maven",
-			displayName: "Maven",
-			adapter: "native",
-			envKey: "MAVEN_HOME",
-			root: join(home, "runtimes", "maven"),
-			binSubdir: "bin",
-			exe: WINDOWS ? "mvn.cmd" : "mvn",
-			versionArgs: ["--version"],
-			env: [{
-				key: "M2_HOME",
-				value: "{home}"
-			}],
-			sources: [{
-				id: "maven-central",
-				kind: "official",
-				url: "https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/maven-metadata.xml",
-				format: "maven"
-			}]
-		},
-		{
-			id: "gradle",
-			displayName: "Gradle",
-			adapter: "native",
-			envKey: "GRADLE_HOME",
-			root: join(home, "runtimes", "gradle"),
-			binSubdir: "bin",
-			exe: WINDOWS ? "gradle.bat" : "gradle",
-			versionArgs: ["--version"],
-			sources: [{
-				id: "gradle-services",
-				kind: "official",
-				url: "https://services.gradle.org/versions/all",
-				format: "gradle"
-			}]
-		},
-		{
-			id: "go",
-			displayName: "Go",
-			adapter: "auto",
-			envKey: "GO_HOME",
-			root: join(home, "runtimes", "go"),
-			binSubdir: "bin",
-			exe: `go${EXE}`,
-			versionArgs: ["version"],
-			probeUnknown: true,
-			env: [{
-				key: "GOROOT",
-				value: "{home}"
-			}],
-			sources: [{
-				id: "go-official",
-				kind: "official",
-				url: "https://go.dev/dl/?mode=json",
-				format: "go"
-			}]
-		},
-		{
-			id: "rust",
-			displayName: "Rust",
-			adapter: "auto",
-			envKey: "RUST_HOME",
-			root: join(home, "runtimes", "rust"),
-			binSubdir: "bin",
-			exe: `rustc${EXE}`,
-			versionArgs: ["--version"],
-			pathSegments: ["{env}/{bin}", "{env:CARGO_HOME}/{bin}"],
-			sources: []
-		}
-	];
-}
-/**
-* Default `<TOOL>_HOME` variables used before R27. They stay in the removable
-* PATH set so re-activating a runtime clears `%DSH_NODE_HOME%\bin`-style
-* segments left by earlier releases without touching user-owned variables.
-*/
-const LEGACY_DEFAULT_ENV_KEYS = {
-	node: "DSH_NODE_HOME",
-	npm: "DSH_NPM_HOME",
-	pnpm: "DSH_PNPM_HOME",
-	python: "DSH_PYTHON_HOME",
-	go: "DSH_GO_HOME",
-	rust: "DSH_RUST_HOME"
-};
-/**
-* Family aliases allowed to name a PATH directory segment for each built-in
-* runtime. Keeping the list per family prevents a Node/nvm directory on PATH
-* from being reported as the active version of npm, Python, Maven or any other
-* runtime (R27).
-*/
-const RUNTIME_FAMILY_ALIASES = {
-	node: [
-		"node",
-		"nodejs",
-		"nvm",
-		"fnm",
-		"volta"
-	],
-	npm: ["npm"],
-	pnpm: ["pnpm"],
-	python: [
-		"python",
-		"python3",
-		"cpython",
-		"pyenv",
-		"py"
-	],
-	java: [
-		"java",
-		"jdk",
-		"jre",
-		"temurin",
-		"corretto",
-		"zulu",
-		"sdkman",
-		"graalvm"
-	],
-	maven: [
-		"maven",
-		"apache-maven",
-		"m2"
-	],
-	gradle: ["gradle"],
-	go: ["go", "golang"],
-	rust: [
-		"rust",
-		"rustup",
-		"rustc",
-		"cargo"
-	]
-};
-function escapeRegExp(value) {
-	return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-}
-function legacyEnvKeys(spec) {
-	const legacy = LEGACY_DEFAULT_ENV_KEYS[spec.id];
-	return legacy && legacy !== spec.envKey ? [legacy] : [];
-}
-function runtimeFamilyPattern(spec) {
-	const body = (RUNTIME_FAMILY_ALIASES[spec.id.toLowerCase()] ?? [spec.id]).map((alias) => escapeRegExp(alias)).join("|");
-	return new RegExp(`^(?:${body})(?:$|[-_.\\d])`, "i");
-}
-const SignatureKeySchema = Schema.object({
-	id: Schema.string(),
-	publicKey: Schema.string().required(),
-	notAfter: Schema.string(),
-	revoked: Schema.boolean()
-});
-/** Shared shape of the archive and index signature configuration. */
-const SignatureSchema = Schema.object({
-	algorithm: Schema.union([...SOURCE_SIGNATURE_ALGORITHMS]).required(),
-	publicKey: Schema.string(),
-	publicKeys: Schema.array(SignatureKeySchema),
-	url: Schema.string().required(),
-	format: Schema.union([...SOURCE_SIGNATURE_FORMATS]).default("raw"),
-	maxValidityMs: Schema.natural(),
-	revokedKeyIds: Schema.array(Schema.string()),
-	threshold: Schema.natural(),
-	gpgKeyring: Schema.string(),
-	gpgHome: Schema.string()
-});
-const SourceSchema = Schema.object({
-	id: Schema.string().required(),
-	kind: Schema.union([
-		"official",
-		"custom",
-		"mirror"
-	]).default("custom"),
-	url: Schema.string().required(),
-	/** Higher values are tried first during install; defaults to 0. */
-	priority: Schema.number().default(0),
-	format: Schema.union([...SOURCE_FORMATS]).default("json"),
-	/** Per-source override; inherit keeps the service-wide policy. */
-	checksumPolicy: Schema.union([
-		"inherit",
-		"off",
-		"warn",
-		"require"
-	]).default("inherit"),
-	/** Optional detached signature; every archive must verify when present. */
-	signature: SignatureSchema.required(false).default(void 0),
-	/** Optional detached signature over the raw index body. */
-	indexSignature: SignatureSchema.required(false).default(void 0)
-});
-const RuntimeEnvSchema = Schema.object({
-	key: Schema.string().required(),
-	value: Schema.string().required()
-});
-const LauncherSchema = Schema.object({
-	name: Schema.string().required(),
-	script: Schema.string().required()
-});
-const RuntimeSchema = Schema.object({
-	id: Schema.string().required(),
-	displayName: Schema.string().required(),
-	adapter: Schema.union([
-		"native",
-		"auto",
-		"nvm",
-		"fnm",
-		"volta",
-		"sdkman",
-		"pyenv",
-		"pyenv-win",
-		"gvm",
-		"rustup"
-	]).default("auto"),
-	envKey: Schema.string().required(),
-	root: Schema.string().required(),
-	installRoots: Schema.array(Schema.string()).default([]),
-	binSubdir: Schema.string().default(""),
-	exe: Schema.string().required(),
-	versionArgs: Schema.array(Schema.string()).default(["--version"]),
-	sources: Schema.array(SourceSchema).default([]),
-	env: Schema.array(RuntimeEnvSchema).default([]),
-	pathTemplate: Schema.string(),
-	pathSegments: Schema.array(Schema.string()).default([]),
-	pathPriority: Schema.natural().default(0),
-	launchers: Schema.array(LauncherSchema).default([]),
-	probeHidden: Schema.boolean().default(true),
-	probeUnknown: Schema.boolean().default(false)
-});
-/** Schemastery schema of {@link Config}. */
-const Config = Schema.object({
-	runtimes: Schema.array(RuntimeSchema).default([]),
-	defaultMirror: Schema.union(["official", "custom"]).default("official"),
-	offline: Schema.boolean().default(false).volatile().description("Refuse all network access"),
-	dataDir: Schema.string(),
-	downloadTimeoutMs: Schema.natural().default(18e4).volatile().description("Archive download inactivity timeout in milliseconds (reset on progress)"),
-	partialMaxAgeMs: Schema.natural().default(864e5).volatile().description("Discard a .part file older than this (0 disables)"),
-	partialMaxBytes: Schema.natural().default(0x40000000).volatile().description("Discard a .part file larger than this (0 disables)"),
-	downloadMaxBytes: Schema.natural().default(0x80000000).volatile().description("Hard cap on one archive download in bytes (0 disables)"),
-	downloadRetries: Schema.natural().default(1).volatile().description("Extra attempts after a retryable download failure"),
-	cacheMaxBytes: Schema.natural().default(0x80000000).volatile().description("Download-cache budget per runtime; oldest archives evicted first (0 disables)"),
-	indexTimeoutMs: Schema.natural().default(3e4).volatile().description("Version index inactivity timeout in milliseconds (reset on progress)"),
-	probeTimeoutMs: Schema.natural().default(1e4).volatile().description("One version probe timeout in milliseconds"),
-	probeBudgetMs: Schema.natural().default(15e3).volatile().description("Wall-clock budget of one PATH probe in milliseconds"),
-	checksumPolicy: Schema.union([
-		"off",
-		"warn",
-		"require"
-	]).default("warn"),
-	runtimeCacheMs: Schema.natural().default(6e4).volatile().description("Installed-version cache TTL in milliseconds"),
-	lockTimeoutMs: Schema.natural().default(5e3).volatile().description("runtime.json lock wait in milliseconds"),
-	lockStaleMs: Schema.natural().default(3e4).volatile().description("Age after which an abandoned runtime.json lock may be removed"),
-	lockRetryMs: Schema.natural().default(25).volatile().description("Poll interval while another process holds the runtime.json lock"),
-	indexCacheMs: Schema.natural().default(6e5).volatile().description("Remote index cache TTL in milliseconds")
-});
-/** Bounded backoff for a failed `runtime.json` save; exhausted stays visible. */
-const SAVE_RETRY_DELAYS = [
-	500,
-	1e3,
-	2e3,
-	4e3,
-	8e3
-];
-/** Canonical JSON so key order from disk or memory cannot fake a change. */
-function canonicalJson(value) {
-	if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-	if (value && typeof value === "object") return `{${Object.entries(value).sort(([left], [right]) => left.localeCompare(right)).map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(",")}}`;
-	return JSON.stringify(value) ?? "null";
-}
-function conflictPreview(value) {
-	let text;
-	try {
-		text = JSON.stringify(value) ?? "null";
-	} catch {
-		text = String(value);
-	}
-	return text.length > 2e3 ? `${text.slice(0, 1997)}...` : text;
-}
-function configConflictField(path, base, mine, disk) {
-	return {
-		path: path || "<root>",
-		base: conflictPreview(base),
-		mine: conflictPreview(mine),
-		disk: conflictPreview(disk)
-	};
-}
-/** Apply a panel choice or record the field for a later decision. */
-function resolveConflict(path, base, mine, disk, conflicts, choices) {
-	const key = path || "<root>";
-	if (choices?.[key] === "disk") return {
-		resolved: true,
-		value: disk
-	};
-	if (choices?.[key] === "mine") return {
-		resolved: true,
-		value: mine
-	};
-	conflicts.push(configConflictField(key, base, mine, disk));
-	return {
-		resolved: false,
-		value: mine
-	};
-}
-function isRecord(value) {
-	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-/** Deep, JSON-safe copy of the configuration half of a runtime document. */
-function configOf(doc) {
-	const copy = { ...doc };
-	delete copy.jobs;
-	return JSON.parse(JSON.stringify(copy));
-}
-/** Fingerprint everything except the mergeable job history. */
-function configFingerprint(doc) {
-	return canonicalJson(configOf(doc));
-}
-/**
-* Merge arrays of records that carry a unique string `id` (source lists). The
-* id is the identity, so two windows adding different sources do not conflict.
-* Arrays without ids, or with duplicate ids, stay conservative and conflict.
-*/
-function mergeConfigArray(base, memory, disk, path, conflicts, choices) {
-	const keyed = (value) => isRecord(value) && typeof value.id === "string";
-	if (![
-		...base,
-		...memory,
-		...disk
-	].every(keyed)) return resolveConflict(path, base, memory, disk, conflicts, choices).value;
-	const index = (items) => {
-		const map = /* @__PURE__ */ new Map();
-		for (const item of items) {
-			if (!keyed(item) || map.has(item.id)) return /* @__PURE__ */ new Map();
-			map.set(item.id, item);
-		}
-		return map;
-	};
-	const baseItems = index(base);
-	const memoryItems = index(memory);
-	const diskItems = index(disk);
-	if (baseItems.size !== base.length || memoryItems.size !== memory.length || diskItems.size !== disk.length) return resolveConflict(path, base, memory, disk, conflicts, choices).value;
-	const ids = /* @__PURE__ */ new Set([
-		...baseItems.keys(),
-		...memoryItems.keys(),
-		...diskItems.keys()
-	]);
-	const merged = [];
-	for (const id of ids) {
-		const value = mergeConfigValue(baseItems.get(id), memoryItems.get(id), diskItems.get(id), `${path}[${id}]`, conflicts, choices);
-		if (value !== void 0) merged.push(value);
-	}
-	return merged;
-}
-/**
-* Three-way merge one configuration value. If only one side moved from the
-* baseline, that side wins. If both moved identically, the value is stable.
-* Plain records merge recursively and id-keyed arrays merge by id, so two
-* windows editing different runtimes, fields or sources do not discard each
-* other; arrays and scalars that both moved differently are genuine conflicts.
-*/
-function mergeConfigValue(base, memory, disk, path, conflicts, choices) {
-	const memoryJson = canonicalJson(memory);
-	const diskJson = canonicalJson(disk);
-	const baseJson = canonicalJson(base);
-	if (memoryJson === diskJson) return memory;
-	if (memoryJson === baseJson) return disk;
-	if (diskJson === baseJson) return memory;
-	if (Array.isArray(memory) && Array.isArray(disk) && (base === void 0 || Array.isArray(base))) return mergeConfigArray(Array.isArray(base) ? base : [], memory, disk, path, conflicts, choices);
-	if (isRecord(memory) && isRecord(disk) && (base === void 0 || isRecord(base))) {
-		const baseRecord = isRecord(base) ? base : {};
-		const merged = {};
-		const keys = /* @__PURE__ */ new Set([
-			...Object.keys(baseRecord),
-			...Object.keys(memory),
-			...Object.keys(disk)
-		]);
-		for (const key of keys) {
-			const value = mergeConfigValue(baseRecord[key], memory[key], disk[key], path ? `${path}.${key}` : key, conflicts, choices);
-			if (value !== void 0) merged[key] = value;
-		}
-		return merged;
-	}
-	return resolveConflict(path, base, memory, disk, conflicts, choices).value;
-}
-/** Merge the configuration halves; conflicts list overlapping field paths. */
-function mergeConfig(base, memory, disk, choices) {
-	const conflicts = [];
-	return {
-		value: mergeConfigValue(base, memory, disk, "", conflicts, choices),
-		conflicts
-	};
-}
-/** Pick the more advanced record when merging job history from two processes. */
-function preferredJob(left, right) {
-	const leftRunning = left.status === "running";
-	if (leftRunning !== (right.status === "running")) return leftRunning ? right : left;
-	return (right.finishedAt ?? 0) > (left.finishedAt ?? 0) ? right : left;
-}
 // src/service.ts
 var EnvRuntimeService = class extends Service {
 	config;
@@ -4642,14 +5093,7 @@ var EnvRuntimeService = class extends Service {
 	installedCache = /* @__PURE__ */ new Map();
 	locationCache = /* @__PURE__ */ new Map();
 	versionPathCache = /* @__PURE__ */ new Map();
-	indexCache = /* @__PURE__ */ new Map();
-	/**
-	* Concurrent no-signal reads of one source share a single fetch. Signals are
-	* caller-owned, so a caller that can abort never joins another caller's
-	* request.
-	*/
-	indexInflight = /* @__PURE__ */ new Map();
-	sourceHealth = /* @__PURE__ */ new Map();
+	sourceIndex;
 	jobs;
 	persistenceFailure;
 	saveRetryTimer;
@@ -4672,6 +5116,12 @@ var EnvRuntimeService = class extends Service {
 		this.config = liveConfig(config);
 		this.specs = this.config.runtimes.length > 0 ? this.config.runtimes : defaultRuntimes(this.config.dataDir);
 		this.docPath = join(this.config.dataDir ?? defaultDataDir(), "runtime.json");
+		this.sourceIndex = new SourceIndexStore({
+			config: this.config,
+			document: () => this.doc,
+			lock: (key, task) => this.lock(key, task),
+			saveDocument: () => this.saveDoc()
+		});
 		this.jobs = new RuntimeJobs(20, { save: (views) => {
 			this.loaded.then(() => {
 				this.doc.jobs = [...views];
@@ -4719,9 +5169,7 @@ var EnvRuntimeService = class extends Service {
 		this.installedCache.clear();
 		this.locationCache.clear();
 		this.versionPathCache.clear();
-		this.indexCache.clear();
-		this.indexInflight.clear();
-		this.sourceHealth.clear();
+		this.sourceIndex.clear();
 	}
 	/**
 	* Normalize a parsed document the same way for load, disk merge and save.
@@ -4942,7 +5390,7 @@ var EnvRuntimeService = class extends Service {
 	}
 	async runCommand(command, args, options) {
 		try {
-			const { stdout, stderr } = await execFileAsync(command, args, {
+			const { stdout, stderr } = await execFileAsync$1(command, args, {
 				windowsHide: true,
 				timeout: options.timeoutMs,
 				signal: options.signal,
@@ -5245,7 +5693,7 @@ var EnvRuntimeService = class extends Service {
 		if (this.doc.extraRoots) delete this.doc.extraRoots[spec.id];
 		await this.saveDoc();
 		this.invalidateRuntime(spec.id);
-		this.invalidateIndexes(spec.id);
+		this.sourceIndex.invalidate(spec.id);
 		const adapter = await this.adapter(spec);
 		const root = await this.root(spec);
 		return {
@@ -5287,10 +5735,10 @@ var EnvRuntimeService = class extends Service {
 		if (this.doc.adapterOverrides) delete this.doc.adapterOverrides[id];
 		if (this.doc.extraRoots) delete this.doc.extraRoots[id];
 		delete this.doc.sources[id];
-		this.forgetIndexSequences(id);
+		this.sourceIndex.forgetSequences(id);
 		await this.saveDoc();
 		this.invalidateRuntime(id);
-		this.invalidateIndexes(id);
+		this.sourceIndex.invalidate(id);
 		this.emit("runtime/removed-family", { runtimeId: id });
 		return {
 			runtimeId: id,
@@ -5300,42 +5748,24 @@ var EnvRuntimeService = class extends Service {
 	sourcesFor(spec) {
 		return [...spec.sources, ...this.doc.sources[spec.id] ?? []];
 	}
-	sourceKey(runtimeId, source) {
-		const spec = source.indexSignature;
-		const signature = spec ? createHash("sha256").update([`${spec.algorithm}\0${spec.format ?? "raw"}\0${spec.url}\0${spec.publicKey ?? ""}`, ...(spec.publicKeys ?? []).map((key) => `${key.id ?? ""}\0${key.publicKey}`)].join("\0")).digest("hex") : "unsigned";
-		return `${runtimeId}|${source.id}|${source.url}|${source.format}|${signature}`;
-	}
-	/** Drop manifest sequence records that can no longer match any source. */
-	forgetIndexSequences(runtimeId, sourceId) {
-		if (!this.doc.indexSequences) return;
-		const prefix = `${runtimeId}|${sourceId ?? ""}`;
-		for (const key of Object.keys(this.doc.indexSequences)) if (key.startsWith(prefix)) delete this.doc.indexSequences[key];
-	}
-	/** Fetch one index through the TTL cache. Errors are not cached. */
-	async indexFor(runtimeId, source, signal, force = false) {
-		const key = this.sourceKey(runtimeId, source);
-		const cached = this.indexCache.get(key);
-		if (!force && cached && this.indexCacheFresh(cached)) {
-			recordMetric("indexCacheHits");
-			return cached.rows;
-		}
-		recordMetric("indexCacheMisses");
-		const pending = !force && signal === void 0 ? this.indexInflight.get(key) : void 0;
-		if (pending) return pending;
-		const task = this.loadIndex(key, source, signal, cached);
-		if (!force && signal === void 0) {
-			this.indexInflight.set(key, task);
-			const cleanup = () => {
-				if (this.indexInflight.get(key) === task) this.indexInflight.delete(key);
+	sourceViews(spec) {
+		return [...spec.sources.map((source) => {
+			const health = this.sourceIndex.healthByKey(this.sourceIndex.key(spec.id, source));
+			return {
+				...source,
+				builtin: true,
+				health,
+				score: this.sourceIndex.score(source, health)
 			};
-			task.then(cleanup, cleanup);
-		}
-		return task;
-	}
-	/** A signed index cache entry is only fresh until its manifest expires. */
-	indexCacheFresh(entry) {
-		if (Date.now() - entry.at >= this.config.indexCacheMs) return false;
-		return !entry.expiresAt || Date.parse(entry.expiresAt) > Date.now();
+		}), ...(this.doc.sources[spec.id] ?? []).map((source) => {
+			const health = this.sourceIndex.healthByKey(this.sourceIndex.key(spec.id, source));
+			return {
+				...source,
+				builtin: false,
+				health,
+				score: this.sourceIndex.score(source, health)
+			};
+		})];
 	}
 	/** Aggregate trust/index counters; never carries URLs or key material. */
 	metrics() {
@@ -5345,141 +5775,6 @@ var EnvRuntimeService = class extends Service {
 	metricsAudit() {
 		return metricsAuditRows();
 	}
-	/** Run one index request and update the cache and source health. */
-	async loadIndex(key, source, signal, cached) {
-		const expiredCache = cached?.expiresAt !== void 0 && Date.parse(cached.expiresAt) <= Date.now();
-		const conditional = expiredCache ? void 0 : cached?.etag;
-		try {
-			const result = await fetchIndexMeta(source, this.config.indexTimeoutMs, signal, conditional);
-			if (result.signature) await this.acceptIndexSequence(key, result.signature);
-			const at = Date.now();
-			if (result.notModified && cached && !expiredCache) {
-				this.indexCache.set(key, {
-					at,
-					rows: cached.rows,
-					etag: result.etag,
-					...cached.expiresAt ? { expiresAt: cached.expiresAt } : {}
-				});
-				this.sourceHealth.set(key, {
-					ok: true,
-					at,
-					etag: result.etag,
-					confidence: this.nextConfidence(key, true)
-				});
-				return cached.rows;
-			}
-			if (result.notModified) throw new EnvError(ErrorCode.signatureInvalid, "signed index cache expired and the server returned 304 without a fresh manifest");
-			this.indexCache.set(key, {
-				at,
-				rows: result.rows,
-				etag: result.etag,
-				...result.signature?.expiresAt ? { expiresAt: result.signature.expiresAt } : {}
-			});
-			this.sourceHealth.set(key, {
-				ok: true,
-				at,
-				etag: result.etag,
-				confidence: this.nextConfidence(key, true)
-			});
-			return result.rows;
-		} catch (error) {
-			const at = Date.now();
-			const hardFailure = error instanceof EnvError && (error.code === ErrorCode.signatureInvalid || error.code === ErrorCode.stateInconsistent);
-			this.sourceHealth.set(key, {
-				ok: false,
-				at,
-				error: error.message,
-				stale: cached !== void 0 && !hardFailure && !expiredCache,
-				confidence: this.nextConfidence(key, false)
-			});
-			if (cached && !hardFailure && !expiredCache) return cached.rows;
-			throw error;
-		}
-	}
-	/**
-	* Accept a signed manifest only when its sequence advances, or repeats the
-	* exact digest already accepted. The record is persisted before the index is
-	* cached, so a restart cannot forget the last seen sequence.
-	*/
-	async acceptIndexSequence(key, meta) {
-		await this.lock("index-sequences", async () => {
-			const previous = this.doc.indexSequences?.[key];
-			if (previous) {
-				if (meta.sequence < previous.sequence) {
-					recordMetric("indexReplayRejected");
-					throw new EnvError(ErrorCode.signatureInvalid, `index sequence ${meta.sequence} is older than accepted sequence ${previous.sequence}`);
-				}
-				if (meta.sequence === previous.sequence && meta.digest !== previous.digest) {
-					recordMetric("indexReplayRejected");
-					throw new EnvError(ErrorCode.signatureInvalid, `index sequence ${meta.sequence} was already used by another digest`);
-				}
-				if (meta.sequence === previous.sequence && meta.digest === previous.digest) return;
-			}
-			this.doc.indexSequences ??= {};
-			this.doc.indexSequences[key] = { ...meta };
-			try {
-				await this.saveDoc();
-			} catch (error) {
-				if (previous) this.doc.indexSequences[key] = previous;
-				else delete this.doc.indexSequences[key];
-				throw new EnvError(ErrorCode.stateInconsistent, `cannot persist index sequence state: ${error.message}`);
-			}
-		});
-	}
-	/** Drop cached indexes of one family. */
-	invalidateIndexes(runtimeId) {
-		for (const key of this.indexCache.keys()) if (key.startsWith(`${runtimeId}|`)) this.indexCache.delete(key);
-		for (const key of this.sourceHealth.keys()) if (key.startsWith(`${runtimeId}|`)) this.sourceHealth.delete(key);
-	}
-	sourceViews(spec) {
-		return [...spec.sources.map((source) => {
-			const health = this.sourceHealth.get(this.sourceKey(spec.id, source));
-			return {
-				...source,
-				builtin: true,
-				health,
-				score: this.sourceScore(source, health)
-			};
-		}), ...(this.doc.sources[spec.id] ?? []).map((source) => {
-			const health = this.sourceHealth.get(this.sourceKey(spec.id, source));
-			return {
-				...source,
-				builtin: false,
-				health,
-				score: this.sourceScore(source, health)
-			};
-		})];
-	}
-	/** Exponential moving average of successful index fetches. */
-	nextConfidence(key, ok) {
-		const next = (this.sourceHealth.get(key)?.confidence ?? .5) * .7 + (ok ? .3 : 0);
-		return Math.round(next * 1e3) / 1e3;
-	}
-	/**
-	* Health-aware source ordering. A failed index drops below an untested one,
-	* a stale cache sits between them, and `defaultMirror` breaks ties between
-	* official and custom sources. Priority remains an explicit multiplier so
-	* operators can still force a preference. A latency probe adds a bounded
-	* bonus (full 5 points at or below 100 ms, fading linearly to 0 at 2 s) only
-	* after `source_test` measured it, so unprobed ordering is unchanged and
-	* priority (10 points per level) still dominates.
-	*/
-	sourceScore(source, health) {
-		const confidence = health?.confidence;
-		const availability = health ? health.stale ? 55 : health.ok ? confidence === void 0 ? 100 : 20 + 80 * confidence : 20 : 70;
-		const priority = Math.max(0, Math.min(100, source.priority ?? 0)) * 10;
-		const preferred = source.kind === "official" && this.config.defaultMirror === "official" || source.kind === "custom" && this.config.defaultMirror === "custom" ? 10 : 0;
-		const latency = health?.ok && !health.stale ? health.latencyMs : void 0;
-		const speed = latency === void 0 ? 0 : Math.round(Math.max(0, Math.min(1, (2e3 - latency) / 1900)) * 50) / 10;
-		return availability + priority + preferred + speed;
-	}
-	/** Exponential moving average of probe latencies, rounded to whole ms. */
-	nextLatency(key, sampleMs) {
-		const previous = this.sourceHealth.get(key)?.latencyMs;
-		if (previous === void 0) return sampleMs;
-		return Math.round(previous * .7 + sampleMs * .3);
-	}
-	/** Configured plus user-added sources of one runtime. */
 	/** Effective sources, with built-in rows marked read-only for callers. */
 	async sources(runtimeId) {
 		await this.loaded;
@@ -5667,16 +5962,16 @@ var EnvRuntimeService = class extends Service {
 				else {
 					const ranked = sources.map((source) => ({
 						source,
-						score: this.sourceScore(source, this.sourceHealth.get(this.sourceKey(id, source)))
+						score: this.sourceIndex.score(source, this.sourceIndex.healthByKey(this.sourceIndex.key(id, source)))
 					})).sort((left, right) => right.score - left.score);
-					const results = await Promise.allSettled(ranked.map(({ source }) => this.indexFor(id, source, void 0, options.force === true)));
+					const results = await Promise.allSettled(ranked.map(({ source }) => this.sourceIndex.indexFor(id, source, void 0, options.force === true)));
 					for (const [index, result] of results.entries()) {
 						const source = ranked[index].source;
 						if (result.status === "rejected") {
 							warning ??= result.reason.message;
 							continue;
 						}
-						const health = this.sourceHealth.get(this.sourceKey(id, source));
+						const health = this.sourceIndex.healthByKey(this.sourceIndex.key(id, source));
 						if (health?.stale) warning ??= `索引 ${source.id} 离线，使用缓存：${health.error ?? "unknown"}`;
 						for (const entry of result.value) {
 							const existing = rows.get(entry.version);
@@ -6153,13 +6448,13 @@ var EnvRuntimeService = class extends Service {
 				maxBytes: this.config.partialMaxBytes,
 				maxTotalBytes: this.config.cacheMaxBytes
 			});
-			const candidates = (wantedSource ? sources.filter((item) => item.id === wantedSource) : sources).slice().sort((a, b) => this.sourceScore(b, this.sourceHealth.get(this.sourceKey(id, b))) - this.sourceScore(a, this.sourceHealth.get(this.sourceKey(id, a))));
+			const candidates = (wantedSource ? sources.filter((item) => item.id === wantedSource) : sources).slice().sort((a, b) => this.sourceIndex.score(b, this.sourceIndex.healthByKey(this.sourceIndex.key(id, b))) - this.sourceIndex.score(a, this.sourceIndex.healthByKey(this.sourceIndex.key(id, a))));
 			if (candidates.length === 0) throw new EnvError(ErrorCode.versionNotFound, `no source configured for ${id}`);
 			const matches = [];
 			let signatureError;
 			onProgress?.("读取远端版本索引");
 			for (const candidate of candidates) try {
-				const hit = (await this.indexFor(id, candidate, signal)).find((item) => item.version === targetVersion);
+				const hit = (await this.sourceIndex.indexFor(id, candidate, signal)).find((item) => item.version === targetVersion);
 				if (hit) matches.push({
 					source: candidate,
 					entry: hit
@@ -6350,7 +6645,7 @@ var EnvRuntimeService = class extends Service {
 			version: normalized
 		});
 		this.invalidateRuntime(id);
-		this.invalidateIndexes(id);
+		this.sourceIndex.invalidate(id);
 		if (this.doc.installs?.[id]?.[normalized]) {
 			delete this.doc.installs[id][normalized];
 			await this.saveDoc().catch(() => {});
@@ -6569,155 +6864,24 @@ var EnvRuntimeService = class extends Service {
 		}
 		return notes;
 	}
-	/**
-	* Managed PATH segments of every runtime: the literal home, the executable
-	* directory and every rendered reference (primary plus secondary segments
-	* such as CARGO_HOME/bin). Callers expand these against the activation env.
-	*/
+	/** PATH computation delegates to the pure activation-path helpers. */
 	managedSegments(managed, env) {
-		const specs = this.allSpecs();
-		return Object.entries(managed).flatMap(([id, segment]) => {
-			const spec = specs.find((item) => item.id === id);
-			if (!spec) return [segment];
-			const kind = spec.adapter && spec.adapter !== "auto" ? spec.adapter : "native";
-			const sub = exeSubdirOf(spec, kind === "native" ? "" : adapterBinSubdir(kind));
-			const templates = spec.pathSegments && spec.pathSegments.length > 0 ? spec.pathSegments : [spec.pathTemplate ?? ""];
-			const rendered = templates.map((template) => renderPathSegment(spec.envKey, sub, WINDOWS, template));
-			const legacy = spec.pathTemplate ? [renderPathSegment(spec.envKey, sub, WINDOWS, spec.pathTemplate)] : [];
-			const legacyDefault = legacyEnvKeys(spec).flatMap((key) => {
-				const refs = templates.map((template) => renderPathSegment(key, sub, WINDOWS, template));
-				if (spec.pathTemplate) refs.push(renderPathSegment(key, sub, WINDOWS, spec.pathTemplate));
-				return [
-					...refs,
-					...refs.map((reference) => expandPathValue(reference, env, WINDOWS)),
-					...refs.map((reference) => expandPathValue(reference, {
-						...env,
-						[key]: segment
-					}, WINDOWS))
-				];
-			});
-			return [
-				segment,
-				exeDirOf(segment, sub),
-				...rendered,
-				...legacy,
-				...rendered.map((reference) => expandPathValue(reference, env, WINDOWS)),
-				...legacy.map((reference) => expandPathValue(reference, env, WINDOWS)),
-				...legacyDefault
-			];
-		});
+		return managedSegments(this.allSpecs(), managed, env);
 	}
-	/** Expanded secondary segments (Rust cargo bin, Python Scripts) per family. */
 	companionSegments(managed, env) {
-		const out = {};
-		for (const [id, home] of Object.entries(managed)) {
-			const spec = this.allSpecs().find((item) => item.id === id);
-			if (!spec?.pathSegments || spec.pathSegments.length < 2) continue;
-			const kind = spec.adapter && spec.adapter !== "auto" ? spec.adapter : "native";
-			const sub = exeSubdirOf(spec, kind === "native" ? "" : adapterBinSubdir(kind));
-			const scoped = {
-				...env,
-				[spec.envKey]: home
-			};
-			const list = [];
-			for (const [index, template] of spec.pathSegments.entries()) {
-				if (index === 0) continue;
-				const ref = renderPathSegment(spec.envKey, sub, WINDOWS, template);
-				const expanded = expandPathValue(ref, scoped, WINDOWS);
-				if (!expanded || expanded === ref) continue;
-				list.push(expanded);
-			}
-			if (list.length > 0) out[id] = list;
-		}
-		return out;
+		return companionSegments(this.allSpecs(), managed, env);
 	}
-	/** Executable subdirectory of one runtime on this platform. */
 	exeSubdir(spec, kind) {
-		return exeSubdirOf(spec, kind === "native" ? "" : adapterBinSubdir(kind));
+		return exeSubdir(spec, kind);
 	}
-	/**
-	* Environment used to expand PATH references: process env first, then every
-	* managed home as a fallback, then the authoritative scope view, then adapter
-	* extras and the activation home. The scope wins over stale ledger homes so
-	* `%VAR%\bin` expands to the value the user actually has.
-	*/
 	activationEnv(values, managed, spec, home, extra) {
-		const env = { ...process.env };
-		for (const [id, dir] of Object.entries(managed)) {
-			const target = this.allSpecs().find((item) => item.id === id);
-			if (target) env[target.envKey] = dir;
-		}
-		for (const [key, entry] of Object.entries(values)) if (entry?.value !== void 0) env[key] = entry.value;
-		Object.assign(env, extra);
-		env[spec.envKey] = home;
-		return env;
+		return activationEnv(this.allSpecs(), values, managed, spec, home, extra);
 	}
-	/** Drop managed/duplicate entries, then prepend every new segment in order. */
 	composePath(current, next, own, env) {
-		const keyOf = (segment) => {
-			const expanded = expandPathValue(cleanPathSegment(segment), env, WINDOWS);
-			return normalizeSegment(expanded, WINDOWS);
-		};
-		const ownKeys = new Set(own.map(keyOf).filter(Boolean));
-		const nextList = [];
-		const seen = /* @__PURE__ */ new Set();
-		for (const segment of next) {
-			const key = keyOf(segment);
-			if (!key || seen.has(key)) continue;
-			seen.add(key);
-			nextList.push(segment);
-		}
-		const kept = [];
-		for (const segment of splitPath(current, WINDOWS)) {
-			const key = keyOf(segment);
-			if (!key || ownKeys.has(key) || seen.has(key)) continue;
-			seen.add(key);
-			kept.push(segment);
-		}
-		return joinPath([...nextList, ...kept], WINDOWS);
+		return composePath(current, next, own, env);
 	}
-	/**
-	* Keep package-manager shims ahead of the Node segment and keep ordinary
-	* runtimes behind higher-priority managed segments. Unmanaged PATH entries
-	* always stay after the managed block.
-	*/
 	orderPath(current, spec, managed, env) {
-		const priority = spec.pathPriority ?? 0;
-		const priorities = /* @__PURE__ */ new Map();
-		for (const [id, home] of Object.entries(managed)) {
-			const owner = this.allSpecs().find((item) => item.id === id);
-			if (!owner) continue;
-			const ownerPriority = owner.pathPriority ?? 0;
-			for (const segment of this.managedSegments({ [id]: home }, env)) {
-				const key = normalizeSegment(expandPathValue(cleanPathSegment(segment), env, WINDOWS), WINDOWS);
-				if (key) priorities.set(key, ownerPriority);
-			}
-		}
-		const segments = splitPath(current, WINDOWS);
-		if (segments.length < 2) return current;
-		const primary = segments[0];
-		const rest = segments.slice(1);
-		const keyOf = (segment) => normalizeSegment(expandPathValue(cleanPathSegment(segment), env, WINDOWS), WINDOWS);
-		let index = 0;
-		if (priority > 0) {
-			const firstLower = rest.findIndex((segment) => {
-				const ownerPriority = priorities.get(keyOf(segment));
-				return ownerPriority !== void 0 && ownerPriority < priority;
-			});
-			if (firstLower >= 0) index = firstLower;
-		} else {
-			let lastHigher = -1;
-			for (const [indexInRest, segment] of rest.entries()) {
-				const ownerPriority = priorities.get(keyOf(segment));
-				if (ownerPriority !== void 0 && ownerPriority > priority) lastHigher = indexInRest;
-			}
-			if (lastHigher >= 0) index = lastHigher + 1;
-		}
-		return joinPath([
-			...rest.slice(0, index),
-			primary,
-			...rest.slice(index)
-		], WINDOWS);
+		return orderPath(this.allSpecs(), current, spec, managed, env);
 	}
 	/**
 	* PATH segments to write for one activation. The primary segment keeps the
@@ -7352,7 +7516,7 @@ var EnvRuntimeService = class extends Service {
 					"/c",
 					`"${binary}" ${spec.versionArgs.map((arg) => `"${arg}"`).join(" ")}`
 				] : spec.versionArgs;
-				const { stdout, stderr } = await execFileAsync(command, args, {
+				const { stdout, stderr } = await execFileAsync$1(command, args, {
 					windowsHide: spec.probeHidden !== false,
 					timeout: this.config.probeTimeoutMs,
 					env: sanitizeEnv(process.env)
@@ -7750,71 +7914,11 @@ var EnvRuntimeService = class extends Service {
 	/** Add a custom source and persist it. */
 	async addSource(runtimeId, source) {
 		await this.loaded;
-		const spec = this.spec(runtimeId);
-		let parsedUrl;
-		try {
-			parsedUrl = new URL(source.url);
-		} catch {
-			parsedUrl = void 0;
-		}
-		if (!parsedUrl || parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") throw new EnvError(ErrorCode.valueInvalid, "source URL must use http or https");
-		if (!isSourceFormat(source.format)) throw new EnvError(ErrorCode.valueInvalid, `unsupported source format: ${String(source.format)}; expected ${SOURCE_FORMATS.join(", ")}`);
-		if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(source.id)) throw new EnvError(ErrorCode.valueInvalid, "source id must be 1-64 letters, digits, dots, underscores or dashes");
-		const priority = source.priority ?? 0;
-		if (!Number.isFinite(priority)) throw new EnvError(ErrorCode.valueInvalid, "source priority must be a finite number");
-		const checksumPolicy = source.checksumPolicy ?? "inherit";
-		if (![
-			"inherit",
-			"off",
-			"warn",
-			"require"
-		].includes(checksumPolicy)) throw new EnvError(ErrorCode.valueInvalid, `unsupported checksum policy: ${String(checksumPolicy)}; expected inherit, off, warn or require`);
-		if (spec.sources.some((item) => item.id === source.id)) throw new EnvError(ErrorCode.valueInvalid, `source ${source.id} is built into ${runtimeId}; override it in Config`);
-		if (source.signature || source.indexSignature) {
-			if ((source.signature?.format ?? "raw") === "manifest") throw new EnvError(ErrorCode.valueInvalid, "manifest signature format is only supported for indexSignature");
-			for (const signature of [source.signature, source.indexSignature]) {
-				if (!signature) continue;
-				if (!SOURCE_SIGNATURE_ALGORITHMS.includes(signature.algorithm)) throw new EnvError(ErrorCode.valueInvalid, `unsupported signature algorithm: ${String(signature.algorithm)}`);
-				const format = signature.format ?? "raw";
-				if (!SOURCE_SIGNATURE_FORMATS.includes(format)) throw new EnvError(ErrorCode.valueInvalid, `unsupported signature format: ${String(format)}`);
-				if (signature.algorithm === "gpg") {
-					if (signature !== source.signature) throw new EnvError(ErrorCode.valueInvalid, "gpg signatures are only supported for archive signatures, not indexSignature");
-					if (format !== "raw") throw new EnvError(ErrorCode.valueInvalid, "gpg signatures must use the raw format");
-					if (signature.threshold !== void 0 && signature.threshold > 1) throw new EnvError(ErrorCode.valueInvalid, "gpg signatures do not support a threshold above 1");
-					if (!signature.gpgKeyring?.trim()) throw new EnvError(ErrorCode.signatureInvalid, "gpg signature requires a gpgKeyring");
-					signatureUrlFor(signature, "https://example.test/archive");
-					continue;
-				}
-				if (signature.maxValidityMs !== void 0) {
-					if (signature !== source.indexSignature || format !== "manifest") throw new EnvError(ErrorCode.valueInvalid, "maxValidityMs is only valid for a manifest index signature");
-					if (!Number.isSafeInteger(signature.maxValidityMs) || signature.maxValidityMs < 0) throw new EnvError(ErrorCode.valueInvalid, "maxValidityMs must be a non-negative safe integer");
-				}
-				const threshold = signature.threshold ?? 1;
-				if (!Number.isInteger(threshold) || threshold < 1 || threshold > 8) throw new EnvError(ErrorCode.signatureInvalid, `threshold must be an integer between 1 and 8`);
-				if (threshold > 1 && format !== "raw") throw new EnvError(ErrorCode.signatureInvalid, "threshold above 1 is only valid for raw Ed25519 signatures");
-				const parsedKeys = signatureKeyList(signature);
-				if (parsedKeys.every((key) => key.revoked)) throw new EnvError(ErrorCode.signatureInvalid, "all signature keys are revoked");
-				if (threshold > parsedKeys.length) throw new EnvError(ErrorCode.signatureInvalid, `threshold ${threshold} exceeds the ${parsedKeys.length} configured keys`);
-				signatureUrlFor(signature, "https://example.test/archive");
-			}
-		}
-		const next = {
-			...source,
-			priority,
-			checksumPolicy,
-			...source.signature ? { signature: {
-				...source.signature,
-				format: source.signature.format ?? "raw"
-			} } : {},
-			...source.indexSignature ? { indexSignature: {
-				...source.indexSignature,
-				format: source.indexSignature.format ?? "raw"
-			} } : {}
-		};
+		const next = normalizeSourceInput(runtimeId, source, this.spec(runtimeId).sources);
 		const userSources = this.doc.sources[runtimeId] ?? [];
 		this.doc.sources[runtimeId] = [...userSources.filter((item) => item.id !== source.id), next];
 		await this.saveDoc();
-		this.invalidateIndexes(runtimeId);
+		this.sourceIndex.invalidate(runtimeId);
 		this.emit("runtime/source-added", {
 			runtimeId,
 			source: next
@@ -7830,9 +7934,9 @@ var EnvRuntimeService = class extends Service {
 		if (next.length === current.length) throw new EnvError(ErrorCode.valueInvalid, `source ${sourceId} not found for ${runtimeId}`);
 		if (next.length > 0) this.doc.sources[runtimeId] = next;
 		else delete this.doc.sources[runtimeId];
-		this.forgetIndexSequences(runtimeId, sourceId);
+		this.sourceIndex.forgetSequences(runtimeId, sourceId);
 		await this.saveDoc();
-		this.invalidateIndexes(runtimeId);
+		this.sourceIndex.invalidate(runtimeId);
 		this.emit("runtime/source-removed", {
 			runtimeId,
 			sourceId
@@ -7852,38 +7956,7 @@ var EnvRuntimeService = class extends Service {
 		const spec = this.spec(runtimeId);
 		const sources = this.sourcesFor(spec).filter((item) => !sourceId || item.id === sourceId);
 		const rows = [];
-		for (const source of sources) {
-			const key = this.sourceKey(runtimeId, source);
-			try {
-				const started = Date.now();
-				const entries = await this.indexFor(runtimeId, source, void 0, true);
-				const sample = Math.max(1, Date.now() - started);
-				const health = this.sourceHealth.get(key) ?? {
-					ok: true,
-					at: Date.now()
-				};
-				const latencyMs = health.ok && !health.stale ? this.nextLatency(key, sample) : void 0;
-				if (latencyMs !== void 0) this.sourceHealth.set(key, {
-					...health,
-					latencyMs
-				});
-				rows.push({
-					id: source.id,
-					ok: health.ok,
-					count: entries.length,
-					...latencyMs !== void 0 ? { latencyMs } : {},
-					...health.error ? { error: health.error } : {},
-					...health.stale ? { stale: true } : {}
-				});
-			} catch (error) {
-				rows.push({
-					id: source.id,
-					ok: false,
-					count: 0,
-					error: error.message
-				});
-			}
-		}
+		for (const source of sources) rows.push(await this.sourceIndex.probe(runtimeId, source));
 		return rows;
 	}
 	core() {

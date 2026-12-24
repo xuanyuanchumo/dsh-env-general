@@ -68,13 +68,15 @@ function serviceWith(dir: string, spec: RuntimeSpec, offline = false): EnvRuntim
   return new EnvRuntimeService(ctx, Config({ dataDir: dir, offline, runtimes: [spec] }));
 }
 
-type Internals = {
-  sourceHealth: Map<string, SourceHealth>;
-  sourceKey(runtimeId: string, source: SourceSpec): string;
-  sourceScore(source: SourceSpec, health?: SourceHealth): number;
+interface SourceIndexInternals {
+  health: Map<string, SourceHealth>;
+  key(runtimeId: string, source: SourceSpec): string;
+  score(source: SourceSpec, health?: SourceHealth): number;
   nextLatency(key: string, sampleMs: number): number;
   indexFor(...args: unknown[]): Promise<Array<Record<string, unknown>>>;
-};
+}
+
+type Internals = { sourceIndex: SourceIndexInternals };
 
 describe("source latency probing and scoring (R24)", () => {
   it("records probe latency and lifts the score above the unprobed value", async () => {
@@ -108,8 +110,8 @@ describe("source latency probing and scoring (R24)", () => {
     };
     const service = serviceWith(dir, runtime(source.url), true);
     const internals = service as unknown as Internals;
-    const key = internals.sourceKey("demo", source);
-    const scoreWith = (health: SourceHealth): number => internals.sourceScore(source, health);
+    const key = internals.sourceIndex.key("demo", source);
+    const scoreWith = (health: SourceHealth): number => internals.sourceIndex.score(source, health);
 
     const fresh = (latencyMs: number): SourceHealth => ({
       ok: true,
@@ -127,7 +129,7 @@ describe("source latency probing and scoring (R24)", () => {
     expect(scoreWith({ ok: false, at: 1, stale: true, latencyMs: 10 })).toBe(65);
     expect(scoreWith({ ok: false, at: 1, latencyMs: 10 })).toBe(30);
 
-    internals.sourceHealth.set(key, fresh(100));
+    internals.sourceIndex.health.set(key, fresh(100));
     expect((await service.sources("demo"))[0]?.score).toBe(115);
   });
 
@@ -135,26 +137,26 @@ describe("source latency probing and scoring (R24)", () => {
     const dir = await dataDir("dsh-env-latency-ema-");
     const service = serviceWith(dir, runtime("https://example.test/index.json"), true);
     const internals = service as unknown as Internals;
-    const key = internals.sourceKey("demo", {
+    const key = internals.sourceIndex.key("demo", {
       id: "official",
       kind: "official",
       url: "https://example.test/index.json",
       format: "json",
     });
-    expect(internals.nextLatency(key, 120)).toBe(120);
-    internals.sourceHealth.set(key, { ok: true, at: 1, latencyMs: 100 });
-    expect(internals.nextLatency(key, 200)).toBe(130);
-    internals.sourceHealth.set(key, { ok: true, at: 1, latencyMs: 50 });
-    expect(internals.nextLatency(key, 20)).toBe(41);
+    expect(internals.sourceIndex.nextLatency(key, 120)).toBe(120);
+    internals.sourceIndex.health.set(key, { ok: true, at: 1, latencyMs: 100 });
+    expect(internals.sourceIndex.nextLatency(key, 200)).toBe(130);
+    internals.sourceIndex.health.set(key, { ok: true, at: 1, latencyMs: 50 });
+    expect(internals.sourceIndex.nextLatency(key, 20)).toBe(41);
   });
 
   it("reports probe failures without a latency sample", async () => {
     const dir = await dataDir("dsh-env-latency-failure-");
     const service = serviceWith(dir, runtime("https://example.test/index.json"), true);
     const internals = service as unknown as Internals;
-    vi.spyOn(internals, "indexFor").mockRejectedValue(new Error("index offline"));
+    vi.spyOn(internals.sourceIndex, "indexFor").mockRejectedValue(new Error("index offline"));
     const probes = await service.testSources("demo");
     expect(probes).toEqual([{ id: "official", ok: false, count: 0, error: "index offline" }]);
-    expect(internals.sourceHealth.size).toBe(0);
+    expect(internals.sourceIndex.health.size).toBe(0);
   });
 });

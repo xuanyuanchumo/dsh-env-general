@@ -1,6 +1,5 @@
 import { EnvError, ErrorCode, configureSettings, isPathKey, joinPath, keyId, liveConfig, normalizeSegment, splitPath, updateOwnVolatileSettings } from "dsh-env-core";
 import { Service } from "@deepseek-ai/cordis";
-import Schema from "@deepseek-ai/schemastery";
 import { access, chmod, link, lstat, mkdir, open, readFile, readdir, realpath, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, posix, resolve, win32 } from "node:path";
@@ -8,6 +7,7 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID }
 import { execFile } from "node:child_process";
 import { TextDecoder, promisify } from "node:util";
 import { constants, existsSync } from "node:fs";
+import Schema from "@deepseek-ai/schemastery";
 // src/posix.ts
 const BEGIN = "# >>> dsh-env-general >>>";
 const END = "# <<< dsh-env-general <<<";
@@ -3886,6 +3886,20 @@ function applyHostPathPlan(plan, env) {
 function syncHostPath(input) {
 	return applyHostPathPlan(planHostPathSync(input), input.hostEnv);
 }
+// src/service-contract.ts
+/** Schemastery schema of {@link Config}. */
+const Config = Schema.object({
+	allowSystemWrite: Schema.boolean().default(false),
+	pathLedger: Schema.boolean().default(true).volatile().description("Reconcile PATH while writing"),
+	protectCriticalKeys: Schema.boolean().default(true).description("Refuse writes that would change system-critical variables"),
+	sanitizeEnv: Schema.boolean().default(true).volatile().description("Strip credentials from child-process environments"),
+	sampleShell: Schema.boolean().default(false).volatile().description("Resolve profile expansions through a fixed shell sample"),
+	shellSampleMode: Schema.union(["clean", "login"]).default("clean").volatile().description("clean skips user rc files; login runs the shell's login startup files"),
+	inventoryWarmup: Schema.boolean().default(true),
+	inventoryCacheMs: Schema.natural().default(3e4).volatile().description("Reuse a completed inventory for this many milliseconds"),
+	snapshotKeep: Schema.natural().default(5).description("Pre-write OS snapshots kept per scope (1-50)"),
+	pathUserDirs: Schema.array(Schema.string()).default([]).description("Extra user-writable roots checked by the PATH risk report")
+});
 // src/service.ts
 /** Keep only bounded, non-empty string roots from config and per-call input. */
 function normalizeExtraUserDirs(configured, requested) {
@@ -3902,19 +3916,6 @@ function normalizeExtraUserDirs(configured, requested) {
 	}
 	return roots;
 }
-/** Schemastery schema of {@link Config}. */
-const Config = Schema.object({
-	allowSystemWrite: Schema.boolean().default(false),
-	pathLedger: Schema.boolean().default(true).volatile().description("Reconcile PATH while writing"),
-	protectCriticalKeys: Schema.boolean().default(true).description("Refuse writes that would change system-critical variables"),
-	sanitizeEnv: Schema.boolean().default(true).volatile().description("Strip credentials from child-process environments"),
-	sampleShell: Schema.boolean().default(false).volatile().description("Resolve profile expansions through a fixed shell sample"),
-	shellSampleMode: Schema.union(["clean", "login"]).default("clean").volatile().description("clean skips user rc files; login runs the shell's login startup files"),
-	inventoryWarmup: Schema.boolean().default(true),
-	inventoryCacheMs: Schema.natural().default(3e4).volatile().description("Reuse a completed inventory for this many milliseconds"),
-	snapshotKeep: Schema.natural().default(5).description("Pre-write OS snapshots kept per scope (1-50)"),
-	pathUserDirs: Schema.array(Schema.string()).default([]).description("Extra user-writable roots checked by the PATH risk report")
-});
 /**
 * Invert a failed write against the pre-write snapshot. Keys that existed
 * before are restored; keys introduced by the failed write are removed.

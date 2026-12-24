@@ -266,7 +266,7 @@ describe("source scoring and native scans", () => {
     const dir = await dataDir("dsh-env-score-");
     const service = serviceWith(dir, [runtime({ root: join(dir, "go") })]);
     const internals = service as unknown as {
-      sourceScore(source: SourceSpec, health?: SourceHealth): number;
+      sourceIndex: { score(source: SourceSpec, health?: SourceHealth): number };
     };
     const source = (overrides: Partial<SourceSpec>): SourceSpec => ({
       id: "s",
@@ -276,20 +276,20 @@ describe("source scoring and native scans", () => {
       ...overrides,
     });
 
-    expect(internals.sourceScore(source({}))).toBe(70);
-    expect(internals.sourceScore(source({ priority: 150 }), { ok: true, at: 0 })).toBe(1100);
-    expect(internals.sourceScore(source({}), { ok: true, at: 0, confidence: 0.65 })).toBe(72);
-    expect(internals.sourceScore(source({}), { ok: true, at: 0, confidence: 1 })).toBe(100);
-    expect(internals.sourceScore(source({}), { ok: true, at: 0, confidence: 0 })).toBe(20);
+    expect(internals.sourceIndex.score(source({}))).toBe(70);
+    expect(internals.sourceIndex.score(source({ priority: 150 }), { ok: true, at: 0 })).toBe(1100);
+    expect(internals.sourceIndex.score(source({}), { ok: true, at: 0, confidence: 0.65 })).toBe(72);
+    expect(internals.sourceIndex.score(source({}), { ok: true, at: 0, confidence: 1 })).toBe(100);
+    expect(internals.sourceIndex.score(source({}), { ok: true, at: 0, confidence: 0 })).toBe(20);
     expect(
-      internals.sourceScore(source({}), { ok: false, stale: true, at: 0, confidence: 1 }),
+      internals.sourceIndex.score(source({}), { ok: false, stale: true, at: 0, confidence: 1 }),
     ).toBe(55);
-    expect(internals.sourceScore(source({}), { ok: false, stale: true, at: 0 })).toBe(55);
-    expect(internals.sourceScore(source({}), { ok: false, stale: false, at: 0 })).toBe(20);
-    expect(internals.sourceScore(source({ kind: "official" }))).toBe(80);
-    expect(internals.sourceScore(source({ kind: "mirror" }))).toBe(70);
+    expect(internals.sourceIndex.score(source({}), { ok: false, stale: true, at: 0 })).toBe(55);
+    expect(internals.sourceIndex.score(source({}), { ok: false, stale: false, at: 0 })).toBe(20);
+    expect(internals.sourceIndex.score(source({ kind: "official" }))).toBe(80);
+    expect(internals.sourceIndex.score(source({ kind: "mirror" }))).toBe(70);
     (service.config as unknown as { defaultMirror: string }).defaultMirror = "custom";
-    expect(internals.sourceScore(source({ kind: "custom" }))).toBe(80);
+    expect(internals.sourceIndex.score(source({ kind: "custom" }))).toBe(80);
   });
 
   it("prefers the highest-scored source for duplicate version metadata", async () => {
@@ -314,12 +314,14 @@ describe("source scoring and native scans", () => {
     });
     const service = serviceWith(dir, [spec], { offline: false });
     const internals = service as unknown as {
-      indexFor: (
-        id: string,
-        source: SourceSpec,
-      ) => Promise<Array<{ version: string; url: string; sha256: string }>>;
+      sourceIndex: {
+        indexFor: (
+          id: string,
+          source: SourceSpec,
+        ) => Promise<Array<{ version: string; url: string; sha256: string }>>;
+      };
     };
-    vi.spyOn(internals, "indexFor").mockImplementation(async (_id, source) =>
+    vi.spyOn(internals.sourceIndex, "indexFor").mockImplementation(async (_id, source) =>
       source.id === "mirror"
         ? [{ version: "20.1.0", url: "https://mirror.test/node.zip", sha256: "mirror" }]
         : [{ version: "20.1.0", url: "https://official.test/node.zip", sha256: "official" }],
@@ -674,9 +676,11 @@ describe("current values, locks and update reports", () => {
     });
     const service = serviceWith(dir, [spec], { offline: false });
     const internals = service as unknown as {
-      indexFor(runtimeId: string, source: SourceSpec): Promise<Array<Record<string, unknown>>>;
+      sourceIndex: {
+        indexFor(runtimeId: string, source: SourceSpec): Promise<Array<Record<string, unknown>>>;
+      };
     };
-    const index = vi.spyOn(internals, "indexFor");
+    const index = vi.spyOn(internals.sourceIndex, "indexFor");
 
     index.mockResolvedValueOnce([]);
     const empty = await service.checkUpdates({ runtimeIds: ["node"] });
@@ -892,11 +896,13 @@ describe("install, launcher and removal guards", () => {
     });
     const service = serviceWith(dir, [spec], { offline: false });
     const internals = service as unknown as {
-      indexFor(...args: unknown[]): Promise<Array<Record<string, unknown>>>;
-      sourceHealth: Map<string, SourceHealth>;
+      sourceIndex: {
+        indexFor(...args: unknown[]): Promise<Array<Record<string, unknown>>>;
+        health: Map<string, SourceHealth>;
+      };
     };
-    vi.spyOn(internals, "indexFor").mockResolvedValue([]);
-    internals.sourceHealth.set("go|a|https://a.test|json|unsigned", {
+    vi.spyOn(internals.sourceIndex, "indexFor").mockResolvedValue([]);
+    internals.sourceIndex.health.set("go|a|https://a.test|json|unsigned", {
       ok: false,
       at: 0,
       error: "offline",
@@ -1007,7 +1013,7 @@ describe("signature keyring configuration", () => {
     const dir = await dataDir("dsh-env-fingerprint-");
     const service = serviceWith(dir, [runtime()]);
     const internals = service as unknown as {
-      sourceKey(runtimeId: string, source: SourceSpec): string;
+      sourceIndex: { key(runtimeId: string, source: SourceSpec): string };
     };
     const legacy: SourceSpec = {
       id: "s",
@@ -1025,7 +1031,9 @@ describe("signature keyring configuration", () => {
     const digest = createHash("sha256")
       .update(`ed25519-sha256\0raw\0{url}.sig\0${rawKey}`)
       .digest("hex");
-    expect(internals.sourceKey("go", legacy)).toBe(`go|s|https://m.test/i.json|json|${digest}`);
+    expect(internals.sourceIndex.key("go", legacy)).toBe(
+      `go|s|https://m.test/i.json|json|${digest}`,
+    );
 
     const withRing: SourceSpec = {
       ...legacy,
@@ -1034,7 +1042,9 @@ describe("signature keyring configuration", () => {
         publicKeys: [{ id: "b", publicKey: rawKey }],
       },
     };
-    expect(internals.sourceKey("go", withRing)).not.toBe(internals.sourceKey("go", legacy));
+    expect(internals.sourceIndex.key("go", withRing)).not.toBe(
+      internals.sourceIndex.key("go", legacy),
+    );
 
     // maxValidityMs is a local verification policy, not part of the trust
     // root: changing it must not reset the accepted sequence history.
@@ -1042,7 +1052,7 @@ describe("signature keyring configuration", () => {
       ...legacy,
       indexSignature: { ...legacy.indexSignature!, maxValidityMs: 0 },
     };
-    expect(internals.sourceKey("go", withCap)).toBe(internals.sourceKey("go", legacy));
+    expect(internals.sourceIndex.key("go", withCap)).toBe(internals.sourceIndex.key("go", legacy));
 
     // Revocation and key-level expiry are trust policy, not key material: they
     // must not reset the accepted sequence history either.
@@ -1059,7 +1069,9 @@ describe("signature keyring configuration", () => {
       ...legacy,
       indexSignature: { ...legacy.indexSignature!, publicKeys: [{ id: "b", publicKey: rawKey }] },
     };
-    expect(internals.sourceKey("go", withStatus)).toBe(internals.sourceKey("go", plainRing));
+    expect(internals.sourceIndex.key("go", withStatus)).toBe(
+      internals.sourceIndex.key("go", plainRing),
+    );
   });
 
   it("rejects an all-revoked keyring and preserves key status through addSource", async () => {

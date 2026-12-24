@@ -21,14 +21,7 @@ export declare class EnvRuntimeService extends Service {
     private readonly installedCache;
     private readonly locationCache;
     private readonly versionPathCache;
-    private readonly indexCache;
-    /**
-     * Concurrent no-signal reads of one source share a single fetch. Signals are
-     * caller-owned, so a caller that can abort never joins another caller's
-     * request.
-     */
-    private readonly indexInflight;
-    private readonly sourceHealth;
+    private readonly sourceIndex;
     private readonly jobs;
     private persistenceFailure?;
     private saveRetryTimer?;
@@ -164,13 +157,7 @@ export declare class EnvRuntimeService extends Service {
         removed: boolean;
     }>;
     private sourcesFor;
-    private sourceKey;
-    /** Drop manifest sequence records that can no longer match any source. */
-    private forgetIndexSequences;
-    /** Fetch one index through the TTL cache. Errors are not cached. */
-    private indexFor;
-    /** A signed index cache entry is only fresh until its manifest expires. */
-    private indexCacheFresh;
+    private sourceViews;
     /** Aggregate trust/index counters; never carries URLs or key material. */
     metrics(): RuntimeMetrics;
     /** Canonical audit export of the counters with a generation timestamp. */
@@ -178,32 +165,6 @@ export declare class EnvRuntimeService extends Service {
         generatedAt: string;
         rows: MetricAuditRow[];
     };
-    /** Run one index request and update the cache and source health. */
-    private loadIndex;
-    /**
-     * Accept a signed manifest only when its sequence advances, or repeats the
-     * exact digest already accepted. The record is persisted before the index is
-     * cached, so a restart cannot forget the last seen sequence.
-     */
-    private acceptIndexSequence;
-    /** Drop cached indexes of one family. */
-    private invalidateIndexes;
-    private sourceViews;
-    /** Exponential moving average of successful index fetches. */
-    private nextConfidence;
-    /**
-     * Health-aware source ordering. A failed index drops below an untested one,
-     * a stale cache sits between them, and `defaultMirror` breaks ties between
-     * official and custom sources. Priority remains an explicit multiplier so
-     * operators can still force a preference. A latency probe adds a bounded
-     * bonus (full 5 points at or below 100 ms, fading linearly to 0 at 2 s) only
-     * after `source_test` measured it, so unprobed ordering is unchanged and
-     * priority (10 points per level) still dominates.
-     */
-    private sourceScore;
-    /** Exponential moving average of probe latencies, rounded to whole ms. */
-    private nextLatency;
-    /** Configured plus user-added sources of one runtime. */
     /** Effective sources, with built-in rows marked read-only for callers. */
     sources(runtimeId: string): Promise<SourceView[]>;
     /**
@@ -355,30 +316,12 @@ export declare class EnvRuntimeService extends Service {
     private withNotes;
     /** Best-effort rollback and OS resync; every failure becomes a visible note. */
     private undoActivation;
-    /**
-     * Managed PATH segments of every runtime: the literal home, the executable
-     * directory and every rendered reference (primary plus secondary segments
-     * such as CARGO_HOME/bin). Callers expand these against the activation env.
-     */
+    /** PATH computation delegates to the pure activation-path helpers. */
     private managedSegments;
-    /** Expanded secondary segments (Rust cargo bin, Python Scripts) per family. */
     private companionSegments;
-    /** Executable subdirectory of one runtime on this platform. */
     private exeSubdir;
-    /**
-     * Environment used to expand PATH references: process env first, then every
-     * managed home as a fallback, then the authoritative scope view, then adapter
-     * extras and the activation home. The scope wins over stale ledger homes so
-     * `%VAR%\bin` expands to the value the user actually has.
-     */
     private activationEnv;
-    /** Drop managed/duplicate entries, then prepend every new segment in order. */
     private composePath;
-    /**
-     * Keep package-manager shims ahead of the Node segment and keep ordinary
-     * runtimes behind higher-priority managed segments. Unmanaged PATH entries
-     * always stay after the managed block.
-     */
     private orderPath;
     /**
      * PATH segments to write for one activation. The primary segment keeps the

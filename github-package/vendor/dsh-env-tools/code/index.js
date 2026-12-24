@@ -1,71 +1,11 @@
 import Schema from "@deepseek-ai/schemastery";
 import { EnvError, ErrorCode, configureSettings, createEntry, createTraceId, defaultDataDir, describeLaunchEnvironment, diffScopeWithOs, formatEnvExport, isEnvError, isPathKey, isTraceId, keyId, liveConfig, runWithSession, toDotenv, updateOwnVolatileSettings, validateKey } from "dsh-env-core";
-import { mkdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
 import { defineTool } from "@deepseek-ai/dsh-tools";
-import { ADAPTER_COMMAND_ENV_KEYS } from "dsh-env-runtime";
 import { OS_DOMAINS, isSecretName, mergeDomains, mergeScopePath, readOsDomains, syncSystemScope } from "dsh-env-system";
 import { createHash } from "node:crypto";
-// src/present.ts
-function record(raw) {
-	return typeof raw === "object" && raw !== null && !Array.isArray(raw) ? raw : {};
-}
-function text(value) {
-	return typeof value === "string" ? value : "";
-}
-function size(value) {
-	return Array.isArray(value) ? value.length : 0;
-}
-function short(value) {
-	const id = text(value);
-	return id.length > 8 ? `${id.slice(0, 8)}…` : id || "?";
-}
-function card(title, kind, rawInput) {
-	return {
-		card: "generic",
-		kind,
-		title,
-		...rawInput === void 0 ? {} : { rawInput }
-	};
-}
-/**
-* Card for one `env_*` call. Unknown tools return `undefined`, which keeps the
-* host's default argument rendering.
-*/
-function presentEnvCall(tool, raw) {
-	const args = record(raw);
-	const scope = text(args.scope) || "project";
-	switch (tool) {
-		case "env_set": return card(`Set ${text(args.key) || "(missing key)"} in ${scope}`, "edit", {
-			scope,
-			strategy: text(args.strategy) || "replace",
-			secret: args.secret === true
-		});
-		case "env_unset": return card(`Remove ${size(args.keys)} variable(s) from ${scope}`, "delete", { keys: Array.isArray(args.keys) ? args.keys : [] });
-		case "env_bundle": return card(`Apply ${size(args.changes)} change(s) to ${scope}`, "edit");
-		case "env_import": return card(`Import .env into ${scope}`, "edit");
-		case "env_apply": return card(`Apply plan ${short(args.planId)}`, "edit");
-		case "env_rollback": return args.snapshotRef ? card(`Roll back to snapshot ${short(args.snapshotRef)}`, "move") : card("List environment snapshots", "read");
-		case "env_export": return card(`Export ${scope} as ${text(args.format) || "json"}${args.includeSecrets === true ? " with secrets" : ""}`, "read");
-		case "env_vault_set": return card(`Store secret ${text(args.key) || "?"} in the vault (${scope})`, "edit");
-		case "env_vault_import": return card(`Move ${text(args.key) || "?"} into the vault (${scope})`, "move");
-		case "env_vault_remove": return card(`Remove vault reference ${text(args.key) || "?"} (${scope})`, "delete");
-		default: return;
-	}
-}
-/** Card for one `runtime_*` call that changes installed versions or PATH. */
-function presentRuntimeCall(tool, raw) {
-	const args = record(raw);
-	const runtime = text(args.runtimeId) || text(args.id) || text(args.runtime) || "runtime";
-	switch (tool) {
-		case "runtime_install": return card(`Install ${runtime} ${text(args.version) || "latest"}`, "execute");
-		case "runtime_use": return card(`Switch ${runtime} to ${text(args.version) || "current"}`, "execute");
-		case "runtime_use_path": return card(`Use ${runtime} from ${text(args.dir) || "a directory"}`, "move");
-		case "runtime_update": return card(`Update ${runtime}${args.dryRun === false ? "" : " (preview)"}`, "execute");
-		case "runtime_lockfile": return card(`Runtime lockfile: ${text(args.action) || "read"}`, "edit");
-		default: return;
-	}
-}
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { ADAPTER_COMMAND_ENV_KEYS } from "dsh-env-runtime";
 // src/helpers.ts
 /** Open object output schema shared by every tool. */
 const OUT = {
@@ -200,6 +140,66 @@ function failureFields(args) {
 		...scope !== void 0 ? { scope } : {},
 		...keys.length > 0 ? { keys } : {}
 	};
+}
+// src/present.ts
+function record(raw) {
+	return typeof raw === "object" && raw !== null && !Array.isArray(raw) ? raw : {};
+}
+function text(value) {
+	return typeof value === "string" ? value : "";
+}
+function size(value) {
+	return Array.isArray(value) ? value.length : 0;
+}
+function short(value) {
+	const id = text(value);
+	return id.length > 8 ? `${id.slice(0, 8)}…` : id || "?";
+}
+function card(title, kind, rawInput) {
+	return {
+		card: "generic",
+		kind,
+		title,
+		...rawInput === void 0 ? {} : { rawInput }
+	};
+}
+/**
+* Card for one `env_*` call. Unknown tools return `undefined`, which keeps the
+* host's default argument rendering.
+*/
+function presentEnvCall(tool, raw) {
+	const args = record(raw);
+	const scope = text(args.scope) || "project";
+	switch (tool) {
+		case "env_set": return card(`Set ${text(args.key) || "(missing key)"} in ${scope}`, "edit", {
+			scope,
+			strategy: text(args.strategy) || "replace",
+			secret: args.secret === true
+		});
+		case "env_unset": return card(`Remove ${size(args.keys)} variable(s) from ${scope}`, "delete", { keys: Array.isArray(args.keys) ? args.keys : [] });
+		case "env_bundle": return card(`Apply ${size(args.changes)} change(s) to ${scope}`, "edit");
+		case "env_import": return card(`Import .env into ${scope}`, "edit");
+		case "env_apply": return card(`Apply plan ${short(args.planId)}`, "edit");
+		case "env_rollback": return args.snapshotRef ? card(`Roll back to snapshot ${short(args.snapshotRef)}`, "move") : card("List environment snapshots", "read");
+		case "env_export": return card(`Export ${scope} as ${text(args.format) || "json"}${args.includeSecrets === true ? " with secrets" : ""}`, "read");
+		case "env_vault_set": return card(`Store secret ${text(args.key) || "?"} in the vault (${scope})`, "edit");
+		case "env_vault_import": return card(`Move ${text(args.key) || "?"} into the vault (${scope})`, "move");
+		case "env_vault_remove": return card(`Remove vault reference ${text(args.key) || "?"} (${scope})`, "delete");
+		default: return;
+	}
+}
+/** Card for one `runtime_*` call that changes installed versions or PATH. */
+function presentRuntimeCall(tool, raw) {
+	const args = record(raw);
+	const runtime = text(args.runtimeId) || text(args.id) || text(args.runtime) || "runtime";
+	switch (tool) {
+		case "runtime_install": return card(`Install ${runtime} ${text(args.version) || "latest"}`, "execute");
+		case "runtime_use": return card(`Switch ${runtime} to ${text(args.version) || "current"}`, "execute");
+		case "runtime_use_path": return card(`Use ${runtime} from ${text(args.dir) || "a directory"}`, "move");
+		case "runtime_update": return card(`Update ${runtime}${args.dryRun === false ? "" : " (preview)"}`, "execute");
+		case "runtime_lockfile": return card(`Runtime lockfile: ${text(args.action) || "read"}`, "edit");
+		default: return;
+	}
 }
 // src/shell-env.ts
 /** Contributor name registered with `ctx.shellEnv`. */
@@ -1195,9 +1195,315 @@ function projectVaultTools(ctx, options) {
 		})
 	];
 }
-// src/env-tools.ts
-/** Build the nineteen env_* tools. */
-function envTools(ctx, options, shellEnv) {
+// src/env-audit-tools.ts
+function envAuditTools(ctx, options) {
+	return [
+		defineTool({
+			name: "env_diagnose",
+			description: "Report shadowed keys, case collisions, PATH duplicates, missing paths, runtime PATH version conflicts (C_ver), engine health and recent failure/diagnostic summaries. With fix=true, stage a plan that removes case duplicates and dangling PATH segments.",
+			parameters: {
+				scope: {
+					type: "string",
+					description: "Scope to inspect. Omit to check every scope."
+				},
+				fix: {
+					type: "boolean",
+					description: "Stage a reversible repair plan for the given scope."
+				},
+				runtime: {
+					type: "boolean",
+					description: "Include runtime PATH conflicts from the runtime probe. Defaults to true; set false to keep diagnostics purely scope-local."
+				}
+			},
+			output: {
+				schema: OUT,
+				render: renderJson
+			},
+			async execute(args) {
+				const core = coreOf(ctx);
+				const diagnostics = await core.diagnose(args.scope);
+				let runtimeView;
+				if (args.runtime !== false) {
+					const runtime = ctx.envRuntime;
+					if (runtime) try {
+						const probe = await runtime.pathProbe({
+							scope: args.scope ?? "user",
+							verify: false
+						});
+						const conflicts = probe.conflicts.filter((row) => row.code === "C_ver");
+						const scope = args.scope ?? "user";
+						const extra = conflicts.map((row) => ({
+							code: "C_ver",
+							severity: "warning",
+							scope,
+							key: "PATH",
+							message: `${row.runtimeId}: ${row.message}`,
+							fix: row.autoFixable ? `runtime_use_path ${row.runtimeId} to put the newest copy first` : `review the ${row.runtimeId} segments in runtime_path`
+						}));
+						diagnostics.push(...extra);
+						runtimeView = {
+							conflicts: probe.conflicts,
+							warnings: probe.warnings
+						};
+					} catch (error) {
+						runtimeView = {
+							conflicts: [],
+							warnings: [error.message]
+						};
+					}
+				}
+				const repair = args.fix && args.scope ? await core.fixIssues(args.scope) : void 0;
+				let host;
+				try {
+					host = typeof core.hostContract === "function" ? core.hostContract() : void 0;
+				} catch {
+					host = void 0;
+				}
+				let health;
+				let failures;
+				let logs;
+				try {
+					const capability = core;
+					health = typeof capability.healthSnapshot === "function" ? capability.healthSnapshot() : void 0;
+					failures = typeof capability.recentFailures === "function" ? capability.recentFailures(10) : void 0;
+					logs = typeof capability.recentDiagnostics === "function" ? capability.recentDiagnostics(10) : void 0;
+				} catch {}
+				return asJson({
+					diagnostics,
+					runtime: runtimeView,
+					host,
+					health,
+					failures,
+					logs,
+					plan: repair?.plan ? {
+						planId: repair.plan.id,
+						diff: repair.plan.diff,
+						actions: repair.actions
+					} : repair ? { actions: repair.actions } : void 0
+				});
+			}
+		}),
+		defineTool({
+			name: "env_journal",
+			description: "List recent audit records with the keys and masked diff of each committed change. Use offset to page older records; export writes the complete filtered trail.",
+			parameters: {
+				scope: {
+					type: "string",
+					description: "Only records of this scope."
+				},
+				op: {
+					type: "string",
+					description: "Filter by operation: apply, rollback, external, reveal."
+				},
+				limit: {
+					type: "integer",
+					description: "Maximum rows per page, default 50, max 500."
+				},
+				offset: {
+					type: "integer",
+					description: "Skip this many newest matching records, default 0."
+				},
+				format: {
+					type: "string",
+					description: "json (default) or csv."
+				},
+				export: {
+					type: "boolean",
+					description: "Write the complete filtered audit trail to a JSON or CSV file in the data directory; offset is ignored for exports."
+				}
+			},
+			output: {
+				schema: OUT,
+				render: renderJson
+			},
+			async execute(args) {
+				const core = coreOf(ctx);
+				const journal = await core.journal({
+					scope: args.scope,
+					op: args.op,
+					limit: args.limit,
+					offset: args.offset,
+					all: args.export === true
+				});
+				const format = args.format === "csv" ? "csv" : "json";
+				if (args.export !== true) return asJson(format === "csv" ? {
+					...journal,
+					format,
+					csv: journalCsv(journal.records)
+				} : {
+					...journal,
+					format
+				});
+				const dir = join(core.config.dataDir ?? defaultDataDir(), "audit");
+				await mkdir(dir, { recursive: true });
+				const extension = format === "csv" ? "csv" : "json";
+				const file = join(dir, `audit-${(args.scope ?? "all").replace(/[^a-z0-9_-]/gi, "_")}-${Date.now()}.${extension}`);
+				const content = format === "csv" ? journalCsv(journal.records) : JSON.stringify({
+					exportedAt: (/* @__PURE__ */ new Date()).toISOString(),
+					scope: args.scope ?? "all",
+					summary: journal.summary,
+					records: journal.records
+				}, null, 2);
+				await writeFile(file, content, { mode: 384 });
+				return asJson({
+					...journal,
+					format,
+					path: file
+				});
+			}
+		}),
+		defineTool({
+			name: "env_export",
+			presentCall: (args) => presentEnvCall("env_export", args),
+			description: "Export a resolved scope as json, dotenv or yaml. Secrets are masked unless explicitly included.",
+			parameters: {
+				scope: scopeParam,
+				format: {
+					type: "string",
+					description: "json (default), dotenv or yaml."
+				},
+				includeSecrets: {
+					type: "boolean",
+					description: "Write secret values in clear text."
+				},
+				confirmReveal: {
+					type: "boolean",
+					description: "Second confirmation for clear-text secrets, used when the host has no approval service."
+				},
+				inline: {
+					type: "boolean",
+					description: "Return the document text instead of writing only to disk."
+				}
+			},
+			output: {
+				schema: OUT,
+				render: renderJson
+			},
+			async execute(args, exec) {
+				const core = coreOf(ctx);
+				const format = args.format ?? "json";
+				if (![
+					"json",
+					"dotenv",
+					"yaml"
+				].includes(format)) throw new EnvError(ErrorCode.valueInvalid, `unsupported export format: ${args.format}`);
+				const wantsSecrets = args.includeSecrets === true;
+				const approved = wantsSecrets && await approveReveal(ctx, exec, {
+					revealRequiresApproval: options.revealRequiresApproval,
+					confirmReveal: args.confirmReveal
+				}, "env_export", `export secrets from ${args.scope}`);
+				const includeSecrets = wantsSecrets && approved;
+				const data = await core.export(args.scope, includeSecrets);
+				const warnings = [];
+				if (wantsSecrets && !approved) warnings.push("secret export was not approved; values stay masked. Approve the prompt or pass confirmReveal.");
+				if (includeSecrets) {
+					for (const [key, ref] of Object.entries(data.refs)) {
+						const resolved = await resolveVaultRef(ctx, ref);
+						if (resolved) data.values[key] = resolved.value;
+						else {
+							data.values[key] = `@${ref}`;
+							warnings.push(`${key}: vault reference ${ref} is not configured`);
+						}
+					}
+					warnings.push(...await auditReveal(core, args.scope, data.secretKeys, "tool:env_export"));
+				}
+				const text = formatEnvExport(data.values, format);
+				const inline = args.inline === true;
+				let file;
+				if (!inline) {
+					const dir = join(core.config.dataDir ?? defaultDataDir(), "exports");
+					await mkdir(dir, { recursive: true });
+					const extension = format === "json" ? "json" : format === "yaml" ? "yaml" : "env";
+					file = join(dir, `${args.scope.replace(/[^a-z0-9_-]/gi, "_")}-${Date.now()}.${extension}`);
+					await writeFile(file, text, { mode: 384 });
+				}
+				return asJson({
+					...file ? { path: file } : {},
+					format,
+					scopes: data.scopes,
+					redacted: data.redacted,
+					...wantsSecrets ? { approved } : {},
+					keys: Object.keys(data.values).length,
+					...warnings.length > 0 ? { warnings } : {},
+					...inline ? { content: text } : {}
+				});
+			}
+		}),
+		defineTool({
+			name: "env_bundle",
+			presentCall: (args) => presentEnvCall("env_bundle", args),
+			description: "Apply one atomic change bundle: every key lands in a single plan/revision. Use strategy=mask for tombstones; returns a plan when dryRun is true.",
+			parameters: {
+				scope: scopeParam,
+				changes: {
+					type: "array",
+					description: "Bundle rows: {key,value?,kind?,strategy?,priority?}.",
+					required: true,
+					items: {
+						type: "object",
+						additionalProperties: true,
+						properties: {
+							key: {
+								type: "string",
+								required: true
+							},
+							value: { type: "string" },
+							kind: {
+								type: "string",
+								description: "string, path, secret or ref."
+							},
+							strategy: {
+								type: "string",
+								description: "replace, prepend, append or mask."
+							},
+							priority: { type: "integer" }
+						}
+					}
+				},
+				dryRun: dryRunParam
+			},
+			output: {
+				schema: OUT,
+				render: renderJson
+			},
+			async execute(args) {
+				const core = coreOf(ctx);
+				const ops = parseBundleChanges(args.changes).map((row) => {
+					const key = row.key;
+					if (row.strategy === "mask") return {
+						op: "set",
+						entry: createEntry(key, "", {
+							kind: row.kind,
+							strategy: "mask",
+							priority: row.priority,
+							actor: "tool:env_bundle"
+						})
+					};
+					return {
+						op: "set",
+						entry: createEntry(key, row.value ?? "", {
+							kind: row.kind,
+							strategy: row.strategy,
+							priority: row.priority,
+							actor: "tool:env_bundle"
+						})
+					};
+				});
+				const plan = await core.planOps(args.scope, ops, "tool:env_bundle");
+				if (args.dryRun ?? options.dryRunByDefault) return asJson({
+					planId: plan.id,
+					scope: plan.scope,
+					baseRevision: plan.baseRevision,
+					diff: plan.diff,
+					expiresAt: plan.expiresAt
+				});
+				return asJson(await applyPlan(ctx, core, plan.id, "tool:env_bundle", options));
+			}
+		})
+	];
+}
+// src/env-core-tools.ts
+function envCoreTools(ctx, options, shellEnv) {
 	return [
 		defineTool({
 			name: "env_list",
@@ -1622,7 +1928,12 @@ function envTools(ctx, options, shellEnv) {
 					}
 				});
 			}
-		}),
+		})
+	];
+}
+// src/env-mutation-tools.ts
+function envMutationTools(ctx, options) {
+	return [
 		defineTool({
 			name: "env_set",
 			presentCall: (args) => presentEnvCall("env_set", args),
@@ -1851,320 +2162,28 @@ function envTools(ctx, options, shellEnv) {
 					system: mirror
 				} : result);
 			}
-		}),
-		defineTool({
-			name: "env_diagnose",
-			description: "Report shadowed keys, case collisions, PATH duplicates, missing paths, runtime PATH version conflicts (C_ver), engine health and recent failure/diagnostic summaries. With fix=true, stage a plan that removes case duplicates and dangling PATH segments.",
-			parameters: {
-				scope: {
-					type: "string",
-					description: "Scope to inspect. Omit to check every scope."
-				},
-				fix: {
-					type: "boolean",
-					description: "Stage a reversible repair plan for the given scope."
-				},
-				runtime: {
-					type: "boolean",
-					description: "Include runtime PATH conflicts from the runtime probe. Defaults to true; set false to keep diagnostics purely scope-local."
-				}
-			},
-			output: {
-				schema: OUT,
-				render: renderJson
-			},
-			async execute(args) {
-				const core = coreOf(ctx);
-				const diagnostics = await core.diagnose(args.scope);
-				let runtimeView;
-				if (args.runtime !== false) {
-					const runtime = ctx.envRuntime;
-					if (runtime) try {
-						const probe = await runtime.pathProbe({
-							scope: args.scope ?? "user",
-							verify: false
-						});
-						const conflicts = probe.conflicts.filter((row) => row.code === "C_ver");
-						const scope = args.scope ?? "user";
-						const extra = conflicts.map((row) => ({
-							code: "C_ver",
-							severity: "warning",
-							scope,
-							key: "PATH",
-							message: `${row.runtimeId}: ${row.message}`,
-							fix: row.autoFixable ? `runtime_use_path ${row.runtimeId} to put the newest copy first` : `review the ${row.runtimeId} segments in runtime_path`
-						}));
-						diagnostics.push(...extra);
-						runtimeView = {
-							conflicts: probe.conflicts,
-							warnings: probe.warnings
-						};
-					} catch (error) {
-						runtimeView = {
-							conflicts: [],
-							warnings: [error.message]
-						};
-					}
-				}
-				const repair = args.fix && args.scope ? await core.fixIssues(args.scope) : void 0;
-				let host;
-				try {
-					host = typeof core.hostContract === "function" ? core.hostContract() : void 0;
-				} catch {
-					host = void 0;
-				}
-				let health;
-				let failures;
-				let logs;
-				try {
-					const capability = core;
-					health = typeof capability.healthSnapshot === "function" ? capability.healthSnapshot() : void 0;
-					failures = typeof capability.recentFailures === "function" ? capability.recentFailures(10) : void 0;
-					logs = typeof capability.recentDiagnostics === "function" ? capability.recentDiagnostics(10) : void 0;
-				} catch {}
-				return asJson({
-					diagnostics,
-					runtime: runtimeView,
-					host,
-					health,
-					failures,
-					logs,
-					plan: repair?.plan ? {
-						planId: repair.plan.id,
-						diff: repair.plan.diff,
-						actions: repair.actions
-					} : repair ? { actions: repair.actions } : void 0
-				});
-			}
-		}),
-		defineTool({
-			name: "env_journal",
-			description: "List recent audit records with the keys and masked diff of each committed change. Use offset to page older records; export writes the complete filtered trail.",
-			parameters: {
-				scope: {
-					type: "string",
-					description: "Only records of this scope."
-				},
-				op: {
-					type: "string",
-					description: "Filter by operation: apply, rollback, external, reveal."
-				},
-				limit: {
-					type: "integer",
-					description: "Maximum rows per page, default 50, max 500."
-				},
-				offset: {
-					type: "integer",
-					description: "Skip this many newest matching records, default 0."
-				},
-				format: {
-					type: "string",
-					description: "json (default) or csv."
-				},
-				export: {
-					type: "boolean",
-					description: "Write the complete filtered audit trail to a JSON or CSV file in the data directory; offset is ignored for exports."
-				}
-			},
-			output: {
-				schema: OUT,
-				render: renderJson
-			},
-			async execute(args) {
-				const core = coreOf(ctx);
-				const journal = await core.journal({
-					scope: args.scope,
-					op: args.op,
-					limit: args.limit,
-					offset: args.offset,
-					all: args.export === true
-				});
-				const format = args.format === "csv" ? "csv" : "json";
-				if (args.export !== true) return asJson(format === "csv" ? {
-					...journal,
-					format,
-					csv: journalCsv(journal.records)
-				} : {
-					...journal,
-					format
-				});
-				const dir = join(core.config.dataDir ?? defaultDataDir(), "audit");
-				await mkdir(dir, { recursive: true });
-				const extension = format === "csv" ? "csv" : "json";
-				const file = join(dir, `audit-${(args.scope ?? "all").replace(/[^a-z0-9_-]/gi, "_")}-${Date.now()}.${extension}`);
-				const content = format === "csv" ? journalCsv(journal.records) : JSON.stringify({
-					exportedAt: (/* @__PURE__ */ new Date()).toISOString(),
-					scope: args.scope ?? "all",
-					summary: journal.summary,
-					records: journal.records
-				}, null, 2);
-				await writeFile(file, content, { mode: 384 });
-				return asJson({
-					...journal,
-					format,
-					path: file
-				});
-			}
-		}),
-		defineTool({
-			name: "env_export",
-			presentCall: (args) => presentEnvCall("env_export", args),
-			description: "Export a resolved scope as json, dotenv or yaml. Secrets are masked unless explicitly included.",
-			parameters: {
-				scope: scopeParam,
-				format: {
-					type: "string",
-					description: "json (default), dotenv or yaml."
-				},
-				includeSecrets: {
-					type: "boolean",
-					description: "Write secret values in clear text."
-				},
-				confirmReveal: {
-					type: "boolean",
-					description: "Second confirmation for clear-text secrets, used when the host has no approval service."
-				},
-				inline: {
-					type: "boolean",
-					description: "Return the document text instead of writing only to disk."
-				}
-			},
-			output: {
-				schema: OUT,
-				render: renderJson
-			},
-			async execute(args, exec) {
-				const core = coreOf(ctx);
-				const format = args.format ?? "json";
-				if (![
-					"json",
-					"dotenv",
-					"yaml"
-				].includes(format)) throw new EnvError(ErrorCode.valueInvalid, `unsupported export format: ${args.format}`);
-				const wantsSecrets = args.includeSecrets === true;
-				const approved = wantsSecrets && await approveReveal(ctx, exec, {
-					revealRequiresApproval: options.revealRequiresApproval,
-					confirmReveal: args.confirmReveal
-				}, "env_export", `export secrets from ${args.scope}`);
-				const includeSecrets = wantsSecrets && approved;
-				const data = await core.export(args.scope, includeSecrets);
-				const warnings = [];
-				if (wantsSecrets && !approved) warnings.push("secret export was not approved; values stay masked. Approve the prompt or pass confirmReveal.");
-				if (includeSecrets) {
-					for (const [key, ref] of Object.entries(data.refs)) {
-						const resolved = await resolveVaultRef(ctx, ref);
-						if (resolved) data.values[key] = resolved.value;
-						else {
-							data.values[key] = `@${ref}`;
-							warnings.push(`${key}: vault reference ${ref} is not configured`);
-						}
-					}
-					warnings.push(...await auditReveal(core, args.scope, data.secretKeys, "tool:env_export"));
-				}
-				const text = formatEnvExport(data.values, format);
-				const inline = args.inline === true;
-				let file;
-				if (!inline) {
-					const dir = join(core.config.dataDir ?? defaultDataDir(), "exports");
-					await mkdir(dir, { recursive: true });
-					const extension = format === "json" ? "json" : format === "yaml" ? "yaml" : "env";
-					file = join(dir, `${args.scope.replace(/[^a-z0-9_-]/gi, "_")}-${Date.now()}.${extension}`);
-					await writeFile(file, text, { mode: 384 });
-				}
-				return asJson({
-					...file ? { path: file } : {},
-					format,
-					scopes: data.scopes,
-					redacted: data.redacted,
-					...wantsSecrets ? { approved } : {},
-					keys: Object.keys(data.values).length,
-					...warnings.length > 0 ? { warnings } : {},
-					...inline ? { content: text } : {}
-				});
-			}
-		}),
-		defineTool({
-			name: "env_bundle",
-			presentCall: (args) => presentEnvCall("env_bundle", args),
-			description: "Apply one atomic change bundle: every key lands in a single plan/revision. Use strategy=mask for tombstones; returns a plan when dryRun is true.",
-			parameters: {
-				scope: scopeParam,
-				changes: {
-					type: "array",
-					description: "Bundle rows: {key,value?,kind?,strategy?,priority?}.",
-					required: true,
-					items: {
-						type: "object",
-						additionalProperties: true,
-						properties: {
-							key: {
-								type: "string",
-								required: true
-							},
-							value: { type: "string" },
-							kind: {
-								type: "string",
-								description: "string, path, secret or ref."
-							},
-							strategy: {
-								type: "string",
-								description: "replace, prepend, append or mask."
-							},
-							priority: { type: "integer" }
-						}
-					}
-				},
-				dryRun: dryRunParam
-			},
-			output: {
-				schema: OUT,
-				render: renderJson
-			},
-			async execute(args) {
-				const core = coreOf(ctx);
-				const ops = parseBundleChanges(args.changes).map((row) => {
-					const key = row.key;
-					if (row.strategy === "mask") return {
-						op: "set",
-						entry: createEntry(key, "", {
-							kind: row.kind,
-							strategy: "mask",
-							priority: row.priority,
-							actor: "tool:env_bundle"
-						})
-					};
-					return {
-						op: "set",
-						entry: createEntry(key, row.value ?? "", {
-							kind: row.kind,
-							strategy: row.strategy,
-							priority: row.priority,
-							actor: "tool:env_bundle"
-						})
-					};
-				});
-				const plan = await core.planOps(args.scope, ops, "tool:env_bundle");
-				if (args.dryRun ?? options.dryRunByDefault) return asJson({
-					planId: plan.id,
-					scope: plan.scope,
-					baseRevision: plan.baseRevision,
-					diff: plan.diff,
-					expiresAt: plan.expiresAt
-				});
-				return asJson(await applyPlan(ctx, core, plan.id, "tool:env_bundle", options));
-			}
-		}),
+		})
+	];
+}
+// src/env-tools.ts
+/** Build the nineteen env_* tools. */
+function envTools(ctx, options, shellEnv) {
+	return [
+		...envCoreTools(ctx, options, shellEnv),
+		...envMutationTools(ctx, options),
+		...envAuditTools(ctx, options),
 		...projectVaultTools(ctx, options)
 	];
 }
-// src/runtime-tools.ts
+// src/runtime-tools-common.ts
+/** Shared runtime id parameter schema for runtime tools. */
 const runtimeIdParam = {
 	type: "string",
 	description: "Runtime id, for example node, python, go or rust.",
 	required: true
 };
-/** Build the runtime_* and source_* tools. */
-function runtimeTools(ctx) {
+// src/runtime-tools-install.ts
+function runtimeInstallTools(ctx) {
 	return [
 		defineTool({
 			name: "runtime_list",
@@ -2456,7 +2475,12 @@ function runtimeTools(ctx) {
 					dryRun: args.dryRun !== false
 				}));
 			}
-		}),
+		})
+	];
+}
+// src/runtime-tools-path.ts
+function runtimePathTools(ctx) {
+	return [
 		defineTool({
 			name: "runtime_path_config",
 			description: "Inspect or change the manual PATH probe selection: which environment scopes to scan (process, user, sys) plus directories the user picked by hand.",
@@ -2782,7 +2806,12 @@ function runtimeTools(ctx) {
 				if (args.action === "get") return asJson({ job: runtime.jobGet(args.jobId) ?? null });
 				throw new EnvError(ErrorCode.valueInvalid, `unknown job action: ${args.action}`);
 			}
-		}),
+		})
+	];
+}
+// src/runtime-tools-registry.ts
+function runtimeRegistryTools(ctx) {
+	return [
 		defineTool({
 			name: "runtime_add",
 			description: "Register a custom runtime family (envKey, root, executable, version args, sources) without changing plugin code. Re-registering the same id replaces it.",
@@ -3239,6 +3268,15 @@ function runtimeTools(ctx) {
 				return asJson(args.export === true ? { audit: runtime.metricsAudit() } : { metrics: runtime.metrics() });
 			}
 		})
+	];
+}
+// src/runtime-tools.ts
+/** Build the runtime_* and source_* tools. */
+function runtimeTools(ctx) {
+	return [
+		...runtimeInstallTools(ctx),
+		...runtimePathTools(ctx),
+		...runtimeRegistryTools(ctx)
 	];
 }
 // src/index.ts
