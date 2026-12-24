@@ -12,6 +12,7 @@
  * so plugin teardown stays fast.
  * @module dsh-env-core/diagnostics
  */
+export { createTraceId, isTraceId, normalizeTraceId, sanitizeDiagnosticText, } from "./diagnostics-format.js";
 /** Minimal append-only file surface used by the diagnostic subsystem. */
 export interface DiagnosticsFileSink {
     append(name: string, text: string, options?: {
@@ -109,17 +110,6 @@ export interface DiagnosticsSummary {
         recentErrors: string[];
     };
 }
-/** Generate a short, log-safe trace id. */
-export declare function createTraceId(): string;
-/** Return a valid supplied trace id or a fresh one. */
-export declare function normalizeTraceId(value?: unknown): string;
-/** True for a syntactically valid trace id. */
-export declare function isTraceId(value: unknown): value is string;
-/**
- * Normalize free text for logs: collapse control characters and newlines,
- * mask common credential shapes, and enforce a hard character bound.
- */
-export declare function sanitizeDiagnosticText(value: unknown, max?: number): string;
 /**
  * In-memory rings plus bounded asynchronous append queues for logs and failure
  * audit. Storage is injected through `getBlobs()` because the engine may

@@ -2,6 +2,26 @@
 
 本文件记录面向使用者的版本变化，格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [SemVer](https://semver.org/lang/zh-CN/)。发布门禁要求顶部版本段与 `VERSION`、发布标签 `v<version>` 一致，并由 `release.yml` 提取为 GitHub Release 说明。
 
+## [0.9.95] - 2026-12-24
+
+### Added
+
+- 新增 R43 模块边界回归测试 4 个文件 / 7 例：`packages/runtime/test/architecture-r43.test.ts`（`EnvRuntimeService.prototype` 委托完整性）、`packages/core/test/architecture-r43.test.ts`（`EnvService.prototype` 委托与 diagnostics/store 兼容导出同一性）、`packages/system/test/architecture-r43.test.ts`（`EnvSystemService.prototype` 委托与 snapshot/POSIX 兼容导出同一性）、`packages/client/test/architecture-r43.test.ts`（i18n/text 汇编与 views/runtime-sources 兼容导出同一性）；总测试 1417 例 / 118 文件。
+
+### Changed
+
+- `packages/runtime/src/service.ts`（3991→75 行）拆为薄门面 `service.ts` + `service-base.ts`/`service-api.ts` 与 13 个领域模块（persistence/config/sources/versions/updates/install/jobs/activation/path-activation/path-settings/path-scan/runtime-detect/lock）；`sources.ts`（809→151）、`signature.ts`（781→171）、`download.ts`（723→99）、`config.ts`（702→299）、`version-files.ts`（681→361）、`types.ts`（659→356）、`pathprobe.ts`（551→434）、`adapters.ts`（529→410）按解析/格式/签名/下载/配置/类型/探测/适配器职责继续拆分，原入口保留兼容导出与委托。
+- `packages/core/src/service.ts`（2842→62 行）拆为 `core-service-{base,host,facade}` + lifecycle/projectwatch/project/projectactivation/values/plans/journal/snapshots/apply 领域模块；`store.ts`（673→302）与 `diagnostics.ts`（584→493）分别拆出 `store-normalize.ts`/`diagnostics-format.ts`。`packages/system/src/service.ts`（921→57 行）拆为 `system-service-{base,host,facade,helpers,lifecycle,read,write,safety}.ts`，`snapshot.ts`（976→32）、`safety.ts`（916→425）、`posix.ts`（616→15）、`terminal.ts`（527→272）同步按 codec/store/guard/profiles 拆分。
+- `packages/tools/src/env-tool-support.ts`（554→469）拆出 `env-tool-params.ts`；`env-core-tools.ts`（662→22）拆为 `tool-env-{list,get,os,terminal}.ts`；`runtime-tools-registry.ts`（524→30）拆为 `runtime-admin-tools.ts`/`runtime-source-tools.ts`；44 个工具名称、顺序、参数与返回 schema 不变。
+- `packages/client` 17 个超过 500 行的源码文件全部按视图/动作/弹层/hook/词表/反馈职责拆分：`app.ts`（824→471）与 `app-shell.ts`（519→343）、`routes.ts`（603→493）、`change-feed.ts`（550→473）、`views.ts`（506→432）、`hooks.ts`（557→85）、`i18n.ts`（748→65）、`text.ts`（810→36）、`runtime-editor.ts`（788→13）、`runtime-actions.ts`（617→13）、`runtime-sources.ts`（1054→394）、`versions-modal.ts`（600→456）、`os-panel.ts`（851→452）、`overview.ts`（945→496）、`runtimes.ts`（852→354）、`terminal.ts`（809→278）、`variables.ts`（787→427）；`packages/client/client.js` 由构建确定性重建。
+- `scripts/check-file-sizes.mjs` 默认预算 1100→500 行并移除 `runtime/core src/service.ts` 过渡基线；当前 243 个源码文件全部在预算内（最大 `overview.ts` 496 行），`pnpm size:check` 与 `pnpm gate` 继续作为强制门禁。
+- 清理 runtime 拆分后遗留的 35 处未使用导入/参数与 core/system/runtime 门面声明合并误报，`pnpm -r run check` 五包均 0 error / 0 warning；版本升至 0.9.95（7 个清单同步）。
+
+### Fixed
+
+- 修复 client 拆分中 4 处 JSX 表达式拼接残留（`app-scope.ts` 的 `return const`、`versions-table.ts` 的尾逗号、`variables-*-view.ts` 的顶层条件缺失与 `filter` 参数未透传）以及 `terminal-sampling-view.ts` 非数组返回值被 spread 展开的运行时错误。
+- 修复 `os-rows-view.ts` 调用 `statusBadge(ui, …)` 时 `ui.badge` 未透导致的 `badge is not a function`；补齐 `app-pages.ts` 的 `AnyRecord`、`terminal.ts` 的 `LaunchEnvironmentKeyView` 与 `runtime-sources.ts` 的格式常量导入。
+
 ## [0.9.94] - 2026-12-24
 
 ### Added

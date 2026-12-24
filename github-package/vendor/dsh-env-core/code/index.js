@@ -2,13 +2,24 @@ import { HarnessError } from "@deepseek-ai/dsh-llm";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createRequire } from "node:module";
 import { existsSync, readFileSync, rmSync, statSync, watch } from "node:fs";
-import { createHash, randomUUID } from "node:crypto";
+import Schema from "@deepseek-ai/schemastery";
 import { appendFile, mkdir, open, readFile, readdir, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute as isAbsolute$1, join, relative, resolve, sep } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { homedir } from "node:os";
 import { Service } from "@deepseek-ai/cordis";
 import { execFile } from "node:child_process";
-import { homedir } from "node:os";
-import Schema from "@deepseek-ai/schemastery";
+// \0rolldown/runtime.js
+var __defProp = Object.defineProperty;
+var __exportAll = (all, flags) => {
+	let target = Object.setPrototypeOf({}, null);
+	for (var name in all) __defProp(target, name, {
+		get: all[name],
+		enumerable: true
+	});
+	if (!(flags & 1)) __defProp(target, Symbol.toStringTag, { value: "Module" });
+	return flags & 2 ? target : Object.preventExtensions(target);
+};
 // src/errors.ts
 /** Stable failure codes of dsh-env-general. */
 const ErrorCode = {
@@ -412,408 +423,6 @@ function assertHostContract(report) {
 	const detail = report.capabilities.filter((row) => row.required && !row.ok).map((row) => `${row.id} (${row.detail})`).join("; ");
 	throw new EnvError(ErrorCode.hostIncompatible, `dsh-env requires host capabilities that are missing: ${detail}. The running host may be newer than this plugin; update dsh-env-general or report the host version.`, { details: report });
 }
-// src/diagnostics.ts
-/**
-* Bounded, redacted runtime diagnostics for dsh-env-general.
-*
-* Two append-only streams complement the state journal:
-* - `logs/plugin-YYYY-MM-DD.ndjson`: operator-facing plugin diagnostic events.
-* - `audit/failures-YYYY-MM.ndjson`: rejected/failed operations with stable
-*   codes and trace ids, never variable values.
-*
-* Memory and disk queues are bounded. Write failures are reported through a
-* small error ring and retried with backoff; they never throw into business
-* calls. `dispose()` clears retry timers and awaits only the in-flight append
-* so plugin teardown stays fast.
-* @module dsh-env-core/diagnostics
-*/
-/**
-* File-backed sink rooted at the plugin data directory. Paths are constant
-* internal names validated segment-by-segment; new files are created 0600
-* (0700 parent directory) and `durable` adds an fsync for journal-grade disks.
-*/
-var FileDiagnosticSink = class {
-	root;
-	constructor(root) {
-		this.root = root;
-	}
-	resolve(name) {
-		const parts = name.split("/");
-		if (parts.length === 0 || parts.some((part) => part.length === 0 || part === "." || part === ".." || !/^[A-Za-z0-9._-]+$/u.test(part))) throw new Error("invalid diagnostic path");
-		return join(this.root, ...parts);
-	}
-	async append(name, text, options = {}) {
-		const file = this.resolve(name);
-		await mkdir(dirname(file), {
-			recursive: true,
-			mode: 448
-		});
-		const handle = await open(file, "a", 384);
-		try {
-			await handle.writeFile(text, "utf8");
-			if (options.durable === true) await handle.sync();
-		} finally {
-			await handle.close();
-		}
-	}
-	async list(prefix) {
-		const clean = prefix.replace(/\/+$/u, "");
-		const dir = this.resolve(clean);
-		try {
-			return (await readdir(dir)).filter((name) => /^[A-Za-z0-9._-]+$/u.test(name)).map((name) => `${clean}/${name}`);
-		} catch (error) {
-			if (error.code === "ENOENT") return [];
-			throw error;
-		}
-	}
-	async delete(name) {
-		await unlink(this.resolve(name));
-	}
-};
-const MAX_LOGS = 200;
-const MAX_FAILURES = 50;
-const MAX_QUEUE = 200;
-const MAX_ERRORS = 10;
-const MAX_KEYS = 20;
-const MAX_KEEP_LOG_FILES = 7;
-const MAX_KEEP_FAILURE_FILES = 12;
-const TRACE_PATTERN = /^[A-Za-z0-9._:-]{1,64}$/u;
-const LOG_FILE_PATTERN = /^logs\/plugin-\d{4}-\d{2}-\d{2}\.ndjson$/u;
-const FAILURE_FILE_PATTERN = /^audit\/failures-\d{4}-\d{2}\.ndjson$/u;
-/** Generate a short, log-safe trace id. */
-function createTraceId() {
-	return randomUUID().replace(/-/gu, "").slice(0, 16);
-}
-/** Return a valid supplied trace id or a fresh one. */
-function normalizeTraceId(value) {
-	return typeof value === "string" && TRACE_PATTERN.test(value) ? value : createTraceId();
-}
-/** True for a syntactically valid trace id. */
-function isTraceId(value) {
-	return typeof value === "string" && TRACE_PATTERN.test(value);
-}
-/**
-* Normalize free text for logs: collapse control characters and newlines,
-* mask common credential shapes, and enforce a hard character bound.
-*/
-function sanitizeDiagnosticText(value, max = 240) {
-	const limit = Math.max(24, Math.trunc(max));
-	let text = typeof value === "string" ? value : String(value ?? "");
-	let scrubbed = "";
-	for (const char of text) {
-		const code = char.codePointAt(0) ?? 0;
-		scrubbed += code === 127 || code === 8232 || code === 8233 || code < 32 && code !== 9 && code !== 10 && code !== 13 ? " " : char;
-	}
-	text = scrubbed;
-	text = text.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/giu, "Bearer [redacted]");
-	text = text.replace(/(^|[^A-Za-z0-9_.-])((?:[A-Za-z0-9_.-]*[_.-])?(?:authorization|token|secret|password|passwd|secret[_-]?key|(?:api|access|private)[_-]?key(?:[_-]?id)?|cookie|credential))(["']?\s*[:=]\s*)(?!Bearer \[redacted\])(?:Bearer\s+[A-Za-z0-9._~+/=-]+|"[^"]*"|'[^']*'|[^\s,;]+)/giu, "$1$2$3[redacted]");
-	text = text.replace(/\b([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+):([^/\s@]+)@/giu, "$1[redacted]@");
-	text = text.replace(/\s+/gu, " ").trim();
-	if (text.length > limit) text = `${text.slice(0, limit - 3)}...`;
-	return text;
-}
-function safeField(value, fallback, max) {
-	const text = sanitizeDiagnosticText(value, max);
-	return text.length > 0 ? text : fallback;
-}
-function optionalField(value, max) {
-	if (value === void 0 || value === null) return void 0;
-	const text = sanitizeDiagnosticText(value, max);
-	return text.length > 0 ? text : void 0;
-}
-function safeKeys(keys) {
-	if (!keys || keys.length === 0) return void 0;
-	const out = [];
-	for (const key of keys.slice(0, MAX_KEYS)) {
-		const cleaned = optionalField(key, 80);
-		if (cleaned !== void 0 && !out.includes(cleaned)) out.push(cleaned);
-	}
-	return out.length > 0 ? out : void 0;
-}
-/** One diagnostic entry after normalization, omitting empty optional fields. */
-function normalizeEntry(input, ts) {
-	const entry = {
-		ts,
-		level: input.level === "error" || input.level === "info" ? input.level : "warn",
-		event: safeField(input.event, "event", 80)
-	};
-	const source = optionalField(input.source, 40);
-	const op = optionalField(input.op, 120);
-	const traceId = typeof input.traceId === "string" && TRACE_PATTERN.test(input.traceId) ? input.traceId : void 0;
-	const code = optionalField(input.code, 64);
-	const scope = optionalField(input.scope, 80);
-	const keys = safeKeys(input.keys);
-	const message = optionalField(input.message, 240);
-	if (source) entry.source = source;
-	if (op) entry.op = op;
-	if (traceId) entry.traceId = traceId;
-	if (code) entry.code = code;
-	if (scope) entry.scope = scope;
-	if (keys) entry.keys = keys;
-	if (message) entry.message = message;
-	return entry;
-}
-/**
-* In-memory rings plus bounded asynchronous append queues for logs and failure
-* audit. Storage is injected through `getBlobs()` because the engine may
-* switch from the file store to a host KV backend during initialization.
-*/
-var CoreDiagnostics = class {
-	options;
-	logs = [];
-	failures = [];
-	logErrors = [];
-	failureErrors = [];
-	queue = [];
-	writeChain = Promise.resolve();
-	retryTimer;
-	retryAttempt = 0;
-	disposed = false;
-	dropped = 0;
-	now;
-	getSink;
-	constructor(options = {}) {
-		this.options = options;
-		this.now = options.now ?? (() => /* @__PURE__ */ new Date());
-		this.getSink = options.getSink;
-	}
-	timestamp() {
-		const date = this.now();
-		return Number.isNaN(date.getTime()) ? (/* @__PURE__ */ new Date()).toISOString() : date.toISOString();
-	}
-	dayName() {
-		return `logs/plugin-${this.timestamp().slice(0, 10)}.ndjson`;
-	}
-	monthName() {
-		return `audit/failures-${this.timestamp().slice(0, 7)}.ndjson`;
-	}
-	clearRetry() {
-		if (this.retryTimer !== void 0) {
-			clearTimeout(this.retryTimer);
-			this.retryTimer = void 0;
-		}
-	}
-	scheduleWrite() {
-		this.writeChain = this.writeChain.then(() => this.flushQueue());
-	}
-	enqueue(item) {
-		if (this.disposed) return;
-		this.queue.push(item);
-		const overflow = this.queue.length - MAX_QUEUE;
-		if (overflow > 0) {
-			this.queue.splice(0, overflow);
-			this.dropped += overflow;
-		}
-		this.scheduleWrite();
-	}
-	/** Record one diagnostic event in memory and schedule a bounded append. */
-	record(input) {
-		const entry = normalizeEntry(input, this.timestamp());
-		this.logs.push(entry);
-		if (this.logs.length > MAX_LOGS) this.logs.shift();
-		try {
-			this.options.onEntry?.(entry);
-		} catch {}
-		this.enqueue({
-			name: this.dayName(),
-			line: `${JSON.stringify(entry)}\n`
-		});
-		return { ...entry };
-	}
-	/**
-	* Record one failed/rejected operation. Values are never accepted here:
-	* callers pass only metadata, stable code, sanitized message and keys.
-	*/
-	recordFailure(input) {
-		const traceId = normalizeTraceId(input.traceId);
-		const record = {
-			ts: this.timestamp(),
-			traceId,
-			source: safeField(input.source, "core", 40),
-			op: safeField(input.op, "operation", 120),
-			code: safeField(input.code, "E_PROVIDER_FAILED", 64),
-			message: safeField(input.message, "operation failed", 240)
-		};
-		const scope = optionalField(input.scope, 80);
-		const keys = safeKeys(input.keys);
-		if (scope) record.scope = scope;
-		if (keys) record.keys = keys;
-		this.failures.push(record);
-		if (this.failures.length > MAX_FAILURES) this.failures.shift();
-		this.record({
-			level: input.level ?? "warn",
-			event: "failure",
-			source: record.source,
-			op: record.op,
-			traceId: record.traceId,
-			code: record.code,
-			scope: record.scope,
-			keys: record.keys,
-			message: record.message
-		});
-		this.enqueue({
-			name: this.monthName(),
-			line: `${JSON.stringify(record)}\n`
-		});
-		return {
-			...record,
-			...record.keys ? { keys: [...record.keys] } : {}
-		};
-	}
-	/** Recent in-memory diagnostic entries, oldest first. */
-	recentLogs(limit = 20) {
-		const count = Math.max(1, Math.min(MAX_LOGS, Math.trunc(limit)));
-		return this.logs.slice(-count).map((entry) => ({
-			...entry,
-			...entry.keys ? { keys: [...entry.keys] } : {}
-		}));
-	}
-	/** Recent in-memory failure audit records, oldest first. */
-	recentFailures(limit = 20) {
-		const count = Math.max(1, Math.min(MAX_FAILURES, Math.trunc(limit)));
-		return this.failures.slice(-count).map((record) => ({
-			...record,
-			...record.keys ? { keys: [...record.keys] } : {}
-		}));
-	}
-	/** Compact health projection for `/health` and diagnostics tools. */
-	summary() {
-		let available = false;
-		try {
-			available = typeof this.getSink?.()?.append === "function";
-		} catch (error) {
-			this.pushError("logs/", safeField(error instanceof Error ? error.message : String(error), "diagnostic sink failed", 180));
-		}
-		const lastFailure = this.failures.at(-1);
-		return {
-			recentFailures: this.failures.length,
-			...lastFailure ? { lastFailure: {
-				...lastFailure,
-				...lastFailure.keys ? { keys: [...lastFailure.keys] } : {}
-			} } : {},
-			dropped: this.dropped,
-			logPersistence: {
-				available,
-				errors: this.logErrors.length,
-				...this.logErrors.length > 0 ? { lastError: this.logErrors.at(-1) } : {},
-				recentErrors: [...this.logErrors]
-			},
-			failureAudit: {
-				available,
-				errors: this.failureErrors.length,
-				...this.failureErrors.length > 0 ? { lastError: this.failureErrors.at(-1) } : {},
-				recentErrors: [...this.failureErrors]
-			}
-		};
-	}
-	pushError(name, message) {
-		const sink = name.startsWith("audit/failures-") ? this.failureErrors : this.logErrors;
-		sink.push(message);
-		if (sink.length > MAX_ERRORS) sink.shift();
-	}
-	scheduleRetry() {
-		if (this.disposed || this.retryTimer !== void 0) return;
-		const delay = Math.min(6e4, 1e3 * 2 ** Math.min(this.retryAttempt, 5));
-		this.retryAttempt += 1;
-		this.retryTimer = setTimeout(() => {
-			this.retryTimer = void 0;
-			if (this.disposed) return;
-			this.scheduleWrite();
-		}, delay);
-		this.retryTimer.unref?.();
-	}
-	/**
-	* Flush one bounded batch. Unexpected sink failures (for example a sink
-	* getter that throws) are contained so the write chain never rejects.
-	*/
-	async flushQueue() {
-		try {
-			await this.flushQueueStep();
-		} catch (error) {
-			const message = safeField(error instanceof Error ? error.message : String(error), "diagnostic append failed", 180);
-			this.pushError("logs/", message);
-			this.scheduleRetry();
-		}
-	}
-	/** Flush at most one bounded batch, requeueing failed lines for retry. */
-	async flushQueueStep() {
-		if (this.disposed || this.queue.length === 0) return;
-		const sink = this.getSink?.();
-		const append = sink?.append?.bind(sink);
-		if (!append) {
-			this.queue.length = 0;
-			return;
-		}
-		const batch = this.queue.splice(0, 100);
-		const groups = [];
-		for (const item of batch) {
-			const last = groups.at(-1);
-			if (last?.name === item.name) last.items.push(item);
-			else groups.push({
-				name: item.name,
-				items: [item]
-			});
-		}
-		for (let index = 0; index < groups.length; index += 1) {
-			const group = groups[index];
-			try {
-				await append(group.name, group.items.map((item) => item.line).join(""), { durable: this.options.durable === true });
-			} catch (error) {
-				const message = safeField(error instanceof Error ? error.message : String(error), "diagnostic append failed", 180);
-				this.pushError(group.name, message);
-				const remaining = [...group.items];
-				for (let next = index + 1; next < groups.length; next += 1) remaining.push(...groups[next].items);
-				const combined = [...remaining, ...this.queue];
-				const overflow = combined.length - MAX_QUEUE;
-				if (overflow > 0) {
-					combined.splice(0, overflow);
-					this.dropped += overflow;
-				}
-				this.queue = combined;
-				this.scheduleRetry();
-				return;
-			}
-		}
-		this.retryAttempt = 0;
-		this.clearRetry();
-		if (this.queue.length > 0 && !this.disposed) this.scheduleWrite();
-	}
-	/** Wait for the current append chain; useful for tests and orderly shutdown. */
-	async flush() {
-		await this.writeChain;
-	}
-	/** Keep the newest daily log files and delete older ones (best effort). */
-	async pruneLogs(keep = MAX_KEEP_LOG_FILES) {
-		const sink = this.getSink?.();
-		if (!sink?.delete) return;
-		try {
-			const files = (await sink.list("logs")).filter((name) => LOG_FILE_PATTERN.test(name)).sort();
-			for (const name of files.slice(0, Math.max(0, files.length - Math.max(1, keep)))) await sink.delete(name);
-		} catch (error) {
-			this.pushError("logs/", safeField(error instanceof Error ? error.message : String(error), "log prune failed", 180));
-		}
-	}
-	/** Keep the newest monthly failure audit files and delete older ones (best effort). */
-	async pruneFailures(keep = MAX_KEEP_FAILURE_FILES) {
-		const sink = this.getSink?.();
-		if (!sink?.delete) return;
-		try {
-			const files = (await sink.list("audit")).filter((name) => FAILURE_FILE_PATTERN.test(name)).sort();
-			for (const name of files.slice(0, Math.max(0, files.length - Math.max(1, keep)))) await sink.delete(name);
-		} catch (error) {
-			this.pushError("audit/failures-prune", safeField(error instanceof Error ? error.message : String(error), "audit prune failed", 180));
-		}
-	}
-	/**
-	* Stop accepting new writes, cancel retry timers, and wait for an in-flight
-	* append without blocking host teardown on optional diagnostic I/O.
-	*/
-	async dispose() {
-		this.disposed = true;
-		this.clearRetry();
-		await this.writeChain;
-	}
-};
 // src/path.ts
 /** PATH helpers shared by the engine and the system writers. */
 /** True when running on Windows. */
@@ -879,6 +488,496 @@ function previewPath(value, windows = isWindowsPlatform()) {
 	if (segments.length <= 6) return value;
 	return `${segments.slice(0, 6).join(windows ? ";" : ":")}${windows ? ";" : ":"}…`;
 }
+// src/service-contract.ts
+/** True for the session layer and every `session:<name>` node. */
+function isSessionScope(id) {
+	return id === "session" || id.startsWith("session:");
+}
+/** Build the per-layer view used by the provenance panel. */
+function buildLayerChain(layers, key, reveal) {
+	const wanted = keyId(key);
+	const rows = layers.map(({ scope, entries }) => {
+		let best;
+		for (const entry of Object.values(entries)) {
+			if (keyId(entry.key) !== wanted) continue;
+			if (!best || entry.priority > best.priority || entry.priority === best.priority && entry.updatedAt > best.updatedAt) best = entry;
+		}
+		return {
+			scope,
+			entry: best
+		};
+	});
+	let lastMask = -1;
+	let lastPathReplace = -1;
+	for (let index = 0; index < rows.length; index += 1) {
+		const entry = rows[index]?.entry;
+		if (entry?.strategy === "mask") lastMask = index;
+		if (wanted === "PATH" && entry?.strategy === "replace") lastPathReplace = index;
+	}
+	const isPath = wanted === "PATH";
+	const lastReset = Math.max(lastMask, lastPathReplace);
+	let winner = -1;
+	if (!isPath) for (let index = lastMask + 1; index < rows.length; index += 1) {
+		const entry = rows[index]?.entry;
+		if (entry && entry.strategy !== "mask") winner = index;
+	}
+	return rows.map(({ scope, entry }, index) => {
+		if (!entry) return {
+			scope,
+			present: false,
+			masked: false,
+			state: "absent"
+		};
+		const masked = entry.kind === "secret" && !reveal;
+		const state = entry.strategy === "mask" ? "masked" : index < lastReset ? "shadowed" : isPath ? entry.strategy === "replace" ? "winner" : "composed" : index === winner ? "winner" : "shadowed";
+		return {
+			scope,
+			present: true,
+			kind: entry.kind,
+			masked,
+			value: masked ? "****" : entry.value,
+			strategy: entry.strategy,
+			priority: entry.priority,
+			updatedAt: entry.updatedAt,
+			updatedBy: entry.updatedBy,
+			state
+		};
+	});
+}
+/**
+* Shared change marker written after every durable commit. Hosts that keep the
+* state in a KV unit leave no `state.json` on disk; the panel still needs one
+* backend-agnostic file whose metadata says "re-read your models".
+*/
+const CHANGE_MARKER = ".dsh-env-change.json";
+/** Schemastery schema of {@link Config}. */
+const Config = Schema.object({
+	dataDir: Schema.string(),
+	storageBackend: Schema.string().default("json"),
+	defaultProjectFile: Schema.string().default(".dshenv.toml"),
+	planTtlMs: Schema.natural().default(6e5).volatile().description("Plan lifetime in milliseconds"),
+	maxSnapshots: Schema.natural().default(5).volatile().description("Snapshot files kept per scope"),
+	journalLimit: Schema.natural().default(1e3).volatile().description("Journal records kept in memory"),
+	journalMaxSegments: Schema.natural().default(50).volatile().description("Archived journal segments kept on disk"),
+	journalRetentionDays: Schema.natural().default(30).volatile().description("Journal archive retention in days (0 disables the age check)"),
+	journalFsync: Schema.boolean().default(false),
+	auditArchive: Schema.boolean().default(true).volatile().description("Append journal records to an independent monthly audit archive"),
+	allowSystemWrite: Schema.boolean().default(false),
+	activeProfile: Schema.string().volatile().description("Named profile inserted into scope chains"),
+	activeSession: Schema.string().volatile().description("Named session inserted into project chains"),
+	autoProjectActivation: Schema.boolean().default(true),
+	singleWriter: Schema.boolean().default(true)
+});
+const TRACE_PATTERN = /^[A-Za-z0-9._:-]{1,64}$/u;
+const LOG_FILE_PATTERN = /^logs\/plugin-\d{4}-\d{2}-\d{2}\.ndjson$/u;
+const FAILURE_FILE_PATTERN = /^audit\/failures-\d{4}-\d{2}\.ndjson$/u;
+/** Generate a short, log-safe trace id. */
+function createTraceId() {
+	return randomUUID().replace(/-/gu, "").slice(0, 16);
+}
+/** Return a valid supplied trace id or a fresh one. */
+function normalizeTraceId(value) {
+	return typeof value === "string" && TRACE_PATTERN.test(value) ? value : createTraceId();
+}
+/** True for a syntactically valid trace id. */
+function isTraceId(value) {
+	return typeof value === "string" && TRACE_PATTERN.test(value);
+}
+/**
+* Normalize free text for logs: collapse control characters and newlines,
+* mask common credential shapes, and enforce a hard character bound.
+*/
+function sanitizeDiagnosticText(value, max = 240) {
+	const limit = Math.max(24, Math.trunc(max));
+	let text = typeof value === "string" ? value : String(value ?? "");
+	let scrubbed = "";
+	for (const char of text) {
+		const code = char.codePointAt(0) ?? 0;
+		scrubbed += code === 127 || code === 8232 || code === 8233 || code < 32 && code !== 9 && code !== 10 && code !== 13 ? " " : char;
+	}
+	text = scrubbed;
+	text = text.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/giu, "Bearer [redacted]");
+	text = text.replace(/(^|[^A-Za-z0-9_.-])((?:[A-Za-z0-9_.-]*[_.-])?(?:authorization|token|secret|password|passwd|secret[_-]?key|(?:api|access|private)[_-]?key(?:[_-]?id)?|cookie|credential))(["']?\s*[:=]\s*)(?!Bearer \[redacted\])(?:Bearer\s+[A-Za-z0-9._~+/=-]+|"[^"]*"|'[^']*'|[^\s,;]+)/giu, "$1$2$3[redacted]");
+	text = text.replace(/\b([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+):([^/\s@]+)@/giu, "$1[redacted]@");
+	text = text.replace(/\s+/gu, " ").trim();
+	if (text.length > limit) text = `${text.slice(0, limit - 3)}...`;
+	return text;
+}
+function safeField(value, fallback, max) {
+	const text = sanitizeDiagnosticText(value, max);
+	return text.length > 0 ? text : fallback;
+}
+function optionalField(value, max) {
+	if (value === void 0 || value === null) return void 0;
+	const text = sanitizeDiagnosticText(value, max);
+	return text.length > 0 ? text : void 0;
+}
+function safeKeys(keys) {
+	if (!keys || keys.length === 0) return void 0;
+	const out = [];
+	for (const key of keys.slice(0, 20)) {
+		const cleaned = optionalField(key, 80);
+		if (cleaned !== void 0 && !out.includes(cleaned)) out.push(cleaned);
+	}
+	return out.length > 0 ? out : void 0;
+}
+/** One diagnostic entry after normalization, omitting empty optional fields. */
+function normalizeEntry(input, ts) {
+	const entry = {
+		ts,
+		level: input.level === "error" || input.level === "info" ? input.level : "warn",
+		event: safeField(input.event, "event", 80)
+	};
+	const source = optionalField(input.source, 40);
+	const op = optionalField(input.op, 120);
+	const traceId = typeof input.traceId === "string" && TRACE_PATTERN.test(input.traceId) ? input.traceId : void 0;
+	const code = optionalField(input.code, 64);
+	const scope = optionalField(input.scope, 80);
+	const keys = safeKeys(input.keys);
+	const message = optionalField(input.message, 240);
+	if (source) entry.source = source;
+	if (op) entry.op = op;
+	if (traceId) entry.traceId = traceId;
+	if (code) entry.code = code;
+	if (scope) entry.scope = scope;
+	if (keys) entry.keys = keys;
+	if (message) entry.message = message;
+	return entry;
+}
+// src/diagnostics.ts
+/**
+* Bounded, redacted runtime diagnostics for dsh-env-general.
+*
+* Two append-only streams complement the state journal:
+* - `logs/plugin-YYYY-MM-DD.ndjson`: operator-facing plugin diagnostic events.
+* - `audit/failures-YYYY-MM.ndjson`: rejected/failed operations with stable
+*   codes and trace ids, never variable values.
+*
+* Memory and disk queues are bounded. Write failures are reported through a
+* small error ring and retried with backoff; they never throw into business
+* calls. `dispose()` clears retry timers and awaits only the in-flight append
+* so plugin teardown stays fast.
+* @module dsh-env-core/diagnostics
+*/
+/**
+* File-backed sink rooted at the plugin data directory. Paths are constant
+* internal names validated segment-by-segment; new files are created 0600
+* (0700 parent directory) and `durable` adds an fsync for journal-grade disks.
+*/
+var FileDiagnosticSink = class {
+	root;
+	constructor(root) {
+		this.root = root;
+	}
+	resolve(name) {
+		const parts = name.split("/");
+		if (parts.length === 0 || parts.some((part) => part.length === 0 || part === "." || part === ".." || !/^[A-Za-z0-9._-]+$/u.test(part))) throw new Error("invalid diagnostic path");
+		return join(this.root, ...parts);
+	}
+	async append(name, text, options = {}) {
+		const file = this.resolve(name);
+		await mkdir(dirname(file), {
+			recursive: true,
+			mode: 448
+		});
+		const handle = await open(file, "a", 384);
+		try {
+			await handle.writeFile(text, "utf8");
+			if (options.durable === true) await handle.sync();
+		} finally {
+			await handle.close();
+		}
+	}
+	async list(prefix) {
+		const clean = prefix.replace(/\/+$/u, "");
+		const dir = this.resolve(clean);
+		try {
+			return (await readdir(dir)).filter((name) => /^[A-Za-z0-9._-]+$/u.test(name)).map((name) => `${clean}/${name}`);
+		} catch (error) {
+			if (error.code === "ENOENT") return [];
+			throw error;
+		}
+	}
+	async delete(name) {
+		await unlink(this.resolve(name));
+	}
+};
+/**
+* In-memory rings plus bounded asynchronous append queues for logs and failure
+* audit. Storage is injected through `getBlobs()` because the engine may
+* switch from the file store to a host KV backend during initialization.
+*/
+var CoreDiagnostics = class {
+	options;
+	logs = [];
+	failures = [];
+	logErrors = [];
+	failureErrors = [];
+	queue = [];
+	writeChain = Promise.resolve();
+	retryTimer;
+	retryAttempt = 0;
+	disposed = false;
+	dropped = 0;
+	now;
+	getSink;
+	constructor(options = {}) {
+		this.options = options;
+		this.now = options.now ?? (() => /* @__PURE__ */ new Date());
+		this.getSink = options.getSink;
+	}
+	timestamp() {
+		const date = this.now();
+		return Number.isNaN(date.getTime()) ? (/* @__PURE__ */ new Date()).toISOString() : date.toISOString();
+	}
+	dayName() {
+		return `logs/plugin-${this.timestamp().slice(0, 10)}.ndjson`;
+	}
+	monthName() {
+		return `audit/failures-${this.timestamp().slice(0, 7)}.ndjson`;
+	}
+	clearRetry() {
+		if (this.retryTimer !== void 0) {
+			clearTimeout(this.retryTimer);
+			this.retryTimer = void 0;
+		}
+	}
+	scheduleWrite() {
+		this.writeChain = this.writeChain.then(() => this.flushQueue());
+	}
+	enqueue(item) {
+		if (this.disposed) return;
+		this.queue.push(item);
+		const overflow = this.queue.length - 200;
+		if (overflow > 0) {
+			this.queue.splice(0, overflow);
+			this.dropped += overflow;
+		}
+		this.scheduleWrite();
+	}
+	/** Record one diagnostic event in memory and schedule a bounded append. */
+	record(input) {
+		const entry = normalizeEntry(input, this.timestamp());
+		this.logs.push(entry);
+		if (this.logs.length > 200) this.logs.shift();
+		try {
+			this.options.onEntry?.(entry);
+		} catch {}
+		this.enqueue({
+			name: this.dayName(),
+			line: `${JSON.stringify(entry)}\n`
+		});
+		return { ...entry };
+	}
+	/**
+	* Record one failed/rejected operation. Values are never accepted here:
+	* callers pass only metadata, stable code, sanitized message and keys.
+	*/
+	recordFailure(input) {
+		const traceId = normalizeTraceId(input.traceId);
+		const record = {
+			ts: this.timestamp(),
+			traceId,
+			source: safeField(input.source, "core", 40),
+			op: safeField(input.op, "operation", 120),
+			code: safeField(input.code, "E_PROVIDER_FAILED", 64),
+			message: safeField(input.message, "operation failed", 240)
+		};
+		const scope = optionalField(input.scope, 80);
+		const keys = safeKeys(input.keys);
+		if (scope) record.scope = scope;
+		if (keys) record.keys = keys;
+		this.failures.push(record);
+		if (this.failures.length > 50) this.failures.shift();
+		this.record({
+			level: input.level ?? "warn",
+			event: "failure",
+			source: record.source,
+			op: record.op,
+			traceId: record.traceId,
+			code: record.code,
+			scope: record.scope,
+			keys: record.keys,
+			message: record.message
+		});
+		this.enqueue({
+			name: this.monthName(),
+			line: `${JSON.stringify(record)}\n`
+		});
+		return {
+			...record,
+			...record.keys ? { keys: [...record.keys] } : {}
+		};
+	}
+	/** Recent in-memory diagnostic entries, oldest first. */
+	recentLogs(limit = 20) {
+		const count = Math.max(1, Math.min(200, Math.trunc(limit)));
+		return this.logs.slice(-count).map((entry) => ({
+			...entry,
+			...entry.keys ? { keys: [...entry.keys] } : {}
+		}));
+	}
+	/** Recent in-memory failure audit records, oldest first. */
+	recentFailures(limit = 20) {
+		const count = Math.max(1, Math.min(50, Math.trunc(limit)));
+		return this.failures.slice(-count).map((record) => ({
+			...record,
+			...record.keys ? { keys: [...record.keys] } : {}
+		}));
+	}
+	/** Compact health projection for `/health` and diagnostics tools. */
+	summary() {
+		let available = false;
+		try {
+			available = typeof this.getSink?.()?.append === "function";
+		} catch (error) {
+			this.pushError("logs/", safeField(error instanceof Error ? error.message : String(error), "diagnostic sink failed", 180));
+		}
+		const lastFailure = this.failures.at(-1);
+		return {
+			recentFailures: this.failures.length,
+			...lastFailure ? { lastFailure: {
+				...lastFailure,
+				...lastFailure.keys ? { keys: [...lastFailure.keys] } : {}
+			} } : {},
+			dropped: this.dropped,
+			logPersistence: {
+				available,
+				errors: this.logErrors.length,
+				...this.logErrors.length > 0 ? { lastError: this.logErrors.at(-1) } : {},
+				recentErrors: [...this.logErrors]
+			},
+			failureAudit: {
+				available,
+				errors: this.failureErrors.length,
+				...this.failureErrors.length > 0 ? { lastError: this.failureErrors.at(-1) } : {},
+				recentErrors: [...this.failureErrors]
+			}
+		};
+	}
+	pushError(name, message) {
+		const sink = name.startsWith("audit/failures-") ? this.failureErrors : this.logErrors;
+		sink.push(message);
+		if (sink.length > 10) sink.shift();
+	}
+	scheduleRetry() {
+		if (this.disposed || this.retryTimer !== void 0) return;
+		const delay = Math.min(6e4, 1e3 * 2 ** Math.min(this.retryAttempt, 5));
+		this.retryAttempt += 1;
+		this.retryTimer = setTimeout(() => {
+			this.retryTimer = void 0;
+			if (this.disposed) return;
+			this.scheduleWrite();
+		}, delay);
+		this.retryTimer.unref?.();
+	}
+	/**
+	* Flush one bounded batch. Unexpected sink failures (for example a sink
+	* getter that throws) are contained so the write chain never rejects.
+	*/
+	async flushQueue() {
+		try {
+			await this.flushQueueStep();
+		} catch (error) {
+			const message = safeField(error instanceof Error ? error.message : String(error), "diagnostic append failed", 180);
+			this.pushError("logs/", message);
+			this.scheduleRetry();
+		}
+	}
+	/** Flush at most one bounded batch, requeueing failed lines for retry. */
+	async flushQueueStep() {
+		if (this.disposed || this.queue.length === 0) return;
+		const sink = this.getSink?.();
+		const append = sink?.append?.bind(sink);
+		if (!append) {
+			this.queue.length = 0;
+			return;
+		}
+		const batch = this.queue.splice(0, 100);
+		const groups = [];
+		for (const item of batch) {
+			const last = groups.at(-1);
+			if (last && last.name === item.name) last.items.push(item);
+			else groups.push({
+				name: item.name,
+				items: [item]
+			});
+		}
+		for (let index = 0; index < groups.length; index += 1) {
+			const group = groups[index];
+			try {
+				await append(group.name, group.items.map((item) => item.line).join(""), { durable: this.options.durable === true });
+			} catch (error) {
+				const message = safeField(error instanceof Error ? error.message : String(error), "diagnostic append failed", 180);
+				this.pushError(group.name, message);
+				const remaining = [...group.items];
+				for (let next = index + 1; next < groups.length; next += 1) remaining.push(...groups[next].items);
+				const combined = [...remaining, ...this.queue];
+				const overflow = combined.length - 200;
+				if (overflow > 0) {
+					combined.splice(0, overflow);
+					this.dropped += overflow;
+				}
+				this.queue = combined;
+				this.scheduleRetry();
+				return;
+			}
+		}
+		this.retryAttempt = 0;
+		this.clearRetry();
+		if (this.queue.length > 0 && !this.disposed) this.scheduleWrite();
+	}
+	/** Wait for the current append chain; useful for tests and orderly shutdown. */
+	async flush() {
+		await this.writeChain;
+	}
+	/** Keep the newest daily log files and delete older ones (best effort). */
+	async pruneLogs(keep = 7) {
+		const sink = this.getSink?.();
+		if (!sink?.delete) return;
+		try {
+			const files = (await sink.list("logs")).filter((name) => LOG_FILE_PATTERN.test(name)).sort();
+			for (const name of files.slice(0, Math.max(0, files.length - Math.max(1, keep)))) await sink.delete(name);
+		} catch (error) {
+			this.pushError("logs/", safeField(error instanceof Error ? error.message : String(error), "log prune failed", 180));
+		}
+	}
+	/** Keep the newest monthly failure audit files and delete older ones (best effort). */
+	async pruneFailures(keep = 12) {
+		const sink = this.getSink?.();
+		if (!sink?.delete) return;
+		try {
+			const files = (await sink.list("audit")).filter((name) => FAILURE_FILE_PATTERN.test(name)).sort();
+			for (const name of files.slice(0, Math.max(0, files.length - Math.max(1, keep)))) await sink.delete(name);
+		} catch (error) {
+			this.pushError("audit/failures-prune", safeField(error instanceof Error ? error.message : String(error), "audit prune failed", 180));
+		}
+	}
+	/**
+	* Stop accepting new writes, cancel retry timers, and wait for an in-flight
+	* append without blocking host teardown on optional diagnostic I/O.
+	*/
+	async dispose() {
+		this.disposed = true;
+		this.clearRetry();
+		await this.writeChain;
+	}
+};
+// src/serial.ts
+/**
+* Minimal promise queue used to serialize state commits. JavaScript is
+* single-threaded, but an `await` inside a commit lets a second caller read the
+* same plan before the first one removes it. One queue per service keeps the
+* revision, journal and snapshot writes in one order without blocking reads.
+*/
+var SerialQueue = class {
+	tail = Promise.resolve();
+	run(task) {
+		const next = this.tail.then(task, task);
+		this.tail = next.then(() => void 0, () => void 0);
+		return next;
+	}
+};
 // src/scopes.ts
 /** Fixed precedence of scope kinds; later layers win. */
 const SCOPE_ORDER = [
@@ -1040,106 +1139,6 @@ function scopeChain(state, id, active = {}) {
 	if (targetRank > scopeRank("session") || target.id === "session") insert("session", active.session);
 	return ordered;
 }
-// src/diagnose.ts
-/** Inspect one scope for the four supported conflict classes. */
-function diagnoseScope(state, scope, active = {}, windows = process.platform === "win32") {
-	const diagnostics = [];
-	const chain = scopeChain(state, scope, active);
-	const seen = /* @__PURE__ */ new Map();
-	for (const node of chain) {
-		const entries = state.entries[node.id] ?? {};
-		const local = /* @__PURE__ */ new Map();
-		for (const entry of Object.values(entries)) {
-			const id = keyId(entry.key, windows);
-			if (local.has(id)) diagnostics.push({
-				code: "C_amb",
-				legacyCode: "C_case",
-				severity: "error",
-				scope: node.id,
-				key: entry.key,
-				message: `duplicate key differing only by case in ${node.id}: ${local.get(id)} / ${entry.key}`,
-				fix: "keep one spelling and remove the other"
-			});
-			local.set(id, entry.key);
-			const list = seen.get(id) ?? [];
-			list.push({
-				key: entry.key,
-				scope: node.id,
-				value: entry.value,
-				strategy: entry.strategy
-			});
-			seen.set(id, list);
-		}
-	}
-	const pathKey = keyId("PATH", windows);
-	for (const [id, list] of seen) {
-		if (id === pathKey) continue;
-		let lastMask = -1;
-		for (const [index, item] of list.entries()) if (item.strategy === "mask") lastMask = index;
-		const contributing = list.slice(lastMask + 1).filter((item) => item.strategy !== "mask");
-		const scopes = new Set(contributing.map((item) => item.scope));
-		if (scopes.size < 2) continue;
-		if (new Set(contributing.map((item) => item.value)).size <= 1) continue;
-		const last = contributing[contributing.length - 1];
-		diagnostics.push({
-			code: "C_shadow",
-			severity: "info",
-			scope,
-			key: last.key,
-			message: `${last.key} is defined in ${scopes.size} scopes; ${last.scope} wins`,
-			fix: "remove the weaker definition when it is no longer needed"
-		});
-	}
-	const pathList = seen.get(pathKey) ?? [];
-	if (pathList.length > 0) {
-		const contributing = [];
-		for (const item of pathList) if (item.strategy === "mask") contributing.length = 0;
-		else {
-			if (item.strategy === "replace") contributing.length = 0;
-			contributing.push(item);
-		}
-		const counts = /* @__PURE__ */ new Map();
-		for (const item of contributing) for (const segment of splitPath(item.value, windows)) {
-			const key = normalizeSegment(segment, windows);
-			if (key) counts.set(key, (counts.get(key) ?? 0) + 1);
-		}
-		for (const [segment, count] of counts) if (count > 1) diagnostics.push({
-			code: "C_dup",
-			legacyCode: "C_path",
-			severity: "warning",
-			scope,
-			key: "PATH",
-			message: `PATH segment appears ${count} times: ${segment}`,
-			fix: "run env_diagnose --fix or rewrite the layer that duplicates it"
-		});
-	}
-	for (const node of chain) {
-		const ledger = state.ledgers[node.id];
-		if (!ledger) continue;
-		for (const [runtimeId, segment] of Object.entries(ledger.managed)) if (!existsSync(segment)) diagnostics.push({
-			code: "C_miss",
-			legacyCode: "C_missing",
-			severity: "warning",
-			scope: node.id,
-			key: "PATH",
-			message: `managed PATH segment for ${runtimeId} no longer exists: ${segment}`,
-			fix: "reinstall or re-activate that runtime"
-		});
-	}
-	return diagnostics;
-}
-/** Inspect every known scope. */
-function diagnoseAll(state, active = {}, windows = process.platform === "win32") {
-	const out = [];
-	const seen = /* @__PURE__ */ new Set();
-	for (const scope of Object.keys(state.scopes)) for (const diagnostic of diagnoseScope(state, scope, active, windows)) {
-		const id = `${diagnostic.code}|${diagnostic.scope}|${diagnostic.key ?? ""}|${diagnostic.message}`;
-		if (seen.has(id)) continue;
-		seen.add(id);
-		out.push(diagnostic);
-	}
-	return out;
-}
 // src/plan.ts
 const KEY_RE$1 = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const MAX_VALUE_BYTES = 32767;
@@ -1279,645 +1278,692 @@ function createPlan(state, scope, ops, diff, actor, ttlMs = 6e5, ledger, now = /
 		...ledger ? { ledger } : {}
 	};
 }
-// src/envfile.ts
-const ASSIGN_RE = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/;
-const AFTER_QUOTE_RE = /^\s*(?:#.*)?$/u;
-function unquoteDouble(raw) {
-	return raw.replace(/\\([nrt"\\])/g, (_match, code) => {
-		if (code === "n") return "\n";
-		if (code === "r") return "\r";
-		if (code === "t") return "	";
-		return code;
-	});
-}
-function unterminated(line) {
-	throw new EnvError(ErrorCode.valueInvalid, `line ${line}: unterminated quote`);
-}
-function afterQuote(rest, line) {
-	if (!AFTER_QUOTE_RE.test(rest)) throw new EnvError(ErrorCode.valueInvalid, `line ${line}: unexpected text after closing quote`);
+// src/store-normalize.ts
+const EPOCH = (/* @__PURE__ */ new Date(0)).toISOString();
+function isRecord$1(value) {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 /**
-* Read a single- or double-quoted value that may span physical lines. The
-* opening quote is already consumed from `first`; `lines[startIndex]` is the
-* line that owns it. Returns the decoded value, preserving literal newlines
-* and escape sequences (`\n`, `\r`, `\t`, `\"`, `\\`).
+* Lenient counterpart of `createEntry` for documents written by older versions
+* or edited by hand. Unknown enum values are coerced instead of rejected so a
+* single bad field cannot make every read of the scope throw; the write path
+* stays strict.
 */
-function readQuoted(lines, startIndex, first, quote, startLine) {
-	let content = "";
-	let current = first;
-	let lineIndex = startIndex;
-	while (true) {
-		if (quote === "'") {
-			const close = current.indexOf("'");
-			if (close >= 0) {
-				content += current.slice(0, close);
-				afterQuote(current.slice(close + 1), startLine);
-				return {
-					value: content,
-					lastIndex: lineIndex
-				};
-			}
-			content += current;
-		} else {
-			let offset = 0;
-			while (offset < current.length) {
-				const char = current[offset];
-				if (char === "\\") {
-					if (offset + 1 < current.length) {
-						content += char + current[offset + 1];
-						offset += 2;
-						continue;
-					}
-					content += char;
-					offset += 1;
-					continue;
-				}
-				if (char === "\"") {
-					afterQuote(current.slice(offset + 1), startLine);
-					return {
-						value: unquoteDouble(content),
-						lastIndex: lineIndex
-					};
-				}
-				content += char;
-				offset += 1;
-			}
-		}
-		lineIndex += 1;
-		if (lineIndex >= lines.length) unterminated(startLine);
-		content += "\n";
-		current = lines[lineIndex];
-	}
-}
-/**
-* Parse a `.env` document. Supports comments, `export` prefixes, single and
-* double quotes (including quoted values that span lines), empty values and
-* duplicate keys (last one wins). Values are never executed or interpolated;
-* `${VAR}` stays literal.
-*/
-function parseEnvFile(text) {
-	const rows = /* @__PURE__ */ new Map();
-	const lines = text.replace(/^\uFEFF/u, "").replace(/\r\n?/g, "\n").split("\n");
-	for (let index = 0; index < lines.length; index += 1) {
-		const lineNumber = index + 1;
-		const line = lines[index].replace(/^\s+/u, "");
-		if (line.trim().length === 0 || line.startsWith("#")) continue;
-		const match = ASSIGN_RE.exec(line);
-		if (!match) throw new EnvError(ErrorCode.valueInvalid, `line ${lineNumber}: expected KEY=VALUE, got "${line.trim().slice(0, 40)}"`);
-		const key = validateKey(match[1]);
-		const raw = (match[2] ?? "").trimStart();
-		let value;
-		if (raw.startsWith("'") || raw.startsWith("\"")) {
-			const quote = raw[0];
-			const parsed = readQuoted(lines, index, raw.slice(1), quote, lineNumber);
-			index = parsed.lastIndex;
-			value = parsed.value;
-		} else {
-			const inline = raw.search(/\s#/);
-			value = (inline >= 0 ? raw.slice(0, inline) : raw).trimEnd();
-		}
-		rows.set(key, validateValue(value));
-	}
-	return [...rows].map(([key, value]) => ({
+function sanitizeEntry(raw, fallbackKey) {
+	if (!isRecord$1(raw)) return void 0;
+	const key = isValidKey(raw.key) ? raw.key : isValidKey(fallbackKey) ? fallbackKey : void 0;
+	if (!key) return void 0;
+	let value;
+	if (typeof raw.value === "string") value = raw.value;
+	else if (raw.value === void 0 || raw.value === null) value = "";
+	else value = String(raw.value);
+	if (!isValidValue(value)) return void 0;
+	const kind = isEnvKind(raw.kind) ? raw.kind : "string";
+	let strategy = isStrategy(raw.strategy) ? raw.strategy : "replace";
+	if ((strategy === "prepend" || strategy === "append") && keyId(key) !== "PATH") strategy = "replace";
+	const priority = typeof raw.priority === "number" && Number.isSafeInteger(raw.priority) ? raw.priority : 0;
+	if (raw.key === key && raw.value === value && raw.kind === kind && raw.strategy === strategy && raw.priority === priority && typeof raw.updatedAt === "string" && (raw.updatedBy === void 0 || typeof raw.updatedBy === "string")) return raw;
+	const updatedAt = typeof raw.updatedAt === "string" ? raw.updatedAt : EPOCH;
+	const updatedBy = typeof raw.updatedBy === "string" ? raw.updatedBy : void 0;
+	return {
 		key,
-		value
-	}));
-}
-function quoteDotenv(value) {
-	if (value === "") return "";
-	if (/^[A-Za-z0-9_./:\\@%+=,-]*$/.test(value)) return value;
-	return `"${value.replace(/\\/g, "\\\\").replace(/"/g, "\\\"").replace(/\n/g, "\\n").replace(/\r/g, "\\r")}"`;
-}
-/** Serialize a value map as a `.env` document. */
-function toDotenv(values) {
-	return Object.keys(values).sort().map((key) => `${key}=${quoteDotenv(String(values[key] ?? ""))}`).join("\n") + "\n";
-}
-/** Serialize a value map as a YAML mapping; every scalar is JSON-quoted. */
-function toYaml(values) {
-	return Object.keys(values).sort().map((key) => `${key}: ${JSON.stringify(String(values[key] ?? ""))}`).join("\n") + "\n";
-}
-/** Render an exported value map in the requested format. */
-function formatEnvExport(values, format) {
-	if (format === "dotenv") return toDotenv(values);
-	if (format === "yaml") return toYaml(values);
-	return JSON.stringify(values, null, 2) + "\n";
-}
-// src/interpolate.ts
-/**
-* `${VAR}` interpolation over a resolved value map.
-* @module dsh-env-core/interpolate
-*/
-const REFERENCE = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/;
-const ESCAPE = "\0";
-/** Maximum references resolved in one value and maximum nesting depth. */
-const MAX_EXPANSION_STEPS = 64;
-/**
-* Maximum size of one expanded value in UTF-16 code units.
-*
-* The per-value reference guard and depth cap do not bound the output size:
-* doubling templates (`A=${B}${B}`, `B=${C}${C}`, …) stay under both caps and
-* would otherwise expand to terabytes of string before any limit fires. The
-* cap keeps interpolation linear in the number of stored values and turns a
-* hostile chain into a deterministic `E_VALUE_INVALID` instead of an OOM.
-*/
-const MAX_EXPANDED_CHARS = 262144;
-function expandedTooLarge() {
-	throw new EnvError(ErrorCode.valueInvalid, `interpolated value exceeds ${MAX_EXPANDED_CHARS} characters`);
-}
-function expand(text, values, windows) {
-	const stack = [];
-	const memo = /* @__PURE__ */ new Map();
-	const expandOne = (input, depth) => {
-		let output = input.replaceAll("$${", `${ESCAPE}{`);
-		let offset = 0;
-		let guard = 0;
-		let secret = false;
-		while (offset < output.length) {
-			const match = REFERENCE.exec(output.slice(offset));
-			if (!match) {
-				if (output.length > 262144) expandedTooLarge();
-				return {
-					value: output,
-					secret
-				};
-			}
-			const start = offset + (match.index ?? 0);
-			const id = keyId(match[1], windows);
-			const found = values.get(id);
-			if (!found) {
-				offset = start + match[0].length;
-				continue;
-			}
-			if (stack.includes(id)) throw new EnvError(ErrorCode.referenceCycle, `circular reference: ${[...stack, id].join(" -> ")}`);
-			guard += 1;
-			if (guard > MAX_EXPANSION_STEPS) throw new EnvError(ErrorCode.referenceCycle, "reference expansion exceeded 64 steps");
-			if (depth >= MAX_EXPANSION_STEPS) throw new EnvError(ErrorCode.referenceCycle, "reference expansion exceeded 64 steps");
-			let nested = memo.get(id);
-			if (!nested) {
-				stack.push(id);
-				nested = expandOne(found.value, depth + 1);
-				stack.pop();
-				memo.set(id, nested);
-			}
-			const tail = output.slice(start + match[0].length);
-			if (start + nested.value.length + tail.length > 262144) expandedTooLarge();
-			if (found.secret || nested.secret) secret = true;
-			output = output.slice(0, start) + nested.value + tail;
-			offset = start + nested.value.length;
-		}
-		return {
-			value: output,
-			secret
-		};
-	};
-	return expandOne(text, 0);
-}
-/**
-* Expand `${VAR}` in every resolved value.
-*
-* Unknown names stay literal so OS templates such as `${HOME}` are not
-* destroyed; a cycle throws {@link ErrorCode.referenceCycle}. Escaped
-* `$${VAR}` is unescaped after expansion and never treated as a reference.
-* Secretness propagates through references: a plain key that inlines a secret
-* value is marked secret so every mask/export/reveal gate covers it as well.
-*/
-function interpolateValues(values, windows = process.platform === "win32") {
-	const raw = new Map(values);
-	for (const [key, item] of raw) {
-		const expanded = expand(item.value, raw, windows);
-		values.set(key, {
-			...item,
-			value: expanded.value.replaceAll(`${ESCAPE}{`, "${"),
-			secret: item.secret || expanded.secret
-		});
-	}
-}
-// src/merge.ts
-/** Keep the first spelling of each canonical segment; order stays meaningful. */
-function dedupePath(segments, windows) {
-	const seen = /* @__PURE__ */ new Set();
-	const out = [];
-	for (const segment of segments) {
-		const key = normalizeSegment(segment, windows);
-		if (!key || seen.has(key)) continue;
-		seen.add(key);
-		out.push(segment);
-	}
-	return out;
-}
-/**
-* Resolve visible entries by applying layers in order.
-* PATH is composed segment-wise; other keys follow their strategy.
-*/
-function resolveLayers(layers, windows = process.platform === "win32") {
-	const values = /* @__PURE__ */ new Map();
-	const contributors = /* @__PURE__ */ new Map();
-	const pathSegments = [];
-	let pathKind = "path";
-	let pathSecret = false;
-	let pathSources = [];
-	for (const layer of layers) {
-		const entries = Object.values(layer.entries).sort((a, b) => a.priority - b.priority);
-		for (const entry of entries) {
-			const id = keyId(entry.key, windows);
-			if (isPathKey(entry.key, windows)) {
-				if (entry.strategy === "mask") {
-					pathSegments.length = 0;
-					pathSources = [];
-					continue;
-				}
-				const incoming = splitPath(entry.value, windows);
-				let next;
-				const replacing = entry.strategy === "replace" || pathSegments.length === 0;
-				if (replacing) {
-					next = incoming;
-					pathSources = [layer.scope];
-				} else if (entry.strategy === "prepend") {
-					next = [...incoming, ...pathSegments];
-					if (!pathSources.includes(layer.scope)) pathSources.push(layer.scope);
-				} else {
-					next = [...pathSegments, ...incoming];
-					if (!pathSources.includes(layer.scope)) pathSources.push(layer.scope);
-				}
-				pathSegments.length = 0;
-				pathSegments.push(...next);
-				pathKind = entry.kind;
-				pathSecret = replacing ? entry.kind === "secret" : pathSecret || entry.kind === "secret";
-				continue;
-			}
-			if (entry.strategy === "mask") {
-				values.delete(id);
-				contributors.delete(id);
-				continue;
-			}
-			if (entry.strategy !== "replace") throw new EnvError(ErrorCode.strategyInvalid, `strategy ${entry.strategy} is only valid for PATH, got key ${entry.key}`);
-			const existing = values.get(id);
-			values.set(id, {
-				key: entry.key,
-				value: entry.value,
-				kind: entry.kind,
-				secret: entry.kind === "secret",
-				sources: existing ? [...existing.sources, layer.scope] : [layer.scope]
-			});
-			const list = contributors.get(id) ?? [];
-			list.push(layer.scope);
-			contributors.set(id, list);
-		}
-	}
-	if (pathSegments.length > 0 || pathSources.length > 0) {
-		const effective = dedupePath(pathSegments, windows);
-		values.set(keyId("PATH", windows), {
-			key: "PATH",
-			value: joinPath(effective, windows),
-			kind: pathKind,
-			secret: pathSecret,
-			sources: pathSources
-		});
-		contributors.set(keyId("PATH", windows), pathSources);
-	}
-	interpolateValues(values, windows);
-	return {
-		values,
-		contributors
+		value,
+		kind,
+		strategy,
+		priority,
+		updatedAt,
+		...updatedBy === void 0 ? {} : { updatedBy }
 	};
 }
-/** Build the resolution result for inspection. */
-function mergeLayers(layers, windows) {
-	return resolveLayers(layers, windows);
-}
-// src/project.ts
-function slash(path) {
-	return path.replaceAll("\\", "/").replace(/\/+$/u, "");
-}
-/** Compile one glob pattern (`*`, `**`, `?`); all other regex characters are literal. */
-function globToRegExp(pattern, windows = process.platform === "win32") {
-	let source = "";
-	for (let index = 0; index < pattern.length; index += 1) {
-		const char = pattern[index];
-		if (char === "*") {
-			if (pattern[index + 1] === "*") {
-				index += 1;
-				if (pattern[index + 1] === "/") {
-					index += 1;
-					source += "(?:.*/)?";
-				} else source += ".*";
-			} else source += "[^/]*";
-			continue;
+function sanitizeEntries(raw, fallback) {
+	const result = { ...fallback };
+	if (!isRecord$1(raw)) return result;
+	for (const [scopeId, bucket] of Object.entries(raw)) {
+		if (!isRecord$1(bucket)) continue;
+		const entries = {};
+		for (const [mapKey, value] of Object.entries(bucket)) {
+			const entry = sanitizeEntry(value, mapKey);
+			if (entry) entries[entry.key] = entry;
 		}
-		if (char === "?") {
-			source += "[^/]";
-			continue;
-		}
-		source += char.replace(/[.+^${}()|[\]\\]/gu, "\\$&");
+		result[scopeId] = entries;
 	}
-	return new RegExp(`^${source}$`, windows ? "iu" : "u");
+	return result;
 }
-function isAbsolute(pattern) {
-	return pattern.startsWith("/") || /^[A-Za-z]:[\\/]/u.test(pattern);
+function stringArray(value) {
+	return Array.isArray(value) ? value.filter((item) => typeof item === "string") : [];
 }
-/**
-* True when one project node matches the working directory.
-*
-* Windows paths are case-insensitive everywhere — the equality check, the
-* no-glob prefix check and glob matching — because the host may report a cwd
-* with different drive or directory casing than the bound origin. `windows`
-* stays injectable so both platforms are testable from either host.
-*/
-function projectMatches(node, cwd, windows = process.platform === "win32") {
-	if (node.kind !== "project" || !node.origin) return false;
-	const fold = (value) => windows ? value.toLowerCase() : value;
-	const origin = fold(slash(node.origin));
-	const candidate = fold(slash(cwd));
-	if (candidate === origin) return true;
-	const globs = node.globs ?? [];
-	if (globs.length === 0) return candidate.startsWith(`${origin}/`);
-	return globs.some((pattern) => {
-		const normalized = slash(pattern);
-		if (isAbsolute(normalized)) return globToRegExp(normalized, windows).test(candidate);
-		return globToRegExp(`${origin}/${normalized}`, windows).test(candidate);
-	});
-}
-/** Deepest matching project scope for a directory, if any. */
-function matchProjectScope(state, cwd, windows = process.platform === "win32") {
-	return Object.values(state.scopes).filter((node) => projectMatches(node, cwd, windows)).sort((left, right) => (right.origin?.length ?? 0) - (left.origin?.length ?? 0))[0];
-}
-// src/project-file.ts
-/**
-* Minimal `.dshenv.toml` parser and nearest-marker discovery.
-*
-* Supported subset: `[project]` (`name`, `globs`) and `[env]` string entries.
-* Arrays must stay on one line. Unknown tables or keys are rejected instead of
-* being ignored, so a typo cannot silently change the effective environment.
-* @module dsh-env-core/project-file
-*/
-const KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/u;
-const MAX_FILE_BYTES = 65536;
-const MAX_GLOBS = 64;
-const MAX_ENV = 256;
-const MAX_PROJECT_NAME_CHARS = 128;
-function fail(file, line, message) {
-	throw new EnvError(ErrorCode.valueInvalid, `${file}:${line}: ${message}`);
-}
-/** Remove a trailing `#` comment while respecting both TOML quote styles. */
-function stripComment(line) {
-	let quote = "";
-	let escaped = false;
-	for (let index = 0; index < line.length; index += 1) {
-		const char = line[index];
-		if (quote === "\"") {
-			if (escaped) escaped = false;
-			else if (char === "\\") escaped = true;
-			else if (char === "\"") quote = "";
-			continue;
-		}
-		if (quote === "'") {
-			if (char === "'") quote = "";
-			continue;
-		}
-		if (char === "\"" || char === "'") {
-			quote = char;
-			continue;
-		}
-		if (char === "#") return line.slice(0, index);
+/** Nearest existing weaker root of one scope kind. */
+function nearestParent(kind, id, nodes) {
+	for (let index = scopeRank(kind) - 1; index >= 0; index -= 1) {
+		const candidate = SCOPE_ORDER[index];
+		if (candidate && candidate !== id && nodes[candidate]) return candidate;
 	}
-	return line;
 }
-/** Split a single-line TOML array, keeping quoted commas intact. */
-function splitArray(body, file, line) {
-	const values = [];
-	let quote = "";
-	let escaped = false;
-	let start = 0;
-	for (let index = 0; index <= body.length; index += 1) {
-		const char = body[index];
-		if (quote === "\"") {
-			if (escaped) escaped = false;
-			else if (char === "\\") escaped = true;
-			else if (char === "\"") quote = "";
-			continue;
-		}
-		if (quote === "'") {
-			if (char === "'") quote = "";
-			continue;
-		}
-		if (char === "\"" || char === "'") {
-			quote = char;
-			continue;
-		}
-		if (char === "," || index === body.length) {
-			const item = body.slice(start, index).trim();
-			if (item.length > 0) values.push(item);
-			else if (body.trim().length > 0 && (index < body.length || !body.trimEnd().endsWith(","))) fail(file, line, "empty item in string array");
-			start = index + 1;
-		}
-	}
-	if (quote !== "") fail(file, line, "unterminated string in array");
-	return values;
-}
-function parseString(raw, file, line) {
-	const text = raw.trim();
-	if (text.startsWith("\"")) {
-		if (!text.endsWith("\"") || text.length < 2) fail(file, line, "unterminated double-quoted string");
-		try {
-			return JSON.parse(text);
-		} catch {
-			fail(file, line, "invalid escape sequence in string");
-		}
-	}
-	if (text.startsWith("'")) {
-		if (!text.endsWith("'") || text.length < 2) fail(file, line, "unterminated single-quoted string");
-		const body = text.slice(1, -1);
-		if (body.includes("'")) fail(file, line, "unexpected characters after single-quoted string");
-		return body;
-	}
-	fail(file, line, "value must be a string or a single-line string array");
-}
-function parseArray(raw, file, line) {
-	const text = raw.trim();
-	if (!text.startsWith("[") || !text.endsWith("]")) fail(file, line, "array must start with [ and end with ] on the same line");
-	return splitArray(text.slice(1, -1), file, line).map((item) => parseString(item, file, line));
-}
-/** Parse one marker payload. `file` is used for diagnostics and root calculation. */
-function parseProjectFile(text, file = ".dshenv.toml") {
-	if (Buffer.byteLength(text, "utf8") > MAX_FILE_BYTES) throw new EnvError(ErrorCode.valueInvalid, `${file}: file exceeds ${MAX_FILE_BYTES} bytes`);
-	const absolute = isAbsolute$1(file) ? file : resolve(file);
-	const project = {};
-	const env = Object.create(null);
-	const tables = /* @__PURE__ */ new Set();
-	let table = "";
-	let tableLine = 0;
-	const lines = text.replace(/^\uFEFF/u, "").split(/\r?\n/u);
-	for (let index = 0; index < lines.length; index += 1) {
-		const line = index + 1;
-		const clean = stripComment(lines[index]).trim();
-		if (clean.length === 0) continue;
-		if (clean.startsWith("[")) {
-			const match = /^\[([A-Za-z][A-Za-z0-9_-]*)\]$/u.exec(clean);
-			if (!match) fail(absolute, line, "invalid table header");
-			const next = match[1];
-			if (next !== "project" && next !== "env") fail(absolute, line, `unsupported table: ${next}`);
-			if (tables.has(next)) fail(absolute, line, `duplicate table header: [${next}]`);
-			tables.add(next);
-			table = next;
-			tableLine = line;
-			continue;
-		}
-		const eq = clean.indexOf("=");
-		if (eq < 1) fail(absolute, line, "expected key = value");
-		const key = clean.slice(0, eq).trim();
-		const raw = clean.slice(eq + 1).trim();
-		if (raw.length === 0) fail(absolute, line, "missing value");
-		if (table === "project") {
-			if (key === "name") {
-				if (project.name !== void 0) fail(absolute, line, "duplicate key: name");
-				project.name = parseString(raw, absolute, line);
-				continue;
-			}
-			if (key === "globs") {
-				if (project.globs !== void 0) fail(absolute, line, "duplicate key: globs");
-				const parsedGlobs = parseArray(raw, absolute, line);
-				if (parsedGlobs.some((item) => item.trim().length === 0)) fail(absolute, line, "globs entries must not be empty");
-				project.globs = parsedGlobs;
-				if (project.globs.length > MAX_GLOBS) fail(absolute, line, `globs exceeds ${MAX_GLOBS} entries`);
-				continue;
-			}
-			fail(absolute, line, `unsupported [project] key: ${key}`);
-		}
-		if (table === "env") {
-			if (!KEY_RE.test(key)) fail(absolute, line, `invalid environment variable name: ${key}`);
-			if (key in env) fail(absolute, line, `duplicate environment variable: ${key}`);
-			if (Object.keys(env).length >= MAX_ENV) fail(absolute, line, `[env] exceeds ${MAX_ENV} entries`);
-			const parsed = parseString(raw, absolute, line);
-			try {
-				env[key] = validateValue(parsed);
-			} catch (error) {
-				fail(absolute, line, error instanceof Error ? error.message : String(error));
-			}
-			continue;
-		}
-		fail(absolute, line, `key ${key} must be inside [project] or [env] (table opened at line ${tableLine})`);
-	}
-	const root = dirname(absolute);
-	const fallback = basename(root) || "project";
-	const name = (project.name ?? fallback).trim().replace(/[\\/:*?"<>|]+/gu, "-").replace(/\p{Cc}+/gu, "-").replace(/^-+|-+$/gu, "");
-	if (name.length === 0) fail(absolute, 1, "project name is empty after sanitizing");
-	if (name.length > MAX_PROJECT_NAME_CHARS) fail(absolute, 1, `project name exceeds ${MAX_PROJECT_NAME_CHARS} characters`);
-	return {
-		file: absolute,
-		root,
-		name,
-		globs: project.globs ?? [],
-		env: { ...env }
-	};
-}
-/** Find the nearest marker from `cwd` up to the filesystem root. */
-function discoverProjectFile(cwd, fileName = ".dshenv.toml", maxDepth = 32) {
-	let dir = resolve(cwd);
+/** Build a scope node from its id when the document omitted the node. */
+function defaultNode(id, nodes) {
+	let parsed;
 	try {
-		if (statSync(dir).isFile()) dir = dirname(dir);
-	} catch {}
-	for (let depth = 0; depth <= maxDepth; depth += 1) {
-		const file = isAbsolute$1(fileName) ? fileName : join(dir, fileName);
-		let info;
-		try {
-			info = statSync(file);
-		} catch {}
-		if (info?.isFile()) {
-			if (info.size > MAX_FILE_BYTES) throw new EnvError(ErrorCode.valueInvalid, `${file}: file exceeds ${MAX_FILE_BYTES} bytes`);
-			return parseProjectFile(readFileSync(file, "utf8"), file);
-		}
-		const parent = dirname(dir);
-		if (parent === dir) break;
-		dir = parent;
+		parsed = parseScopeId(id);
+	} catch {
+		return;
 	}
-}
-// src/project-watch.ts
-/**
-* Watch the marker files that can change a project scope.
-*
-* A project can be entered by changing the working directory, but the host
-* does not expose that event to plugins. Watching every ancestor directory for
-* `.dshenv.toml` create/change events is portable and covers the common case:
-* the marker is edited or added while the panel is open.
-* @module dsh-env-core/project-watch
-*/
-function markerName(fileName) {
-	return fileName && !isAbsolute$1(fileName) ? fileName : ".dshenv.toml";
-}
-function markerMatches(fileName, marker) {
-	if (fileName === null) return true;
-	return String(fileName) === marker;
-}
-/**
-* Watch `cwd` and its ancestors for marker changes. Missing directories are
-* skipped instead of failing the caller: a project may be activated from a
-* path that is about to be created.
-*/
-function watchProjectDirs(cwd, options) {
-	const root = resolve(cwd);
-	const marker = markerName(options.fileName);
-	const maxDepth = Math.max(0, options.maxDepth ?? 32);
-	const debounceMs = Math.max(0, options.debounceMs ?? 250);
-	const watchers = [];
-	const directories = [];
-	const watchFactory = options.watchFactory ?? ((dir, listener) => watch(dir, { persistent: false }, listener));
-	let timer;
-	let closed = false;
-	const schedule = () => {
-		if (closed) return;
-		if (timer !== void 0) clearTimeout(timer);
-		timer = setTimeout(() => {
-			timer = void 0;
-			if (!closed) options.onChange(root);
-		}, debounceMs);
-		timer.unref?.();
+	const parent = nearestParent(parsed.kind, id, nodes);
+	return {
+		id,
+		kind: parsed.kind,
+		label: parsed.name ?? parsed.kind,
+		...parent === void 0 ? {} : { parent },
+		readOnly: parsed.kind === "sys"
 	};
-	let dir = root;
-	for (let depth = 0; depth <= maxDepth; depth += 1) {
-		try {
-			const watcher = watchFactory(dir, (_event, fileName) => {
-				if (markerMatches(fileName, marker)) schedule();
-			});
-			watcher.on("error", () => {});
-			watcher.unref?.();
-			watchers.push(watcher);
-			directories.push(dir);
-		} catch {}
-		const parent = dirname(dir);
-		if (parent === dir) break;
-		dir = parent;
+}
+function sanitizeNode(id, raw, fallback, nodes) {
+	const base = fallback ?? defaultNode(id, nodes);
+	if (!base) return void 0;
+	if (!isRecord$1(raw)) return { ...base };
+	const label = typeof raw.label === "string" && raw.label.length > 0 ? raw.label : base.label;
+	const parent = typeof raw.parent === "string" && raw.parent !== id ? raw.parent : base.parent;
+	const origin = typeof raw.origin === "string" ? raw.origin : base.origin;
+	const globs = raw.globs === void 0 ? base.globs : stringArray(raw.globs);
+	const managed = raw.managed === void 0 ? base.managed : stringArray(raw.managed);
+	return {
+		id,
+		kind: base.kind,
+		...label === void 0 ? {} : { label },
+		...parent === void 0 ? {} : { parent },
+		readOnly: base.kind === "sys" ? true : raw.readOnly === true,
+		...origin === void 0 ? {} : { origin },
+		...globs === void 0 ? {} : { globs },
+		...managed === void 0 ? {} : { managed }
+	};
+}
+function sanitizeLedger(raw, fallback) {
+	if (!isRecord$1(raw)) return fallback;
+	const managed = {};
+	if (isRecord$1(raw.managed)) {
+		for (const [id, segment] of Object.entries(raw.managed)) if (typeof segment === "string") managed[id] = segment;
 	}
 	return {
-		cwd: root,
-		directories,
-		close() {
-			if (closed) return;
-			closed = true;
-			if (timer !== void 0) {
-				clearTimeout(timer);
-				timer = void 0;
-			}
-			for (const watcher of watchers) try {
-				watcher.close();
-			} catch {}
-			watchers.length = 0;
-		}
+		managed,
+		order: stringArray(raw.order)
 	};
 }
-// src/serial.ts
-/**
-* Minimal promise queue used to serialize state commits. JavaScript is
-* single-threaded, but an `await` inside a commit lets a second caller read the
-* same plan before the first one removes it. One queue per service keeps the
-* revision, journal and snapshot writes in one order without blocking reads.
-*/
-var SerialQueue = class {
-	tail = Promise.resolve();
-	run(task) {
-		const next = this.tail.then(task, task);
-		this.tail = next.then(() => void 0, () => void 0);
-		return next;
+function sanitizeSnapshot(raw) {
+	if (!isRecord$1(raw)) return void 0;
+	if (typeof raw.ref !== "string" || typeof raw.scope !== "string") return void 0;
+	if (typeof raw.createdAt !== "string") return void 0;
+	const revision = typeof raw.revision === "number" && Number.isSafeInteger(raw.revision) ? raw.revision : 0;
+	let entries;
+	if (isRecord$1(raw.entries)) {
+		entries = {};
+		for (const [key, value] of Object.entries(raw.entries)) {
+			const entry = sanitizeEntry(value, key);
+			if (entry) entries[entry.key] = entry;
+		}
 	}
+	const reason = raw.reason === "apply" || raw.reason === "rollback" || raw.reason === "external" ? raw.reason : void 0;
+	return {
+		ref: raw.ref,
+		scope: raw.scope,
+		revision,
+		createdAt: raw.createdAt,
+		...typeof raw.digest === "string" ? { digest: raw.digest } : {},
+		...typeof raw.keyCount === "number" && Number.isSafeInteger(raw.keyCount) ? { keyCount: raw.keyCount } : {},
+		...entries === void 0 ? {} : { entries },
+		...isRecord$1(raw.ledger) ? { ledger: sanitizeLedger(raw.ledger, {
+			managed: {},
+			order: []
+		}) } : {},
+		...reason === void 0 ? {} : { reason }
+	};
+}
+function sanitizeSegments(raw) {
+	const result = {};
+	if (!isRecord$1(raw)) return result;
+	for (const [id, value] of Object.entries(raw)) {
+		if (!isRecord$1(value)) continue;
+		if (typeof value.from !== "number" || typeof value.to !== "number") continue;
+		result[id] = {
+			id: typeof value.id === "string" ? value.id : id,
+			from: value.from,
+			to: value.to,
+			...typeof value.count === "number" && Number.isSafeInteger(value.count) ? { count: value.count } : {},
+			...typeof value.file === "string" ? { file: value.file } : {},
+			...Array.isArray(value.records) ? { records: value.records.filter((row) => isRecord$1(row) && typeof row.seq === "number" && Number.isSafeInteger(row.seq)) } : {}
+		};
+	}
+	return result;
+}
+/**
+* Keep only plans that still have the fields `prunePlans` and `apply` read.
+* A hand-edited or partially written plan must not crash the first load.
+*/
+function sanitizePlans(raw) {
+	const result = {};
+	if (!isRecord$1(raw)) return result;
+	for (const [id, plan] of Object.entries(raw)) {
+		if (!isRecord$1(plan)) continue;
+		if (typeof plan.id !== "string" || typeof plan.scope !== "string" || typeof plan.createdAt !== "string" || typeof plan.expiresAt !== "string" || !Array.isArray(plan.ops) || !Array.isArray(plan.diff)) continue;
+		result[id] = {
+			...plan,
+			id: plan.id,
+			scope: plan.scope,
+			baseRevision: typeof plan.baseRevision === "number" && Number.isSafeInteger(plan.baseRevision) ? plan.baseRevision : 0,
+			createdAt: plan.createdAt,
+			expiresAt: plan.expiresAt,
+			ops: plan.ops,
+			diff: plan.diff,
+			actor: typeof plan.actor === "string" ? plan.actor : "unknown"
+		};
+	}
+	return result;
+}
+/** Normalize a parsed state so older documents keep loading. */
+function normalizeState(raw) {
+	const base = createState();
+	if (!raw || typeof raw !== "object") return base;
+	const input = raw;
+	const scopes = {};
+	const inputScopes = isRecord$1(input.scopes) ? input.scopes : {};
+	for (const id of Object.keys({
+		...base.scopes,
+		...inputScopes
+	})) {
+		const sanitized = sanitizeNode(id, inputScopes[id], base.scopes[id], scopes);
+		if (sanitized) scopes[id] = sanitized;
+	}
+	const inputEntries = isRecord$1(input.entries) ? input.entries : {};
+	for (const id of Object.keys(inputEntries)) if (!scopes[id]) {
+		const created = defaultNode(id, scopes);
+		if (created) scopes[id] = created;
+	}
+	for (const node of Object.values(scopes)) {
+		if (node.parent && !scopes[node.parent]) {
+			const parent = nearestParent(node.kind, node.id, scopes);
+			if (parent) node.parent = parent;
+			else delete node.parent;
+		}
+		if (node.parent === node.id) delete node.parent;
+	}
+	if (scopes.sys) scopes.sys = {
+		...scopes.sys,
+		readOnly: true
+	};
+	const entries = sanitizeEntries(inputEntries, base.entries);
+	const revisions = { ...base.revisions };
+	if (isRecord$1(input.revisions)) for (const [id, revision] of Object.entries(input.revisions)) revisions[id] = typeof revision === "number" && Number.isSafeInteger(revision) && revision >= 0 ? revision : 0;
+	const ledgers = { ...base.ledgers };
+	if (isRecord$1(input.ledgers)) for (const [id, ledger] of Object.entries(input.ledgers)) ledgers[id] = sanitizeLedger(ledger, {
+		managed: {},
+		order: []
+	});
+	for (const id of Object.keys(scopes)) {
+		entries[id] ??= {};
+		revisions[id] ??= 0;
+		ledgers[id] ??= {
+			managed: {},
+			order: []
+		};
+	}
+	for (const id of Object.keys(entries)) {
+		if (!scopes[id]) {
+			delete entries[id];
+			continue;
+		}
+		revisions[id] ??= 0;
+		ledgers[id] ??= {
+			managed: {},
+			order: []
+		};
+	}
+	const snapshots = {};
+	if (isRecord$1(input.snapshots)) for (const [ref, snapshot] of Object.entries(input.snapshots)) {
+		const sanitized = sanitizeSnapshot(snapshot);
+		if (sanitized) snapshots[sanitized.ref || ref] = sanitized;
+	}
+	const journal = Array.isArray(input.journal) ? input.journal.filter(isRecord$1) : [];
+	const highestSeq = journal.reduce((max, record) => isRecord$1(record) && typeof record.seq === "number" && Number.isSafeInteger(record.seq) ? Math.max(max, record.seq) : max, 0);
+	const seq = typeof input.seq === "number" && Number.isSafeInteger(input.seq) && input.seq >= highestSeq ? input.seq : highestSeq;
+	return {
+		version: 1,
+		scopes,
+		entries,
+		revisions,
+		ledgers,
+		snapshots,
+		plans: sanitizePlans(input.plans),
+		journal,
+		journalSegments: sanitizeSegments(input.journalSegments),
+		seq,
+		activeProject: input.activeProject && typeof input.activeProject === "object" && typeof input.activeProject.scope === "string" && typeof input.activeProject.file === "string" && typeof input.activeProject.cwd === "string" && typeof input.activeProject.activatedAt === "string" ? {
+			scope: input.activeProject.scope,
+			file: input.activeProject.file,
+			cwd: input.activeProject.cwd,
+			activatedAt: input.activeProject.activatedAt
+		} : void 0
+	};
+}
+// src/store.ts
+/**
+* Flush one file with `fsync`. Directory handles are not syncable on Windows,
+* so callers skip that half there and keep the file flush.
+*/
+async function syncFile(path) {
+	const handle = await open(path, "r+");
+	try {
+		await handle.sync();
+	} finally {
+		await handle.close();
+	}
+}
+/**
+* Flush a directory entry after rename. Windows cannot flush a directory
+* handle and returns `EPERM`; that is treated as an unsupported platform
+* capability rather than a failed write.
+*/
+async function syncDirectory(path) {
+	let handle;
+	try {
+		handle = await open(path, "r");
+		await handle.sync();
+	} catch (error) {
+		const code = error.code;
+		if (!code || ![
+			"EACCES",
+			"EBADF",
+			"EINVAL",
+			"EISDIR",
+			"ENOTSUP",
+			"EPERM"
+		].includes(code)) throw error;
+	} finally {
+		await handle?.close();
+	}
+}
+/** Write one string through an exclusive temporary file and an atomic rename. */
+async function writeDurableFile(file, data, durable) {
+	await mkdir(dirname(file), {
+		recursive: true,
+		mode: 448
+	});
+	const tmp = `${file}.tmp-${randomUUID().slice(0, 8)}`;
+	try {
+		await writeFile(tmp, data, { mode: 384 });
+		if (durable) await syncFile(tmp);
+		await rename(tmp, file);
+		if (durable) await syncDirectory(dirname(file));
+	} catch (error) {
+		try {
+			await rm(tmp, { force: true });
+		} catch {}
+		throw error;
+	}
+}
+/** In-memory blobs for tests and previews. */
+var MemoryBlobStore = class {
+	entries = /* @__PURE__ */ new Map();
+	async put(name, data) {
+		this.entries.set(name, data);
+	}
+	async append(name, data) {
+		this.entries.set(name, `${this.entries.get(name) ?? ""}${data}`);
+	}
+	async get(name) {
+		return this.entries.get(name);
+	}
+	async delete(name) {
+		this.entries.delete(name);
+	}
+	async list(prefix) {
+		const head = `${prefix}/`;
+		return [...this.entries.keys()].filter((name) => name.startsWith(head));
+	}
+};
+/** Atomic files under `<data>/snapshots` and `<data>/journal`. */
+var FileBlobStore = class {
+	root;
+	constructor(root) {
+		this.root = root;
+	}
+	pathFor(name) {
+		const parts = name.split("/");
+		if (parts.some((part) => !part || part.includes("..") || part.includes("\\"))) throw new Error(`unsafe blob name: ${name}`);
+		return join(this.root, ...parts);
+	}
+	async put(name, data, options = {}) {
+		await writeDurableFile(this.pathFor(name), data, options.durable === true);
+	}
+	async append(name, data, options = {}) {
+		const path = this.pathFor(name);
+		await mkdir(dirname(path), {
+			recursive: true,
+			mode: 448
+		});
+		await appendFile(path, data, { mode: 384 });
+		if (options.durable === true) await syncFile(path);
+	}
+	async get(name) {
+		try {
+			return await readFile(this.pathFor(name), "utf8");
+		} catch (error) {
+			if (error.code === "ENOENT") return void 0;
+			throw error;
+		}
+	}
+	async delete(name) {
+		await rm(this.pathFor(name), { force: true });
+	}
+	async list(prefix) {
+		try {
+			return (await readdir(join(this.root, prefix))).filter((name) => !name.endsWith(".tmp") && !name.includes(".tmp-")).map((name) => `${prefix}/${name}`);
+		} catch (error) {
+			if (error.code === "ENOENT") return [];
+			throw error;
+		}
+	}
+};
+/** Default data directory. */
+function defaultDataDir() {
+	const home = process.env.DSH_HOME?.trim();
+	return join(home && home.length > 0 ? home : join(homedir(), ".dsh"), "env");
+}
+/** In-memory store used by tests and previews. */
+var MemoryStateStore = class {
+	state;
+	blobs = new MemoryBlobStore();
+	constructor(initial) {
+		this.state = initial ?? createState();
+	}
+	async load() {
+		return structuredClone(this.state);
+	}
+	async save(state) {
+		this.state = structuredClone(state);
+	}
+};
+/** Single-document JSON store with atomic replace. */
+var FileStateStore = class {
+	file;
+	fsync;
+	writes = Promise.resolve();
+	blobs;
+	constructor(dataDir = defaultDataDir(), options = {}) {
+		this.file = join(dataDir, "state.json");
+		this.fsync = options.fsync === true;
+		this.blobs = new FileBlobStore(dataDir);
+	}
+	get path() {
+		return this.file;
+	}
+	async load() {
+		try {
+			const text = await readFile(this.file, "utf8");
+			return normalizeState(JSON.parse(text));
+		} catch (error) {
+			if (error.code === "ENOENT") return createState();
+			throw error;
+		}
+	}
+	async save(state) {
+		const text = JSON.stringify(state, null, 2);
+		const write = this.writes.then(() => writeDurableFile(this.file, text, this.fsync));
+		this.writes = write.catch(() => void 0);
+		await write;
+	}
+};
+/** KV-backed store used when the host registers a storage backend. */
+var KvStateStore = class {
+	unit;
+	blobs;
+	constructor(unit, dataDir = defaultDataDir()) {
+		this.unit = unit;
+		this.blobs = new FileBlobStore(dataDir);
+	}
+	async load() {
+		return normalizeState((await this.unit.loadAll()).tables.state?.main);
+	}
+	async save(state) {
+		await this.unit.putRecord("state", "main", state);
+	}
+	async close() {
+		await this.unit.close();
+	}
+};
+/** Open the JSON storage unit when the host exposes `ctx.storage`. */
+async function openKvStore(storage, backendName = "json", dataDir = defaultDataDir()) {
+	try {
+		const backend = storage.backend.get(backendName);
+		if (!backend.kv) return void 0;
+		return new KvStateStore(await backend.kv.open({
+			name: "env_state",
+			version: 1,
+			tables: ["state"],
+			hasGlobal: false,
+			layout: "single"
+		}), dataDir);
+	} catch {
+		return;
+	}
+}
+// src/core-service-base.ts
+var CoreServiceBase = class extends Service {
+	config;
+	store;
+	blobs;
+	/** Effective data directory. Public so the panel can watch the same files. */
+	dataDir;
+	state;
+	now;
+	initialized = false;
+	initPromise;
+	projectWatches = /* @__PURE__ */ new Map();
+	/**
+	* Session-local project pointers. `state.activeProject` remains the last
+	* activation for the panel and for callers without a session, but a tool
+	* call must never resolve `project` through another session's pointer.
+	*/
+	sessionProjects = /* @__PURE__ */ new WeakMap();
+	/**
+	* Live sessions by durable id, used by stateless panel HTTP requests. A
+	* `WeakRef` keeps a closed session collectable while its activation still
+	* owns a shared watcher or the panel hint.
+	*/
+	sessionRefs = /* @__PURE__ */ new Map();
+	/**
+	* Panel-only sessions that have no host object yet (or anymore). The stub
+	* is kept stable so two panel requests for the same session share one
+	* project pointer. The cap bounds memory from arbitrary header values.
+	*/
+	sessionStubs = /* @__PURE__ */ new Map();
+	/** Session that wrote the current global panel hint; not persisted. */
+	activeProjectOwner;
+	journalChecked = false;
+	journalDeletes = [];
+	/** Serialized append-only audit writes; serialization prevents interleaving. */
+	auditWrites = Promise.resolve();
+	/** Highest journal sequence confirmed present in the audit archive. */
+	auditArchivedSeq = 0;
+	/** Records not yet confirmed archived; kept in seq order for prefix retries. */
+	auditPending = [];
+	/** True once the startup watermark scan completed (or append is unavailable). */
+	auditRestored = false;
+	auditRetryTimer;
+	auditRetryAttempt = 0;
+	auditDisposed = false;
+	auditRetryMs;
+	/** Recent archive failures; advisory and bounded to avoid unbounded memory. */
+	auditErrors = [];
+	/** Session-only human opt-in for machine-wide writes; never persisted. */
+	machineWrite = false;
+	/** Commits that mutate the state document run one at a time. */
+	commits = new SerialQueue();
+	/** Cross-process single-writer lease; absent for injected stores and opt-out. */
+	ownerLease;
+	/** True when the service owns the medium and may emit the change marker. */
+	ownsStore;
+	/** Bounded operational diagnostics and append-only failure audit. */
+	diagnostics;
+	diagnosticSink;
+	initState = "starting";
+	initError;
+	markerWarned = false;
+	constructor(ctx, config, deps = {}) {
+		super(ctx, "envCore");
+		this.config = liveConfig(config);
+		this.now = deps.now ?? (() => /* @__PURE__ */ new Date());
+		this.auditRetryMs = typeof deps.auditRetryMs === "number" && Number.isFinite(deps.auditRetryMs) ? Math.max(1, Math.min(6e4, Math.trunc(deps.auditRetryMs))) : 5e3;
+		this.ownsStore = deps.store === void 0;
+		const dataDir = config.dataDir ?? defaultDataDir();
+		this.dataDir = dataDir;
+		this.store = deps.store ?? new FileStateStore(dataDir, { fsync: config.journalFsync });
+		this.blobs = this.store.blobs;
+		this.diagnosticSink = deps.store !== void 0 && deps.persistDiagnostics !== true ? void 0 : new FileDiagnosticSink(this.dataDir);
+		this.diagnostics = new CoreDiagnostics({
+			now: this.now,
+			getSink: () => this.diagnosticSink,
+			durable: config.journalFsync === true,
+			onEntry: (entry) => this.forwardDiagnostic(entry)
+		});
+		this.initPromise = this.init(deps.store !== void 0, config.storageBackend);
+	}
+	/** Mirror normalized diagnostic events to the optional host logger. */
+	forwardDiagnostic(entry) {
+		const logger = this.ctx.logger;
+		const write = entry.level === "error" ? logger?.error : entry.level === "warn" ? logger?.warn : logger?.info;
+		if (typeof write !== "function") return;
+		const parts = [`dsh-env: ${entry.event}`];
+		if (entry.code) parts.push(`[${entry.code}]`);
+		if (entry.traceId) parts.push(`trace=${entry.traceId}`);
+		const head = parts.join(" ");
+		write.call(logger, entry.message ? `${head}: ${entry.message}` : head);
+	}
+	get entries() {
+		return this.state.entries;
+	}
+};
+// src/core-service-facade.ts
+const CORE_SERVICE_DELEGATES = {
+	lifecycle: [
+		["init", "init"],
+		["prunePlans", "prunePlans"],
+		["purgeSessions", "purgeSessions"],
+		["ready", "ready"],
+		["healthSnapshot", "healthSnapshot"],
+		["recordDiagnostic", "recordDiagnostic"],
+		["recordFailure", "recordFailure"],
+		["recentDiagnostics", "recentDiagnostics"],
+		["recentFailures", "recentFailures"],
+		["flushDiagnostics", "flushDiagnostics"],
+		["machineWriteAllowed", "machineWriteAllowed"],
+		["machineWriteEnabled", "machineWriteEnabled"],
+		["setMachineWriteEnabled", "setMachineWriteEnabled"],
+		["stamp", "stamp"],
+		["persistableState", "persistableState"],
+		["persist", "persist"],
+		["dispose", "dispose"],
+		["scopeId", "scopeId"]
+	],
+	projectWatch: [
+		["activeScopes", "activeScopes"],
+		["rememberSession", "rememberSession"],
+		["sessionFor", "sessionFor"],
+		["runInSession", "runInSession"],
+		["liveWatchOwners", "liveWatchOwners"],
+		["addWatchOwner", "addWatchOwner"],
+		["releaseWatchOwner", "releaseWatchOwner"],
+		["closeWatchIfUnowned", "closeWatchIfUnowned"],
+		["activeProject", "activeProject"],
+		["scopeInUse", "scopeInUse"],
+		["isDescendantPath", "isDescendantPath"],
+		["watchRootForRelease", "watchRootForRelease"],
+		["releaseSubsumedWatches", "releaseSubsumedWatches"],
+		["sameProjectRoot", "sameProjectRoot"],
+		["refreshProject", "refreshProject"]
+	],
+	project: [
+		["bindProject", "bindProject"],
+		["projects", "projects"],
+		["removeProject", "removeProject"],
+		["removeProjectEntries", "removeProjectEntries"],
+		["projectFor", "projectFor"],
+		["discoverProject", "discoverProject"],
+		["previewProjectActivation", "previewProjectActivation"],
+		["currentProject", "currentProject"]
+	],
+	projectActivation: [
+		["activateProject", "activateProject"],
+		["watchProject", "watchProject"],
+		["unwatchProject", "unwatchProject"],
+		["deactivateProject", "deactivateProject"],
+		["syncProjectDirectory", "syncProjectDirectory"]
+	],
+	values: [
+		["revision", "revision"],
+		["listScopes", "listScopes"],
+		["resolve", "resolveService"],
+		["list", "list"],
+		["count", "count"],
+		["toView", "toView"],
+		["get", "get"],
+		["layerChain", "layerChain"],
+		["layersFor", "layersFor"],
+		["diffFor", "diffFor"],
+		["savePlan", "savePlan"],
+		["snapshots", "snapshots"],
+		["ledger", "ledger"],
+		["diagnose", "diagnose"],
+		["hostContract", "hostContract"],
+		["export", "exportService"],
+		["rawEntries", "rawEntries"],
+		["resolvedMap", "resolvedMap"]
+	],
+	plans: [
+		["discardPlan", "discardPlan"],
+		["planSet", "planSet"],
+		["planUnset", "planUnset"],
+		["preview", "preview"],
+		["planBatch", "planBatch"],
+		["planOps", "planOps"],
+		["importEnv", "importEnv"],
+		["fixIssues", "fixIssues"],
+		["planPath", "planPath"],
+		["getPlan", "getPlan"]
+	],
+	journal: [
+		["allJournal", "allJournal"],
+		["validateJournal", "validateJournal"],
+		["appendJournal", "appendJournal"],
+		["queueAuditArchive", "queueAuditArchive"],
+		["collectAuditPending", "collectAuditPending"],
+		["acknowledgeAuditPending", "acknowledgeAuditPending"],
+		["flushAuditArchive", "flushAuditArchive"],
+		["recordAuditError", "recordAuditError"],
+		["clearAuditRetry", "clearAuditRetry"],
+		["scheduleAuditRetry", "scheduleAuditRetry"],
+		["restoreAuditArchive", "restoreAuditArchive"],
+		["auditArchiveErrors", "auditArchiveErrors"],
+		["segmentJournal", "segmentJournal"],
+		["pruneJournalSegments", "pruneJournalSegments"],
+		["flushJournal", "flushJournal"],
+		["deleteJournalFiles", "deleteJournalFiles"],
+		["journal", "journal"],
+		["recordReveal", "recordReveal"]
+	],
+	snapshots: [
+		["snapshotBlob", "snapshotBlob"],
+		["readSnapshot", "readSnapshot"],
+		["prepareSnapshot", "prepareSnapshot"],
+		["collectSnapshotBlobs", "collectSnapshotBlobs"],
+		["rollback", "rollback"],
+		["commitRollback", "commitRollback"]
+	],
+	apply: [
+		["apply", "apply"],
+		["commitPlan", "commitPlan"],
+		["emit", "emit"],
+		["fixPath", "fixPath"],
+		["commitExternal", "commitExternal"],
+		["commitExternalEntries", "commitExternalEntries"]
+	]
 };
 // src/owner.ts
 /** Name of the single-writer marker inside the data directory. */
@@ -2198,2720 +2244,2964 @@ async function acquireDataDirOwner(dataDir, options = {}) {
 		if (acquiring.get(key) === pending) acquiring.delete(key);
 	}
 }
-// src/store.ts
-/** Stable timestamp for repaired entries; avoids allocating a Date per entry. */
-const EPOCH = (/* @__PURE__ */ new Date(0)).toISOString();
-/**
-* Flush one file with `fsync`. Directory handles are not syncable on Windows,
-* so callers skip that half there and keep the file flush.
-*/
-async function syncFile(path) {
-	const handle = await open(path, "r+");
+// src/core-service-lifecycle.ts
+var core_service_lifecycle_exports = /* @__PURE__ */ __exportAll({
+	dispose: () => dispose,
+	flushDiagnostics: () => flushDiagnostics,
+	healthSnapshot: () => healthSnapshot,
+	init: () => init,
+	machineWriteAllowed: () => machineWriteAllowed,
+	machineWriteEnabled: () => machineWriteEnabled,
+	persist: () => persist,
+	persistableState: () => persistableState,
+	prunePlans: () => prunePlans,
+	purgeSessions: () => purgeSessions,
+	ready: () => ready,
+	recentDiagnostics: () => recentDiagnostics,
+	recentFailures: () => recentFailures,
+	recordDiagnostic: () => recordDiagnostic,
+	recordFailure: () => recordFailure,
+	scopeId: () => scopeId,
+	setMachineWriteEnabled: () => setMachineWriteEnabled,
+	stamp: () => stamp
+});
+async function init(host, hasExplicitStore, backendName) {
 	try {
-		await handle.sync();
-	} finally {
-		await handle.close();
-	}
-}
-/**
-* Flush a directory entry after rename. Windows cannot flush a directory
-* handle and returns `EPERM`; that is treated as an unsupported platform
-* capability rather than a failed write.
-*/
-async function syncDirectory(path) {
-	let handle;
-	try {
-		handle = await open(path, "r");
-		await handle.sync();
+		if (!hasExplicitStore && host.config.singleWriter !== false) host.ownerLease = await acquireDataDirOwner(host.dataDir);
+		if (!hasExplicitStore) {
+			const storage = host.ctx.get?.("storage");
+			if (storage) {
+				const kv = await openKvStore(storage, backendName, host.dataDir);
+				if (kv) {
+					host.store = kv;
+					host.blobs = kv.blobs;
+				}
+			}
+		}
+		host.state = await host.store.load();
+		await host.restoreAuditArchive();
+		let changed = host.purgeSessions();
+		if (host.prunePlans()) changed = true;
+		if (changed) {
+			await host.flushJournal();
+			await host.persist();
+		}
+		host.initialized = true;
+		host.initState = "ready";
+		host.diagnostics.record({
+			level: "info",
+			event: "core.ready",
+			source: "core"
+		});
+		host.diagnostics.pruneLogs();
+		host.diagnostics.pruneFailures();
 	} catch (error) {
-		const code = error.code;
-		if (!code || ![
-			"EACCES",
-			"EBADF",
-			"EINVAL",
-			"EISDIR",
-			"ENOTSUP",
-			"EPERM"
-		].includes(code)) throw error;
-	} finally {
-		await handle?.close();
-	}
-}
-/** Write one string through an exclusive temporary file and an atomic rename. */
-async function writeDurableFile(file, data, durable) {
-	await mkdir(dirname(file), {
-		recursive: true,
-		mode: 448
-	});
-	const tmp = `${file}.tmp-${randomUUID().slice(0, 8)}`;
-	try {
-		await writeFile(tmp, data, { mode: 384 });
-		if (durable) await syncFile(tmp);
-		await rename(tmp, file);
-		if (durable) await syncDirectory(dirname(file));
-	} catch (error) {
-		try {
-			await rm(tmp, { force: true });
-		} catch {}
+		const locked = isEnvError(error) && error.code === ErrorCode.stateLocked;
+		host.initState = locked ? "locked" : "failed";
+		const code = isEnvError(error) ? error.code : error?.code ?? "E_PROVIDER_FAILED";
+		host.initError = {
+			code: typeof code === "string" ? code : "E_PROVIDER_FAILED",
+			message: sanitizeDiagnosticText(error instanceof Error ? error.message : String(error), 240)
+		};
+		host.diagnostics.record({
+			level: locked ? "warn" : "error",
+			event: locked ? "core.locked" : "core.init_failed",
+			source: "core",
+			code: host.initError.code,
+			message: host.initError.message
+		});
+		const lease = host.ownerLease;
+		host.ownerLease = void 0;
+		await lease?.release();
 		throw error;
 	}
 }
-/** In-memory blobs for tests and previews. */
-var MemoryBlobStore = class {
-	entries = /* @__PURE__ */ new Map();
-	async put(name, data) {
-		this.entries.set(name, data);
-	}
-	async append(name, data) {
-		this.entries.set(name, `${this.entries.get(name) ?? ""}${data}`);
-	}
-	async get(name) {
-		return this.entries.get(name);
-	}
-	async delete(name) {
-		this.entries.delete(name);
-	}
-	async list(prefix) {
-		const head = `${prefix}/`;
-		return [...this.entries.keys()].filter((name) => name.startsWith(head));
-	}
-};
-/** Atomic files under `<data>/snapshots` and `<data>/journal`. */
-var FileBlobStore = class {
-	root;
-	constructor(root) {
-		this.root = root;
-	}
-	pathFor(name) {
-		const parts = name.split("/");
-		if (parts.some((part) => !part || part.includes("..") || part.includes("\\"))) throw new Error(`unsafe blob name: ${name}`);
-		return join(this.root, ...parts);
-	}
-	async put(name, data, options = {}) {
-		await writeDurableFile(this.pathFor(name), data, options.durable === true);
-	}
-	async append(name, data, options = {}) {
-		const path = this.pathFor(name);
-		await mkdir(dirname(path), {
-			recursive: true,
-			mode: 448
-		});
-		await appendFile(path, data, { mode: 384 });
-		if (options.durable === true) await syncFile(path);
-	}
-	async get(name) {
-		try {
-			return await readFile(this.pathFor(name), "utf8");
-		} catch (error) {
-			if (error.code === "ENOENT") return void 0;
-			throw error;
+/** Drop plans whose TTL elapsed before this process started. */
+function prunePlans(host) {
+	const now = host.now().getTime();
+	let removed = false;
+	for (const [planId, plan] of Object.entries(host.state.plans)) {
+		const expires = Date.parse(plan.expiresAt);
+		if (Number.isFinite(expires) && expires < now) {
+			delete host.state.plans[planId];
+			removed = true;
 		}
 	}
-	async delete(name) {
-		await rm(this.pathFor(name), { force: true });
-	}
-	async list(prefix) {
-		try {
-			return (await readdir(join(this.root, prefix))).filter((name) => !name.endsWith(".tmp") && !name.includes(".tmp-")).map((name) => `${prefix}/${name}`);
-		} catch (error) {
-			if (error.code === "ENOENT") return [];
-			throw error;
-		}
-	}
-};
-function isRecord$1(value) {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
+	return removed;
 }
 /**
-* Lenient counterpart of `createEntry` for documents written by older versions
-* or edited by hand. Unknown enum values are coerced instead of rejected so a
-* single bad field cannot make every read of the scope throw; the write path
-* stays strict.
+* Session scopes are process-local by contract. Drop any that survived a
+* previous process before the engine becomes visible.
 */
-function sanitizeEntry(raw, fallbackKey) {
-	if (!isRecord$1(raw)) return void 0;
-	const key = isValidKey(raw.key) ? raw.key : isValidKey(fallbackKey) ? fallbackKey : void 0;
-	if (!key) return void 0;
-	let value;
-	if (typeof raw.value === "string") value = raw.value;
-	else if (raw.value === void 0 || raw.value === null) value = "";
-	else value = String(raw.value);
-	if (!isValidValue(value)) return void 0;
-	const kind = isEnvKind(raw.kind) ? raw.kind : "string";
-	let strategy = isStrategy(raw.strategy) ? raw.strategy : "replace";
-	if ((strategy === "prepend" || strategy === "append") && keyId(key) !== "PATH") strategy = "replace";
-	const priority = typeof raw.priority === "number" && Number.isSafeInteger(raw.priority) ? raw.priority : 0;
-	if (raw.key === key && raw.value === value && raw.kind === kind && raw.strategy === strategy && raw.priority === priority && typeof raw.updatedAt === "string" && (raw.updatedBy === void 0 || typeof raw.updatedBy === "string")) return raw;
-	const updatedAt = typeof raw.updatedAt === "string" ? raw.updatedAt : EPOCH;
-	const updatedBy = typeof raw.updatedBy === "string" ? raw.updatedBy : void 0;
-	return {
-		key,
-		value,
-		kind,
-		strategy,
-		priority,
-		updatedAt,
-		...updatedBy === void 0 ? {} : { updatedBy }
-	};
-}
-function sanitizeEntries(raw, fallback) {
-	const result = { ...fallback };
-	if (!isRecord$1(raw)) return result;
-	for (const [scopeId, bucket] of Object.entries(raw)) {
-		if (!isRecord$1(bucket)) continue;
-		const entries = {};
-		for (const [mapKey, value] of Object.entries(bucket)) {
-			const entry = sanitizeEntry(value, mapKey);
-			if (entry) entries[entry.key] = entry;
-		}
-		result[scopeId] = entries;
+function purgeSessions(host) {
+	let removed = false;
+	for (const [id, node] of Object.entries(host.state.scopes)) {
+		if (node.kind !== "session") continue;
+		delete host.state.scopes[id];
+		delete host.state.entries[id];
+		delete host.state.revisions[id];
+		delete host.state.ledgers[id];
+		for (const planId of Object.keys(host.state.plans)) if (host.state.plans[planId]?.scope === id) delete host.state.plans[planId];
+		for (const [ref, snapshot] of Object.entries(host.state.snapshots)) if (snapshot.scope === id) delete host.state.snapshots[ref];
+		removed = true;
 	}
-	return result;
-}
-function stringArray(value) {
-	return Array.isArray(value) ? value.filter((item) => typeof item === "string") : [];
-}
-/** Nearest existing weaker root of one scope kind. */
-function nearestParent(kind, id, nodes) {
-	for (let index = scopeRank(kind) - 1; index >= 0; index -= 1) {
-		const candidate = SCOPE_ORDER[index];
-		if (candidate && candidate !== id && nodes[candidate]) return candidate;
+	const journal = host.state.journal.filter((record) => !isSessionScope(record.scope));
+	if (journal.length !== host.state.journal.length) {
+		host.state.journal = journal;
+		removed = true;
 	}
-}
-/** Build a scope node from its id when the document omitted the node. */
-function defaultNode(id, nodes) {
-	let parsed;
-	try {
-		parsed = parseScopeId(id);
-	} catch {
-		return;
-	}
-	const parent = nearestParent(parsed.kind, id, nodes);
-	return {
-		id,
-		kind: parsed.kind,
-		label: parsed.name ?? parsed.kind,
-		...parent === void 0 ? {} : { parent },
-		readOnly: parsed.kind === "sys"
-	};
-}
-function sanitizeNode(id, raw, fallback, nodes) {
-	const base = fallback ?? defaultNode(id, nodes);
-	if (!base) return void 0;
-	if (!isRecord$1(raw)) return { ...base };
-	const label = typeof raw.label === "string" && raw.label.length > 0 ? raw.label : base.label;
-	const parent = typeof raw.parent === "string" && raw.parent !== id ? raw.parent : base.parent;
-	const origin = typeof raw.origin === "string" ? raw.origin : base.origin;
-	const globs = raw.globs === void 0 ? base.globs : stringArray(raw.globs);
-	const managed = raw.managed === void 0 ? base.managed : stringArray(raw.managed);
-	return {
-		id,
-		kind: base.kind,
-		...label === void 0 ? {} : { label },
-		...parent === void 0 ? {} : { parent },
-		readOnly: base.kind === "sys" ? true : raw.readOnly === true,
-		...origin === void 0 ? {} : { origin },
-		...globs === void 0 ? {} : { globs },
-		...managed === void 0 ? {} : { managed }
-	};
-}
-function sanitizeLedger(raw, fallback) {
-	if (!isRecord$1(raw)) return fallback;
-	const managed = {};
-	if (isRecord$1(raw.managed)) {
-		for (const [id, segment] of Object.entries(raw.managed)) if (typeof segment === "string") managed[id] = segment;
-	}
-	return {
-		managed,
-		order: stringArray(raw.order)
-	};
-}
-function sanitizeSnapshot(raw) {
-	if (!isRecord$1(raw)) return void 0;
-	if (typeof raw.ref !== "string" || typeof raw.scope !== "string") return void 0;
-	if (typeof raw.createdAt !== "string") return void 0;
-	const revision = typeof raw.revision === "number" && Number.isSafeInteger(raw.revision) ? raw.revision : 0;
-	let entries;
-	if (isRecord$1(raw.entries)) {
-		entries = {};
-		for (const [key, value] of Object.entries(raw.entries)) {
-			const entry = sanitizeEntry(value, key);
-			if (entry) entries[entry.key] = entry;
-		}
-	}
-	const reason = raw.reason === "apply" || raw.reason === "rollback" || raw.reason === "external" ? raw.reason : void 0;
-	return {
-		ref: raw.ref,
-		scope: raw.scope,
-		revision,
-		createdAt: raw.createdAt,
-		...typeof raw.digest === "string" ? { digest: raw.digest } : {},
-		...typeof raw.keyCount === "number" && Number.isSafeInteger(raw.keyCount) ? { keyCount: raw.keyCount } : {},
-		...entries === void 0 ? {} : { entries },
-		...isRecord$1(raw.ledger) ? { ledger: sanitizeLedger(raw.ledger, {
-			managed: {},
-			order: []
-		}) } : {},
-		...reason === void 0 ? {} : { reason }
-	};
-}
-function sanitizeSegments(raw) {
-	const result = {};
-	if (!isRecord$1(raw)) return result;
-	for (const [id, value] of Object.entries(raw)) {
-		if (!isRecord$1(value)) continue;
-		if (typeof value.from !== "number" || typeof value.to !== "number") continue;
-		result[id] = {
-			id: typeof value.id === "string" ? value.id : id,
-			from: value.from,
-			to: value.to,
-			...typeof value.count === "number" && Number.isSafeInteger(value.count) ? { count: value.count } : {},
-			...typeof value.file === "string" ? { file: value.file } : {},
-			...Array.isArray(value.records) ? { records: value.records.filter((row) => isRecord$1(row) && typeof row.seq === "number" && Number.isSafeInteger(row.seq)) } : {}
-		};
-	}
-	return result;
-}
-/**
-* Keep only plans that still have the fields `prunePlans` and `apply` read.
-* A hand-edited or partially written plan must not crash the first load.
-*/
-function sanitizePlans(raw) {
-	const result = {};
-	if (!isRecord$1(raw)) return result;
-	for (const [id, plan] of Object.entries(raw)) {
-		if (!isRecord$1(plan)) continue;
-		if (typeof plan.id !== "string" || typeof plan.scope !== "string" || typeof plan.createdAt !== "string" || typeof plan.expiresAt !== "string" || !Array.isArray(plan.ops) || !Array.isArray(plan.diff)) continue;
-		result[id] = {
-			...plan,
-			id: plan.id,
-			scope: plan.scope,
-			baseRevision: typeof plan.baseRevision === "number" && Number.isSafeInteger(plan.baseRevision) ? plan.baseRevision : 0,
-			createdAt: plan.createdAt,
-			expiresAt: plan.expiresAt,
-			ops: plan.ops,
-			diff: plan.diff,
-			actor: typeof plan.actor === "string" ? plan.actor : "unknown"
-		};
-	}
-	return result;
-}
-/** Normalize a parsed state so older documents keep loading. */
-function normalizeState(raw) {
-	const base = createState();
-	if (!raw || typeof raw !== "object") return base;
-	const input = raw;
-	const scopes = {};
-	const inputScopes = isRecord$1(input.scopes) ? input.scopes : {};
-	for (const id of Object.keys({
-		...base.scopes,
-		...inputScopes
-	})) {
-		const sanitized = sanitizeNode(id, inputScopes[id], base.scopes[id], scopes);
-		if (sanitized) scopes[id] = sanitized;
-	}
-	const inputEntries = isRecord$1(input.entries) ? input.entries : {};
-	for (const id of Object.keys(inputEntries)) if (!scopes[id]) {
-		const created = defaultNode(id, scopes);
-		if (created) scopes[id] = created;
-	}
-	for (const node of Object.values(scopes)) {
-		if (node.parent && !scopes[node.parent]) {
-			const parent = nearestParent(node.kind, node.id, scopes);
-			if (parent) node.parent = parent;
-			else delete node.parent;
-		}
-		if (node.parent === node.id) delete node.parent;
-	}
-	if (scopes.sys) scopes.sys = {
-		...scopes.sys,
-		readOnly: true
-	};
-	const entries = sanitizeEntries(inputEntries, base.entries);
-	const revisions = { ...base.revisions };
-	if (isRecord$1(input.revisions)) for (const [id, revision] of Object.entries(input.revisions)) revisions[id] = typeof revision === "number" && Number.isSafeInteger(revision) && revision >= 0 ? revision : 0;
-	const ledgers = { ...base.ledgers };
-	if (isRecord$1(input.ledgers)) for (const [id, ledger] of Object.entries(input.ledgers)) ledgers[id] = sanitizeLedger(ledger, {
-		managed: {},
-		order: []
-	});
-	for (const id of Object.keys(scopes)) {
-		entries[id] ??= {};
-		revisions[id] ??= 0;
-		ledgers[id] ??= {
-			managed: {},
-			order: []
-		};
-	}
-	for (const id of Object.keys(entries)) {
-		if (!scopes[id]) {
-			delete entries[id];
+	for (const [id, segment] of Object.entries(host.state.journalSegments ?? {})) {
+		if (!segment.records) continue;
+		const kept = segment.records.filter((record) => !isSessionScope(record.scope));
+		if (kept.length === segment.records.length) continue;
+		removed = true;
+		if (kept.length === 0) {
+			if (segment.file) host.journalDeletes.push(segment.file);
+			delete host.state.journalSegments?.[id];
 			continue;
 		}
-		revisions[id] ??= 0;
-		ledgers[id] ??= {
-			managed: {},
-			order: []
-		};
+		segment.records = kept;
+		segment.from = kept[0].seq;
+		segment.to = kept.at(-1).seq;
+		segment.count = kept.length;
+		if (segment.file) {
+			host.journalDeletes.push(segment.file);
+			delete segment.file;
+		}
 	}
-	const snapshots = {};
-	if (isRecord$1(input.snapshots)) for (const [ref, snapshot] of Object.entries(input.snapshots)) {
-		const sanitized = sanitizeSnapshot(snapshot);
-		if (sanitized) snapshots[sanitized.ref || ref] = sanitized;
-	}
-	const journal = Array.isArray(input.journal) ? input.journal.filter(isRecord$1) : [];
-	const highestSeq = journal.reduce((max, record) => isRecord$1(record) && typeof record.seq === "number" && Number.isSafeInteger(record.seq) ? Math.max(max, record.seq) : max, 0);
-	const seq = typeof input.seq === "number" && Number.isSafeInteger(input.seq) && input.seq >= highestSeq ? input.seq : highestSeq;
+	return removed;
+}
+/** Resolve after the state document is loaded. */
+async function ready(host) {
+	await host.initPromise;
+	if (!host.initialized) throw new EnvError(ErrorCode.stateInconsistent, "engine failed to initialize");
+	const sys = ensureScope(host.state, "sys");
+	sys.readOnly = !host.machineWriteAllowed();
+	host.validateJournal();
+}
+/**
+* Values-free health snapshot that also works while initialization failed
+* or the data directory is locked by another live host. Never awaits ready
+* and never throws, so `/health` and diagnostics can report the failure mode.
+*/
+function healthSnapshot(host) {
+	const summary = host.diagnostics.summary();
+	const auditErrors = host.auditErrors.map((message) => sanitizeDiagnosticText(message, 180));
+	const warnings = [];
+	if (host.initError) warnings.push(host.initError.message);
+	else if (host.initState === "starting") warnings.push("core initializing");
+	for (const message of auditErrors.slice(-3)) warnings.push(`audit archive: ${message}`);
+	for (const message of summary.logPersistence.recentErrors.slice(-2)) warnings.push(`diagnostic log: ${message}`);
+	for (const message of summary.failureAudit.recentErrors.slice(-2)) warnings.push(`failure audit: ${message}`);
+	let status = host.initState === "locked" ? "locked" : host.initState === "ready" ? "ok" : "degraded";
+	if (host.initState === "ready" && host.config.auditArchive !== false && (!host.auditRestored || host.auditPending.length > 0)) status = "degraded";
+	if (status === "ok" && host.auditErrors.length > 0) status = "degraded";
+	if (status === "ok" && (summary.logPersistence.errors > 0 || summary.failureAudit.errors > 0)) status = "degraded";
 	return {
-		version: 1,
+		status,
+		state: host.initState,
+		ready: host.initialized,
+		warnings,
+		...host.initError ? { error: { ...host.initError } } : {},
+		auditArchive: {
+			enabled: host.config.auditArchive !== false,
+			restored: host.auditRestored,
+			pending: host.auditPending.length,
+			errors: auditErrors.slice(-5)
+		},
+		diagnostics: summary
+	};
+}
+/** Record one operational diagnostic event without awaiting state readiness. */
+function recordDiagnostic(host, input) {
+	return host.diagnostics.record(input);
+}
+/**
+* Record one rejected/failed operation in the bounded in-memory ring and
+* append-only failure audit. Never requires `ready()` and never throws.
+*/
+function recordFailure(host, input) {
+	return host.diagnostics.recordFailure(input);
+}
+/** Recent in-memory diagnostic entries (oldest first). */
+function recentDiagnostics(host, limit = 20) {
+	return host.diagnostics.recentLogs(limit);
+}
+/** Recent in-memory failure audit records (oldest first). */
+function recentFailures(host, limit = 20) {
+	return host.diagnostics.recentFailures(limit);
+}
+/** Wait for queued diagnostic/failure audit appends (tests and diagnostics). */
+async function flushDiagnostics(host) {
+	await host.diagnostics.flush();
+}
+/** Whether machine-level writes are allowed in this session (panel opt-in only). */
+function machineWriteAllowed(host) {
+	return host.machineWrite === true;
+}
+/** Whether the session-only panel opt-in is active. */
+function machineWriteEnabled(host) {
+	return host.machineWrite === true;
+}
+/**
+* Toggle the session-only machine-write opt-in. The panel calls this only
+* after an explicit human confirmation and elevation check; no tool exposes
+* it, and restarting the process always returns to the default-off state.
+*/
+async function setMachineWriteEnabled(host, enabled) {
+	await host.ready();
+	const next = enabled === true;
+	if (host.machineWrite !== next) {
+		host.machineWrite = next;
+		host.state.revisions["sys"] = (host.state.revisions["sys"] ?? 0) + 1;
+	}
+	const sys = ensureScope(host.state, "sys");
+	sys.readOnly = !host.machineWriteAllowed();
+	return { enabled: host.machineWrite };
+}
+function stamp(host) {
+	return host.now().toISOString();
+}
+/** Session scopes are process-local: they never enter the persisted document. */
+function persistableState(host) {
+	const persistent = (id) => !isSessionScope(id);
+	const scopes = {};
+	for (const [id, node] of Object.entries(host.state.scopes)) if (persistent(id) && node.kind !== "session") scopes[id] = node;
+	const entries = {};
+	for (const [id, rows] of Object.entries(host.state.entries)) if (scopes[id]) entries[id] = rows;
+	const revisions = {};
+	for (const [id, revision] of Object.entries(host.state.revisions)) if (scopes[id]) revisions[id] = revision;
+	const ledgers = {};
+	for (const [id, ledger] of Object.entries(host.state.ledgers)) if (scopes[id]) ledgers[id] = ledger;
+	const plans = {};
+	for (const [id, plan] of Object.entries(host.state.plans)) if (persistent(plan.scope)) plans[id] = plan;
+	const snapshots = {};
+	for (const [ref, snapshot] of Object.entries(host.state.snapshots)) if (persistent(snapshot.scope)) snapshots[ref] = snapshot;
+	return {
+		...host.state,
 		scopes,
 		entries,
 		revisions,
 		ledgers,
+		plans,
 		snapshots,
-		plans: sanitizePlans(input.plans),
-		journal,
-		journalSegments: sanitizeSegments(input.journalSegments),
-		seq,
-		activeProject: input.activeProject && typeof input.activeProject === "object" && typeof input.activeProject.scope === "string" && typeof input.activeProject.file === "string" && typeof input.activeProject.cwd === "string" && typeof input.activeProject.activatedAt === "string" ? {
-			scope: input.activeProject.scope,
-			file: input.activeProject.file,
-			cwd: input.activeProject.cwd,
-			activatedAt: input.activeProject.activatedAt
-		} : void 0
+		journal: host.state.journal.filter((record) => persistent(record.scope))
 	};
 }
-/** Default data directory. */
-function defaultDataDir() {
-	const home = process.env.DSH_HOME?.trim();
-	return join(home && home.length > 0 ? home : join(homedir(), ".dsh"), "env");
-}
-/** In-memory store used by tests and previews. */
-var MemoryStateStore = class {
-	state;
-	blobs = new MemoryBlobStore();
-	constructor(initial) {
-		this.state = initial ?? createState();
-	}
-	async load() {
-		return structuredClone(this.state);
-	}
-	async save(state) {
-		this.state = structuredClone(state);
-	}
-};
-/** Single-document JSON store with atomic replace. */
-var FileStateStore = class {
-	file;
-	fsync;
-	writes = Promise.resolve();
-	blobs;
-	constructor(dataDir = defaultDataDir(), options = {}) {
-		this.file = join(dataDir, "state.json");
-		this.fsync = options.fsync === true;
-		this.blobs = new FileBlobStore(dataDir);
-	}
-	get path() {
-		return this.file;
-	}
-	async load() {
+/** Persist everything except session-local scopes. */
+function persist(host) {
+	return host.store.save(host.persistableState()).then(async () => {
+		host.queueAuditArchive();
+		await host.auditWrites;
+		if (!host.ownsStore) return;
 		try {
-			const text = await readFile(this.file, "utf8");
-			return normalizeState(JSON.parse(text));
+			await writeFile(join(host.dataDir, CHANGE_MARKER), `${JSON.stringify({
+				seq: host.state.seq,
+				at: host.now().toISOString()
+			})}\n`);
 		} catch (error) {
-			if (error.code === "ENOENT") return createState();
-			throw error;
+			if (!host.markerWarned) {
+				host.markerWarned = true;
+				host.recordDiagnostic({
+					level: "warn",
+					event: "change_marker.write_failed",
+					source: "core",
+					message: sanitizeDiagnosticText(error instanceof Error ? error.message : String(error))
+				});
+			}
 		}
-	}
-	async save(state) {
-		const text = JSON.stringify(state, null, 2);
-		const write = this.writes.then(() => writeDurableFile(this.file, text, this.fsync));
-		this.writes = write.catch(() => void 0);
-		await write;
-	}
-};
-/** KV-backed store used when the host registers a storage backend. */
-var KvStateStore = class {
-	unit;
-	blobs;
-	constructor(unit, dataDir = defaultDataDir()) {
-		this.unit = unit;
-		this.blobs = new FileBlobStore(dataDir);
-	}
-	async load() {
-		return normalizeState((await this.unit.loadAll()).tables.state?.main);
-	}
-	async save(state) {
-		await this.unit.putRecord("state", "main", state);
-	}
-	async close() {
-		await this.unit.close();
-	}
-};
-/** Open the JSON storage unit when the host exposes `ctx.storage`. */
-async function openKvStore(storage, backendName = "json", dataDir = defaultDataDir()) {
+	});
+}
+/** Release the store, project watchers and the cross-process writer lease. */
+async function dispose(host) {
+	host.auditDisposed = true;
+	host.clearAuditRetry();
+	for (const watch of host.projectWatches.values()) watch.handle.close();
+	host.projectWatches.clear();
 	try {
-		const backend = storage.backend.get(backendName);
-		if (!backend.kv) return void 0;
-		return new KvStateStore(await backend.kv.open({
-			name: "env_state",
-			version: 1,
-			tables: ["state"],
-			hasGlobal: false,
-			layout: "single"
-		}), dataDir);
-	} catch {
+		await host.auditWrites;
+		await host.diagnostics.dispose();
+		await host.store.close?.();
+	} finally {
+		const lease = host.ownerLease;
+		host.ownerLease = void 0;
+		await lease?.release();
+	}
+}
+/** Resolve the public `project` alias against the active project marker. */
+function scopeId(host, scope) {
+	const session = currentSession();
+	if (session) {
+		host.rememberSession(session);
+		return resolveScopeId(host.state, scope, host.sessionProjects.get(session) ?? null);
+	}
+	return resolveScopeId(host.state, scope);
+}
+// src/core-service-projectwatch.ts
+var core_service_projectwatch_exports = /* @__PURE__ */ __exportAll({
+	activeProject: () => activeProject,
+	activeScopes: () => activeScopes,
+	addWatchOwner: () => addWatchOwner,
+	closeWatchIfUnowned: () => closeWatchIfUnowned,
+	isDescendantPath: () => isDescendantPath,
+	liveWatchOwners: () => liveWatchOwners,
+	refreshProject: () => refreshProject,
+	releaseSubsumedWatches: () => releaseSubsumedWatches,
+	releaseWatchOwner: () => releaseWatchOwner,
+	rememberSession: () => rememberSession,
+	runInSession: () => runInSession,
+	sameProjectRoot: () => sameProjectRoot,
+	scopeInUse: () => scopeInUse,
+	sessionFor: () => sessionFor,
+	watchRootForRelease: () => watchRootForRelease
+});
+/** Active named scopes configured for this mount. */
+function activeScopes(host) {
+	return {
+		profile: host.config.activeProfile,
+		session: host.config.activeSession
+	};
+}
+/**
+* Remember a DSH session object by its durable id. A resumed session can
+* replace an older object with the same id; move the project pointer when
+* the replacement has none, so the panel and the host keep one answer.
+*/
+function rememberSession(host, session) {
+	const id = session.id;
+	if (typeof id !== "string" || id.length === 0) return;
+	const previous = host.sessionRefs.get(id)?.deref();
+	if (previous === session) return;
+	const stub = host.sessionStubs.get(id);
+	if (stub === session) return;
+	const source = previous ?? stub;
+	const pointer = source ? host.sessionProjects.get(source) : void 0;
+	host.sessionRefs.set(id, new WeakRef(session));
+	if (source && source !== session) {
+		if (pointer && !host.sessionProjects.has(session)) host.sessionProjects.set(session, pointer);
+		host.sessionProjects.delete(source);
+	}
+	host.sessionStubs.delete(id);
+}
+function sessionFor(host, id) {
+	const ref = host.sessionRefs.get(id);
+	const live = ref?.deref();
+	if (live) return live;
+	if (ref) host.sessionRefs.delete(id);
+	const existing = host.sessionStubs.get(id);
+	if (existing) return existing;
+	const stub = Object.create(null);
+	Object.defineProperty(stub, "id", {
+		value: id,
+		enumerable: true
+	});
+	if (host.sessionStubs.size >= 128) {
+		const oldest = host.sessionStubs.keys().next().value;
+		const stale = host.sessionStubs.get(oldest);
+		host.sessionProjects.delete(stale);
+		host.sessionStubs.delete(oldest);
+	}
+	host.sessionStubs.set(id, stub);
+	return stub;
+}
+/**
+* Run a stateless panel request under the session named by its URL. The
+* id is only a lookup key: an unknown or stale id gets an empty session,
+* never the global last activation.
+*/
+async function runInSession(host, id, run) {
+	if (!id) return run();
+	return runWithSession(host.sessionFor(id), run);
+}
+/** Live owners of one watcher, pruning collected and duplicate references. */
+function liveWatchOwners(host, watch) {
+	const live = [];
+	let write = 0;
+	for (const ref of watch.owners) {
+		const owner = ref.deref();
+		if (!owner) continue;
+		live.push(owner);
+		watch.owners[write] = ref;
+		write += 1;
+	}
+	watch.owners.length = write;
+	return live;
+}
+function addWatchOwner(host, watch, session) {
+	if (!session) {
+		watch.panel = true;
+		return;
+	}
+	if (!host.liveWatchOwners(watch).includes(session)) watch.owners.push(new WeakRef(session));
+}
+/**
+* Release one session's (or the panel's) interest in a root. The watcher
+* closes only when no session and no panel interest remain, so a panel
+* deactivation can never stop a watcher another session still uses.
+*/
+function releaseWatchOwner(host, root, session) {
+	const watch = host.projectWatches.get(root);
+	if (!watch) return false;
+	if (session === null) {
+		if (!watch.panel) {
+			host.closeWatchIfUnowned(root, watch);
+			return false;
+		}
+		watch.panel = false;
+	} else {
+		const owners = host.liveWatchOwners(watch);
+		const index = owners.indexOf(session);
+		if (index < 0) {
+			host.closeWatchIfUnowned(root, watch);
+			return false;
+		}
+		owners.splice(index, 1);
+		watch.owners.splice(0, watch.owners.length, ...owners.map((owner) => new WeakRef(owner)));
+	}
+	host.closeWatchIfUnowned(root, watch);
+	return true;
+}
+/** Close a watcher whose last session/panel owner is gone. */
+function closeWatchIfUnowned(host, root, watch) {
+	if (watch.panel || host.liveWatchOwners(watch).length > 0) return false;
+	watch.handle.close();
+	host.projectWatches.delete(root);
+	return true;
+}
+/** Active project for the current session, or the panel-wide last activation. */
+function activeProject(host) {
+	const session = currentSession();
+	if (session) {
+		host.rememberSession(session);
+		return host.sessionProjects.get(session);
+	}
+	return host.state.activeProject;
+}
+/** True when a live session or the panel hint still points at one scope. */
+function scopeInUse(host, scope) {
+	if (host.state.activeProject?.scope === scope) return true;
+	const check = (session) => session !== void 0 && host.sessionProjects.get(session)?.scope === scope;
+	for (const ref of host.sessionRefs.values()) if (check(ref.deref())) return true;
+	for (const stub of host.sessionStubs.values()) if (check(stub)) return true;
+	return false;
+}
+/** True when `candidate` is strictly below `root`. */
+function isDescendantPath(host, root, candidate) {
+	const rel = relative(resolve(root), resolve(candidate));
+	return rel.length > 0 && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute$1(rel);
+}
+/**
+* Map a caller directory to the watcher key. Watchers are keyed by the
+* canonical project root, while callers may still hold the subdirectory they
+* activated from.
+*/
+async function watchRootForRelease(host, cwd, fileName) {
+	const requested = resolve(cwd);
+	if (host.projectWatches.has(requested)) return requested;
+	const found = await host.discoverProject(requested, fileName);
+	if (found && host.projectWatches.has(found.root)) return found.root;
+	const active = host.activeProject();
+	if (active && host.sameProjectRoot(active.cwd, requested)) {
+		const activeRoot = dirname(active.file);
+		if (host.projectWatches.has(activeRoot)) return activeRoot;
+	}
+	return requested;
+}
+/**
+* Release the activating session's (or panel's) watchers that sit under a
+* newly activated root and no longer have a marker of their own. They were
+* installed before the root marker existed and observe the same ancestors, so
+* keeping them would let a later marker edit reactivate the parent after the
+* session moved elsewhere. A nested directory with its own marker is a
+* separate project and is kept.
+*/
+async function releaseSubsumedWatches(host, root, session, fileName) {
+	const marker = fileName ?? host.config.defaultProjectFile;
+	for (const key of Array.from(host.projectWatches.keys())) {
+		if (host.sameProjectRoot(key, root) || !host.isDescendantPath(root, key)) continue;
+		const found = await host.discoverProject(key, marker);
+		if (found && host.sameProjectRoot(found.root, key)) continue;
+		host.releaseWatchOwner(key, session ?? null);
+	}
+}
+function sameProjectRoot(host, left, right) {
+	return isWindowsPlatform() ? resolve(left).toLowerCase() === resolve(right).toLowerCase() : resolve(left) === resolve(right);
+}
+/** Rebind a marker change; `null` means the marker disappeared. */
+async function refreshProject(host, cwd, options) {
+	try {
+		if (!await host.discoverProject(cwd, options.fileName)) {
+			const active = host.activeProject();
+			if (active && host.sameProjectRoot(active.cwd, resolve(cwd))) await host.deactivateProject();
+			host.emit("env/projectMissing", { cwd: resolve(cwd) });
+			return null;
+		}
+		const result = await host.activateProject(cwd, {
+			fileName: options.fileName,
+			apply: options.apply !== false,
+			watch: false
+		});
+		host.emit("env/projectActivated", result.active);
+		return result.active;
+	} catch (error) {
+		host.emit("env/projectError", {
+			cwd: resolve(cwd),
+			message: error instanceof Error ? error.message : String(error)
+		});
 		return;
 	}
 }
-// src/service-contract.ts
-/** True for the session layer and every `session:<name>` node. */
-function isSessionScope(id) {
-	return id === "session" || id.startsWith("session:");
+// src/project.ts
+function slash(path) {
+	return path.replaceAll("\\", "/").replace(/\/+$/u, "");
 }
-/** Build the per-layer view used by the provenance panel. */
-function buildLayerChain(layers, key, reveal) {
-	const wanted = keyId(key);
-	const rows = layers.map(({ scope, entries }) => {
-		let best;
-		for (const entry of Object.values(entries)) {
-			if (keyId(entry.key) !== wanted) continue;
-			if (!best || entry.priority > best.priority || entry.priority === best.priority && entry.updatedAt > best.updatedAt) best = entry;
+/** Compile one glob pattern (`*`, `**`, `?`); all other regex characters are literal. */
+function globToRegExp(pattern, windows = process.platform === "win32") {
+	let source = "";
+	for (let index = 0; index < pattern.length; index += 1) {
+		const char = pattern[index];
+		if (char === "*") {
+			if (pattern[index + 1] === "*") {
+				index += 1;
+				if (pattern[index + 1] === "/") {
+					index += 1;
+					source += "(?:.*/)?";
+				} else source += ".*";
+			} else source += "[^/]*";
+			continue;
 		}
-		return {
-			scope,
-			entry: best
-		};
-	});
-	let lastMask = -1;
-	let lastPathReplace = -1;
-	for (let index = 0; index < rows.length; index += 1) {
-		const entry = rows[index]?.entry;
-		if (entry?.strategy === "mask") lastMask = index;
-		if (wanted === "PATH" && entry?.strategy === "replace") lastPathReplace = index;
+		if (char === "?") {
+			source += "[^/]";
+			continue;
+		}
+		source += char.replace(/[.+^${}()|[\]\\]/gu, "\\$&");
 	}
-	const isPath = wanted === "PATH";
-	const lastReset = Math.max(lastMask, lastPathReplace);
-	let winner = -1;
-	if (!isPath) for (let index = lastMask + 1; index < rows.length; index += 1) {
-		const entry = rows[index]?.entry;
-		if (entry && entry.strategy !== "mask") winner = index;
-	}
-	return rows.map(({ scope, entry }, index) => {
-		if (!entry) return {
-			scope,
-			present: false,
-			masked: false,
-			state: "absent"
-		};
-		const masked = entry.kind === "secret" && !reveal;
-		const state = entry.strategy === "mask" ? "masked" : index < lastReset ? "shadowed" : isPath ? entry.strategy === "replace" ? "winner" : "composed" : index === winner ? "winner" : "shadowed";
-		return {
-			scope,
-			present: true,
-			kind: entry.kind,
-			masked,
-			value: masked ? "****" : entry.value,
-			strategy: entry.strategy,
-			priority: entry.priority,
-			updatedAt: entry.updatedAt,
-			updatedBy: entry.updatedBy,
-			state
-		};
-	});
+	return new RegExp(`^${source}$`, windows ? "iu" : "u");
+}
+function isAbsolute(pattern) {
+	return pattern.startsWith("/") || /^[A-Za-z]:[\\/]/u.test(pattern);
 }
 /**
-* Shared change marker written after every durable commit. Hosts that keep the
-* state in a KV unit leave no `state.json` on disk; the panel still needs one
-* backend-agnostic file whose metadata says "re-read your models".
+* True when one project node matches the working directory.
+*
+* Windows paths are case-insensitive everywhere — the equality check, the
+* no-glob prefix check and glob matching — because the host may report a cwd
+* with different drive or directory casing than the bound origin. `windows`
+* stays injectable so both platforms are testable from either host.
 */
-const CHANGE_MARKER = ".dsh-env-change.json";
-/** Schemastery schema of {@link Config}. */
-const Config = Schema.object({
-	dataDir: Schema.string(),
-	storageBackend: Schema.string().default("json"),
-	defaultProjectFile: Schema.string().default(".dshenv.toml"),
-	planTtlMs: Schema.natural().default(6e5).volatile().description("Plan lifetime in milliseconds"),
-	maxSnapshots: Schema.natural().default(5).volatile().description("Snapshot files kept per scope"),
-	journalLimit: Schema.natural().default(1e3).volatile().description("Journal records kept in memory"),
-	journalMaxSegments: Schema.natural().default(50).volatile().description("Archived journal segments kept on disk"),
-	journalRetentionDays: Schema.natural().default(30).volatile().description("Journal archive retention in days (0 disables the age check)"),
-	journalFsync: Schema.boolean().default(false),
-	auditArchive: Schema.boolean().default(true).volatile().description("Append journal records to an independent monthly audit archive"),
-	allowSystemWrite: Schema.boolean().default(false),
-	activeProfile: Schema.string().volatile().description("Named profile inserted into scope chains"),
-	activeSession: Schema.string().volatile().description("Named session inserted into project chains"),
-	autoProjectActivation: Schema.boolean().default(true),
-	singleWriter: Schema.boolean().default(true)
-});
-// src/service.ts
-/** Engine API exposed as `ctx.envCore`. */
-var EnvService = class extends Service {
-	config;
-	store;
-	blobs;
-	/** Effective data directory. Public so the panel can watch the same files. */
-	dataDir;
-	state;
-	now;
-	initialized = false;
-	initPromise;
-	projectWatches = /* @__PURE__ */ new Map();
-	/**
-	* Session-local project pointers. `state.activeProject` remains the last
-	* activation for the panel and for callers without a session, but a tool
-	* call must never resolve `project` through another session's pointer.
-	*/
-	sessionProjects = /* @__PURE__ */ new WeakMap();
-	/**
-	* Live sessions by durable id, used by stateless panel HTTP requests. A
-	* `WeakRef` keeps a closed session collectable while its activation still
-	* owns a shared watcher or the panel hint.
-	*/
-	sessionRefs = /* @__PURE__ */ new Map();
-	/**
-	* Panel-only sessions that have no host object yet (or anymore). The stub
-	* is kept stable so two panel requests for the same session share one
-	* project pointer. The cap bounds memory from arbitrary header values.
-	*/
-	sessionStubs = /* @__PURE__ */ new Map();
-	/** Session that wrote the current global panel hint; not persisted. */
-	activeProjectOwner;
-	journalChecked = false;
-	journalDeletes = [];
-	/** Serialized append-only audit writes; serialization prevents interleaving. */
-	auditWrites = Promise.resolve();
-	/** Highest journal sequence confirmed present in the audit archive. */
-	auditArchivedSeq = 0;
-	/** Records not yet confirmed archived; kept in seq order for prefix retries. */
-	auditPending = [];
-	/** True once the startup watermark scan completed (or append is unavailable). */
-	auditRestored = false;
-	auditRetryTimer;
-	auditRetryAttempt = 0;
-	auditDisposed = false;
-	auditRetryMs;
-	/** Recent archive failures; advisory and bounded to avoid unbounded memory. */
-	auditErrors = [];
-	/** Session-only human opt-in for machine-wide writes; never persisted. */
-	machineWrite = false;
-	/** Commits that mutate the state document run one at a time. */
-	commits = new SerialQueue();
-	/** Cross-process single-writer lease; absent for injected stores and opt-out. */
-	ownerLease;
-	/** True when the service owns the medium and may emit the change marker. */
-	ownsStore;
-	/** Bounded operational diagnostics and append-only failure audit. */
-	diagnostics;
-	diagnosticSink;
-	initState = "starting";
-	initError;
-	markerWarned = false;
-	constructor(ctx, config, deps = {}) {
-		super(ctx, "envCore");
-		this.config = liveConfig(config);
-		this.now = deps.now ?? (() => /* @__PURE__ */ new Date());
-		this.auditRetryMs = typeof deps.auditRetryMs === "number" && Number.isFinite(deps.auditRetryMs) ? Math.max(1, Math.min(6e4, Math.trunc(deps.auditRetryMs))) : 5e3;
-		this.ownsStore = deps.store === void 0;
-		const dataDir = config.dataDir ?? defaultDataDir();
-		this.dataDir = dataDir;
-		this.store = deps.store ?? new FileStateStore(dataDir, { fsync: config.journalFsync });
-		this.blobs = this.store.blobs;
-		this.diagnosticSink = deps.store !== void 0 && deps.persistDiagnostics !== true ? void 0 : new FileDiagnosticSink(this.dataDir);
-		this.diagnostics = new CoreDiagnostics({
-			now: this.now,
-			getSink: () => this.diagnosticSink,
-			durable: config.journalFsync === true,
-			onEntry: (entry) => this.forwardDiagnostic(entry)
-		});
-		this.initPromise = this.init(deps.store !== void 0, config.storageBackend);
+function projectMatches(node, cwd, windows = process.platform === "win32") {
+	if (node.kind !== "project" || !node.origin) return false;
+	const fold = (value) => windows ? value.toLowerCase() : value;
+	const origin = fold(slash(node.origin));
+	const candidate = fold(slash(cwd));
+	if (candidate === origin) return true;
+	const globs = node.globs ?? [];
+	if (globs.length === 0) return candidate.startsWith(`${origin}/`);
+	return globs.some((pattern) => {
+		const normalized = slash(pattern);
+		if (isAbsolute(normalized)) return globToRegExp(normalized, windows).test(candidate);
+		return globToRegExp(`${origin}/${normalized}`, windows).test(candidate);
+	});
+}
+/** Deepest matching project scope for a directory, if any. */
+function matchProjectScope(state, cwd, windows = process.platform === "win32") {
+	return Object.values(state.scopes).filter((node) => projectMatches(node, cwd, windows)).sort((left, right) => (right.origin?.length ?? 0) - (left.origin?.length ?? 0))[0];
+}
+// src/project-file.ts
+/**
+* Minimal `.dshenv.toml` parser and nearest-marker discovery.
+*
+* Supported subset: `[project]` (`name`, `globs`) and `[env]` string entries.
+* Arrays must stay on one line. Unknown tables or keys are rejected instead of
+* being ignored, so a typo cannot silently change the effective environment.
+* @module dsh-env-core/project-file
+*/
+const KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/u;
+const MAX_FILE_BYTES = 65536;
+const MAX_GLOBS = 64;
+const MAX_ENV = 256;
+const MAX_PROJECT_NAME_CHARS = 128;
+function fail(file, line, message) {
+	throw new EnvError(ErrorCode.valueInvalid, `${file}:${line}: ${message}`);
+}
+/** Remove a trailing `#` comment while respecting both TOML quote styles. */
+function stripComment(line) {
+	let quote = "";
+	let escaped = false;
+	for (let index = 0; index < line.length; index += 1) {
+		const char = line[index];
+		if (quote === "\"") {
+			if (escaped) escaped = false;
+			else if (char === "\\") escaped = true;
+			else if (char === "\"") quote = "";
+			continue;
+		}
+		if (quote === "'") {
+			if (char === "'") quote = "";
+			continue;
+		}
+		if (char === "\"" || char === "'") {
+			quote = char;
+			continue;
+		}
+		if (char === "#") return line.slice(0, index);
 	}
-	/** Mirror normalized diagnostic events to the optional host logger. */
-	forwardDiagnostic(entry) {
-		const logger = this.ctx.logger;
-		const write = entry.level === "error" ? logger?.error : entry.level === "warn" ? logger?.warn : logger?.info;
-		if (typeof write !== "function") return;
-		const parts = [`dsh-env: ${entry.event}`];
-		if (entry.code) parts.push(`[${entry.code}]`);
-		if (entry.traceId) parts.push(`trace=${entry.traceId}`);
-		const head = parts.join(" ");
-		write.call(logger, entry.message ? `${head}: ${entry.message}` : head);
+	return line;
+}
+/** Split a single-line TOML array, keeping quoted commas intact. */
+function splitArray(body, file, line) {
+	const values = [];
+	let quote = "";
+	let escaped = false;
+	let start = 0;
+	for (let index = 0; index <= body.length; index += 1) {
+		const char = body[index];
+		if (quote === "\"") {
+			if (escaped) escaped = false;
+			else if (char === "\\") escaped = true;
+			else if (char === "\"") quote = "";
+			continue;
+		}
+		if (quote === "'") {
+			if (char === "'") quote = "";
+			continue;
+		}
+		if (char === "\"" || char === "'") {
+			quote = char;
+			continue;
+		}
+		if (char === "," || index === body.length) {
+			const item = body.slice(start, index).trim();
+			if (item.length > 0) values.push(item);
+			else if (body.trim().length > 0 && (index < body.length || !body.trimEnd().endsWith(","))) fail(file, line, "empty item in string array");
+			start = index + 1;
+		}
 	}
-	async init(hasExplicitStore, backendName) {
+	if (quote !== "") fail(file, line, "unterminated string in array");
+	return values;
+}
+function parseString(raw, file, line) {
+	const text = raw.trim();
+	if (text.startsWith("\"")) {
+		if (!text.endsWith("\"") || text.length < 2) fail(file, line, "unterminated double-quoted string");
 		try {
-			if (!hasExplicitStore && this.config.singleWriter !== false) this.ownerLease = await acquireDataDirOwner(this.dataDir);
-			if (!hasExplicitStore) {
-				const storage = this.ctx.get?.("storage");
-				if (storage) {
-					const kv = await openKvStore(storage, backendName, this.dataDir);
-					if (kv) {
-						this.store = kv;
-						this.blobs = kv.blobs;
-					}
-				}
-			}
-			this.state = await this.store.load();
-			await this.restoreAuditArchive();
-			let changed = this.purgeSessions();
-			if (this.prunePlans()) changed = true;
-			if (changed) {
-				await this.flushJournal();
-				await this.persist();
-			}
-			this.initialized = true;
-			this.initState = "ready";
-			this.diagnostics.record({
-				level: "info",
-				event: "core.ready",
-				source: "core"
-			});
-			this.diagnostics.pruneLogs();
-			this.diagnostics.pruneFailures();
-		} catch (error) {
-			const locked = isEnvError(error) && error.code === ErrorCode.stateLocked;
-			this.initState = locked ? "locked" : "failed";
-			const code = isEnvError(error) ? error.code : error?.code ?? "E_PROVIDER_FAILED";
-			this.initError = {
-				code: typeof code === "string" ? code : "E_PROVIDER_FAILED",
-				message: sanitizeDiagnosticText(error instanceof Error ? error.message : String(error), 240)
-			};
-			this.diagnostics.record({
-				level: locked ? "warn" : "error",
-				event: locked ? "core.locked" : "core.init_failed",
-				source: "core",
-				code: this.initError.code,
-				message: this.initError.message
-			});
-			const lease = this.ownerLease;
-			this.ownerLease = void 0;
-			await lease?.release();
-			throw error;
+			return JSON.parse(text);
+		} catch {
+			fail(file, line, "invalid escape sequence in string");
 		}
 	}
-	/** Drop plans whose TTL elapsed before this process started. */
-	prunePlans() {
-		const now = this.now().getTime();
-		let removed = false;
-		for (const [planId, plan] of Object.entries(this.state.plans)) {
-			const expires = Date.parse(plan.expiresAt);
-			if (Number.isFinite(expires) && expires < now) {
-				delete this.state.plans[planId];
-				removed = true;
-			}
+	if (text.startsWith("'")) {
+		if (!text.endsWith("'") || text.length < 2) fail(file, line, "unterminated single-quoted string");
+		const body = text.slice(1, -1);
+		if (body.includes("'")) fail(file, line, "unexpected characters after single-quoted string");
+		return body;
+	}
+	fail(file, line, "value must be a string or a single-line string array");
+}
+function parseArray(raw, file, line) {
+	const text = raw.trim();
+	if (!text.startsWith("[") || !text.endsWith("]")) fail(file, line, "array must start with [ and end with ] on the same line");
+	return splitArray(text.slice(1, -1), file, line).map((item) => parseString(item, file, line));
+}
+/** Parse one marker payload. `file` is used for diagnostics and root calculation. */
+function parseProjectFile(text, file = ".dshenv.toml") {
+	if (Buffer.byteLength(text, "utf8") > MAX_FILE_BYTES) throw new EnvError(ErrorCode.valueInvalid, `${file}: file exceeds ${MAX_FILE_BYTES} bytes`);
+	const absolute = isAbsolute$1(file) ? file : resolve(file);
+	const project = {};
+	const env = Object.create(null);
+	const tables = /* @__PURE__ */ new Set();
+	let table = "";
+	let tableLine = 0;
+	const lines = text.replace(/^\uFEFF/u, "").split(/\r?\n/u);
+	for (let index = 0; index < lines.length; index += 1) {
+		const line = index + 1;
+		const clean = stripComment(lines[index]).trim();
+		if (clean.length === 0) continue;
+		if (clean.startsWith("[")) {
+			const match = /^\[([A-Za-z][A-Za-z0-9_-]*)\]$/u.exec(clean);
+			if (!match) fail(absolute, line, "invalid table header");
+			const next = match[1];
+			if (next !== "project" && next !== "env") fail(absolute, line, `unsupported table: ${next}`);
+			if (tables.has(next)) fail(absolute, line, `duplicate table header: [${next}]`);
+			tables.add(next);
+			table = next;
+			tableLine = line;
+			continue;
 		}
-		return removed;
-	}
-	/** Active named scopes configured for this mount. */
-	activeScopes() {
-		return {
-			profile: this.config.activeProfile,
-			session: this.config.activeSession
-		};
-	}
-	/**
-	* Remember a DSH session object by its durable id. A resumed session can
-	* replace an older object with the same id; move the project pointer when
-	* the replacement has none, so the panel and the host keep one answer.
-	*/
-	rememberSession(session) {
-		const id = session.id;
-		if (typeof id !== "string" || id.length === 0) return;
-		const previous = this.sessionRefs.get(id)?.deref();
-		if (previous === session) return;
-		const stub = this.sessionStubs.get(id);
-		if (stub === session) return;
-		const source = previous ?? stub;
-		const pointer = source ? this.sessionProjects.get(source) : void 0;
-		this.sessionRefs.set(id, new WeakRef(session));
-		if (source && source !== session) {
-			if (pointer && !this.sessionProjects.has(session)) this.sessionProjects.set(session, pointer);
-			this.sessionProjects.delete(source);
-		}
-		this.sessionStubs.delete(id);
-	}
-	sessionFor(id) {
-		const ref = this.sessionRefs.get(id);
-		const live = ref?.deref();
-		if (live) return live;
-		if (ref) this.sessionRefs.delete(id);
-		const existing = this.sessionStubs.get(id);
-		if (existing) return existing;
-		const stub = Object.create(null);
-		Object.defineProperty(stub, "id", {
-			value: id,
-			enumerable: true
-		});
-		if (this.sessionStubs.size >= 128) {
-			const oldest = this.sessionStubs.keys().next().value;
-			const stale = this.sessionStubs.get(oldest);
-			this.sessionProjects.delete(stale);
-			this.sessionStubs.delete(oldest);
-		}
-		this.sessionStubs.set(id, stub);
-		return stub;
-	}
-	/**
-	* Run a stateless panel request under the session named by its URL. The
-	* id is only a lookup key: an unknown or stale id gets an empty session,
-	* never the global last activation.
-	*/
-	async runInSession(id, run) {
-		if (!id) return run();
-		return runWithSession(this.sessionFor(id), run);
-	}
-	/** Live owners of one watcher, pruning collected and duplicate references. */
-	liveWatchOwners(watch) {
-		const live = [];
-		let write = 0;
-		for (const ref of watch.owners) {
-			const owner = ref.deref();
-			if (!owner) continue;
-			live.push(owner);
-			watch.owners[write] = ref;
-			write += 1;
-		}
-		watch.owners.length = write;
-		return live;
-	}
-	addWatchOwner(watch, session) {
-		if (!session) {
-			watch.panel = true;
-			return;
-		}
-		if (!this.liveWatchOwners(watch).includes(session)) watch.owners.push(new WeakRef(session));
-	}
-	/**
-	* Release one session's (or the panel's) interest in a root. The watcher
-	* closes only when no session and no panel interest remain, so a panel
-	* deactivation can never stop a watcher another session still uses.
-	*/
-	releaseWatchOwner(root, session) {
-		const watch = this.projectWatches.get(root);
-		if (!watch) return false;
-		if (session === null) {
-			if (!watch.panel) {
-				this.closeWatchIfUnowned(root, watch);
-				return false;
-			}
-			watch.panel = false;
-		} else {
-			const owners = this.liveWatchOwners(watch);
-			const index = owners.indexOf(session);
-			if (index < 0) {
-				this.closeWatchIfUnowned(root, watch);
-				return false;
-			}
-			owners.splice(index, 1);
-			watch.owners.splice(0, watch.owners.length, ...owners.map((owner) => new WeakRef(owner)));
-		}
-		this.closeWatchIfUnowned(root, watch);
-		return true;
-	}
-	/** Close a watcher whose last session/panel owner is gone. */
-	closeWatchIfUnowned(root, watch) {
-		if (watch.panel || this.liveWatchOwners(watch).length > 0) return false;
-		watch.handle.close();
-		this.projectWatches.delete(root);
-		return true;
-	}
-	/** Active project for the current session, or the panel-wide last activation. */
-	activeProject() {
-		const session = currentSession();
-		if (session) {
-			this.rememberSession(session);
-			return this.sessionProjects.get(session);
-		}
-		return this.state.activeProject;
-	}
-	/** True when a live session or the panel hint still points at one scope. */
-	scopeInUse(scope) {
-		if (this.state.activeProject?.scope === scope) return true;
-		const check = (session) => session !== void 0 && this.sessionProjects.get(session)?.scope === scope;
-		for (const ref of this.sessionRefs.values()) if (check(ref.deref())) return true;
-		for (const stub of this.sessionStubs.values()) if (check(stub)) return true;
-		return false;
-	}
-	/** Resolve the public `project` alias against the active project marker. */
-	scopeId(scope) {
-		const session = currentSession();
-		if (session) {
-			this.rememberSession(session);
-			return resolveScopeId(this.state, scope, this.sessionProjects.get(session) ?? null);
-		}
-		return resolveScopeId(this.state, scope);
-	}
-	/**
-	* Session scopes are process-local by contract. Drop any that survived a
-	* previous process before the engine becomes visible.
-	*/
-	purgeSessions() {
-		let removed = false;
-		for (const [id, node] of Object.entries(this.state.scopes)) {
-			if (node.kind !== "session") continue;
-			delete this.state.scopes[id];
-			delete this.state.entries[id];
-			delete this.state.revisions[id];
-			delete this.state.ledgers[id];
-			for (const planId of Object.keys(this.state.plans)) if (this.state.plans[planId]?.scope === id) delete this.state.plans[planId];
-			for (const [ref, snapshot] of Object.entries(this.state.snapshots)) if (snapshot.scope === id) delete this.state.snapshots[ref];
-			removed = true;
-		}
-		const journal = this.state.journal.filter((record) => !isSessionScope(record.scope));
-		if (journal.length !== this.state.journal.length) {
-			this.state.journal = journal;
-			removed = true;
-		}
-		for (const [id, segment] of Object.entries(this.state.journalSegments ?? {})) {
-			if (!segment.records) continue;
-			const kept = segment.records.filter((record) => !isSessionScope(record.scope));
-			if (kept.length === segment.records.length) continue;
-			removed = true;
-			if (kept.length === 0) {
-				if (segment.file) this.journalDeletes.push(segment.file);
-				delete this.state.journalSegments?.[id];
+		const eq = clean.indexOf("=");
+		if (eq < 1) fail(absolute, line, "expected key = value");
+		const key = clean.slice(0, eq).trim();
+		const raw = clean.slice(eq + 1).trim();
+		if (raw.length === 0) fail(absolute, line, "missing value");
+		if (table === "project") {
+			if (key === "name") {
+				if (project.name !== void 0) fail(absolute, line, "duplicate key: name");
+				project.name = parseString(raw, absolute, line);
 				continue;
 			}
-			segment.records = kept;
-			segment.from = kept[0].seq;
-			segment.to = kept.at(-1).seq;
-			segment.count = kept.length;
-			if (segment.file) {
-				this.journalDeletes.push(segment.file);
-				delete segment.file;
+			if (key === "globs") {
+				if (project.globs !== void 0) fail(absolute, line, "duplicate key: globs");
+				const parsedGlobs = parseArray(raw, absolute, line);
+				if (parsedGlobs.some((item) => item.trim().length === 0)) fail(absolute, line, "globs entries must not be empty");
+				project.globs = parsedGlobs;
+				if (project.globs.length > MAX_GLOBS) fail(absolute, line, `globs exceeds ${MAX_GLOBS} entries`);
+				continue;
 			}
+			fail(absolute, line, `unsupported [project] key: ${key}`);
 		}
-		return removed;
-	}
-	/** Resolve after the state document is loaded. */
-	async ready() {
-		await this.initPromise;
-		if (!this.initialized) throw new EnvError(ErrorCode.stateInconsistent, "engine failed to initialize");
-		const sys = ensureScope(this.state, "sys");
-		sys.readOnly = !this.machineWriteAllowed();
-		this.validateJournal();
-	}
-	/**
-	* Values-free health snapshot that also works while initialization failed
-	* or the data directory is locked by another live host. Never awaits ready
-	* and never throws, so `/health` and diagnostics can report the failure mode.
-	*/
-	healthSnapshot() {
-		const summary = this.diagnostics.summary();
-		const auditErrors = this.auditErrors.map((message) => sanitizeDiagnosticText(message, 180));
-		const warnings = [];
-		if (this.initError) warnings.push(this.initError.message);
-		else if (this.initState === "starting") warnings.push("core initializing");
-		for (const message of auditErrors.slice(-3)) warnings.push(`audit archive: ${message}`);
-		for (const message of summary.logPersistence.recentErrors.slice(-2)) warnings.push(`diagnostic log: ${message}`);
-		for (const message of summary.failureAudit.recentErrors.slice(-2)) warnings.push(`failure audit: ${message}`);
-		let status = this.initState === "locked" ? "locked" : this.initState === "ready" ? "ok" : "degraded";
-		if (this.initState === "ready" && this.config.auditArchive !== false && (!this.auditRestored || this.auditPending.length > 0)) status = "degraded";
-		if (status === "ok" && this.auditErrors.length > 0) status = "degraded";
-		if (status === "ok" && (summary.logPersistence.errors > 0 || summary.failureAudit.errors > 0)) status = "degraded";
-		return {
-			status,
-			state: this.initState,
-			ready: this.initialized,
-			warnings,
-			...this.initError ? { error: { ...this.initError } } : {},
-			auditArchive: {
-				enabled: this.config.auditArchive !== false,
-				restored: this.auditRestored,
-				pending: this.auditPending.length,
-				errors: auditErrors.slice(-5)
-			},
-			diagnostics: summary
-		};
-	}
-	/** Record one operational diagnostic event without awaiting state readiness. */
-	recordDiagnostic(input) {
-		return this.diagnostics.record(input);
-	}
-	/**
-	* Record one rejected/failed operation in the bounded in-memory ring and
-	* append-only failure audit. Never requires `ready()` and never throws.
-	*/
-	recordFailure(input) {
-		return this.diagnostics.recordFailure(input);
-	}
-	/** Recent in-memory diagnostic entries (oldest first). */
-	recentDiagnostics(limit = 20) {
-		return this.diagnostics.recentLogs(limit);
-	}
-	/** Recent in-memory failure audit records (oldest first). */
-	recentFailures(limit = 20) {
-		return this.diagnostics.recentFailures(limit);
-	}
-	/** Wait for queued diagnostic/failure audit appends (tests and diagnostics). */
-	async flushDiagnostics() {
-		await this.diagnostics.flush();
-	}
-	/** Whether machine-level writes are allowed in this session (panel opt-in only). */
-	machineWriteAllowed() {
-		return this.machineWrite === true;
-	}
-	/** Whether the session-only panel opt-in is active. */
-	machineWriteEnabled() {
-		return this.machineWrite === true;
-	}
-	/**
-	* Toggle the session-only machine-write opt-in. The panel calls this only
-	* after an explicit human confirmation and elevation check; no tool exposes
-	* it, and restarting the process always returns to the default-off state.
-	*/
-	async setMachineWriteEnabled(enabled) {
-		await this.ready();
-		const next = enabled === true;
-		if (this.machineWrite !== next) {
-			this.machineWrite = next;
-			this.state.revisions["sys"] = (this.state.revisions["sys"] ?? 0) + 1;
-		}
-		const sys = ensureScope(this.state, "sys");
-		sys.readOnly = !this.machineWriteAllowed();
-		return { enabled: this.machineWrite };
-	}
-	stamp() {
-		return this.now().toISOString();
-	}
-	/** Session scopes are process-local: they never enter the persisted document. */
-	persistableState() {
-		const persistent = (id) => !isSessionScope(id);
-		const scopes = {};
-		for (const [id, node] of Object.entries(this.state.scopes)) if (persistent(id) && node.kind !== "session") scopes[id] = node;
-		const entries = {};
-		for (const [id, rows] of Object.entries(this.state.entries)) if (scopes[id]) entries[id] = rows;
-		const revisions = {};
-		for (const [id, revision] of Object.entries(this.state.revisions)) if (scopes[id]) revisions[id] = revision;
-		const ledgers = {};
-		for (const [id, ledger] of Object.entries(this.state.ledgers)) if (scopes[id]) ledgers[id] = ledger;
-		const plans = {};
-		for (const [id, plan] of Object.entries(this.state.plans)) if (persistent(plan.scope)) plans[id] = plan;
-		const snapshots = {};
-		for (const [ref, snapshot] of Object.entries(this.state.snapshots)) if (persistent(snapshot.scope)) snapshots[ref] = snapshot;
-		return {
-			...this.state,
-			scopes,
-			entries,
-			revisions,
-			ledgers,
-			plans,
-			snapshots,
-			journal: this.state.journal.filter((record) => persistent(record.scope))
-		};
-	}
-	/** Persist everything except session-local scopes. */
-	persist() {
-		return this.store.save(this.persistableState()).then(async () => {
-			this.queueAuditArchive();
-			await this.auditWrites;
-			if (!this.ownsStore) return;
+		if (table === "env") {
+			if (!KEY_RE.test(key)) fail(absolute, line, `invalid environment variable name: ${key}`);
+			if (key in env) fail(absolute, line, `duplicate environment variable: ${key}`);
+			if (Object.keys(env).length >= MAX_ENV) fail(absolute, line, `[env] exceeds ${MAX_ENV} entries`);
+			const parsed = parseString(raw, absolute, line);
 			try {
-				await writeFile(join(this.dataDir, CHANGE_MARKER), `${JSON.stringify({
-					seq: this.state.seq,
-					at: this.now().toISOString()
-				})}\n`);
+				env[key] = validateValue(parsed);
 			} catch (error) {
-				if (!this.markerWarned) {
-					this.markerWarned = true;
-					this.recordDiagnostic({
-						level: "warn",
-						event: "change_marker.write_failed",
-						source: "core",
-						message: sanitizeDiagnosticText(error instanceof Error ? error.message : String(error))
-					});
-				}
+				fail(absolute, line, error instanceof Error ? error.message : String(error));
 			}
-		});
-	}
-	get entries() {
-		return this.state.entries;
-	}
-	/** Current revision of one scope. */
-	async revision(scope) {
-		await this.ready();
-		const id = this.scopeId(scope);
-		ensureScope(this.state, id);
-		return this.state.revisions[id] ?? 0;
-	}
-	/** Known scopes. */
-	async listScopes() {
-		await this.ready();
-		return Object.values(this.state.scopes).sort((a, b) => a.id.localeCompare(b.id));
-	}
-	/**
-	* Register or update a project scope with a directory root and optional
-	* relative globs. The deepest matching root wins during resolution.
-	*/
-	async bindProject(name, origin, globs = []) {
-		await this.ready();
-		const id = normalizeScopeId(`project:${name}`);
-		const node = ensureScope(this.state, id);
-		node.origin = origin;
-		node.globs = globs.map((glob) => glob.trim()).filter((glob) => glob.length > 0);
-		node.label = name;
-		this.state.revisions[id] = (this.state.revisions[id] ?? 0) + 1;
-		await this.persist();
-		return structuredClone(node);
-	}
-	/** Project scopes with a registered directory root. */
-	async projects() {
-		await this.ready();
-		return Object.values(this.state.scopes).filter((node) => node.kind === "project" && node.origin).sort((left, right) => left.id.localeCompare(right.id)).map((node) => structuredClone(node));
-	}
-	/**
-	* Delete one project scope and its owned data. The active project and every
-	* live session pointer must be released first; otherwise a later marker
-	* event could resurrect a half-deleted scope. Existing entries require
-	* `force` so an accidental click cannot erase a project's variables.
-	*/
-	async removeProject(name, options = {}) {
-		await this.ready();
-		return this.commits.run(() => this.removeProjectEntries(name, options));
-	}
-	async removeProjectEntries(name, options) {
-		const id = normalizeScopeId(name.includes(":") ? name : `project:${name}`);
-		const node = this.state.scopes[id];
-		if (!node || node.kind !== "project") throw new EnvError(ErrorCode.scopeNotFound, `unknown project scope: ${id}`);
-		if (this.scopeInUse(id)) throw new EnvError(ErrorCode.stateInconsistent, `project ${id} is still active; run env_project deactivate first`);
-		const entries = Object.keys(this.state.entries[id] ?? {}).length;
-		if (entries > 0 && options.force !== true) throw new EnvError(ErrorCode.stateInconsistent, `project ${id} owns ${entries} entries; pass force to delete them`);
-		const origin = node.origin ? resolve(node.origin) : void 0;
-		const watch = origin ? this.projectWatches.get(origin) : void 0;
-		if (watch) {
-			const owners = this.liveWatchOwners(watch);
-			if (watch.panel || owners.length > 0) throw new EnvError(ErrorCode.stateInconsistent, `project ${id} still has an active watcher; run env_project deactivate first`);
+			continue;
 		}
-		const removedPlans = Object.entries(this.state.plans).filter(([, plan]) => plan.scope === id);
-		const removedSnapshots = Object.entries(this.state.snapshots).filter(([, snapshot]) => snapshot.scope === id);
-		const restore = {
-			node,
-			entries: this.state.entries[id],
-			revision: this.state.revisions[id],
-			ledger: this.state.ledgers[id]
-		};
-		for (const [planId] of removedPlans) delete this.state.plans[planId];
-		for (const [ref] of removedSnapshots) delete this.state.snapshots[ref];
-		delete this.state.scopes[id];
-		delete this.state.entries[id];
-		delete this.state.revisions[id];
-		delete this.state.ledgers[id];
+		fail(absolute, line, `key ${key} must be inside [project] or [env] (table opened at line ${tableLine})`);
+	}
+	const root = dirname(absolute);
+	const fallback = basename(root) || "project";
+	const name = (project.name ?? fallback).trim().replace(/[\\/:*?"<>|]+/gu, "-").replace(/\p{Cc}+/gu, "-").replace(/^-+|-+$/gu, "");
+	if (name.length === 0) fail(absolute, 1, "project name is empty after sanitizing");
+	if (name.length > MAX_PROJECT_NAME_CHARS) fail(absolute, 1, `project name exceeds ${MAX_PROJECT_NAME_CHARS} characters`);
+	return {
+		file: absolute,
+		root,
+		name,
+		globs: project.globs ?? [],
+		env: { ...env }
+	};
+}
+/** Find the nearest marker from `cwd` up to the filesystem root. */
+function discoverProjectFile(cwd, fileName = ".dshenv.toml", maxDepth = 32) {
+	let dir = resolve(cwd);
+	try {
+		if (statSync(dir).isFile()) dir = dirname(dir);
+	} catch {}
+	for (let depth = 0; depth <= maxDepth; depth += 1) {
+		const file = isAbsolute$1(fileName) ? fileName : join(dir, fileName);
+		let info;
 		try {
-			await this.persist();
-		} catch (error) {
-			this.state.scopes[id] = restore.node;
-			if (restore.entries) this.state.entries[id] = restore.entries;
-			if (restore.revision !== void 0) this.state.revisions[id] = restore.revision;
-			if (restore.ledger) this.state.ledgers[id] = restore.ledger;
-			for (const [planId, plan] of removedPlans) this.state.plans[planId] = plan;
-			for (const [ref, snapshot] of removedSnapshots) this.state.snapshots[ref] = snapshot;
-			try {
-				await this.persist();
-			} catch {}
-			throw new EnvError(ErrorCode.stateInconsistent, `project ${id} removal could not be saved: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+			info = statSync(file);
+		} catch {}
+		if (info?.isFile()) {
+			if (info.size > MAX_FILE_BYTES) throw new EnvError(ErrorCode.valueInvalid, `${file}: file exceeds ${MAX_FILE_BYTES} bytes`);
+			return parseProjectFile(readFileSync(file, "utf8"), file);
 		}
-		if (watch && origin) {
-			watch.handle.close();
-			this.projectWatches.delete(origin);
-		}
-		const warnings = [];
-		for (const [, snapshot] of removedSnapshots) try {
-			await this.blobs?.delete(this.snapshotBlob(snapshot));
-		} catch (error) {
-			warnings.push(`snapshot ${snapshot.ref} cleanup failed: ${error.message}`);
-		}
-		this.emit("env/projectRemoved", {
-			scope: id,
-			origin,
-			entries
-		});
-		return {
-			removed: true,
-			scope: id,
-			entries,
-			snapshots: removedSnapshots.length,
-			...warnings.length > 0 ? { warnings } : {}
-		};
+		const parent = dirname(dir);
+		if (parent === dir) break;
+		dir = parent;
 	}
-	/** Deepest project scope matching one working directory. */
-	async projectFor(cwd) {
-		await this.ready();
-		const match = matchProjectScope(this.state, cwd);
-		return match ? structuredClone(match) : void 0;
+}
+// src/core-service-project.ts
+var core_service_project_exports = /* @__PURE__ */ __exportAll({
+	bindProject: () => bindProject,
+	currentProject: () => currentProject,
+	discoverProject: () => discoverProject,
+	previewProjectActivation: () => previewProjectActivation,
+	projectFor: () => projectFor,
+	projects: () => projects,
+	removeProject: () => removeProject,
+	removeProjectEntries: () => removeProjectEntries
+});
+/**
+* Register or update a project scope with a directory root and optional
+* relative globs. The deepest matching root wins during resolution.
+*/
+async function bindProject(host, name, origin, globs = []) {
+	await host.ready();
+	const id = normalizeScopeId(`project:${name}`);
+	const node = ensureScope(host.state, id);
+	node.origin = origin;
+	node.globs = globs.map((glob) => glob.trim()).filter((glob) => glob.length > 0);
+	node.label = name;
+	host.state.revisions[id] = (host.state.revisions[id] ?? 0) + 1;
+	await host.persist();
+	return structuredClone(node);
+}
+/** Project scopes with a registered directory root. */
+async function projects(host) {
+	await host.ready();
+	return Object.values(host.state.scopes).filter((node) => node.kind === "project" && node.origin).sort((left, right) => left.id.localeCompare(right.id)).map((node) => structuredClone(node));
+}
+/**
+* Delete one project scope and its owned data. The active project and every
+* live session pointer must be released first; otherwise a later marker
+* event could resurrect a half-deleted scope. Existing entries require
+* `force` so an accidental click cannot erase a project's variables.
+*/
+async function removeProject(host, name, options = {}) {
+	await host.ready();
+	return host.commits.run(() => host.removeProjectEntries(name, options));
+}
+async function removeProjectEntries(host, name, options) {
+	const id = normalizeScopeId(name.includes(":") ? name : `project:${name}`);
+	const node = host.state.scopes[id];
+	if (!node || node.kind !== "project") throw new EnvError(ErrorCode.scopeNotFound, `unknown project scope: ${id}`);
+	if (host.scopeInUse(id)) throw new EnvError(ErrorCode.stateInconsistent, `project ${id} is still active; run env_project deactivate first`);
+	const entries = Object.keys(host.state.entries[id] ?? {}).length;
+	if (entries > 0 && options.force !== true) throw new EnvError(ErrorCode.stateInconsistent, `project ${id} owns ${entries} entries; pass force to delete them`);
+	const origin = node.origin ? resolve(node.origin) : void 0;
+	const watch = origin ? host.projectWatches.get(origin) : void 0;
+	if (watch) {
+		const owners = host.liveWatchOwners(watch);
+		if (watch.panel || owners.length > 0) throw new EnvError(ErrorCode.stateInconsistent, `project ${id} still has an active watcher; run env_project deactivate first`);
 	}
-	/** Read the nearest `.dshenv.toml` without changing state. */
-	async discoverProject(cwd, fileName = this.config.defaultProjectFile) {
-		await this.ready();
-		return discoverProjectFile(cwd, fileName);
+	const removedPlans = Object.entries(host.state.plans).filter(([, plan]) => plan.scope === id);
+	const removedSnapshots = Object.entries(host.state.snapshots).filter(([, snapshot]) => snapshot.scope === id);
+	const restore = {
+		node,
+		entries: host.state.entries[id],
+		revision: host.state.revisions[id],
+		ledger: host.state.ledgers[id]
+	};
+	for (const [planId] of removedPlans) delete host.state.plans[planId];
+	for (const [ref] of removedSnapshots) delete host.state.snapshots[ref];
+	delete host.state.scopes[id];
+	delete host.state.entries[id];
+	delete host.state.revisions[id];
+	delete host.state.ledgers[id];
+	try {
+		await host.persist();
+	} catch (error) {
+		host.state.scopes[id] = restore.node;
+		if (restore.entries) host.state.entries[id] = restore.entries;
+		if (restore.revision !== void 0) host.state.revisions[id] = restore.revision;
+		if (restore.ledger) host.state.ledgers[id] = restore.ledger;
+		for (const [planId, plan] of removedPlans) host.state.plans[planId] = plan;
+		for (const [ref, snapshot] of removedSnapshots) host.state.snapshots[ref] = snapshot;
+		try {
+			await host.persist();
+		} catch {}
+		throw new EnvError(ErrorCode.stateInconsistent, `project ${id} removal could not be saved: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
 	}
-	/**
-	* Describe what activating the nearest marker would change, without binding
-	* the project, writing entries, starting a watcher or touching
-	* `activeProject`. The panel uses this to show a diff before committing.
-	*/
-	async previewProjectActivation(cwd, options = {}) {
-		await this.ready();
-		const normalized = resolve(cwd);
-		const found = await this.discoverProject(normalized, options.fileName);
-		if (!found) return {
-			cwd: normalized,
-			found: false,
-			bound: false,
-			active: false,
-			managed: [],
-			set: [],
-			unset: [],
-			manual: 0
-		};
-		const scopeId = normalizeScopeId(`project:${found.name}`);
-		const existing = this.state.scopes[scopeId];
-		const entries = this.state.entries[scopeId] ?? {};
-		const entryIds = new Set(Object.keys(entries).map((key) => keyId(key)));
-		const managed = existing?.managed ? [...existing.managed] : Object.values(entries).filter((entry) => entry.updatedBy === "project-file").map((entry) => entry.key);
-		const managedIds = new Set(managed.map((key) => keyId(key)));
-		const nextIds = new Set(Object.keys(found.env).map((key) => keyId(key)));
-		const unset = managed.filter((key) => !nextIds.has(keyId(key)));
-		const set = Object.keys(found.env).map((key) => ({
-			key,
-			value: found.env[key],
-			action: entryIds.has(keyId(key)) ? "update" : "add"
-		}));
-		const manual = Object.values(entries).filter((entry) => !managedIds.has(keyId(entry.key)) && !nextIds.has(keyId(entry.key))).length;
-		let conflict;
-		if (existing?.origin && !this.sameProjectRoot(existing.origin, found.root)) conflict = `project:${found.name} is already bound to ${existing.origin}; change [project].name in ${found.file}`;
-		return {
-			cwd: normalized,
-			found: true,
-			file: found.file,
-			root: found.root,
-			name: found.name,
-			scope: scopeId,
-			globs: found.globs,
-			env: { ...found.env },
-			bound: Boolean(existing),
-			active: this.activeProject()?.scope === scopeId,
-			conflict,
-			managed,
-			set,
-			unset,
-			manual
-		};
+	if (watch && origin) {
+		watch.handle.close();
+		host.projectWatches.delete(origin);
 	}
-	/**
-	* Bind the scope described by the nearest marker and copy its `[env]` entries
-	* into the project scope. Only project configuration is written; the OS is
-	* not touched. `apply:false` returns the plan without committing it.
-	*/
-	async activateProject(cwd, options = {}) {
-		await this.ready();
-		const found = await this.discoverProject(cwd, options.fileName);
-		if (!found) throw new EnvError(ErrorCode.valueInvalid, `no ${options.fileName ?? this.config.defaultProjectFile} found from ${cwd}`);
-		const scopeId = normalizeScopeId(`project:${found.name}`);
-		const existing = this.state.scopes[scopeId];
-		const sameOrigin = existing?.origin && (isWindowsPlatform() ? resolve(existing.origin).toLowerCase() === found.root.toLowerCase() : resolve(existing.origin) === found.root);
-		if (existing?.origin && !sameOrigin) throw new EnvError(ErrorCode.stateInconsistent, `project:${found.name} is already bound to ${existing.origin}; change [project].name in ${found.file}`);
-		const node = await this.bindProject(found.name, found.root, found.globs);
-		let plan;
-		let applied;
-		const enabled = Object.keys(found.env);
-		const previousManaged = existing?.managed ?? Object.values(this.state.entries[scopeId] ?? {}).filter((entry) => entry.updatedBy === "project-file").map((entry) => entry.key);
-		const nextIds = new Set(enabled.map((key) => keyId(key)));
-		const stale = previousManaged.filter((key) => !nextIds.has(keyId(key)));
-		const ops = [...enabled.map((key) => ({
-			op: "set",
-			entry: createEntry(key, found.env[key], {
-				actor: "project-file",
-				kind: keyId(key) === "PATH" ? "path" : void 0,
-				strategy: keyId(key) === "PATH" ? "replace" : void 0
-			})
-		})), ...stale.map((key) => ({
-			op: "unset",
-			key,
-			exact: true
-		}))];
-		if (ops.length > 0) {
-			plan = await this.planOps(node.id, ops, "project-file");
-			if (options.apply !== false) applied = await this.apply(plan.id, "project-file");
-		}
-		if (options.apply !== false) {
-			const stored = ensureScope(this.state, node.id);
-			stored.managed = enabled;
-			await this.persist();
-		}
-		const active = {
-			scope: node.id,
-			file: found.file,
-			cwd: resolve(cwd),
-			activatedAt: this.now().toISOString()
-		};
-		const session = currentSession();
-		if (session) this.rememberSession(session);
-		const previous = session ? this.sessionProjects.get(session) : this.state.activeProject;
-		if (previous && !this.sameProjectRoot(dirname(previous.file), found.root)) {
-			const previousRoot = dirname(previous.file);
-			this.releaseWatchOwner(this.projectWatches.has(previousRoot) ? previousRoot : previous.cwd, session ?? null);
-		}
-		if (session) this.sessionProjects.set(session, structuredClone(active));
-		this.state.activeProject = active;
-		this.activeProjectOwner = session ? new WeakRef(session) : void 0;
-		await this.persist();
-		if (options.watch !== false) {
-			await this.watchProject(found.root, {
-				fileName: options.fileName,
-				apply: options.apply !== false
+	const warnings = [];
+	for (const [, snapshot] of removedSnapshots) try {
+		await host.blobs?.delete(host.snapshotBlob(snapshot));
+	} catch (error) {
+		warnings.push(`snapshot ${snapshot.ref} cleanup failed: ${error.message}`);
+	}
+	host.emit("env/projectRemoved", {
+		scope: id,
+		origin,
+		entries
+	});
+	return {
+		removed: true,
+		scope: id,
+		entries,
+		snapshots: removedSnapshots.length,
+		...warnings.length > 0 ? { warnings } : {}
+	};
+}
+/** Deepest project scope matching one working directory. */
+async function projectFor(host, cwd) {
+	await host.ready();
+	const match = matchProjectScope(host.state, cwd);
+	return match ? structuredClone(match) : void 0;
+}
+/** Read the nearest `.dshenv.toml` without changing state. */
+async function discoverProject(host, cwd, fileName = host.config.defaultProjectFile) {
+	await host.ready();
+	return discoverProjectFile(cwd, fileName);
+}
+/**
+* Describe what activating the nearest marker would change, without binding
+* the project, writing entries, starting a watcher or touching
+* `activeProject`. The panel uses this to show a diff before committing.
+*/
+async function previewProjectActivation(host, cwd, options = {}) {
+	await host.ready();
+	const normalized = resolve(cwd);
+	const found = await host.discoverProject(normalized, options.fileName);
+	if (!found) return {
+		cwd: normalized,
+		found: false,
+		bound: false,
+		active: false,
+		managed: [],
+		set: [],
+		unset: [],
+		manual: 0
+	};
+	const scopeId = normalizeScopeId(`project:${found.name}`);
+	const existing = host.state.scopes[scopeId];
+	const entries = host.state.entries[scopeId] ?? {};
+	const entryIds = new Set(Object.keys(entries).map((key) => keyId(key)));
+	const managed = existing?.managed ? [...existing.managed] : Object.values(entries).filter((entry) => entry.updatedBy === "project-file").map((entry) => entry.key);
+	const managedIds = new Set(managed.map((key) => keyId(key)));
+	const nextIds = new Set(Object.keys(found.env).map((key) => keyId(key)));
+	const unset = managed.filter((key) => !nextIds.has(keyId(key)));
+	const set = Object.keys(found.env).map((key) => ({
+		key,
+		value: found.env[key],
+		action: entryIds.has(keyId(key)) ? "update" : "add"
+	}));
+	const manual = Object.values(entries).filter((entry) => !managedIds.has(keyId(entry.key)) && !nextIds.has(keyId(entry.key))).length;
+	let conflict;
+	if (existing?.origin && !host.sameProjectRoot(existing.origin, found.root)) conflict = `project:${found.name} is already bound to ${existing.origin}; change [project].name in ${found.file}`;
+	return {
+		cwd: normalized,
+		found: true,
+		file: found.file,
+		root: found.root,
+		name: found.name,
+		scope: scopeId,
+		globs: found.globs,
+		env: { ...found.env },
+		bound: Boolean(existing),
+		active: host.activeProject()?.scope === scopeId,
+		conflict,
+		managed,
+		set,
+		unset,
+		manual
+	};
+}
+/** Last project activated from a marker file. */
+async function currentProject(host) {
+	await host.ready();
+	const active = host.activeProject();
+	if (!active) return {};
+	const node = host.state.scopes[active.scope];
+	const file = await host.discoverProject(active.cwd);
+	return {
+		active: structuredClone(active),
+		project: node ? structuredClone(node) : void 0,
+		file
+	};
+}
+// src/project-watch.ts
+/**
+* Watch the marker files that can change a project scope.
+*
+* A project can be entered by changing the working directory, but the host
+* does not expose that event to plugins. Watching every ancestor directory for
+* `.dshenv.toml` create/change events is portable and covers the common case:
+* the marker is edited or added while the panel is open.
+* @module dsh-env-core/project-watch
+*/
+function markerName(fileName) {
+	return fileName && !isAbsolute$1(fileName) ? fileName : ".dshenv.toml";
+}
+function markerMatches(fileName, marker) {
+	if (fileName === null) return true;
+	return String(fileName) === marker;
+}
+/**
+* Watch `cwd` and its ancestors for marker changes. Missing directories are
+* skipped instead of failing the caller: a project may be activated from a
+* path that is about to be created.
+*/
+function watchProjectDirs(cwd, options) {
+	const root = resolve(cwd);
+	const marker = markerName(options.fileName);
+	const maxDepth = Math.max(0, options.maxDepth ?? 32);
+	const debounceMs = Math.max(0, options.debounceMs ?? 250);
+	const watchers = [];
+	const directories = [];
+	const watchFactory = options.watchFactory ?? ((dir, listener) => watch(dir, { persistent: false }, listener));
+	let timer;
+	let closed = false;
+	const schedule = () => {
+		if (closed) return;
+		if (timer !== void 0) clearTimeout(timer);
+		timer = setTimeout(() => {
+			timer = void 0;
+			if (!closed) options.onChange(root);
+		}, debounceMs);
+		timer.unref?.();
+	};
+	let dir = root;
+	for (let depth = 0; depth <= maxDepth; depth += 1) {
+		try {
+			const watcher = watchFactory(dir, (_event, fileName) => {
+				if (markerMatches(fileName, marker)) schedule();
 			});
-			await this.releaseSubsumedWatches(found.root, session, options.fileName);
-		}
-		return {
-			project: structuredClone(node),
-			file: found,
-			plan,
-			applied,
-			active
-		};
+			watcher.on("error", () => {});
+			watcher.unref?.();
+			watchers.push(watcher);
+			directories.push(dir);
+		} catch {}
+		const parent = dirname(dir);
+		if (parent === dir) break;
+		dir = parent;
 	}
-	/**
-	* Watch the activated marker and its ancestors. The callback re-reads the
-	* nearest marker, rebinds the project and applies its `[env]` entries. This
-	* is the portable substitute for a host cwd event: a marker edit is visible
-	* while the panel stays open, and a newly created marker is picked up from
-	* any watched parent.
-	*/
-	async watchProject(cwd, options = {}) {
-		await this.ready();
-		const requested = resolve(cwd);
-		const fileName = options.fileName ?? this.config.defaultProjectFile;
-		const found = await this.discoverProject(requested, fileName);
-		const root = found?.root ?? requested;
-		const session = currentSession();
-		if (session) this.rememberSession(session);
-		const existing = this.projectWatches.get(root);
-		if (existing) {
-			this.addWatchOwner(existing, session ?? null);
-			return {
-				cwd: root,
-				file: found,
-				root: found?.root,
-				watching: true,
-				directories: [...existing.handle.directories],
-				reused: true
-			};
-		}
-		let watch;
-		const handle = watchProjectDirs(root, {
-			fileName,
-			debounceMs: options.debounceMs,
-			onChange: (changed) => {
-				const owners = this.liveWatchOwners(watch);
-				if (!watch.panel && owners.length === 0) {
-					watch.handle.close();
-					this.projectWatches.delete(root);
-					return;
-				}
-				const primary = owners[0];
-				const refresh = async () => {
-					const active = await this.refreshProject(changed, {
-						fileName,
-						apply: options.apply !== false
-					});
-					if (active === null) for (const owner of owners) await runWithSession(owner, () => this.deactivateProject());
-					else if (active) {
-						for (const owner of owners) if (this.sessionProjects.has(owner)) this.sessionProjects.set(owner, structuredClone(active));
-					}
-				};
-				primary ? runWithSession(primary, refresh) : refresh();
+	return {
+		cwd: root,
+		directories,
+		close() {
+			if (closed) return;
+			closed = true;
+			if (timer !== void 0) {
+				clearTimeout(timer);
+				timer = void 0;
 			}
+			for (const watcher of watchers) try {
+				watcher.close();
+			} catch {}
+			watchers.length = 0;
+		}
+	};
+}
+// src/core-service-projectactivation.ts
+var core_service_projectactivation_exports = /* @__PURE__ */ __exportAll({
+	activateProject: () => activateProject,
+	deactivateProject: () => deactivateProject,
+	syncProjectDirectory: () => syncProjectDirectory,
+	unwatchProject: () => unwatchProject,
+	watchProject: () => watchProject
+});
+/**
+* Bind the scope described by the nearest marker and copy its `[env]` entries
+* into the project scope. Only project configuration is written; the OS is
+* not touched. `apply:false` returns the plan without committing it.
+*/
+async function activateProject(host, cwd, options = {}) {
+	await host.ready();
+	const found = await host.discoverProject(cwd, options.fileName);
+	if (!found) throw new EnvError(ErrorCode.valueInvalid, `no ${options.fileName ?? host.config.defaultProjectFile} found from ${cwd}`);
+	const scopeId = normalizeScopeId(`project:${found.name}`);
+	const existing = host.state.scopes[scopeId];
+	const sameOrigin = existing?.origin && (isWindowsPlatform() ? resolve(existing.origin).toLowerCase() === found.root.toLowerCase() : resolve(existing.origin) === found.root);
+	if (existing?.origin && !sameOrigin) throw new EnvError(ErrorCode.stateInconsistent, `project:${found.name} is already bound to ${existing.origin}; change [project].name in ${found.file}`);
+	const node = await host.bindProject(found.name, found.root, found.globs);
+	let plan;
+	let applied;
+	const enabled = Object.keys(found.env);
+	const previousManaged = existing?.managed ?? Object.values(host.state.entries[scopeId] ?? {}).filter((entry) => entry.updatedBy === "project-file").map((entry) => entry.key);
+	const nextIds = new Set(enabled.map((key) => keyId(key)));
+	const stale = previousManaged.filter((key) => !nextIds.has(keyId(key)));
+	const ops = [...enabled.map((key) => ({
+		op: "set",
+		entry: createEntry(key, found.env[key], {
+			actor: "project-file",
+			kind: keyId(key) === "PATH" ? "path" : void 0,
+			strategy: keyId(key) === "PATH" ? "replace" : void 0
+		})
+	})), ...stale.map((key) => ({
+		op: "unset",
+		key,
+		exact: true
+	}))];
+	if (ops.length > 0) {
+		plan = await host.planOps(node.id, ops, "project-file");
+		if (options.apply !== false) applied = await host.apply(plan.id, "project-file");
+	}
+	if (options.apply !== false) {
+		const stored = ensureScope(host.state, node.id);
+		stored.managed = enabled;
+		await host.persist();
+	}
+	const active = {
+		scope: node.id,
+		file: found.file,
+		cwd: resolve(cwd),
+		activatedAt: host.now().toISOString()
+	};
+	const session = currentSession();
+	if (session) host.rememberSession(session);
+	const previous = session ? host.sessionProjects.get(session) : host.state.activeProject;
+	if (previous && !host.sameProjectRoot(dirname(previous.file), found.root)) {
+		const previousRoot = dirname(previous.file);
+		host.releaseWatchOwner(host.projectWatches.has(previousRoot) ? previousRoot : previous.cwd, session ?? null);
+	}
+	if (session) host.sessionProjects.set(session, structuredClone(active));
+	host.state.activeProject = active;
+	host.activeProjectOwner = session ? new WeakRef(session) : void 0;
+	await host.persist();
+	if (options.watch !== false) {
+		await host.watchProject(found.root, {
+			fileName: options.fileName,
+			apply: options.apply !== false
 		});
-		watch = {
-			handle,
-			owners: [],
-			panel: false
-		};
-		this.addWatchOwner(watch, session ?? null);
-		this.projectWatches.set(root, watch);
+		await host.releaseSubsumedWatches(found.root, session, options.fileName);
+	}
+	return {
+		project: structuredClone(node),
+		file: found,
+		plan,
+		applied,
+		active
+	};
+}
+/**
+* Watch the activated marker and its ancestors. The callback re-reads the
+* nearest marker, rebinds the project and applies its `[env]` entries. This
+* is the portable substitute for a host cwd event: a marker edit is visible
+* while the panel stays open, and a newly created marker is picked up from
+* any watched parent.
+*/
+async function watchProject(host, cwd, options = {}) {
+	await host.ready();
+	const requested = resolve(cwd);
+	const fileName = options.fileName ?? host.config.defaultProjectFile;
+	const found = await host.discoverProject(requested, fileName);
+	const root = found?.root ?? requested;
+	const session = currentSession();
+	if (session) host.rememberSession(session);
+	const existing = host.projectWatches.get(root);
+	if (existing) {
+		host.addWatchOwner(existing, session ?? null);
 		return {
 			cwd: root,
 			file: found,
 			root: found?.root,
 			watching: true,
-			directories: [...handle.directories],
-			reused: false
+			directories: [...existing.handle.directories],
+			reused: true
 		};
 	}
-	/**
-	* Release the activating session's (or panel's) watchers that sit under a
-	* newly activated root and no longer have a marker of their own. They were
-	* installed before the root marker existed and observe the same ancestors, so
-	* keeping them would let a later marker edit reactivate the parent after the
-	* session moved elsewhere. A nested directory with its own marker is a
-	* separate project and is kept.
-	*/
-	async releaseSubsumedWatches(root, session, fileName) {
-		const marker = fileName ?? this.config.defaultProjectFile;
-		for (const key of Array.from(this.projectWatches.keys())) {
-			if (this.sameProjectRoot(key, root) || !this.isDescendantPath(root, key)) continue;
-			const found = await this.discoverProject(key, marker);
-			if (found && this.sameProjectRoot(found.root, key)) continue;
-			this.releaseWatchOwner(key, session ?? null);
-		}
-	}
-	/** True when `candidate` is strictly below `root`. */
-	isDescendantPath(root, candidate) {
-		const rel = relative(resolve(root), resolve(candidate));
-		return rel.length > 0 && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute$1(rel);
-	}
-	/**
-	* Map a caller directory to the watcher key. Watchers are keyed by the
-	* canonical project root, while callers may still hold the subdirectory they
-	* activated from.
-	*/
-	async watchRootForRelease(cwd, fileName) {
-		const requested = resolve(cwd);
-		if (this.projectWatches.has(requested)) return requested;
-		const found = await this.discoverProject(requested, fileName);
-		if (found && this.projectWatches.has(found.root)) return found.root;
-		const active = this.activeProject();
-		if (active && this.sameProjectRoot(active.cwd, requested)) {
-			const activeRoot = dirname(active.file);
-			if (this.projectWatches.has(activeRoot)) return activeRoot;
-		}
-		return requested;
-	}
-	/**
-	* Release this session's watch interest. A no-session call releases only
-	* the panel slot, so it cannot stop a watcher a host session still uses.
-	*/
-	async unwatchProject(cwd) {
-		await this.ready();
-		const root = await this.watchRootForRelease(cwd, this.config.defaultProjectFile);
-		const session = currentSession();
-		const removed = this.releaseWatchOwner(root, session ?? null);
-		return {
-			cwd: root,
-			watching: this.projectWatches.has(root),
-			removed
-		};
-	}
-	/** Clear the active project without deleting its scope or entries. */
-	async deactivateProject() {
-		await this.ready();
-		const session = currentSession();
-		if (session) {
-			this.rememberSession(session);
-			const own = this.sessionProjects.get(session);
-			if (!own) return false;
-			await this.unwatchProject(own.cwd);
-			this.sessionProjects.delete(session);
-			if (this.activeProjectOwner?.deref() === session) {
-				delete this.state.activeProject;
-				this.activeProjectOwner = void 0;
-				await this.persist();
+	let watch;
+	const handle = watchProjectDirs(root, {
+		fileName,
+		debounceMs: options.debounceMs,
+		onChange: (changed) => {
+			const owners = host.liveWatchOwners(watch);
+			if (!watch.panel && owners.length === 0) {
+				watch.handle.close();
+				host.projectWatches.delete(root);
+				return;
 			}
-			return true;
+			const primary = owners[0];
+			const refresh = async () => {
+				const active = await host.refreshProject(changed, {
+					fileName,
+					apply: options.apply !== false
+				});
+				if (active === null) for (const owner of owners) await runWithSession(owner, () => host.deactivateProject());
+				else if (active) {
+					for (const owner of owners) if (host.sessionProjects.has(owner)) host.sessionProjects.set(owner, structuredClone(active));
+				}
+			};
+			primary ? runWithSession(primary, refresh) : refresh();
 		}
-		const active = this.state.activeProject;
-		if (!active) return false;
-		await this.unwatchProject(active.cwd);
-		delete this.state.activeProject;
-		this.activeProjectOwner = void 0;
-		await this.persist();
+	});
+	watch = {
+		handle,
+		owners: [],
+		panel: false
+	};
+	host.addWatchOwner(watch, session ?? null);
+	host.projectWatches.set(root, watch);
+	return {
+		cwd: root,
+		file: found,
+		root: found?.root,
+		watching: true,
+		directories: [...handle.directories],
+		reused: false
+	};
+}
+/**
+* Release this session's watch interest. A no-session call releases only
+* the panel slot, so it cannot stop a watcher a host session still uses.
+*/
+async function unwatchProject(host, cwd) {
+	await host.ready();
+	const root = await host.watchRootForRelease(cwd, host.config.defaultProjectFile);
+	const session = currentSession();
+	const removed = host.releaseWatchOwner(root, session ?? null);
+	return {
+		cwd: root,
+		watching: host.projectWatches.has(root),
+		removed
+	};
+}
+/** Clear the active project without deleting its scope or entries. */
+async function deactivateProject(host) {
+	await host.ready();
+	const session = currentSession();
+	if (session) {
+		host.rememberSession(session);
+		const own = host.sessionProjects.get(session);
+		if (!own) return false;
+		await host.unwatchProject(own.cwd);
+		host.sessionProjects.delete(session);
+		if (host.activeProjectOwner?.deref() === session) {
+			delete host.state.activeProject;
+			host.activeProjectOwner = void 0;
+			await host.persist();
+		}
 		return true;
 	}
-	/**
-	* Align the active project with one host working directory. A marker found
-	* from `cwd` activates the project; leaving every marker clears the active
-	* project while keeping the project scope for later reuse. This method never
-	* throws for a missing marker, so a host pre-step hook can call it directly.
-	*/
-	async syncProjectDirectory(cwd, options = {}) {
-		await this.ready();
-		const normalized = resolve(cwd);
-		const found = await this.discoverProject(normalized, options.fileName);
-		const active = this.activeProject();
-		if (!found) {
-			if (!active) return {
-				action: "none",
-				cwd: normalized
-			};
-			await this.deactivateProject();
-			return {
-				action: "deactivated",
-				cwd: normalized,
-				previous: structuredClone(active)
-			};
-		}
-		if (active && this.sameProjectRoot(dirname(active.file), found.root)) return {
-			action: "unchanged",
-			cwd: normalized,
-			active: structuredClone(active),
-			file: found
+	const active = host.state.activeProject;
+	if (!active) return false;
+	await host.unwatchProject(active.cwd);
+	delete host.state.activeProject;
+	host.activeProjectOwner = void 0;
+	await host.persist();
+	return true;
+}
+/**
+* Align the active project with one host working directory. A marker found
+* from `cwd` activates the project; leaving every marker clears the active
+* project while keeping the project scope for later reuse. This method never
+* throws for a missing marker, so a host pre-step hook can call it directly.
+*/
+async function syncProjectDirectory(host, cwd, options = {}) {
+	await host.ready();
+	const normalized = resolve(cwd);
+	const found = await host.discoverProject(normalized, options.fileName);
+	const active = host.activeProject();
+	if (!found) {
+		if (!active) return {
+			action: "none",
+			cwd: normalized
 		};
-		const result = await this.activateProject(normalized, {
-			fileName: options.fileName,
-			apply: options.apply !== false,
-			watch: options.watch !== false
+		await host.deactivateProject();
+		return {
+			action: "deactivated",
+			cwd: normalized,
+			previous: structuredClone(active)
+		};
+	}
+	if (active && host.sameProjectRoot(dirname(active.file), found.root)) return {
+		action: "unchanged",
+		cwd: normalized,
+		active: structuredClone(active),
+		file: found
+	};
+	const result = await host.activateProject(normalized, {
+		fileName: options.fileName,
+		apply: options.apply !== false,
+		watch: options.watch !== false
+	});
+	return {
+		action: "activated",
+		cwd: normalized,
+		active: result.active,
+		file: result.file
+	};
+}
+// src/diagnose.ts
+/** Inspect one scope for the four supported conflict classes. */
+function diagnoseScope(state, scope, active = {}, windows = process.platform === "win32") {
+	const diagnostics = [];
+	const chain = scopeChain(state, scope, active);
+	const seen = /* @__PURE__ */ new Map();
+	for (const node of chain) {
+		const entries = state.entries[node.id] ?? {};
+		const local = /* @__PURE__ */ new Map();
+		for (const entry of Object.values(entries)) {
+			const id = keyId(entry.key, windows);
+			if (local.has(id)) diagnostics.push({
+				code: "C_amb",
+				legacyCode: "C_case",
+				severity: "error",
+				scope: node.id,
+				key: entry.key,
+				message: `duplicate key differing only by case in ${node.id}: ${local.get(id)} / ${entry.key}`,
+				fix: "keep one spelling and remove the other"
+			});
+			local.set(id, entry.key);
+			const list = seen.get(id) ?? [];
+			list.push({
+				key: entry.key,
+				scope: node.id,
+				value: entry.value,
+				strategy: entry.strategy
+			});
+			seen.set(id, list);
+		}
+	}
+	const pathKey = keyId("PATH", windows);
+	for (const [id, list] of seen) {
+		if (id === pathKey) continue;
+		let lastMask = -1;
+		for (const [index, item] of list.entries()) if (item.strategy === "mask") lastMask = index;
+		const contributing = list.slice(lastMask + 1).filter((item) => item.strategy !== "mask");
+		const scopes = new Set(contributing.map((item) => item.scope));
+		if (scopes.size < 2) continue;
+		if (new Set(contributing.map((item) => item.value)).size <= 1) continue;
+		const last = contributing[contributing.length - 1];
+		diagnostics.push({
+			code: "C_shadow",
+			severity: "info",
+			scope,
+			key: last.key,
+			message: `${last.key} is defined in ${scopes.size} scopes; ${last.scope} wins`,
+			fix: "remove the weaker definition when it is no longer needed"
 		});
-		return {
-			action: "activated",
-			cwd: normalized,
-			active: result.active,
-			file: result.file
-		};
 	}
-	sameProjectRoot(left, right) {
-		return isWindowsPlatform() ? resolve(left).toLowerCase() === resolve(right).toLowerCase() : resolve(left) === resolve(right);
-	}
-	/** Rebind a marker change; `null` means the marker disappeared. */
-	async refreshProject(cwd, options) {
-		try {
-			if (!await this.discoverProject(cwd, options.fileName)) {
-				const active = this.activeProject();
-				if (active && this.sameProjectRoot(active.cwd, resolve(cwd))) await this.deactivateProject();
-				this.emit("env/projectMissing", { cwd: resolve(cwd) });
-				return null;
-			}
-			const result = await this.activateProject(cwd, {
-				fileName: options.fileName,
-				apply: options.apply !== false,
-				watch: false
-			});
-			this.emit("env/projectActivated", result.active);
-			return result.active;
-		} catch (error) {
-			this.emit("env/projectError", {
-				cwd: resolve(cwd),
-				message: error instanceof Error ? error.message : String(error)
-			});
-			return;
+	const pathList = seen.get(pathKey) ?? [];
+	if (pathList.length > 0) {
+		const contributing = [];
+		for (const item of pathList) if (item.strategy === "mask") contributing.length = 0;
+		else {
+			if (item.strategy === "replace") contributing.length = 0;
+			contributing.push(item);
 		}
+		const counts = /* @__PURE__ */ new Map();
+		for (const item of contributing) for (const segment of splitPath(item.value, windows)) {
+			const key = normalizeSegment(segment, windows);
+			if (key) counts.set(key, (counts.get(key) ?? 0) + 1);
+		}
+		for (const [segment, count] of counts) if (count > 1) diagnostics.push({
+			code: "C_dup",
+			legacyCode: "C_path",
+			severity: "warning",
+			scope,
+			key: "PATH",
+			message: `PATH segment appears ${count} times: ${segment}`,
+			fix: "run env_diagnose --fix or rewrite the layer that duplicates it"
+		});
 	}
-	/** Last project activated from a marker file. */
-	async currentProject() {
-		await this.ready();
-		const active = this.activeProject();
-		if (!active) return {};
-		const node = this.state.scopes[active.scope];
-		const file = await this.discoverProject(active.cwd);
-		return {
-			active: structuredClone(active),
-			project: node ? structuredClone(node) : void 0,
-			file
-		};
-	}
-	/** Resolve every visible value of a scope. */
-	async resolve(scope, windows) {
-		await this.ready();
-		const id = this.scopeId(scope);
-		const merged = resolveLayers(scopeChain(this.state, id, this.activeScopes()).map((node) => ({
+	for (const node of chain) {
+		const ledger = state.ledgers[node.id];
+		if (!ledger) continue;
+		for (const [runtimeId, segment] of Object.entries(ledger.managed)) if (!existsSync(segment)) diagnostics.push({
+			code: "C_miss",
+			legacyCode: "C_missing",
+			severity: "warning",
 			scope: node.id,
-			entries: this.state.entries[node.id] ?? {}
-		})), windows);
-		const values = {};
-		for (const [idKey, value] of merged.values) values[idKey] = {
-			value: value.value,
-			kind: value.kind,
-			secret: value.secret,
-			sources: value.sources
-		};
-		return {
-			scope: id,
-			revision: this.state.revisions[id] ?? 0,
-			values
-		};
+			key: "PATH",
+			message: `managed PATH segment for ${runtimeId} no longer exists: ${segment}`,
+			fix: "reinstall or re-activate that runtime"
+		});
 	}
-	/** List entries owned by one scope. */
-	async list(scope, options = {}) {
-		await this.ready();
-		const id = this.scopeId(scope);
-		ensureScope(this.state, id);
-		const normalizedPrefix = options.prefix ? keyId(options.prefix) : void 0;
-		const all = Object.values(this.state.entries[id] ?? {}).filter((entry) => normalizedPrefix ? keyId(entry.key).startsWith(normalizedPrefix) : true).sort((a, b) => a.key.localeCompare(b.key));
-		const requested = options.limit ?? 200;
-		const limit = Number.isFinite(requested) ? Math.max(0, Math.trunc(requested)) : 200;
-		const sliced = all.slice(0, limit);
-		const entries = sliced.map((entry) => this.toView(entry, options.reveal === true));
-		return {
-			scope: id,
-			revision: this.state.revisions[id] ?? 0,
-			entries,
-			total: all.length,
-			truncated: all.length > sliced.length
-		};
+	return diagnostics;
+}
+/** Inspect every known scope. */
+function diagnoseAll(state, active = {}, windows = process.platform === "win32") {
+	const out = [];
+	const seen = /* @__PURE__ */ new Set();
+	for (const scope of Object.keys(state.scopes)) for (const diagnostic of diagnoseScope(state, scope, active, windows)) {
+		const id = `${diagnostic.code}|${diagnostic.scope}|${diagnostic.key ?? ""}|${diagnostic.message}`;
+		if (seen.has(id)) continue;
+		seen.add(id);
+		out.push(diagnostic);
 	}
-	/**
-	* Count one scope without materialising or sorting its entries. The panel's
-	* first-paint summary only needs revision and total, so this keeps an
-	* 8k-entry scope off the allocation-heavy `list()` path.
-	*/
-	async count(scope) {
-		await this.ready();
-		const id = this.scopeId(scope);
-		ensureScope(this.state, id);
-		return {
-			scope: id,
-			revision: this.state.revisions[id],
-			total: Object.keys(this.state.entries[id]).length
-		};
-	}
-	toView(entry, reveal) {
-		const masked = entry.kind === "secret" && !reveal;
-		return {
-			key: entry.key,
-			kind: entry.kind,
-			masked,
-			value: masked ? "****" : entry.value,
-			strategy: entry.strategy,
-			priority: entry.priority,
-			updatedAt: entry.updatedAt
-		};
-	}
-	/** Read one resolved value with provenance and the per-layer chain. */
-	async get(key, scope, options = {}) {
-		await this.ready();
-		const id = this.scopeId(scope);
-		const found = (await this.resolve(id)).values[keyId(key)];
-		const reveal = options.reveal === true;
-		const layers = this.layerChain(id, key, reveal);
-		if (!found) {
-			const masks = layers.filter((row) => row.state === "masked");
-			if (masks.length > 0) {
-				const maskedBy = masks.map((row) => row.scope);
+	return out;
+}
+// src/interpolate.ts
+/**
+* `${VAR}` interpolation over a resolved value map.
+* @module dsh-env-core/interpolate
+*/
+const REFERENCE = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/;
+const ESCAPE = "\0";
+/** Maximum references resolved in one value and maximum nesting depth. */
+const MAX_EXPANSION_STEPS = 64;
+/**
+* Maximum size of one expanded value in UTF-16 code units.
+*
+* The per-value reference guard and depth cap do not bound the output size:
+* doubling templates (`A=${B}${B}`, `B=${C}${C}`, …) stay under both caps and
+* would otherwise expand to terabytes of string before any limit fires. The
+* cap keeps interpolation linear in the number of stored values and turns a
+* hostile chain into a deterministic `E_VALUE_INVALID` instead of an OOM.
+*/
+const MAX_EXPANDED_CHARS = 262144;
+function expandedTooLarge() {
+	throw new EnvError(ErrorCode.valueInvalid, `interpolated value exceeds ${MAX_EXPANDED_CHARS} characters`);
+}
+function expand(text, values, windows) {
+	const stack = [];
+	const memo = /* @__PURE__ */ new Map();
+	const expandOne = (input, depth) => {
+		let output = input.replaceAll("$${", `${ESCAPE}{`);
+		let offset = 0;
+		let guard = 0;
+		let secret = false;
+		while (offset < output.length) {
+			const match = REFERENCE.exec(output.slice(offset));
+			if (!match) {
+				if (output.length > 262144) expandedTooLarge();
 				return {
-					scope: id,
-					key,
-					kind: "string",
-					masked: true,
-					hidden: true,
-					maskedBy,
-					sources: maskedBy,
-					layers
+					value: output,
+					secret
 				};
 			}
-			throw new EnvError(ErrorCode.valueInvalid, `environment variable not found: ${key}`);
-		}
-		const masked = found.secret && !reveal;
-		return {
-			scope: id,
-			key,
-			kind: found.kind,
-			value: masked ? void 0 : found.value,
-			masked,
-			sources: found.sources,
-			layers
-		};
-	}
-	/** One row per scope in the chain, including the losing layers. */
-	layerChain(id, key, reveal) {
-		return buildLayerChain(this.layersFor(id), key, reveal);
-	}
-	layersFor(id) {
-		return scopeChain(this.state, id, this.activeScopes()).map((node) => ({
-			scope: node.id,
-			entries: this.state.entries[node.id] ?? {}
-		}));
-	}
-	diffFor(scope, nextEntries) {
-		const chain = scopeChain(this.state, scope, this.activeScopes());
-		const beforeLayers = chain.map((node) => ({
-			scope: node.id,
-			entries: this.state.entries[node.id] ?? {}
-		}));
-		const afterLayers = chain.map((node) => ({
-			scope: node.id,
-			entries: node.id === scope ? nextEntries : this.state.entries[node.id] ?? {}
-		}));
-		return diffValues(new Map([...resolveLayers(beforeLayers).values].map(([id, value]) => [id, {
-			key: value.key,
-			value: value.value,
-			kind: value.kind,
-			secret: value.secret
-		}])), new Map([...resolveLayers(afterLayers).values].map(([id, value]) => [id, {
-			key: value.key,
-			value: value.value,
-			kind: value.kind,
-			secret: value.secret
-		}])));
-	}
-	savePlan(plan) {
-		this.prunePlans();
-		this.state.plans[plan.id] = plan;
-	}
-	/** Drop a staged plan without touching entries; returns whether it existed. */
-	async discardPlan(planId) {
-		await this.ready();
-		if (!(planId in this.state.plans)) return false;
-		delete this.state.plans[planId];
-		await this.persist();
-		return true;
-	}
-	/** Stage one entry write; returns a plan that must be applied. */
-	async planSet(scope, key, value, options = {}) {
-		await this.ready();
-		const id = this.scopeId(scope);
-		if (ensureScope(this.state, id).readOnly) throw new EnvError(ErrorCode.scopeNotWritable, `scope ${id} is read-only`);
-		const entry = createEntry(key, value, options);
-		const nextEntries = applyOps(this.state.entries[id] ?? {}, [{
-			op: "set",
-			entry
-		}]);
-		const diff = this.diffFor(id, nextEntries);
-		const plan = createPlan(this.state, id, [{
-			op: "set",
-			entry
-		}], diff, options.actor ?? "tool:env_set", this.config.planTtlMs, void 0, this.now());
-		this.savePlan(plan);
-		await this.persist();
-		return plan;
-	}
-	/** Stage one or more removals. */
-	async planUnset(scope, keys, actor = "tool:env_unset") {
-		await this.ready();
-		const id = this.scopeId(scope);
-		if (ensureScope(this.state, id).readOnly) throw new EnvError(ErrorCode.scopeNotWritable, `scope ${id} is read-only`);
-		const ops = keys.map((key) => ({
-			op: "unset",
-			key: validateKey(key)
-		}));
-		const nextEntries = applyOps(this.state.entries[id] ?? {}, ops);
-		const diff = this.diffFor(id, nextEntries);
-		const plan = createPlan(this.state, id, ops, diff, actor, this.config.planTtlMs, void 0, this.now());
-		this.savePlan(plan);
-		await this.persist();
-		return plan;
-	}
-	/** Compute the diff a patch would produce without storing a plan. */
-	async preview(scope, patch, options = {}) {
-		await this.ready();
-		const id = this.scopeId(scope);
-		ensureScope(this.state, id);
-		const ops = Object.entries(patch).map(([key, value]) => value === null ? {
-			op: "unset",
-			key: validateKey(key)
-		} : {
-			op: "set",
-			entry: createEntry(key, value, options)
-		});
-		return this.diffFor(id, applyOps(this.state.entries[id] ?? {}, ops));
-	}
-	/** Snapshots, newest first. Payloads are hydrated from their blobs. */
-	async snapshots(scope) {
-		await this.ready();
-		const id = scope ? this.scopeId(scope) : void 0;
-		const rows = Object.values(this.state.snapshots).filter((snapshot) => id ? snapshot.scope === id : true).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-		return Promise.all(rows.map(async (snapshot) => {
-			return await this.readSnapshot(snapshot.ref, false) ?? {
-				...snapshot,
-				entries: {}
-			};
-		}));
-	}
-	/** Ledger of PATH segments managed in one scope. */
-	async ledger(scope) {
-		await this.ready();
-		return structuredClone(this.state.ledgers[this.scopeId(scope)] ?? {
-			managed: {},
-			order: []
-		});
-	}
-	/** Stage several entry writes in one revision-safe plan. */
-	async planBatch(scope, values, options = {}) {
-		await this.ready();
-		const id = this.scopeId(scope);
-		if (ensureScope(this.state, id).readOnly) throw new EnvError(ErrorCode.scopeNotWritable, `scope ${id} is read-only`);
-		const ops = Object.entries(values).map(([key, value]) => ({
-			op: "set",
-			entry: createEntry(key, value, {
-				...options,
-				kind: keyId(key) === "PATH" ? "path" : options.kind ?? "string",
-				strategy: keyId(key) === "PATH" ? "replace" : options.strategy
-			})
-		}));
-		let ledger;
-		if (options.managed) {
-			const previous = this.state.ledgers[id] ?? {
-				managed: {},
-				order: []
-			};
-			ledger = {
-				managed: {
-					...previous.managed,
-					...options.managed
-				},
-				order: [.../* @__PURE__ */ new Set([...previous.order, ...options.order ?? Object.keys(options.managed)])]
-			};
-		}
-		const nextEntries = applyOps(this.state.entries[id] ?? {}, ops);
-		const diff = this.diffFor(id, nextEntries);
-		const plan = createPlan(this.state, id, ops, diff, options.actor ?? "tool:env_set", this.config.planTtlMs, ledger, this.now());
-		this.savePlan(plan);
-		await this.persist();
-		return plan;
-	}
-	/** Stage an arbitrary set of validated operations in one revision-safe plan. */
-	async planOps(scope, ops, actor = "tool:env_fix", ledger) {
-		await this.ready();
-		const id = this.scopeId(scope);
-		if (ensureScope(this.state, id).readOnly) throw new EnvError(ErrorCode.scopeNotWritable, `scope ${id} is read-only`);
-		const nextEntries = applyOps(this.state.entries[id] ?? {}, ops);
-		const diff = this.diffFor(id, nextEntries);
-		const plan = createPlan(this.state, id, ops, diff, actor, this.config.planTtlMs, ledger, this.now());
-		this.savePlan(plan);
-		await this.persist();
-		return plan;
-	}
-	/** Parse a `.env` document and stage every record as one plan. */
-	async importEnv(scope, content, options = {}) {
-		const records = parseEnvFile(content);
-		if (records.length === 0) throw new EnvError(ErrorCode.valueInvalid, "no KEY=VALUE records found in the document");
-		const values = Object.fromEntries(records.map((row) => [row.key, row.value]));
-		return {
-			plan: await this.planBatch(scope, values, {
-				...options,
-				actor: options.actor ?? "tool:env_import"
-			}),
-			count: records.length,
-			keys: records.map((row) => row.key)
-		};
-	}
-	/**
-	* Stage the safe, reversible part of a repair: case duplicates in one scope,
-	* duplicate PATH segments and ledger entries whose directory disappeared.
-	* Ambiguous precedence (C_shadow / C_amb) is reported, not rewritten.
-	*/
-	async fixIssues(scope) {
-		await this.ready();
-		const id = this.scopeId(scope);
-		if (ensureScope(this.state, id).readOnly) throw new EnvError(ErrorCode.scopeNotWritable, `scope ${id} is read-only`);
-		const actions = [];
-		const ops = [];
-		const entries = this.state.entries[id] ?? {};
-		const seen = /* @__PURE__ */ new Map();
-		for (const entry of Object.values(entries).sort((a, b) => a.key.localeCompare(b.key))) {
-			const normalized = keyId(entry.key);
-			const first = seen.get(normalized);
-			if (first !== void 0 && first !== entry.key) {
-				ops.push({
-					op: "unset",
-					key: entry.key,
-					exact: true
-				});
-				actions.push(`remove case-duplicate key ${entry.key} (keeping ${first})`);
-			} else seen.set(normalized, entry.key);
-		}
-		const pathKey = seen.get("PATH");
-		const pathEntry = pathKey === void 0 ? void 0 : entries[pathKey];
-		const ledger = structuredClone(this.state.ledgers[id] ?? {
-			managed: {},
-			order: []
-		});
-		let ledgerChanged = false;
-		const missing = [];
-		for (const [runtimeId, segment] of Object.entries(ledger.managed)) if (!existsSync(segment)) {
-			missing.push(segment);
-			delete ledger.managed[runtimeId];
-			ledger.order = ledger.order.filter((item) => item !== runtimeId);
-			ledgerChanged = true;
-			actions.push(`drop dangling PATH ledger entry for ${runtimeId}: ${segment}`);
-		}
-		const nextLedger = ledgerChanged ? ledger : void 0;
-		if (pathEntry) {
-			const windows = isWindowsPlatform();
-			const seenSegments = /* @__PURE__ */ new Set();
-			const next = joinPath(splitPath(pathEntry.value).filter((segment) => {
-				const normalized = normalizeSegment(segment, windows);
-				if (!normalized) {
-					actions.push(`remove empty PATH segment`);
-					return false;
-				}
-				if (seenSegments.has(normalized)) {
-					actions.push(`remove duplicate PATH segment ${segment}`);
-					return false;
-				}
-				if (missing.some((prefix) => {
-					const prefixKey = normalizeSegment(prefix, windows);
-					return normalized === prefixKey || normalized.startsWith(`${prefixKey}${windows ? "\\" : "/"}`) || windows && normalized.startsWith(`${prefixKey}/`);
-				})) {
-					actions.push(`remove dangling PATH segment ${segment}`);
-					return false;
-				}
-				seenSegments.add(normalized);
-				return true;
-			}));
-			if (next !== pathEntry.value) ops.push({
-				op: "set",
-				entry: createEntry(pathEntry.key, next, {
-					kind: "path",
-					strategy: "replace",
-					actor: "tool:env_fix"
-				})
-			});
-		}
-		if (ops.length === 0 && !nextLedger) return { actions };
-		return {
-			plan: await this.planOps(id, ops, "tool:env_fix", nextLedger),
-			actions
-		};
-	}
-	/** Combine archived segments with the live journal window, sorted by seq. */
-	allJournal() {
-		return [...Object.values(this.state.journalSegments ?? {}).flatMap((segment) => segment.records ?? []), ...this.state.journal].sort((left, right) => left.seq - right.seq);
-	}
-	/** Fail fast when persisted records skip a sequence number. */
-	validateJournal() {
-		if (this.journalChecked) return;
-		let previous;
-		for (const record of this.allJournal()) {
-			if (previous !== void 0 && record.seq !== previous + 1) throw new EnvError(ErrorCode.journalGap, `journal gap: expected seq ${previous + 1}, found ${record.seq}`);
-			previous = record.seq;
-		}
-		this.journalChecked = true;
-	}
-	/** Append one record and move the oldest window into an immutable segment. */
-	appendJournal(record) {
-		const last = this.allJournal().at(-1);
-		if (last && record.seq !== last.seq + 1) throw new EnvError(ErrorCode.journalGap, `journal gap: expected seq ${last.seq + 1}, got ${record.seq}`);
-		this.state.journal.push(record);
-		this.segmentJournal();
-	}
-	/**
-	* Append newly committed records to the independent monthly audit archive.
-	*
-	* Called only after `store.save` resolves, so a failed or rolled-back commit
-	* never leaves a false "ok" line in the compliance archive. `auditArchivedSeq`
-	* advances only for records handed to the append chain; `restoreAuditArchive`
-	* seeds the watermark from the archive and backfills only the missing tail.
-	*/
-	queueAuditArchive() {
-		if (this.config.auditArchive === false || this.auditDisposed) return;
-		if (!this.auditRestored) {
-			this.scheduleAuditRetry();
-			return;
-		}
-		if ((this.state.journal.at(-1)?.seq ?? 0) <= this.auditArchivedSeq) return;
-		this.collectAuditPending();
-		if (this.auditPending.length === 0) return;
-		if (!this.blobs?.append) {
-			this.acknowledgeAuditPending();
-			return;
-		}
-		this.auditWrites = this.auditWrites.then(() => this.flushAuditArchive());
-	}
-	/** Add every unarchived state record to the pending queue (idempotent). */
-	collectAuditPending() {
-		const queued = new Set(this.auditPending.map((record) => record.seq));
-		for (const record of this.allJournal()) {
-			if (record.seq <= this.auditArchivedSeq || queued.has(record.seq)) continue;
-			this.auditPending.push(record);
-			queued.add(record.seq);
-		}
-		this.auditPending.sort((left, right) => left.seq - right.seq);
-	}
-	/** Drop pending records without writing (backend has no append capability). */
-	acknowledgeAuditPending() {
-		const last = this.auditPending.at(-1)?.seq;
-		if (last !== void 0) this.auditArchivedSeq = Math.max(this.auditArchivedSeq, last);
-		this.auditPending = [];
-	}
-	/**
-	* Append pending records month by month.
-	*
-	* Sequence order is preserved and the loop stops at the first failed month:
-	* a later record must never overtake an earlier unarchived one, otherwise a
-	* restart reading only the newest file would treat the gap as archived. On
-	* failure the unarchived tail stays queued and a bounded backoff retry runs;
-	* an append that already reached the file before failing can therefore be
-	* retried (at-least-once), which is safer than silently dropping records.
-	*/
-	async flushAuditArchive() {
-		if (this.config.auditArchive === false || this.auditDisposed || !this.auditRestored) return;
-		this.collectAuditPending();
-		if (this.auditPending.length === 0) return;
-		const blobs = this.blobs;
-		if (!blobs?.append) {
-			this.acknowledgeAuditPending();
-			return;
-		}
-		const groups = [];
-		for (const record of this.auditPending) {
-			const month = /^\d{4}-\d{2}/.test(record.ts) ? record.ts.slice(0, 7) : this.now().toISOString().slice(0, 7);
-			const tail = groups.at(-1);
-			const line = `${JSON.stringify(record)}\n`;
-			if (tail && tail.month === month) {
-				tail.records.push(record);
-				tail.data += line;
-			} else groups.push({
-				month,
-				records: [record],
-				data: line
-			});
-		}
-		let archivedCount = 0;
-		let lastSeq = this.auditArchivedSeq;
-		for (const group of groups) {
-			try {
-				await blobs.append(`audit/${group.month}.ndjson`, group.data, { durable: this.config.journalFsync === true });
-			} catch (error) {
-				this.recordAuditError(`${group.month}: ${error.message}`);
-				this.scheduleAuditRetry();
-				break;
+			const start = offset + (match.index ?? 0);
+			const id = keyId(match[1], windows);
+			const found = values.get(id);
+			if (!found) {
+				offset = start + match[0].length;
+				continue;
 			}
-			archivedCount += group.records.length;
-			lastSeq = Math.max(lastSeq, group.records.at(-1)?.seq ?? lastSeq);
+			if (stack.includes(id)) throw new EnvError(ErrorCode.referenceCycle, `circular reference: ${[...stack, id].join(" -> ")}`);
+			guard += 1;
+			if (guard > MAX_EXPANSION_STEPS) throw new EnvError(ErrorCode.referenceCycle, "reference expansion exceeded 64 steps");
+			if (depth >= MAX_EXPANSION_STEPS) throw new EnvError(ErrorCode.referenceCycle, "reference expansion exceeded 64 steps");
+			let nested = memo.get(id);
+			if (!nested) {
+				stack.push(id);
+				nested = expandOne(found.value, depth + 1);
+				stack.pop();
+				memo.set(id, nested);
+			}
+			const tail = output.slice(start + match[0].length);
+			if (start + nested.value.length + tail.length > 262144) expandedTooLarge();
+			if (found.secret || nested.secret) secret = true;
+			output = output.slice(0, start) + nested.value + tail;
+			offset = start + nested.value.length;
 		}
-		if (archivedCount > 0) {
-			this.auditPending = this.auditPending.slice(archivedCount);
-			this.auditArchivedSeq = lastSeq;
-		}
-		if (this.auditPending.length === 0) {
-			this.auditRetryAttempt = 0;
-			this.clearAuditRetry();
-		}
-	}
-	recordAuditError(message) {
-		const safe = sanitizeDiagnosticText(message, 240);
-		this.auditErrors.push(safe);
-		if (this.auditErrors.length > 20) this.auditErrors.shift();
-		this.diagnostics.record({
-			level: "warn",
-			event: "audit.archive_failed",
-			source: "core",
-			message: safe
+		return {
+			value: output,
+			secret
+		};
+	};
+	return expandOne(text, 0);
+}
+/**
+* Expand `${VAR}` in every resolved value.
+*
+* Unknown names stay literal so OS templates such as `${HOME}` are not
+* destroyed; a cycle throws {@link ErrorCode.referenceCycle}. Escaped
+* `$${VAR}` is unescaped after expansion and never treated as a reference.
+* Secretness propagates through references: a plain key that inlines a secret
+* value is marked secret so every mask/export/reveal gate covers it as well.
+*/
+function interpolateValues(values, windows = process.platform === "win32") {
+	const raw = new Map(values);
+	for (const [key, item] of raw) {
+		const expanded = expand(item.value, raw, windows);
+		values.set(key, {
+			...item,
+			value: expanded.value.replaceAll(`${ESCAPE}{`, "${"),
+			secret: item.secret || expanded.secret
 		});
 	}
-	clearAuditRetry() {
-		if (this.auditRetryTimer !== void 0) {
-			clearTimeout(this.auditRetryTimer);
-			this.auditRetryTimer = void 0;
+}
+// src/merge.ts
+/** Keep the first spelling of each canonical segment; order stays meaningful. */
+function dedupePath(segments, windows) {
+	const seen = /* @__PURE__ */ new Set();
+	const out = [];
+	for (const segment of segments) {
+		const key = normalizeSegment(segment, windows);
+		if (!key || seen.has(key)) continue;
+		seen.add(key);
+		out.push(segment);
+	}
+	return out;
+}
+/**
+* Resolve visible entries by applying layers in order.
+* PATH is composed segment-wise; other keys follow their strategy.
+*/
+function resolveLayers(layers, windows = process.platform === "win32") {
+	const values = /* @__PURE__ */ new Map();
+	const contributors = /* @__PURE__ */ new Map();
+	const pathSegments = [];
+	let pathKind = "path";
+	let pathSecret = false;
+	let pathSources = [];
+	for (const layer of layers) {
+		const entries = Object.values(layer.entries).sort((a, b) => a.priority - b.priority);
+		for (const entry of entries) {
+			const id = keyId(entry.key, windows);
+			if (isPathKey(entry.key, windows)) {
+				if (entry.strategy === "mask") {
+					pathSegments.length = 0;
+					pathSources = [];
+					continue;
+				}
+				const incoming = splitPath(entry.value, windows);
+				let next;
+				const replacing = entry.strategy === "replace" || pathSegments.length === 0;
+				if (replacing) {
+					next = incoming;
+					pathSources = [layer.scope];
+				} else if (entry.strategy === "prepend") {
+					next = [...incoming, ...pathSegments];
+					if (!pathSources.includes(layer.scope)) pathSources.push(layer.scope);
+				} else {
+					next = [...pathSegments, ...incoming];
+					if (!pathSources.includes(layer.scope)) pathSources.push(layer.scope);
+				}
+				pathSegments.length = 0;
+				pathSegments.push(...next);
+				pathKind = entry.kind;
+				pathSecret = replacing ? entry.kind === "secret" : pathSecret || entry.kind === "secret";
+				continue;
+			}
+			if (entry.strategy === "mask") {
+				values.delete(id);
+				contributors.delete(id);
+				continue;
+			}
+			if (entry.strategy !== "replace") throw new EnvError(ErrorCode.strategyInvalid, `strategy ${entry.strategy} is only valid for PATH, got key ${entry.key}`);
+			const existing = values.get(id);
+			values.set(id, {
+				key: entry.key,
+				value: entry.value,
+				kind: entry.kind,
+				secret: entry.kind === "secret",
+				sources: existing ? [...existing.sources, layer.scope] : [layer.scope]
+			});
+			const list = contributors.get(id) ?? [];
+			list.push(layer.scope);
+			contributors.set(id, list);
 		}
 	}
-	/** Retry a failed restore/flush with exponential backoff, capped at 60s. */
-	scheduleAuditRetry() {
-		if (this.auditDisposed || this.auditRetryTimer !== void 0) return;
-		if (this.config.auditArchive === false) return;
-		const delay = Math.min(6e4, this.auditRetryMs * 2 ** Math.min(this.auditRetryAttempt, 5));
-		this.auditRetryAttempt += 1;
-		this.auditRetryTimer = setTimeout(() => {
-			this.auditRetryTimer = void 0;
-			if (this.auditDisposed || this.config.auditArchive === false) return;
-			this.auditWrites = this.auditWrites.then(() => this.auditRestored ? this.flushAuditArchive() : this.restoreAuditArchive());
-		}, delay);
-		this.auditRetryTimer.unref?.();
+	if (pathSegments.length > 0 || pathSources.length > 0) {
+		const effective = dedupePath(pathSegments, windows);
+		values.set(keyId("PATH", windows), {
+			key: "PATH",
+			value: joinPath(effective, windows),
+			kind: pathKind,
+			secret: pathSecret,
+			sources: pathSources
+		});
+		contributors.set(keyId("PATH", windows), pathSources);
 	}
-	/**
-	* Find the newest archived sequence and append any state records the
-	* archive missed. Monthly files sort chronologically; only the newest file
-	* can contain the largest sequence, so startup reads one small tail file
-	* rather than the whole archive history. A failed scan leaves the cursor
-	* unverified and retries before any append may run.
-	*/
-	async restoreAuditArchive() {
-		const blobs = this.blobs;
-		if (!blobs?.append) {
-			this.auditRestored = true;
-			return;
+	interpolateValues(values, windows);
+	return {
+		values,
+		contributors
+	};
+}
+/** Build the resolution result for inspection. */
+function mergeLayers(layers, windows) {
+	return resolveLayers(layers, windows);
+}
+// src/core-service-values.ts
+var core_service_values_exports = /* @__PURE__ */ __exportAll({
+	count: () => count,
+	diagnose: () => diagnose,
+	diffFor: () => diffFor,
+	exportService: () => exportService,
+	get: () => get,
+	hostContract: () => hostContract,
+	layerChain: () => layerChain,
+	layersFor: () => layersFor,
+	ledger: () => ledger,
+	list: () => list,
+	listScopes: () => listScopes,
+	rawEntries: () => rawEntries,
+	resolveService: () => resolveService,
+	resolvedMap: () => resolvedMap,
+	revision: () => revision,
+	savePlan: () => savePlan,
+	snapshots: () => snapshots,
+	toView: () => toView
+});
+/** Current revision of one scope. */
+async function revision(host, scope) {
+	await host.ready();
+	const id = host.scopeId(scope);
+	ensureScope(host.state, id);
+	return host.state.revisions[id] ?? 0;
+}
+/** Known scopes. */
+async function listScopes(host) {
+	await host.ready();
+	return Object.values(host.state.scopes).sort((a, b) => a.id.localeCompare(b.id));
+}
+/** Resolve every visible value of a scope. */
+async function resolveService(host, scope, windows) {
+	await host.ready();
+	const id = host.scopeId(scope);
+	const merged = resolveLayers(scopeChain(host.state, id, host.activeScopes()).map((node) => ({
+		scope: node.id,
+		entries: host.state.entries[node.id] ?? {}
+	})), windows);
+	const values = {};
+	for (const [idKey, value] of merged.values) values[idKey] = {
+		value: value.value,
+		kind: value.kind,
+		secret: value.secret,
+		sources: value.sources
+	};
+	return {
+		scope: id,
+		revision: host.state.revisions[id] ?? 0,
+		values
+	};
+}
+/** List entries owned by one scope. */
+async function list(host, scope, options = {}) {
+	await host.ready();
+	const id = host.scopeId(scope);
+	ensureScope(host.state, id);
+	const normalizedPrefix = options.prefix ? keyId(options.prefix) : void 0;
+	const all = Object.values(host.state.entries[id] ?? {}).filter((entry) => normalizedPrefix ? keyId(entry.key).startsWith(normalizedPrefix) : true).sort((a, b) => a.key.localeCompare(b.key));
+	const requested = options.limit ?? 200;
+	const limit = Number.isFinite(requested) ? Math.max(0, Math.trunc(requested)) : 200;
+	const sliced = all.slice(0, limit);
+	const entries = sliced.map((entry) => host.toView(entry, options.reveal === true));
+	return {
+		scope: id,
+		revision: host.state.revisions[id] ?? 0,
+		entries,
+		total: all.length,
+		truncated: all.length > sliced.length
+	};
+}
+/**
+* Count one scope without materialising or sorting its entries. The panel's
+* first-paint summary only needs revision and total, so this keeps an
+* 8k-entry scope off the allocation-heavy `list()` path.
+*/
+async function count(host, scope) {
+	await host.ready();
+	const id = host.scopeId(scope);
+	ensureScope(host.state, id);
+	return {
+		scope: id,
+		revision: host.state.revisions[id],
+		total: Object.keys(host.state.entries[id]).length
+	};
+}
+function toView(host, entry, reveal) {
+	const masked = entry.kind === "secret" && !reveal;
+	return {
+		key: entry.key,
+		kind: entry.kind,
+		masked,
+		value: masked ? "****" : entry.value,
+		strategy: entry.strategy,
+		priority: entry.priority,
+		updatedAt: entry.updatedAt
+	};
+}
+/** Read one resolved value with provenance and the per-layer chain. */
+async function get(host, key, scope, options = {}) {
+	await host.ready();
+	const id = host.scopeId(scope);
+	const found = (await host.resolve(id)).values[keyId(key)];
+	const reveal = options.reveal === true;
+	const layers = host.layerChain(id, key, reveal);
+	if (!found) {
+		const masks = layers.filter((row) => row.state === "masked");
+		if (masks.length > 0) {
+			const maskedBy = masks.map((row) => row.scope);
+			return {
+				scope: id,
+				key,
+				kind: "string",
+				masked: true,
+				hidden: true,
+				maskedBy,
+				sources: maskedBy,
+				layers
+			};
 		}
-		try {
-			const newest = (await blobs.list("audit")).filter((name) => /^audit\/\d{4}-\d{2}\.ndjson$/.test(name)).sort().at(-1);
-			this.auditArchivedSeq = 0;
-			if (newest) {
-				const lines = (await blobs.get(newest))?.trimEnd().split("\n") ?? [];
-				for (let index = lines.length - 1; index >= 0; index -= 1) try {
-					const seq = JSON.parse(lines[index] ?? "").seq;
-					if (typeof seq === "number" && Number.isSafeInteger(seq) && seq > 0) {
-						this.auditArchivedSeq = seq;
-						break;
+		throw new EnvError(ErrorCode.valueInvalid, `environment variable not found: ${key}`);
+	}
+	const masked = found.secret && !reveal;
+	return {
+		scope: id,
+		key,
+		kind: found.kind,
+		value: masked ? void 0 : found.value,
+		masked,
+		sources: found.sources,
+		layers
+	};
+}
+/** One row per scope in the chain, including the losing layers. */
+function layerChain(host, id, key, reveal) {
+	return buildLayerChain(host.layersFor(id), key, reveal);
+}
+function layersFor(host, id) {
+	return scopeChain(host.state, id, host.activeScopes()).map((node) => ({
+		scope: node.id,
+		entries: host.state.entries[node.id] ?? {}
+	}));
+}
+function diffFor(host, scope, nextEntries) {
+	const chain = scopeChain(host.state, scope, host.activeScopes());
+	const beforeLayers = chain.map((node) => ({
+		scope: node.id,
+		entries: host.state.entries[node.id] ?? {}
+	}));
+	const afterLayers = chain.map((node) => ({
+		scope: node.id,
+		entries: node.id === scope ? nextEntries : host.state.entries[node.id] ?? {}
+	}));
+	return diffValues(new Map([...resolveLayers(beforeLayers).values].map(([id, value]) => [id, {
+		key: value.key,
+		value: value.value,
+		kind: value.kind,
+		secret: value.secret
+	}])), new Map([...resolveLayers(afterLayers).values].map(([id, value]) => [id, {
+		key: value.key,
+		value: value.value,
+		kind: value.kind,
+		secret: value.secret
+	}])));
+}
+function savePlan(host, plan) {
+	host.prunePlans();
+	host.state.plans[plan.id] = plan;
+}
+/** Snapshots, newest first. Payloads are hydrated from their blobs. */
+async function snapshots(host, scope) {
+	await host.ready();
+	const id = scope ? host.scopeId(scope) : void 0;
+	const rows = Object.values(host.state.snapshots).filter((snapshot) => id ? snapshot.scope === id : true).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+	return Promise.all(rows.map(async (snapshot) => {
+		return await host.readSnapshot(snapshot.ref, false) ?? {
+			...snapshot,
+			entries: {}
+		};
+	}));
+}
+/** Ledger of PATH segments managed in one scope. */
+async function ledger(host, scope) {
+	await host.ready();
+	return structuredClone(host.state.ledgers[host.scopeId(scope)] ?? {
+		managed: {},
+		order: []
+	});
+}
+/** Run diagnostics for one scope or every scope. */
+async function diagnose(host, scope) {
+	await host.ready();
+	const windows = isWindowsPlatform();
+	if (scope) return diagnoseScope(host.state, host.scopeId(scope), host.activeScopes(), windows);
+	return diagnoseAll(host.state, host.activeScopes(), windows);
+}
+/**
+* Describe the host surface this instance is running on.
+*
+* Recomputed per call instead of captured at mount: services composed after
+* core (tools, credentials, settings) only appear once their own mount ran,
+* and a panel that opens later must see the steady state rather than the
+* ordering artefact of the first millisecond.
+*/
+function hostContract(host) {
+	return probeHostContract(host.ctx);
+}
+/** Export visible values, redacted by default. */
+async function exportService(host, scope, includeSecrets = false) {
+	await host.ready();
+	const id = host.scopeId(scope);
+	const resolved = await host.resolve(id);
+	const values = {};
+	const refs = {};
+	const secretKeys = [];
+	let redacted = false;
+	for (const [key, value] of Object.entries(resolved.values)) {
+		if (value.secret) secretKeys.push(key);
+		if (value.secret && !includeSecrets) {
+			values[key] = "****";
+			redacted = true;
+		} else values[key] = value.value;
+		if (value.kind === "ref") refs[key] = value.value;
+	}
+	return {
+		scope: id,
+		scopes: scopeChain(host.state, id, host.activeScopes()).map((node) => node.id),
+		values,
+		refs,
+		redacted,
+		secretKeys
+	};
+}
+/** Raw entry map of one scope, used by providers before writing. */
+async function rawEntries(host, scope) {
+	await host.ready();
+	return structuredClone(host.state.entries[host.scopeId(scope)] ?? {});
+}
+/** Resolved values as a plain map, for child-process environments. */
+async function resolvedMap(host, scope) {
+	const resolved = await host.resolve(scope);
+	const out = {};
+	for (const [key, value] of Object.entries(resolved.values)) out[key] = value.value;
+	return out;
+}
+// src/envfile.ts
+const ASSIGN_RE = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/;
+const AFTER_QUOTE_RE = /^\s*(?:#.*)?$/u;
+function unquoteDouble(raw) {
+	return raw.replace(/\\([nrt"\\])/g, (_match, code) => {
+		if (code === "n") return "\n";
+		if (code === "r") return "\r";
+		if (code === "t") return "	";
+		return code;
+	});
+}
+function unterminated(line) {
+	throw new EnvError(ErrorCode.valueInvalid, `line ${line}: unterminated quote`);
+}
+function afterQuote(rest, line) {
+	if (!AFTER_QUOTE_RE.test(rest)) throw new EnvError(ErrorCode.valueInvalid, `line ${line}: unexpected text after closing quote`);
+}
+/**
+* Read a single- or double-quoted value that may span physical lines. The
+* opening quote is already consumed from `first`; `lines[startIndex]` is the
+* line that owns it. Returns the decoded value, preserving literal newlines
+* and escape sequences (`\n`, `\r`, `\t`, `\"`, `\\`).
+*/
+function readQuoted(lines, startIndex, first, quote, startLine) {
+	let content = "";
+	let current = first;
+	let lineIndex = startIndex;
+	while (true) {
+		if (quote === "'") {
+			const close = current.indexOf("'");
+			if (close >= 0) {
+				content += current.slice(0, close);
+				afterQuote(current.slice(close + 1), startLine);
+				return {
+					value: content,
+					lastIndex: lineIndex
+				};
+			}
+			content += current;
+		} else {
+			let offset = 0;
+			while (offset < current.length) {
+				const char = current[offset];
+				if (char === "\\") {
+					if (offset + 1 < current.length) {
+						content += char + current[offset + 1];
+						offset += 2;
+						continue;
 					}
-				} catch {}
+					content += char;
+					offset += 1;
+					continue;
+				}
+				if (char === "\"") {
+					afterQuote(current.slice(offset + 1), startLine);
+					return {
+						value: unquoteDouble(content),
+						lastIndex: lineIndex
+					};
+				}
+				content += char;
+				offset += 1;
 			}
-			this.auditRestored = true;
-			this.auditRetryAttempt = 0;
-			this.clearAuditRetry();
-			if (this.config.auditArchive === false) return;
-			await this.flushAuditArchive();
-		} catch (error) {
-			this.auditRestored = false;
-			this.recordAuditError(`restore: ${error.message}`);
-			this.scheduleAuditRetry();
 		}
+		lineIndex += 1;
+		if (lineIndex >= lines.length) unterminated(startLine);
+		content += "\n";
+		current = lines[lineIndex];
 	}
-	/** Recent append-only audit failures, newest last (bounded to 20). */
-	auditArchiveErrors() {
-		return this.auditErrors.slice();
-	}
-	segmentJournal() {
-		const limit = Math.max(1, this.config.journalLimit);
-		while (this.state.journal.length > limit) {
-			const moved = this.state.journal.splice(0, this.state.journal.length - limit);
-			const first = moved[0];
-			const last = moved.at(-1);
-			if (!first || !last) return;
-			const segments = this.state.journalSegments ??= {};
-			const id = `${first.seq}-${last.seq}`;
-			const existing = segments[id];
-			if (existing) {
-				existing.records?.push(...moved);
-				existing.count = (existing.count ?? 0) + moved.length;
-				existing.to = last.seq;
-				delete existing.file;
-			} else segments[id] = {
-				id,
-				from: first.seq,
-				to: last.seq,
-				count: moved.length,
-				records: moved
-			};
+}
+/**
+* Parse a `.env` document. Supports comments, `export` prefixes, single and
+* double quotes (including quoted values that span lines), empty values and
+* duplicate keys (last one wins). Values are never executed or interpolated;
+* `${VAR}` stays literal.
+*/
+function parseEnvFile(text) {
+	const rows = /* @__PURE__ */ new Map();
+	const lines = text.replace(/^\uFEFF/u, "").replace(/\r\n?/g, "\n").split("\n");
+	for (let index = 0; index < lines.length; index += 1) {
+		const lineNumber = index + 1;
+		const line = lines[index].replace(/^\s+/u, "");
+		if (line.trim().length === 0 || line.startsWith("#")) continue;
+		const match = ASSIGN_RE.exec(line);
+		if (!match) throw new EnvError(ErrorCode.valueInvalid, `line ${lineNumber}: expected KEY=VALUE, got "${line.trim().slice(0, 40)}"`);
+		const key = validateKey(match[1]);
+		const raw = (match[2] ?? "").trimStart();
+		let value;
+		if (raw.startsWith("'") || raw.startsWith("\"")) {
+			const quote = raw[0];
+			const parsed = readQuoted(lines, index, raw.slice(1), quote, lineNumber);
+			index = parsed.lastIndex;
+			value = parsed.value;
+		} else {
+			const inline = raw.search(/\s#/);
+			value = (inline >= 0 ? raw.slice(0, inline) : raw).trimEnd();
 		}
-		this.pruneJournalSegments();
+		rows.set(key, validateValue(value));
 	}
-	/** Drop archived segments beyond the count/age window; queue their files. */
-	pruneJournalSegments() {
-		const segments = Object.values(this.state.journalSegments ?? {}).sort((a, b) => a.from - b.from);
-		const max = Math.max(1, this.config.journalMaxSegments);
-		const cutoff = this.config.journalRetentionDays > 0 ? this.now().getTime() - this.config.journalRetentionDays * 864e5 : void 0;
-		const drop = (segment) => {
-			if (segment.file) this.journalDeletes.push(segment.file);
-			delete this.state.journalSegments?.[segment.id];
+	return [...rows].map(([key, value]) => ({
+		key,
+		value
+	}));
+}
+function quoteDotenv(value) {
+	if (value === "") return "";
+	if (/^[A-Za-z0-9_./:\\@%+=,-]*$/.test(value)) return value;
+	return `"${value.replace(/\\/g, "\\\\").replace(/"/g, "\\\"").replace(/\n/g, "\\n").replace(/\r/g, "\\r")}"`;
+}
+/** Serialize a value map as a `.env` document. */
+function toDotenv(values) {
+	return Object.keys(values).sort().map((key) => `${key}=${quoteDotenv(String(values[key] ?? ""))}`).join("\n") + "\n";
+}
+/** Serialize a value map as a YAML mapping; every scalar is JSON-quoted. */
+function toYaml(values) {
+	return Object.keys(values).sort().map((key) => `${key}: ${JSON.stringify(String(values[key] ?? ""))}`).join("\n") + "\n";
+}
+/** Render an exported value map in the requested format. */
+function formatEnvExport(values, format) {
+	if (format === "dotenv") return toDotenv(values);
+	if (format === "yaml") return toYaml(values);
+	return JSON.stringify(values, null, 2) + "\n";
+}
+// src/core-service-plans.ts
+var core_service_plans_exports = /* @__PURE__ */ __exportAll({
+	discardPlan: () => discardPlan,
+	fixIssues: () => fixIssues,
+	getPlan: () => getPlan,
+	importEnv: () => importEnv,
+	planBatch: () => planBatch,
+	planOps: () => planOps,
+	planPath: () => planPath,
+	planSet: () => planSet,
+	planUnset: () => planUnset,
+	preview: () => preview
+});
+/** Drop a staged plan without touching entries; returns whether it existed. */
+async function discardPlan(host, planId) {
+	await host.ready();
+	if (!(planId in host.state.plans)) return false;
+	delete host.state.plans[planId];
+	await host.persist();
+	return true;
+}
+/** Stage one entry write; returns a plan that must be applied. */
+async function planSet(host, scope, key, value, options = {}) {
+	await host.ready();
+	const id = host.scopeId(scope);
+	if (ensureScope(host.state, id).readOnly) throw new EnvError(ErrorCode.scopeNotWritable, `scope ${id} is read-only`);
+	const entry = createEntry(key, value, options);
+	const nextEntries = applyOps(host.state.entries[id] ?? {}, [{
+		op: "set",
+		entry
+	}]);
+	const diff = host.diffFor(id, nextEntries);
+	const plan = createPlan(host.state, id, [{
+		op: "set",
+		entry
+	}], diff, options.actor ?? "tool:env_set", host.config.planTtlMs, void 0, host.now());
+	host.savePlan(plan);
+	await host.persist();
+	return plan;
+}
+/** Stage one or more removals. */
+async function planUnset(host, scope, keys, actor = "tool:env_unset") {
+	await host.ready();
+	const id = host.scopeId(scope);
+	if (ensureScope(host.state, id).readOnly) throw new EnvError(ErrorCode.scopeNotWritable, `scope ${id} is read-only`);
+	const ops = keys.map((key) => ({
+		op: "unset",
+		key: validateKey(key)
+	}));
+	const nextEntries = applyOps(host.state.entries[id] ?? {}, ops);
+	const diff = host.diffFor(id, nextEntries);
+	const plan = createPlan(host.state, id, ops, diff, actor, host.config.planTtlMs, void 0, host.now());
+	host.savePlan(plan);
+	await host.persist();
+	return plan;
+}
+/** Compute the diff a patch would produce without storing a plan. */
+async function preview(host, scope, patch, options = {}) {
+	await host.ready();
+	const id = host.scopeId(scope);
+	ensureScope(host.state, id);
+	const ops = Object.entries(patch).map(([key, value]) => value === null ? {
+		op: "unset",
+		key: validateKey(key)
+	} : {
+		op: "set",
+		entry: createEntry(key, value, options)
+	});
+	return host.diffFor(id, applyOps(host.state.entries[id] ?? {}, ops));
+}
+/** Stage several entry writes in one revision-safe plan. */
+async function planBatch(host, scope, values, options = {}) {
+	await host.ready();
+	const id = host.scopeId(scope);
+	if (ensureScope(host.state, id).readOnly) throw new EnvError(ErrorCode.scopeNotWritable, `scope ${id} is read-only`);
+	const ops = Object.entries(values).map(([key, value]) => ({
+		op: "set",
+		entry: createEntry(key, value, {
+			...options,
+			kind: keyId(key) === "PATH" ? "path" : options.kind ?? "string",
+			strategy: keyId(key) === "PATH" ? "replace" : options.strategy
+		})
+	}));
+	let ledger;
+	if (options.managed) {
+		const previous = host.state.ledgers[id] ?? {
+			managed: {},
+			order: []
 		};
-		while (segments.length > max) {
-			const oldest = segments.shift();
-			if (oldest) drop(oldest);
-		}
-		if (cutoff !== void 0) for (const segment of segments) {
-			const stamp = segment.records?.[0]?.ts;
-			if (!stamp) continue;
-			if (new Date(stamp).getTime() < cutoff) drop(segment);
-			else break;
-		}
+		ledger = {
+			managed: {
+				...previous.managed,
+				...options.managed
+			},
+			order: [.../* @__PURE__ */ new Set([...previous.order, ...options.order ?? Object.keys(options.managed)])]
+		};
 	}
-	/** Mirror archived segments to `<data>/journal/<id>.ndjson`; failures only warn. */
-	async flushJournal() {
-		this.pruneJournalSegments();
-		if (this.blobs) for (const segment of Object.values(this.state.journalSegments ?? {})) {
-			if (segment.file || !segment.records || segment.records.length === 0) continue;
-			try {
-				const name = `journal/${segment.id}.ndjson`;
-				await this.blobs.put(name, segment.records.map((row) => JSON.stringify(row)).join("\n"), { durable: this.config.journalFsync });
-				segment.file = name;
-				segment.count = segment.records.length;
+	const nextEntries = applyOps(host.state.entries[id] ?? {}, ops);
+	const diff = host.diffFor(id, nextEntries);
+	const plan = createPlan(host.state, id, ops, diff, options.actor ?? "tool:env_set", host.config.planTtlMs, ledger, host.now());
+	host.savePlan(plan);
+	await host.persist();
+	return plan;
+}
+/** Stage an arbitrary set of validated operations in one revision-safe plan. */
+async function planOps(host, scope, ops, actor = "tool:env_fix", ledger) {
+	await host.ready();
+	const id = host.scopeId(scope);
+	if (ensureScope(host.state, id).readOnly) throw new EnvError(ErrorCode.scopeNotWritable, `scope ${id} is read-only`);
+	const nextEntries = applyOps(host.state.entries[id] ?? {}, ops);
+	const diff = host.diffFor(id, nextEntries);
+	const plan = createPlan(host.state, id, ops, diff, actor, host.config.planTtlMs, ledger, host.now());
+	host.savePlan(plan);
+	await host.persist();
+	return plan;
+}
+/** Parse a `.env` document and stage every record as one plan. */
+async function importEnv(host, scope, content, options = {}) {
+	const records = parseEnvFile(content);
+	if (records.length === 0) throw new EnvError(ErrorCode.valueInvalid, "no KEY=VALUE records found in the document");
+	const values = Object.fromEntries(records.map((row) => [row.key, row.value]));
+	return {
+		plan: await host.planBatch(scope, values, {
+			...options,
+			actor: options.actor ?? "tool:env_import"
+		}),
+		count: records.length,
+		keys: records.map((row) => row.key)
+	};
+}
+/**
+* Stage the safe, reversible part of a repair: case duplicates in one scope,
+* duplicate PATH segments and ledger entries whose directory disappeared.
+* Ambiguous precedence (C_shadow / C_amb) is reported, not rewritten.
+*/
+async function fixIssues(host, scope) {
+	await host.ready();
+	const id = host.scopeId(scope);
+	if (ensureScope(host.state, id).readOnly) throw new EnvError(ErrorCode.scopeNotWritable, `scope ${id} is read-only`);
+	const actions = [];
+	const ops = [];
+	const entries = host.state.entries[id] ?? {};
+	const seen = /* @__PURE__ */ new Map();
+	for (const entry of Object.values(entries).sort((a, b) => a.key.localeCompare(b.key))) {
+		const normalized = keyId(entry.key);
+		const first = seen.get(normalized);
+		if (first !== void 0 && first !== entry.key) {
+			ops.push({
+				op: "unset",
+				key: entry.key,
+				exact: true
+			});
+			actions.push(`remove case-duplicate key ${entry.key} (keeping ${first})`);
+		} else seen.set(normalized, entry.key);
+	}
+	const pathKey = seen.get("PATH");
+	const pathEntry = pathKey === void 0 ? void 0 : entries[pathKey];
+	const ledger = structuredClone(host.state.ledgers[id] ?? {
+		managed: {},
+		order: []
+	});
+	let ledgerChanged = false;
+	const missing = [];
+	for (const [runtimeId, segment] of Object.entries(ledger.managed)) if (!existsSync(segment)) {
+		missing.push(segment);
+		delete ledger.managed[runtimeId];
+		ledger.order = ledger.order.filter((item) => item !== runtimeId);
+		ledgerChanged = true;
+		actions.push(`drop dangling PATH ledger entry for ${runtimeId}: ${segment}`);
+	}
+	const nextLedger = ledgerChanged ? ledger : void 0;
+	if (pathEntry) {
+		const windows = isWindowsPlatform();
+		const seenSegments = /* @__PURE__ */ new Set();
+		const next = joinPath(splitPath(pathEntry.value).filter((segment) => {
+			const normalized = normalizeSegment(segment, windows);
+			if (!normalized) {
+				actions.push(`remove empty PATH segment`);
+				return false;
+			}
+			if (seenSegments.has(normalized)) {
+				actions.push(`remove duplicate PATH segment ${segment}`);
+				return false;
+			}
+			if (missing.some((prefix) => {
+				const prefixKey = normalizeSegment(prefix, windows);
+				return normalized === prefixKey || normalized.startsWith(`${prefixKey}${windows ? "\\" : "/"}`) || windows && normalized.startsWith(`${prefixKey}/`);
+			})) {
+				actions.push(`remove dangling PATH segment ${segment}`);
+				return false;
+			}
+			seenSegments.add(normalized);
+			return true;
+		}));
+		if (next !== pathEntry.value) ops.push({
+			op: "set",
+			entry: createEntry(pathEntry.key, next, {
+				kind: "path",
+				strategy: "replace",
+				actor: "tool:env_fix"
+			})
+		});
+	}
+	if (ops.length === 0 && !nextLedger) return { actions };
+	return {
+		plan: await host.planOps(id, ops, "tool:env_fix", nextLedger),
+		actions
+	};
+}
+/** Stage a PATH rewrite that replaces managed segments. */
+async function planPath(host, scope, value, managed, order, actor = "tool:runtime_use") {
+	await host.ready();
+	const id = host.scopeId(scope);
+	if (ensureScope(host.state, id).readOnly) throw new EnvError(ErrorCode.scopeNotWritable, `scope ${id} is read-only`);
+	const entry = createEntry("PATH", value, {
+		kind: "path",
+		strategy: "replace",
+		actor
+	});
+	const previous = host.state.ledgers[id] ?? {
+		managed: {},
+		order: []
+	};
+	const ledger = {
+		managed: {
+			...previous.managed,
+			...managed
+		},
+		order: [.../* @__PURE__ */ new Set([...previous.order, ...order])]
+	};
+	const nextEntries = applyOps(host.state.entries[id] ?? {}, [{
+		op: "set",
+		entry
+	}]);
+	const diff = host.diffFor(id, nextEntries);
+	const plan = createPlan(host.state, id, [{
+		op: "set",
+		entry
+	}], diff, actor, host.config.planTtlMs, ledger, host.now());
+	host.savePlan(plan);
+	await host.persist();
+	return plan;
+}
+/** Read a staged plan. */
+async function getPlan(host, planId) {
+	await host.ready();
+	const plan = host.state.plans[planId];
+	if (!plan) throw new EnvError(ErrorCode.planExpired, `plan not found: ${planId}`);
+	return plan;
+}
+// src/core-service-journal.ts
+var core_service_journal_exports = /* @__PURE__ */ __exportAll({
+	acknowledgeAuditPending: () => acknowledgeAuditPending,
+	allJournal: () => allJournal,
+	appendJournal: () => appendJournal,
+	auditArchiveErrors: () => auditArchiveErrors,
+	clearAuditRetry: () => clearAuditRetry,
+	collectAuditPending: () => collectAuditPending,
+	deleteJournalFiles: () => deleteJournalFiles,
+	flushAuditArchive: () => flushAuditArchive,
+	flushJournal: () => flushJournal,
+	journal: () => journal,
+	pruneJournalSegments: () => pruneJournalSegments,
+	queueAuditArchive: () => queueAuditArchive,
+	recordAuditError: () => recordAuditError,
+	recordReveal: () => recordReveal,
+	restoreAuditArchive: () => restoreAuditArchive,
+	scheduleAuditRetry: () => scheduleAuditRetry,
+	segmentJournal: () => segmentJournal,
+	validateJournal: () => validateJournal
+});
+/** Combine archived segments with the live journal window, sorted by seq. */
+function allJournal(host) {
+	return [...Object.values(host.state.journalSegments ?? {}).flatMap((segment) => segment.records ?? []), ...host.state.journal].sort((left, right) => left.seq - right.seq);
+}
+/** Fail fast when persisted records skip a sequence number. */
+function validateJournal(host) {
+	if (host.journalChecked) return;
+	let previous;
+	for (const record of host.allJournal()) {
+		if (previous !== void 0 && record.seq !== previous + 1) throw new EnvError(ErrorCode.journalGap, `journal gap: expected seq ${previous + 1}, found ${record.seq}`);
+		previous = record.seq;
+	}
+	host.journalChecked = true;
+}
+/** Append one record and move the oldest window into an immutable segment. */
+function appendJournal(host, record) {
+	const last = host.allJournal().at(-1);
+	if (last && record.seq !== last.seq + 1) throw new EnvError(ErrorCode.journalGap, `journal gap: expected seq ${last.seq + 1}, got ${record.seq}`);
+	host.state.journal.push(record);
+	host.segmentJournal();
+}
+/**
+* Append newly committed records to the independent monthly audit archive.
+*
+* Called only after `store.save` resolves, so a failed or rolled-back commit
+* never leaves a false "ok" line in the compliance archive. `auditArchivedSeq`
+* advances only for records handed to the append chain; `restoreAuditArchive`
+* seeds the watermark from the archive and backfills only the missing tail.
+*/
+function queueAuditArchive(host) {
+	if (host.config.auditArchive === false || host.auditDisposed) return;
+	if (!host.auditRestored) {
+		host.scheduleAuditRetry();
+		return;
+	}
+	if ((host.state.journal.at(-1)?.seq ?? 0) <= host.auditArchivedSeq) return;
+	host.collectAuditPending();
+	if (host.auditPending.length === 0) return;
+	if (!host.blobs?.append) {
+		host.acknowledgeAuditPending();
+		return;
+	}
+	host.auditWrites = host.auditWrites.then(() => host.flushAuditArchive());
+}
+/** Add every unarchived state record to the pending queue (idempotent). */
+function collectAuditPending(host) {
+	const queued = new Set(host.auditPending.map((record) => record.seq));
+	for (const record of host.allJournal()) {
+		if (record.seq <= host.auditArchivedSeq || queued.has(record.seq)) continue;
+		host.auditPending.push(record);
+		queued.add(record.seq);
+	}
+	host.auditPending.sort((left, right) => left.seq - right.seq);
+}
+/** Drop pending records without writing (backend has no append capability). */
+function acknowledgeAuditPending(host) {
+	const last = host.auditPending.at(-1)?.seq;
+	if (last !== void 0) host.auditArchivedSeq = Math.max(host.auditArchivedSeq, last);
+	host.auditPending = [];
+}
+/**
+* Append pending records month by month.
+*
+* Sequence order is preserved and the loop stops at the first failed month:
+* a later record must never overtake an earlier unarchived one, otherwise a
+* restart reading only the newest file would treat the gap as archived. On
+* failure the unarchived tail stays queued and a bounded backoff retry runs;
+* an append that already reached the file before failing can therefore be
+* retried (at-least-once), which is safer than silently dropping records.
+*/
+async function flushAuditArchive(host) {
+	if (host.config.auditArchive === false || host.auditDisposed || !host.auditRestored) return;
+	host.collectAuditPending();
+	if (host.auditPending.length === 0) return;
+	const blobs = host.blobs;
+	if (!blobs?.append) {
+		host.acknowledgeAuditPending();
+		return;
+	}
+	const groups = [];
+	for (const record of host.auditPending) {
+		const month = /^\d{4}-\d{2}/.test(record.ts) ? record.ts.slice(0, 7) : host.now().toISOString().slice(0, 7);
+		const tail = groups.at(-1);
+		const line = `${JSON.stringify(record)}\n`;
+		if (tail && tail.month === month) {
+			tail.records.push(record);
+			tail.data += line;
+		} else groups.push({
+			month,
+			records: [record],
+			data: line
+		});
+	}
+	let archivedCount = 0;
+	let lastSeq = host.auditArchivedSeq;
+	for (const group of groups) {
+		try {
+			await blobs.append(`audit/${group.month}.ndjson`, group.data, { durable: host.config.journalFsync === true });
+		} catch (error) {
+			host.recordAuditError(`${group.month}: ${error.message}`);
+			host.scheduleAuditRetry();
+			break;
+		}
+		archivedCount += group.records.length;
+		lastSeq = Math.max(lastSeq, group.records.at(-1)?.seq ?? lastSeq);
+	}
+	if (archivedCount > 0) {
+		host.auditPending = host.auditPending.slice(archivedCount);
+		host.auditArchivedSeq = lastSeq;
+	}
+	if (host.auditPending.length === 0) {
+		host.auditRetryAttempt = 0;
+		host.clearAuditRetry();
+	}
+}
+function recordAuditError(host, message) {
+	const safe = sanitizeDiagnosticText(message, 240);
+	host.auditErrors.push(safe);
+	if (host.auditErrors.length > 20) host.auditErrors.shift();
+	host.diagnostics.record({
+		level: "warn",
+		event: "audit.archive_failed",
+		source: "core",
+		message: safe
+	});
+}
+function clearAuditRetry(host) {
+	if (host.auditRetryTimer !== void 0) {
+		clearTimeout(host.auditRetryTimer);
+		host.auditRetryTimer = void 0;
+	}
+}
+/** Retry a failed restore/flush with exponential backoff, capped at 60s. */
+function scheduleAuditRetry(host) {
+	if (host.auditDisposed || host.auditRetryTimer !== void 0) return;
+	if (host.config.auditArchive === false) return;
+	const delay = Math.min(6e4, host.auditRetryMs * 2 ** Math.min(host.auditRetryAttempt, 5));
+	host.auditRetryAttempt += 1;
+	host.auditRetryTimer = setTimeout(() => {
+		host.auditRetryTimer = void 0;
+		if (host.auditDisposed || host.config.auditArchive === false) return;
+		host.auditWrites = host.auditWrites.then(() => host.auditRestored ? host.flushAuditArchive() : host.restoreAuditArchive());
+	}, delay);
+	host.auditRetryTimer.unref?.();
+}
+/**
+* Find the newest archived sequence and append any state records the
+* archive missed. Monthly files sort chronologically; only the newest file
+* can contain the largest sequence, so startup reads one small tail file
+* rather than the whole archive history. A failed scan leaves the cursor
+* unverified and retries before any append may run.
+*/
+async function restoreAuditArchive(host) {
+	const blobs = host.blobs;
+	if (!blobs?.append) {
+		host.auditRestored = true;
+		return;
+	}
+	try {
+		const newest = (await blobs.list("audit")).filter((name) => /^audit\/\d{4}-\d{2}\.ndjson$/.test(name)).sort().at(-1);
+		host.auditArchivedSeq = 0;
+		if (newest) {
+			const lines = (await blobs.get(newest))?.trimEnd().split("\n") ?? [];
+			for (let index = lines.length - 1; index >= 0; index -= 1) try {
+				const seq = JSON.parse(lines[index] ?? "").seq;
+				if (typeof seq === "number" && Number.isSafeInteger(seq) && seq > 0) {
+					host.auditArchivedSeq = seq;
+					break;
+				}
 			} catch {}
 		}
-		await this.deleteJournalFiles();
+		host.auditRestored = true;
+		host.auditRetryAttempt = 0;
+		host.clearAuditRetry();
+		if (host.config.auditArchive === false) return;
+		await host.flushAuditArchive();
+	} catch (error) {
+		host.auditRestored = false;
+		host.recordAuditError(`restore: ${error.message}`);
+		host.scheduleAuditRetry();
 	}
-	async deleteJournalFiles() {
-		if (!this.blobs) {
-			this.journalDeletes.length = 0;
-			return;
-		}
-		for (const name of this.journalDeletes.splice(0)) try {
-			await this.blobs.delete(name);
+}
+/** Recent append-only audit failures, newest last (bounded to 20). */
+function auditArchiveErrors(host) {
+	return host.auditErrors.slice();
+}
+function segmentJournal(host) {
+	const limit = Math.max(1, host.config.journalLimit);
+	while (host.state.journal.length > limit) {
+		const moved = host.state.journal.splice(0, host.state.journal.length - limit);
+		const first = moved[0];
+		const last = moved.at(-1);
+		if (!first || !last) return;
+		const segments = host.state.journalSegments ??= {};
+		const id = `${first.seq}-${last.seq}`;
+		const existing = segments[id];
+		if (existing) {
+			existing.records?.push(...moved);
+			existing.count = (existing.count ?? 0) + moved.length;
+			existing.to = last.seq;
+			delete existing.file;
+		} else segments[id] = {
+			id,
+			from: first.seq,
+			to: last.seq,
+			count: moved.length,
+			records: moved
+		};
+	}
+	host.pruneJournalSegments();
+}
+/** Drop archived segments beyond the count/age window; queue their files. */
+function pruneJournalSegments(host) {
+	const segments = Object.values(host.state.journalSegments ?? {}).sort((a, b) => a.from - b.from);
+	const max = Math.max(1, host.config.journalMaxSegments);
+	const cutoff = host.config.journalRetentionDays > 0 ? host.now().getTime() - host.config.journalRetentionDays * 864e5 : void 0;
+	const drop = (segment) => {
+		if (segment.file) host.journalDeletes.push(segment.file);
+		delete host.state.journalSegments?.[segment.id];
+	};
+	while (segments.length > max) {
+		const oldest = segments.shift();
+		if (oldest) drop(oldest);
+	}
+	if (cutoff !== void 0) for (const segment of segments) {
+		const stamp = segment.records?.[0]?.ts;
+		if (!stamp) continue;
+		if (new Date(stamp).getTime() < cutoff) drop(segment);
+		else break;
+	}
+}
+/** Mirror archived segments to `<data>/journal/<id>.ndjson`; failures only warn. */
+async function flushJournal(host) {
+	host.pruneJournalSegments();
+	if (host.blobs) for (const segment of Object.values(host.state.journalSegments ?? {})) {
+		if (segment.file || !segment.records || segment.records.length === 0) continue;
+		try {
+			const name = `journal/${segment.id}.ndjson`;
+			await host.blobs.put(name, segment.records.map((row) => JSON.stringify(row)).join("\n"), { durable: host.config.journalFsync });
+			segment.file = name;
+			segment.count = segment.records.length;
 		} catch {}
 	}
-	/**
-	* Recent audit records, newest first.
-	*
-	* `offset` skips that many newest records so a caller can page through the
-	* archived trail without loading everything at once. `all` returns the whole
-	* filtered trail in one call; it is intended for file export, not for the
-	* interactive panel.
-	*/
-	async journal(options = {}) {
-		await this.ready();
-		const scope = options.scope ? this.scopeId(options.scope) : void 0;
-		const all = this.allJournal();
-		const filtered = all.filter((record) => (scope ? record.scope === scope || record.scope.startsWith(`${scope}:`) : true) && (options.op ? record.op === options.op : true));
-		const limit = Math.min(Math.max(options.limit ?? 50, 1), 500);
-		const offset = options.all ? 0 : Math.min(Math.max(options.offset ?? 0, 0), filtered.length);
-		const end = filtered.length - offset;
-		const start = options.all ? 0 : Math.max(0, end - limit);
-		const byOp = {};
-		const byScope = {};
-		for (const record of all) {
-			byOp[record.op] = (byOp[record.op] ?? 0) + 1;
-			byScope[record.scope] = (byScope[record.scope] ?? 0) + 1;
-		}
-		return {
-			records: filtered.slice(start, end).reverse(),
-			total: filtered.length,
-			offset,
-			limit: options.all ? filtered.length : limit,
-			summary: {
-				byOp,
-				byScope,
-				lastAt: all.at(-1)?.ts
-			},
-			archive: {
-				enabled: this.config.auditArchive !== false && Boolean(this.blobs?.append),
-				errors: this.auditErrors.slice(-5)
-			}
-		};
+	await host.deleteJournalFiles();
+}
+async function deleteJournalFiles(host) {
+	if (!host.blobs) {
+		host.journalDeletes.length = 0;
+		return;
 	}
-	/**
-	* Record that clear-text secret values left the plugin.
-	*
-	* Reveals are reads, so this never advances a scope revision; it only appends
-	* an audit row carrying the scope, actor and key names. Values are never
-	* stored. Session scopes stay in memory by design, matching apply/rollback,
-	* which skip session audits for the same reason.
-	*
-	* @param scope scope whose resolved view was revealed
-	* @param keys keys whose clear-text value was disclosed
-	* @param actor stable caller id such as `tool:env_get`
-	* @returns whether the row was persisted, the normalized keys and, when it
-	*   was not, a machine-readable reason
-	*/
-	async recordReveal(scope, keys, actor = "tool:env_get") {
-		await this.ready();
-		const id = this.scopeId(scope);
-		const normalized = [...new Set(keys.map((key) => String(key).trim()).filter((key) => key.length > 0))].sort();
-		if (normalized.length === 0) return {
-			recorded: false,
-			keys: [],
-			reason: "no-keys"
-		};
-		if (isSessionScope(id)) return {
-			recorded: false,
-			keys: normalized,
-			reason: "session"
-		};
-		return this.commits.run(async () => {
-			this.state.seq += 1;
-			const seq = this.state.seq;
-			this.appendJournal({
-				seq,
-				ts: this.stamp(),
+	for (const name of host.journalDeletes.splice(0)) try {
+		await host.blobs.delete(name);
+	} catch {}
+}
+/**
+* Recent audit records, newest first.
+*
+* `offset` skips that many newest records so a caller can page through the
+* archived trail without loading everything at once. `all` returns the whole
+* filtered trail in one call; it is intended for file export, not for the
+* interactive panel.
+*/
+async function journal(host, options = {}) {
+	await host.ready();
+	const scope = options.scope ? host.scopeId(options.scope) : void 0;
+	const all = host.allJournal();
+	const filtered = all.filter((record) => (scope ? record.scope === scope || record.scope.startsWith(`${scope}:`) : true) && (options.op ? record.op === options.op : true));
+	const limit = Math.min(Math.max(options.limit ?? 50, 1), 500);
+	const offset = options.all ? 0 : Math.min(Math.max(options.offset ?? 0, 0), filtered.length);
+	const end = filtered.length - offset;
+	const start = options.all ? 0 : Math.max(0, end - limit);
+	const byOp = {};
+	const byScope = {};
+	for (const record of all) {
+		byOp[record.op] = (byOp[record.op] ?? 0) + 1;
+		byScope[record.scope] = (byScope[record.scope] ?? 0) + 1;
+	}
+	return {
+		records: filtered.slice(start, end).reverse(),
+		total: filtered.length,
+		offset,
+		limit: options.all ? filtered.length : limit,
+		summary: {
+			byOp,
+			byScope,
+			lastAt: all.at(-1)?.ts
+		},
+		archive: {
+			enabled: host.config.auditArchive !== false && Boolean(host.blobs?.append),
+			errors: host.auditErrors.slice(-5)
+		}
+	};
+}
+/**
+* Record that clear-text secret values left the plugin.
+*
+* Reveals are reads, so this never advances a scope revision; it only appends
+* an audit row carrying the scope, actor and key names. Values are never
+* stored. Session scopes stay in memory by design, matching apply/rollback,
+* which skip session audits for the same reason.
+*
+* @param scope scope whose resolved view was revealed
+* @param keys keys whose clear-text value was disclosed
+* @param actor stable caller id such as `tool:env_get`
+* @returns whether the row was persisted, the normalized keys and, when it
+*   was not, a machine-readable reason
+*/
+async function recordReveal(host, scope, keys, actor = "tool:env_get") {
+	await host.ready();
+	const id = host.scopeId(scope);
+	const normalized = [...new Set(keys.map((key) => String(key).trim()).filter((key) => key.length > 0))].sort();
+	if (normalized.length === 0) return {
+		recorded: false,
+		keys: [],
+		reason: "no-keys"
+	};
+	if (isSessionScope(id)) return {
+		recorded: false,
+		keys: normalized,
+		reason: "session"
+	};
+	return host.commits.run(async () => {
+		host.state.seq += 1;
+		const seq = host.state.seq;
+		host.appendJournal({
+			seq,
+			ts: host.stamp(),
+			op: "reveal",
+			scope: id,
+			actor,
+			result: "ok",
+			warnings: [],
+			keys: normalized
+		});
+		try {
+			await host.persist();
+		} catch (error) {
+			host.recordDiagnostic({
+				level: "warn",
+				event: "audit.reveal_persist_failed",
+				source: "core",
 				op: "reveal",
 				scope: id,
+				keys: normalized,
+				message: sanitizeDiagnosticText(error instanceof Error ? error.message : String(error))
+			});
+			return {
+				recorded: false,
+				keys: normalized,
+				seq,
+				reason: "persist-failed"
+			};
+		}
+		return {
+			recorded: true,
+			keys: normalized,
+			seq
+		};
+	});
+}
+// src/core-service-snapshots.ts
+var core_service_snapshots_exports = /* @__PURE__ */ __exportAll({
+	collectSnapshotBlobs: () => collectSnapshotBlobs,
+	commitRollback: () => commitRollback,
+	prepareSnapshot: () => prepareSnapshot,
+	readSnapshot: () => readSnapshot,
+	rollback: () => rollback,
+	snapshotBlob: () => snapshotBlob
+});
+function snapshotBlob(host, snapshot) {
+	return `snapshots/${snapshot.digest ?? snapshot.ref}.json`;
+}
+async function readSnapshot(host, ref, required = true) {
+	const snapshot = host.state.snapshots[ref];
+	if (!snapshot) {
+		if (!required) return void 0;
+		throw new EnvError(ErrorCode.snapshotMissing, `snapshot not found: ${ref}`);
+	}
+	if (snapshot.entries) return structuredClone(snapshot);
+	if (!host.blobs) {
+		if (!required) return void 0;
+		throw new EnvError(ErrorCode.snapshotMissing, `snapshot payload is unavailable: ${ref}`);
+	}
+	const text = await host.blobs.get(host.snapshotBlob(snapshot));
+	if (!text) {
+		if (!required) return void 0;
+		throw new EnvError(ErrorCode.snapshotMissing, `snapshot payload is missing: ${ref}`);
+	}
+	const payload = JSON.parse(text);
+	return structuredClone({
+		...snapshot,
+		entries: payload.entries ?? {},
+		ledger: payload.ledger ?? snapshot.ledger
+	});
+}
+/**
+* Persist a content-addressed snapshot. Entries go to a blob when the store
+* provides one, keeping the state document small; otherwise they stay inline.
+*/
+async function prepareSnapshot(host, scope, entries, reason = "apply", protect) {
+	const ledger = structuredClone(host.state.ledgers[scope] ?? {
+		managed: {},
+		order: []
+	});
+	const payload = JSON.stringify({
+		scope,
+		entries: Object.keys(entries).sort().map((key) => {
+			const entry = entries[key];
+			return [key, {
+				value: entry.value,
+				kind: entry.kind,
+				strategy: entry.strategy,
+				priority: entry.priority
+			}];
+		}),
+		ledger: {
+			managed: Object.keys(ledger.managed).sort().map((key) => [key, ledger.managed[key]]),
+			order: ledger.order
+		}
+	});
+	const digest = createHash("sha256").update(payload).digest("hex");
+	const ref = `snap-${digest.slice(0, 16)}`;
+	const existing = host.state.snapshots[ref];
+	if (existing) {
+		if (existing.entries) return ref;
+		if (host.blobs && await host.blobs.get(host.snapshotBlob(existing)) !== void 0) return ref;
+	}
+	const createdAt = host.stamp();
+	const base = {
+		ref,
+		digest,
+		scope,
+		revision: host.state.revisions[scope] ?? 0,
+		createdAt,
+		keyCount: Object.keys(entries).length,
+		ledger,
+		reason
+	};
+	if (host.blobs && !isSessionScope(scope)) {
+		await host.blobs.put(host.snapshotBlob(base), JSON.stringify({
+			entries,
+			ledger
+		}));
+		host.state.snapshots[ref] = base;
+	} else host.state.snapshots[ref] = {
+		...base,
+		entries: structuredClone(entries)
+	};
+	const refs = Object.values(host.state.snapshots).filter((item) => item.scope === scope).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+	while (refs.length > host.config.maxSnapshots) {
+		const index = refs.findIndex((item) => item.ref !== protect);
+		if (index < 0) break;
+		const oldest = refs.splice(index, 1)[0];
+		if (oldest) delete host.state.snapshots[oldest.ref];
+	}
+	await host.collectSnapshotBlobs();
+	return ref;
+}
+/** Delete snapshot blobs that no scope metadata references any more. */
+async function collectSnapshotBlobs(host) {
+	if (!host.blobs) return;
+	try {
+		const referenced = new Set(Object.values(host.state.snapshots).map((snapshot) => `snapshots/${snapshot.digest ?? snapshot.ref}.json`));
+		for (const name of await host.blobs.list("snapshots")) if (!referenced.has(name)) await host.blobs.delete(name);
+	} catch {}
+}
+/** Restore one snapshot as a new, itself undoable revision. */
+async function rollback(host, ref, actor = "tool:env_rollback") {
+	await host.ready();
+	return host.commits.run(() => host.commitRollback(ref, actor));
+}
+async function commitRollback(host, ref, actor) {
+	const snapshot = await host.readSnapshot(ref, true);
+	const entries = snapshot.entries ?? {};
+	const scope = snapshot.scope;
+	const current = host.state.entries[scope] ?? {};
+	const revisionBefore = host.state.revisions[scope] ?? 0;
+	const diff = host.diffFor(scope, entries);
+	const compensation = await host.prepareSnapshot(scope, current, "rollback", ref);
+	const restore = {
+		ledger: host.state.ledgers[scope],
+		journal: [...host.state.journal],
+		segments: structuredClone(host.state.journalSegments ?? {}),
+		seq: host.state.seq
+	};
+	try {
+		host.state.entries[scope] = structuredClone(entries);
+		if (snapshot.ledger) host.state.ledgers[scope] = structuredClone(snapshot.ledger);
+		host.state.revisions[scope] = revisionBefore + 1;
+		if (!isSessionScope(scope)) {
+			host.state.seq += 1;
+			host.appendJournal({
+				seq: host.state.seq,
+				ts: host.stamp(),
+				op: "rollback",
+				scope,
+				before: compensation,
+				after: ref,
 				actor,
 				result: "ok",
 				warnings: [],
-				keys: normalized
+				keys: diff.filter((row) => row.action !== "unchanged").map((row) => row.key),
+				diff
 			});
-			try {
-				await this.persist();
-			} catch (error) {
-				this.recordDiagnostic({
-					level: "warn",
-					event: "audit.reveal_persist_failed",
-					source: "core",
-					op: "reveal",
-					scope: id,
-					keys: normalized,
-					message: sanitizeDiagnosticText(error instanceof Error ? error.message : String(error))
-				});
-				return {
-					recorded: false,
-					keys: normalized,
-					seq,
-					reason: "persist-failed"
-				};
-			}
-			return {
-				recorded: true,
-				keys: normalized,
-				seq
-			};
-		});
-	}
-	/** Stage a PATH rewrite that replaces managed segments. */
-	async planPath(scope, value, managed, order, actor = "tool:runtime_use") {
-		await this.ready();
-		const id = this.scopeId(scope);
-		if (ensureScope(this.state, id).readOnly) throw new EnvError(ErrorCode.scopeNotWritable, `scope ${id} is read-only`);
-		const entry = createEntry("PATH", value, {
-			kind: "path",
-			strategy: "replace",
-			actor
-		});
-		const previous = this.state.ledgers[id] ?? {
-			managed: {},
-			order: []
-		};
-		const ledger = {
-			managed: {
-				...previous.managed,
-				...managed
-			},
-			order: [.../* @__PURE__ */ new Set([...previous.order, ...order])]
-		};
-		const nextEntries = applyOps(this.state.entries[id] ?? {}, [{
-			op: "set",
-			entry
-		}]);
-		const diff = this.diffFor(id, nextEntries);
-		const plan = createPlan(this.state, id, [{
-			op: "set",
-			entry
-		}], diff, actor, this.config.planTtlMs, ledger, this.now());
-		this.savePlan(plan);
-		await this.persist();
-		return plan;
-	}
-	/** Read a staged plan. */
-	async getPlan(planId) {
-		await this.ready();
-		const plan = this.state.plans[planId];
-		if (!plan) throw new EnvError(ErrorCode.planExpired, `plan not found: ${planId}`);
-		return plan;
-	}
-	/** Apply a staged plan. Commits are serialized so one plan applies once. */
-	async apply(planId, actor = "tool:env_apply") {
-		await this.ready();
-		return this.commits.run(() => this.commitPlan(planId, actor));
-	}
-	async commitPlan(planId, actor) {
-		const plan = this.state.plans[planId];
-		if (!plan) throw new EnvError(ErrorCode.planExpired, `plan not found: ${planId}`);
-		if (new Date(plan.expiresAt).getTime() < this.now().getTime()) {
-			delete this.state.plans[planId];
-			try {
-				await this.persist();
-			} catch (error) {
-				this.state.plans[planId] = plan;
-				try {
-					await this.persist();
-				} catch {}
-				throw new EnvError(ErrorCode.stateInconsistent, `plan ${planId} expired, but its cleanup could not be saved: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
-			}
-			throw new EnvError(ErrorCode.planExpired, `plan expired: ${planId}`);
+			await host.flushJournal();
 		}
-		const current = this.state.revisions[plan.scope] ?? 0;
-		if (current !== plan.baseRevision) throw new EnvError(ErrorCode.conflictRevision, `scope changed since the plan was created (expected ${plan.baseRevision}, got ${current})`);
-		const before = this.state.entries[plan.scope] ?? {};
-		const snapshot = await this.prepareSnapshot(plan.scope, before);
-		const next = applyOps(before, plan.ops);
-		const keys = plan.ops.map((op) => op.op === "set" ? op.entry.key : op.key);
-		const restore = {
-			revision: current,
-			ledger: this.state.ledgers[plan.scope],
-			seq: this.state.seq,
-			journal: [...this.state.journal],
-			segments: structuredClone(this.state.journalSegments ?? {})
-		};
+		await host.persist();
+	} catch (error) {
+		host.state.entries[scope] = current;
+		host.state.revisions[scope] = revisionBefore;
+		if (restore.ledger) host.state.ledgers[scope] = restore.ledger;
+		else delete host.state.ledgers[scope];
+		host.state.journal = restore.journal;
+		host.state.journalSegments = restore.segments;
+		host.state.seq = restore.seq;
 		try {
-			this.state.entries[plan.scope] = next;
-			this.state.revisions[plan.scope] = current + 1;
-			if (plan.ledger) this.state.ledgers[plan.scope] = plan.ledger;
-			delete this.state.plans[planId];
-			if (!isSessionScope(plan.scope)) {
-				this.state.seq += 1;
-				this.appendJournal({
-					seq: this.state.seq,
-					ts: this.stamp(),
-					op: "apply",
-					scope: plan.scope,
-					before: snapshot,
-					after: String(this.state.revisions[plan.scope]),
-					actor,
-					result: "ok",
-					warnings: [],
-					keys,
-					diff: plan.diff
-				});
-				await this.flushJournal();
-			}
-			await this.persist();
-		} catch (error) {
-			this.state.entries[plan.scope] = before;
-			this.state.revisions[plan.scope] = restore.revision;
-			if (restore.ledger) this.state.ledgers[plan.scope] = restore.ledger;
-			else delete this.state.ledgers[plan.scope];
-			this.state.plans[planId] = plan;
-			this.state.seq = restore.seq;
-			this.state.journal = restore.journal;
-			this.state.journalSegments = restore.segments;
-			try {
-				await this.persist();
-			} catch {}
-			throw error;
-		}
-		this.emit("env/changed", {
-			scope: plan.scope,
-			keys,
-			revision: this.state.revisions[plan.scope],
-			op: "apply"
-		});
-		return {
-			scope: plan.scope,
-			revision: this.state.revisions[plan.scope] ?? 0,
-			applied: plan.ops.filter((op) => op.op === "set").length,
-			skipped: 0,
-			diff: plan.diff,
-			snapshotRef: snapshot
-		};
-	}
-	emit(name, payload) {
-		const ctx = this.ctx;
-		try {
-			ctx.emit?.(name, payload);
-		} catch (error) {
-			this.recordDiagnostic({
-				level: "warn",
-				event: "event.listener_failed",
-				source: "core",
-				op: name,
-				message: sanitizeDiagnosticText(error instanceof Error ? error.message : String(error))
-			});
-		}
-	}
-	snapshotBlob(snapshot) {
-		return `snapshots/${snapshot.digest ?? snapshot.ref}.json`;
-	}
-	async readSnapshot(ref, required = true) {
-		const snapshot = this.state.snapshots[ref];
-		if (!snapshot) {
-			if (!required) return void 0;
-			throw new EnvError(ErrorCode.snapshotMissing, `snapshot not found: ${ref}`);
-		}
-		if (snapshot.entries) return structuredClone(snapshot);
-		if (!this.blobs) {
-			if (!required) return void 0;
-			throw new EnvError(ErrorCode.snapshotMissing, `snapshot payload is unavailable: ${ref}`);
-		}
-		const text = await this.blobs.get(this.snapshotBlob(snapshot));
-		if (!text) {
-			if (!required) return void 0;
-			throw new EnvError(ErrorCode.snapshotMissing, `snapshot payload is missing: ${ref}`);
-		}
-		const payload = JSON.parse(text);
-		return structuredClone({
-			...snapshot,
-			entries: payload.entries ?? {},
-			ledger: payload.ledger ?? snapshot.ledger
-		});
-	}
-	/**
-	* Persist a content-addressed snapshot. Entries go to a blob when the store
-	* provides one, keeping the state document small; otherwise they stay inline.
-	*/
-	async prepareSnapshot(scope, entries, reason = "apply", protect) {
-		const ledger = structuredClone(this.state.ledgers[scope] ?? {
-			managed: {},
-			order: []
-		});
-		const payload = JSON.stringify({
-			scope,
-			entries: Object.keys(entries).sort().map((key) => {
-				const entry = entries[key];
-				return [key, {
-					value: entry.value,
-					kind: entry.kind,
-					strategy: entry.strategy,
-					priority: entry.priority
-				}];
-			}),
-			ledger: {
-				managed: Object.keys(ledger.managed).sort().map((key) => [key, ledger.managed[key]]),
-				order: ledger.order
-			}
-		});
-		const digest = createHash("sha256").update(payload).digest("hex");
-		const ref = `snap-${digest.slice(0, 16)}`;
-		const existing = this.state.snapshots[ref];
-		if (existing) {
-			if (existing.entries) return ref;
-			if (this.blobs && await this.blobs.get(this.snapshotBlob(existing)) !== void 0) return ref;
-		}
-		const createdAt = this.stamp();
-		const base = {
-			ref,
-			digest,
-			scope,
-			revision: this.state.revisions[scope] ?? 0,
-			createdAt,
-			keyCount: Object.keys(entries).length,
-			ledger,
-			reason
-		};
-		if (this.blobs && !isSessionScope(scope)) {
-			await this.blobs.put(this.snapshotBlob(base), JSON.stringify({
-				entries,
-				ledger
-			}));
-			this.state.snapshots[ref] = base;
-		} else this.state.snapshots[ref] = {
-			...base,
-			entries: structuredClone(entries)
-		};
-		const refs = Object.values(this.state.snapshots).filter((item) => item.scope === scope).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-		while (refs.length > this.config.maxSnapshots) {
-			const index = refs.findIndex((item) => item.ref !== protect);
-			if (index < 0) break;
-			const oldest = refs.splice(index, 1)[0];
-			if (oldest) delete this.state.snapshots[oldest.ref];
-		}
-		await this.collectSnapshotBlobs();
-		return ref;
-	}
-	/** Delete snapshot blobs that no scope metadata references any more. */
-	async collectSnapshotBlobs() {
-		if (!this.blobs) return;
-		try {
-			const referenced = new Set(Object.values(this.state.snapshots).map((snapshot) => `snapshots/${snapshot.digest ?? snapshot.ref}.json`));
-			for (const name of await this.blobs.list("snapshots")) if (!referenced.has(name)) await this.blobs.delete(name);
+			await host.persist();
 		} catch {}
+		throw error;
 	}
-	/** Restore one snapshot as a new, itself undoable revision. */
-	async rollback(ref, actor = "tool:env_rollback") {
-		await this.ready();
-		return this.commits.run(() => this.commitRollback(ref, actor));
-	}
-	async commitRollback(ref, actor) {
-		const snapshot = await this.readSnapshot(ref, true);
-		const entries = snapshot.entries ?? {};
-		const scope = snapshot.scope;
-		const current = this.state.entries[scope] ?? {};
-		const revisionBefore = this.state.revisions[scope] ?? 0;
-		const diff = this.diffFor(scope, entries);
-		const compensation = await this.prepareSnapshot(scope, current, "rollback", ref);
-		const restore = {
-			ledger: this.state.ledgers[scope],
-			journal: [...this.state.journal],
-			segments: structuredClone(this.state.journalSegments ?? {}),
-			seq: this.state.seq
-		};
+	host.emit("env/changed", {
+		scope,
+		keys: Object.keys(current),
+		revision: host.state.revisions[scope],
+		op: "rollback"
+	});
+	return {
+		scope,
+		revision: host.state.revisions[scope] ?? 0,
+		applied: Object.keys(entries).length,
+		skipped: 0,
+		diff,
+		snapshotRef: compensation
+	};
+}
+// src/core-service-apply.ts
+var core_service_apply_exports = /* @__PURE__ */ __exportAll({
+	apply: () => apply$1,
+	commitExternal: () => commitExternal,
+	commitExternalEntries: () => commitExternalEntries,
+	commitPlan: () => commitPlan,
+	emit: () => emit,
+	fixPath: () => fixPath
+});
+/** Apply a staged plan. Commits are serialized so one plan applies once. */
+async function apply$1(host, planId, actor = "tool:env_apply") {
+	await host.ready();
+	return host.commits.run(() => host.commitPlan(planId, actor));
+}
+async function commitPlan(host, planId, actor) {
+	const plan = host.state.plans[planId];
+	if (!plan) throw new EnvError(ErrorCode.planExpired, `plan not found: ${planId}`);
+	if (new Date(plan.expiresAt).getTime() < host.now().getTime()) {
+		delete host.state.plans[planId];
 		try {
-			this.state.entries[scope] = structuredClone(entries);
-			if (snapshot.ledger) this.state.ledgers[scope] = structuredClone(snapshot.ledger);
-			this.state.revisions[scope] = revisionBefore + 1;
-			if (!isSessionScope(scope)) {
-				this.state.seq += 1;
-				this.appendJournal({
-					seq: this.state.seq,
-					ts: this.stamp(),
-					op: "rollback",
-					scope,
-					before: compensation,
-					after: ref,
-					actor,
-					result: "ok",
-					warnings: [],
-					keys: diff.filter((row) => row.action !== "unchanged").map((row) => row.key),
-					diff
-				});
-				await this.flushJournal();
-			}
-			await this.persist();
+			await host.persist();
 		} catch (error) {
-			this.state.entries[scope] = current;
-			this.state.revisions[scope] = revisionBefore;
-			if (restore.ledger) this.state.ledgers[scope] = restore.ledger;
-			else delete this.state.ledgers[scope];
-			this.state.journal = restore.journal;
-			this.state.journalSegments = restore.segments;
-			this.state.seq = restore.seq;
+			host.state.plans[planId] = plan;
 			try {
-				await this.persist();
+				await host.persist();
 			} catch {}
-			throw error;
+			throw new EnvError(ErrorCode.stateInconsistent, `plan ${planId} expired, but its cleanup could not be saved: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
 		}
-		this.emit("env/changed", {
-			scope,
-			keys: Object.keys(current),
-			revision: this.state.revisions[scope],
-			op: "rollback"
-		});
-		return {
-			scope,
-			revision: this.state.revisions[scope] ?? 0,
-			applied: Object.keys(entries).length,
-			skipped: 0,
-			diff,
-			snapshotRef: compensation
-		};
+		throw new EnvError(ErrorCode.planExpired, `plan expired: ${planId}`);
 	}
-	/** Run diagnostics for one scope or every scope. */
-	async diagnose(scope) {
-		await this.ready();
-		const windows = isWindowsPlatform();
-		if (scope) return diagnoseScope(this.state, this.scopeId(scope), this.activeScopes(), windows);
-		return diagnoseAll(this.state, this.activeScopes(), windows);
-	}
-	/**
-	* Describe the host surface this instance is running on.
-	*
-	* Recomputed per call instead of captured at mount: services composed after
-	* core (tools, credentials, settings) only appear once their own mount ran,
-	* and a panel that opens later must see the steady state rather than the
-	* ordering artefact of the first millisecond.
-	*/
-	hostContract() {
-		return probeHostContract(this.ctx);
-	}
-	/** Remove duplicate PATH segments in one scope. */
-	async fixPath(scope) {
-		await this.ready();
-		const id = this.scopeId(scope);
-		const entries = this.state.entries[id] ?? {};
-		const path = Object.values(entries).find((entry) => keyId(entry.key) === "PATH");
-		if (!path) return void 0;
-		const windows = isWindowsPlatform();
-		const seen = /* @__PURE__ */ new Set();
-		const next = joinPath(splitPath(path.value, windows).filter((segment) => {
-			const key = normalizeSegment(segment, windows);
-			if (!key || seen.has(key)) return false;
-			seen.add(key);
-			return true;
-		}));
-		if (next === path.value) return void 0;
-		return this.planSet(id, "PATH", next, {
-			kind: "path",
-			strategy: "replace",
-			actor: "tool:env_diagnose"
-		});
-	}
-	/** Export visible values, redacted by default. */
-	async export(scope, includeSecrets = false) {
-		await this.ready();
-		const id = this.scopeId(scope);
-		const resolved = await this.resolve(id);
-		const values = {};
-		const refs = {};
-		const secretKeys = [];
-		let redacted = false;
-		for (const [key, value] of Object.entries(resolved.values)) {
-			if (value.secret) secretKeys.push(key);
-			if (value.secret && !includeSecrets) {
-				values[key] = "****";
-				redacted = true;
-			} else values[key] = value.value;
-			if (value.kind === "ref") refs[key] = value.value;
+	const current = host.state.revisions[plan.scope] ?? 0;
+	if (current !== plan.baseRevision) throw new EnvError(ErrorCode.conflictRevision, `scope changed since the plan was created (expected ${plan.baseRevision}, got ${current})`);
+	const before = host.state.entries[plan.scope] ?? {};
+	const snapshot = await host.prepareSnapshot(plan.scope, before);
+	const next = applyOps(before, plan.ops);
+	const keys = plan.ops.map((op) => op.op === "set" ? op.entry.key : op.key);
+	const restore = {
+		revision: current,
+		ledger: host.state.ledgers[plan.scope],
+		seq: host.state.seq,
+		journal: [...host.state.journal],
+		segments: structuredClone(host.state.journalSegments ?? {})
+	};
+	try {
+		host.state.entries[plan.scope] = next;
+		host.state.revisions[plan.scope] = current + 1;
+		if (plan.ledger) host.state.ledgers[plan.scope] = plan.ledger;
+		delete host.state.plans[planId];
+		if (!isSessionScope(plan.scope)) {
+			host.state.seq += 1;
+			host.appendJournal({
+				seq: host.state.seq,
+				ts: host.stamp(),
+				op: "apply",
+				scope: plan.scope,
+				before: snapshot,
+				after: String(host.state.revisions[plan.scope]),
+				actor,
+				result: "ok",
+				warnings: [],
+				keys,
+				diff: plan.diff
+			});
+			await host.flushJournal();
 		}
-		return {
-			scope: id,
-			scopes: scopeChain(this.state, id, this.activeScopes()).map((node) => node.id),
-			values,
-			refs,
-			redacted,
-			secretKeys
-		};
-	}
-	/** Raw entry map of one scope, used by providers before writing. */
-	async rawEntries(scope) {
-		await this.ready();
-		return structuredClone(this.state.entries[this.scopeId(scope)] ?? {});
-	}
-	/**
-	* Apply one external provider snapshot. The default `replace` mode matches a
-	* full provider export and drops unlisted keys; `merge` updates only the keys
-	* present in `values`. Vault references are never replaced by plaintext in
-	* either mode.
-	*/
-	async commitExternal(scope, values, options = {}) {
-		await this.ready();
-		const mode = options.mode ?? "replace";
-		if (mode !== "replace" && mode !== "merge") throw new EnvError(ErrorCode.valueInvalid, `unknown external commit mode: ${String(mode)}`);
-		return this.commits.run(() => this.commitExternalEntries(scope, values, mode));
-	}
-	async commitExternalEntries(scope, values, mode) {
-		const id = this.scopeId(scope);
-		if (ensureScope(this.state, id).readOnly) throw new EnvError(ErrorCode.scopeNotWritable, `scope ${id} is read-only`);
-		const before = this.state.entries[id] ?? {};
-		const byId = new Map(Object.values(before).map((entry) => [keyId(entry.key), entry]));
-		const entries = mode === "merge" ? { ...before } : {};
-		const warnings = [];
-		for (const [key, value] of Object.entries(values)) {
-			const existing = byId.get(keyId(key));
-			if (existing?.kind === "ref") {
-				entries[existing.key] = existing;
-				warnings.push(`kept vault reference for ${existing.key}; external plaintext ignored`);
-				continue;
-			}
-			if (existing) {
-				const updated = {
-					...existing,
-					value: createEntry(existing.key, value).value,
-					updatedAt: this.stamp(),
-					updatedBy: "provider"
-				};
-				entries[existing.key] = updated;
-				byId.set(keyId(existing.key), updated);
-			} else {
-				const created = createEntry(key, value, { actor: "provider" });
-				entries[created.key] = created;
-				byId.set(keyId(created.key), created);
-			}
-		}
-		const diff = this.diffFor(id, entries);
-		const snapshot = await this.prepareSnapshot(id, before, "external");
-		const previousRevision = this.state.revisions[id] ?? 0;
-		const restore = {
-			seq: this.state.seq,
-			journal: [...this.state.journal],
-			segments: structuredClone(this.state.journalSegments ?? {})
-		};
+		await host.persist();
+	} catch (error) {
+		host.state.entries[plan.scope] = before;
+		host.state.revisions[plan.scope] = restore.revision;
+		if (restore.ledger) host.state.ledgers[plan.scope] = restore.ledger;
+		else delete host.state.ledgers[plan.scope];
+		host.state.plans[planId] = plan;
+		host.state.seq = restore.seq;
+		host.state.journal = restore.journal;
+		host.state.journalSegments = restore.segments;
 		try {
-			this.state.entries[id] = entries;
-			this.state.revisions[id] = previousRevision + 1;
-			if (!isSessionScope(id)) {
-				this.state.seq += 1;
-				this.appendJournal({
-					seq: this.state.seq,
-					ts: this.stamp(),
-					op: "external",
-					scope: id,
-					before: snapshot,
-					after: String(this.state.revisions[id]),
-					actor: "provider",
-					result: "ok",
-					warnings,
-					keys: diff.filter((row) => row.action !== "unchanged").map((row) => row.key),
-					diff
-				});
-				await this.flushJournal();
-			}
-			await this.persist();
-		} catch (error) {
-			this.state.entries[id] = before;
-			this.state.revisions[id] = previousRevision;
-			this.state.seq = restore.seq;
-			this.state.journal = restore.journal;
-			this.state.journalSegments = restore.segments;
-			try {
-				await this.persist();
-			} catch (restoreError) {
-				this.recordDiagnostic({
-					level: "warn",
-					event: "external.restore_persist_failed",
-					source: "core",
-					op: "external",
-					scope: id,
-					keys: Object.keys(entries),
-					message: sanitizeDiagnosticText(restoreError instanceof Error ? restoreError.message : String(restoreError))
-				});
-			}
-			throw error;
-		}
-		this.emit("env/changed", {
-			scope: id,
-			keys: Object.keys(entries),
-			revision: this.state.revisions[id],
-			op: "external"
+			await host.persist();
+		} catch {}
+		throw error;
+	}
+	host.emit("env/changed", {
+		scope: plan.scope,
+		keys,
+		revision: host.state.revisions[plan.scope],
+		op: "apply"
+	});
+	return {
+		scope: plan.scope,
+		revision: host.state.revisions[plan.scope] ?? 0,
+		applied: plan.ops.filter((op) => op.op === "set").length,
+		skipped: 0,
+		diff: plan.diff,
+		snapshotRef: snapshot
+	};
+}
+function emit(host, name, payload) {
+	const ctx = host.ctx;
+	try {
+		ctx.emit?.(name, payload);
+	} catch (error) {
+		host.recordDiagnostic({
+			level: "warn",
+			event: "event.listener_failed",
+			source: "core",
+			op: name,
+			message: sanitizeDiagnosticText(error instanceof Error ? error.message : String(error))
 		});
-		return this.state.revisions[id] ?? 0;
 	}
-	/** Resolved values as a plain map, for child-process environments. */
-	async resolvedMap(scope) {
-		const resolved = await this.resolve(scope);
-		const out = {};
-		for (const [key, value] of Object.entries(resolved.values)) out[key] = value.value;
-		return out;
-	}
-	/** Release the store, project watchers and the cross-process writer lease. */
-	async dispose() {
-		this.auditDisposed = true;
-		this.clearAuditRetry();
-		for (const watch of this.projectWatches.values()) watch.handle.close();
-		this.projectWatches.clear();
-		try {
-			await this.auditWrites;
-			await this.diagnostics.dispose();
-			await this.store.close?.();
-		} finally {
-			const lease = this.ownerLease;
-			this.ownerLease = void 0;
-			await lease?.release();
+}
+/** Remove duplicate PATH segments in one scope. */
+async function fixPath(host, scope) {
+	await host.ready();
+	const id = host.scopeId(scope);
+	const entries = host.state.entries[id] ?? {};
+	const path = Object.values(entries).find((entry) => keyId(entry.key) === "PATH");
+	if (!path) return void 0;
+	const windows = isWindowsPlatform();
+	const seen = /* @__PURE__ */ new Set();
+	const next = joinPath(splitPath(path.value, windows).filter((segment) => {
+		const key = normalizeSegment(segment, windows);
+		if (!key || seen.has(key)) return false;
+		seen.add(key);
+		return true;
+	}));
+	if (next === path.value) return void 0;
+	return host.planSet(id, "PATH", next, {
+		kind: "path",
+		strategy: "replace",
+		actor: "tool:env_diagnose"
+	});
+}
+/**
+* Apply one external provider snapshot. The default `replace` mode matches a
+* full provider export and drops unlisted keys; `merge` updates only the keys
+* present in `values`. Vault references are never replaced by plaintext in
+* either mode.
+*/
+async function commitExternal(host, scope, values, options = {}) {
+	await host.ready();
+	const mode = options.mode ?? "replace";
+	if (mode !== "replace" && mode !== "merge") throw new EnvError(ErrorCode.valueInvalid, `unknown external commit mode: ${String(mode)}`);
+	return host.commits.run(() => host.commitExternalEntries(scope, values, mode));
+}
+async function commitExternalEntries(host, scope, values, mode) {
+	const id = host.scopeId(scope);
+	if (ensureScope(host.state, id).readOnly) throw new EnvError(ErrorCode.scopeNotWritable, `scope ${id} is read-only`);
+	const before = host.state.entries[id] ?? {};
+	const byId = new Map(Object.values(before).map((entry) => [keyId(entry.key), entry]));
+	const entries = mode === "merge" ? { ...before } : {};
+	const warnings = [];
+	for (const [key, value] of Object.entries(values)) {
+		const existing = byId.get(keyId(key));
+		if (existing?.kind === "ref") {
+			entries[existing.key] = existing;
+			warnings.push(`kept vault reference for ${existing.key}; external plaintext ignored`);
+			continue;
 		}
+		if (existing) {
+			const updated = {
+				...existing,
+				value: createEntry(existing.key, value).value,
+				updatedAt: host.stamp(),
+				updatedBy: "provider"
+			};
+			entries[existing.key] = updated;
+			byId.set(keyId(existing.key), updated);
+		} else {
+			const created = createEntry(key, value, { actor: "provider" });
+			entries[created.key] = created;
+			byId.set(keyId(created.key), created);
+		}
+	}
+	const diff = host.diffFor(id, entries);
+	const snapshot = await host.prepareSnapshot(id, before, "external");
+	const previousRevision = host.state.revisions[id] ?? 0;
+	const restore = {
+		seq: host.state.seq,
+		journal: [...host.state.journal],
+		segments: structuredClone(host.state.journalSegments ?? {})
+	};
+	try {
+		host.state.entries[id] = entries;
+		host.state.revisions[id] = previousRevision + 1;
+		if (!isSessionScope(id)) {
+			host.state.seq += 1;
+			host.appendJournal({
+				seq: host.state.seq,
+				ts: host.stamp(),
+				op: "external",
+				scope: id,
+				before: snapshot,
+				after: String(host.state.revisions[id]),
+				actor: "provider",
+				result: "ok",
+				warnings,
+				keys: diff.filter((row) => row.action !== "unchanged").map((row) => row.key),
+				diff
+			});
+			await host.flushJournal();
+		}
+		await host.persist();
+	} catch (error) {
+		host.state.entries[id] = before;
+		host.state.revisions[id] = previousRevision;
+		host.state.seq = restore.seq;
+		host.state.journal = restore.journal;
+		host.state.journalSegments = restore.segments;
+		try {
+			await host.persist();
+		} catch (restoreError) {
+			host.recordDiagnostic({
+				level: "warn",
+				event: "external.restore_persist_failed",
+				source: "core",
+				op: "external",
+				scope: id,
+				keys: Object.keys(entries),
+				message: sanitizeDiagnosticText(restoreError instanceof Error ? restoreError.message : String(restoreError))
+			});
+		}
+		throw error;
+	}
+	host.emit("env/changed", {
+		scope: id,
+		keys: Object.keys(entries),
+		revision: host.state.revisions[id],
+		op: "external"
+	});
+	return host.state.revisions[id] ?? 0;
+}
+// src/service.ts
+var EnvService = class extends CoreServiceBase {
+	async init(hasExplicitStore, backendName) {
+		return init(this, hasExplicitStore, backendName);
 	}
 };
+const DOMAINS = {
+	lifecycle: core_service_lifecycle_exports,
+	projectWatch: core_service_projectwatch_exports,
+	project: core_service_project_exports,
+	projectActivation: core_service_projectactivation_exports,
+	values: core_service_values_exports,
+	plans: core_service_plans_exports,
+	journal: core_service_journal_exports,
+	snapshots: core_service_snapshots_exports,
+	apply: core_service_apply_exports
+};
+for (const [moduleAlias, entries] of Object.entries(CORE_SERVICE_DELEGATES)) {
+	const domain = DOMAINS[moduleAlias];
+	for (const [name, fnName] of entries) {
+		const fn = domain[fnName];
+		if (typeof fn !== "function") throw new TypeError(`core service delegate missing: ${moduleAlias}.${fnName} (for ${name})`);
+		Object.defineProperty(EnvService.prototype, name, {
+			configurable: true,
+			writable: true,
+			value: function(...args) {
+				return fn(this, ...args);
+			}
+		});
+	}
+}
 // src/launch-env.ts
 const LAUNCH_SOURCES = [
 	"process",

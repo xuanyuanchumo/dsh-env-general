@@ -190,8 +190,10 @@ const diagnosticCodes = constArray(
   join(root, "packages", "core", "src", "types.ts"),
   "DIAGNOSTIC_CODES",
 );
+// R43 split source/signature types into types-source.ts; types.ts re-exports them.
+const runtimeTypesSource = join(root, "packages", "runtime", "src", "types-source.ts");
 const sourceFormats = constArray(
-  join(root, "packages", "runtime", "src", "types.ts"),
+  existsSync(runtimeTypesSource) ? runtimeTypesSource : join(root, "packages", "runtime", "src", "types.ts"),
   "SOURCE_FORMATS",
 );
 const clientSource = read(join(root, "packages", "client", "src", "http.ts"));

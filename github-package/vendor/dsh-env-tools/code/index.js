@@ -581,6 +581,65 @@ async function approveReveal(ctx, exec, options, toolName, reason) {
 	}) === "allowed-once";
 	return options.confirmReveal === true;
 }
+// src/env-tool-params.ts
+const scopeParam = {
+	type: "string",
+	description: "Scope id: sys, user, dshGlobal, profile, session or project.",
+	required: true
+};
+/**
+* Read tools accept an omitted scope and fall back to the plugin's
+* `defaultScope`. Write tools keep the scope required so a missing field can
+* never land a variable in an unexpected layer.
+*/
+const readScopeParam = {
+	type: "string",
+	description: "Scope id: sys, user, dshGlobal, profile, session or project. Defaults to the plugin defaultScope."
+};
+function csvCell(value) {
+	const text = value === void 0 || value === null ? "" : String(value);
+	return /[",\n\r]/u.test(text) ? `"${text.replaceAll("\"", "\"\"")}"` : text;
+}
+function journalCsv(records) {
+	const columns = [
+		"seq",
+		"ts",
+		"op",
+		"scope",
+		"actor",
+		"result",
+		"before",
+		"after",
+		"keys",
+		"warnings"
+	];
+	const lines = [columns.join(",")];
+	for (const record of records) lines.push(columns.map((column) => {
+		const value = record[column];
+		if (Array.isArray(value)) return csvCell(value.join(" "));
+		return csvCell(value);
+	}).join(","));
+	return `${lines.join("\n")}\n`;
+}
+const dryRunParam = {
+	type: "boolean",
+	description: "Stage a plan without writing (default depends on plugin config)."
+};
+/**
+* Defensively validate env_bundle rows. The public tool schema rejects bad
+* shapes first with INVALID_ARGS; this guard keeps direct/internal callers on
+* the same E_VALUE_INVALID contract before any core state is touched.
+*/
+function parseBundleChanges(raw) {
+	if (!Array.isArray(raw) || raw.length === 0) throw new EnvError(ErrorCode.valueInvalid, "changes must contain at least one row");
+	return raw.map((entry, index) => {
+		if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new EnvError(ErrorCode.valueInvalid, `changes[${index}] must be an object with a string key`);
+		const row = entry;
+		if (typeof row.key !== "string") throw new EnvError(ErrorCode.valueInvalid, `changes[${index}].key must be a string`);
+		if (row.value !== void 0 && typeof row.value !== "string") throw new EnvError(ErrorCode.valueInvalid, `changes[${index}].value must be a string when provided`);
+		return row;
+	});
+}
 // src/env-tool-support.ts
 /** Values-free status used when the host has no ctx.shellEnv service. */
 function shellEnvUnavailableReport(enabled) {
@@ -861,64 +920,6 @@ async function applyPlan(ctx, core, planId, actor, options) {
 		const code = error instanceof EnvError ? error.code : ErrorCode.providerFailed;
 		throw new EnvError(code, `${messageOf(error)}; plugin state was restored`, { cause: error });
 	}
-}
-const scopeParam = {
-	type: "string",
-	description: "Scope id: sys, user, dshGlobal, profile, session or project.",
-	required: true
-};
-/**
-* Read tools accept an omitted scope and fall back to the plugin's
-* `defaultScope`. Write tools keep the scope required so a missing field can
-* never land a variable in an unexpected layer.
-*/
-const readScopeParam = {
-	type: "string",
-	description: "Scope id: sys, user, dshGlobal, profile, session or project. Defaults to the plugin defaultScope."
-};
-function csvCell(value) {
-	const text = value === void 0 || value === null ? "" : String(value);
-	return /[",\n\r]/u.test(text) ? `"${text.replaceAll("\"", "\"\"")}"` : text;
-}
-function journalCsv(records) {
-	const columns = [
-		"seq",
-		"ts",
-		"op",
-		"scope",
-		"actor",
-		"result",
-		"before",
-		"after",
-		"keys",
-		"warnings"
-	];
-	const lines = [columns.join(",")];
-	for (const record of records) lines.push(columns.map((column) => {
-		const value = record[column];
-		if (Array.isArray(value)) return csvCell(value.join(" "));
-		return csvCell(value);
-	}).join(","));
-	return `${lines.join("\n")}\n`;
-}
-const dryRunParam = {
-	type: "boolean",
-	description: "Stage a plan without writing (default depends on plugin config)."
-};
-/**
-* Defensively validate env_bundle rows. The public tool schema rejects bad
-* shapes first with INVALID_ARGS; this guard keeps direct/internal callers on
-* the same E_VALUE_INVALID contract before any core state is touched.
-*/
-function parseBundleChanges(raw) {
-	if (!Array.isArray(raw) || raw.length === 0) throw new EnvError(ErrorCode.valueInvalid, "changes must contain at least one row");
-	return raw.map((entry, index) => {
-		if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new EnvError(ErrorCode.valueInvalid, `changes[${index}] must be an object with a string key`);
-		const row = entry;
-		if (typeof row.key !== "string") throw new EnvError(ErrorCode.valueInvalid, `changes[${index}].key must be a string`);
-		if (row.value !== void 0 && typeof row.value !== "string") throw new EnvError(ErrorCode.valueInvalid, `changes[${index}].value must be a string when provided`);
-		return row;
-	});
 }
 // src/env-project-vault-tools.ts
 /** Build the project-binding and vault tools; kept apart from variable CRUD. */
@@ -1502,433 +1503,449 @@ function envAuditTools(ctx, options) {
 		})
 	];
 }
+// src/tool-env-get.ts
+function envGetTool(ctx, options) {
+	return defineTool({
+		name: "env_get",
+		description: "Read one resolved environment value with its provenance chain and one row per layer showing value, strategy, priority and whether it wins, is shadowed, composes PATH or is masked. A clear-text secret reveal is recorded in the audit journal by key name.",
+		parameters: {
+			key: {
+				type: "string",
+				description: "Variable name.",
+				required: true
+			},
+			scope: readScopeParam,
+			reveal: {
+				type: "boolean",
+				description: "Show a secret value in clear text."
+			},
+			confirmReveal: {
+				type: "boolean",
+				description: "Second confirmation required when the plugin protects secret reveal."
+			}
+		},
+		output: {
+			schema: OUT,
+			render: renderJson
+		},
+		async execute(args, exec) {
+			const core = coreOf(ctx);
+			const scope = args.scope ?? options.defaultScope;
+			const wantsReveal = args.reveal === true;
+			const approved = wantsReveal && await approveReveal(ctx, exec, {
+				revealRequiresApproval: options.revealRequiresApproval,
+				confirmReveal: args.confirmReveal
+			}, "env_get", `reveal ${args.key}`);
+			if (wantsReveal && !approved) return asJson({
+				...await core.get(args.key, scope, { reveal: false }),
+				hint: "Secret reveal was not approved. Use the approval prompt or confirmReveal."
+			});
+			const value = await core.get(args.key, scope, { reveal: wantsReveal });
+			const revealed = wantsReveal && value.masked === false;
+			if (value.kind === "ref" && wantsReveal) {
+				const ref = value.value;
+				if (!ref) return asJson({
+					...value,
+					secret: true,
+					masked: true
+				});
+				const resolved = await resolveVaultRef(ctx, ref);
+				if (!resolved) return asJson({
+					...value,
+					value: void 0,
+					secret: true,
+					masked: true,
+					ref,
+					warning: `vault reference ${ref} is not configured`
+				});
+				const warnings = await auditReveal(core, scope, [args.key], "tool:env_get");
+				return asJson({
+					...value,
+					value: resolved.value,
+					secret: true,
+					masked: false,
+					ref,
+					source: resolved.source,
+					...warnings.length > 0 ? { warnings } : {}
+				});
+			}
+			const warnings = revealed ? await auditReveal(core, scope, [args.key], "tool:env_get") : [];
+			return asJson(warnings.length > 0 ? {
+				...value,
+				warnings
+			} : value);
+		}
+	});
+}
+// src/tool-env-list.ts
+function envListTool(ctx, options) {
+	return defineTool({
+		name: "env_list",
+		description: "List entries owned by one environment scope, with secrets masked by default. Revealed clear-text secrets are recorded in the audit journal by key name.",
+		parameters: {
+			scope: readScopeParam,
+			prefix: {
+				type: "string",
+				description: "Only keys that start with this prefix."
+			},
+			limit: {
+				type: "integer",
+				description: "Maximum rows to return, default 200."
+			},
+			reveal: {
+				type: "boolean",
+				description: "Show secret values in clear text."
+			},
+			confirmReveal: {
+				type: "boolean",
+				description: "Second confirmation required when the plugin protects secret reveal."
+			}
+		},
+		output: {
+			schema: OUT,
+			render: renderJson
+		},
+		async execute(args, exec) {
+			const core = coreOf(ctx);
+			const scope = args.scope ?? options.defaultScope;
+			const approved = args.reveal !== true || await approveReveal(ctx, exec, {
+				revealRequiresApproval: options.revealRequiresApproval,
+				confirmReveal: args.confirmReveal
+			}, "env_list", `reveal secrets in ${scope}`);
+			const revealed = args.reveal === true && approved;
+			const data = await core.list(scope, {
+				prefix: args.prefix,
+				limit: args.limit,
+				reveal: revealed
+			});
+			const warnings = revealed ? await auditReveal(core, scope, revealedSecretKeys(data.entries), "tool:env_list") : [];
+			return asJson(warnings.length > 0 ? {
+				...data,
+				warnings
+			} : data);
+		}
+	});
+}
+// src/tool-env-os.ts
+function envOsTool(ctx, options) {
+	return defineTool({
+		name: "env_os",
+		description: "Read the operating-system environment domains (process, user, sys, volatile, shell) without writing, compare them with one plugin scope, and stage a plan that imports selected OS values. The safety action reports the write guard's protected keys and a values-free PATH risk scan; extraUserDirs adds caller-supplied user-writable roots for that scan. The snapshots action lists retained encrypted pre-write OS snapshots (values-free metadata); restore previews or applies one snapshot back through the guard, scope lock and a pre-restore snapshot; pass dryRun=true to preview the set/unset keys without writing. Volatile and shell domains are read-only; import writes through the normal plan/apply path.",
+		parameters: {
+			action: {
+				type: "string",
+				description: "read (default) compares domains with a scope; import stages a plan; safety reports the write guard and PATH risk; snapshots lists retained OS snapshots; restore previews or applies one snapshot revision back to the OS (dryRun=true previews)."
+			},
+			scope: {
+				type: "string",
+				description: "Plugin scope to compare or import into; default user. For snapshots: omit for all, or user/sys. For restore: the OS scope (user or sys), default user."
+			},
+			domains: {
+				type: "array",
+				items: { type: "string" },
+				description: "Domains to read: process, user, sys, volatile, shell. Defaults follow the host capabilities: user+sys+volatile+shell on Windows, user+shell elsewhere."
+			},
+			refresh: {
+				type: "boolean",
+				description: "Read the OS now instead of reusing the 30-second inventory cache. Best effort on hosts that expose only domains()."
+			},
+			keys: {
+				type: "array",
+				items: { type: "string" },
+				description: "Keys to import. Defaults to keys that exist only in the OS."
+			},
+			secret: {
+				type: "boolean",
+				description: "Mark every imported value as a secret. Required when a key looks sensitive."
+			},
+			reveal: {
+				type: "boolean",
+				description: "Show values that are masked by default."
+			},
+			confirmReveal: {
+				type: "boolean",
+				description: "Second confirmation required when the plugin protects secret reveal."
+			},
+			dryRun: dryRunParam,
+			revision: {
+				type: "number",
+				description: "Positive snapshot revision for the restore action (see action=snapshots). Required by restore."
+			},
+			extraUserDirs: {
+				type: "array",
+				items: { type: "string" },
+				description: "Additional user-writable roots checked by action=safety (combined with configured roots and environment roots)."
+			}
+		},
+		output: {
+			schema: OUT,
+			render: renderJson
+		},
+		async execute(args, exec) {
+			const core = coreOf(ctx);
+			const action = args.action ?? "read";
+			if (action !== "read" && action !== "import" && action !== "safety" && action !== "snapshots" && action !== "restore") throw new EnvError(ErrorCode.valueInvalid, `unknown action ${JSON.stringify(String(action))}; use read, import, safety, snapshots, or restore`);
+			if (action === "safety") {
+				const system = systemOf(ctx);
+				if (!system?.safetyReport) throw new EnvError(ErrorCode.providerFailed, "the host does not expose the environment write guard");
+				const rawUserDirs = args.extraUserDirs;
+				if (rawUserDirs !== void 0) {
+					if (!Array.isArray(rawUserDirs) || !rawUserDirs.every((item) => typeof item === "string")) throw new EnvError(ErrorCode.valueInvalid, "extraUserDirs must be an array of strings");
+					return asJson(await system.safetyReport({ extraUserDirs: rawUserDirs }));
+				}
+				return asJson(await system.safetyReport());
+			}
+			if (action === "snapshots") {
+				const system = systemOf(ctx);
+				if (!system?.osSnapshots) throw new EnvError(ErrorCode.providerFailed, "the host does not expose OS snapshot storage");
+				const rawScope = args.scope;
+				if (rawScope !== void 0 && rawScope !== "user" && rawScope !== "sys") throw new EnvError(ErrorCode.valueInvalid, `snapshots supports only the user or sys OS scope, got ${JSON.stringify(String(rawScope))}`);
+				return asJson({ snapshots: await system.osSnapshots(rawScope) });
+			}
+			if (action === "restore") {
+				const system = systemOf(ctx);
+				if (!system?.restoreOsSnapshot) throw new EnvError(ErrorCode.providerFailed, "the host does not expose OS snapshot restore");
+				const rawScope = args.scope ?? "user";
+				if (rawScope !== "user" && rawScope !== "sys") throw new EnvError(ErrorCode.valueInvalid, `restore supports only the user or sys OS scope, got ${JSON.stringify(String(rawScope))}`);
+				const revision = args.revision;
+				if (typeof revision !== "number" || !Number.isInteger(revision) || revision <= 0) throw new EnvError(ErrorCode.valueInvalid, "restore requires a positive integer revision from action=snapshots");
+				return asJson(args.dryRun === true ? await system.restoreOsSnapshot(rawScope, revision, { dryRun: true }) : await system.restoreOsSnapshot(rawScope, revision));
+			}
+			const wantsReveal = args.reveal === true;
+			const approved = wantsReveal && await approveReveal(ctx, exec, {
+				revealRequiresApproval: options.revealRequiresApproval,
+				confirmReveal: args.confirmReveal
+			}, "env_os", "reveal operating-system environment values");
+			const requested = normalizeOsDomains(args.domains, defaultOsDomains(ctx));
+			if (!requested.ok) throw new EnvError(ErrorCode.valueInvalid, requested.message);
+			const scope = args.scope ?? "user";
+			const read = await readDomainRows(ctx, requested.domains, { force: args.refresh === true });
+			if (!read) throw new EnvError(ErrorCode.providerFailed, "the host does not expose an environment-domain reader");
+			const windows = read.platform === "win32";
+			const merged = mergeDomains(read.rows, windows);
+			const entries = await core.rawEntries(scope);
+			const diff = diffScopeWithOs(entries, merged, { windows });
+			if (action === "import") {
+				const selected = args.keys?.length ? args.keys.map((key) => validateKey(key)) : diff.rows.filter((row) => row.status === "os-only").map((row) => row.key);
+				if (selected.length === 0) throw new EnvError(ErrorCode.valueInvalid, "nothing to import: pass keys, or the OS holds keys absent from the scope");
+				const values = {};
+				const skipped = [];
+				const existing = new Map(Object.keys(entries).map((key) => [key.toLowerCase(), key]));
+				const seen = /* @__PURE__ */ new Map();
+				const unresolved = read.rows.flatMap((row) => row.available ? row.unresolved ?? [] : []);
+				for (const key of selected) {
+					const lower = key.toLowerCase();
+					const conflict = importCaseConflict(windows, key, seen.get(lower), existing.get(lower));
+					if (conflict) {
+						skipped.push(conflict);
+						continue;
+					}
+					seen.set(lower, key);
+					const value = findOsValue(merged, key, windows);
+					if (value === void 0) {
+						skipped.push(`${key}: 系统域没有该变量`);
+						continue;
+					}
+					if (hasControlChars(value)) {
+						skipped.push(`${key}: 值包含控制字符，不能写入单行环境`);
+						continue;
+					}
+					if (osValueUnresolved(unresolved, key, windows)) {
+						skipped.push(`${key}: 值仍是 shell 表达式，未展开前不能导入`);
+						continue;
+					}
+					values[key] = value;
+				}
+				const keys = Object.keys(values);
+				if (keys.length === 0) throw new EnvError(ErrorCode.valueInvalid, `no importable values (${skipped.join("; ")})`);
+				const sensitive = keys.filter((key) => isSecretName(key));
+				if (sensitive.length > 0 && args.secret !== true) throw new EnvError(ErrorCode.valueInvalid, `keys look sensitive (${sensitive.join(", ")}); pass secret=true to store them masked`);
+				const imported = await core.importEnv(scope, toDotenv(values), {
+					kind: args.secret === true ? "secret" : void 0,
+					actor: "tool:env_os"
+				});
+				const planRow = {
+					planId: imported.plan.id,
+					scope: imported.plan.scope,
+					baseRevision: imported.plan.baseRevision,
+					diff: imported.plan.diff,
+					expiresAt: imported.plan.expiresAt,
+					count: imported.count,
+					keys: imported.keys,
+					skipped
+				};
+				if (args.dryRun ?? options.dryRunByDefault) return asJson(planRow);
+				return asJson(await applyPlan(ctx, core, imported.plan.id, "tool:env_os", options));
+			}
+			const showValues = wantsReveal && approved;
+			const rows = diff.rows.map((row) => {
+				const pluginMasked = !showValues && (row.pluginKind === "secret" || row.pluginKind === "ref");
+				const osMasked = !showValues && isSecretName(row.key);
+				const sources = read.rows.filter((domain) => domain.available && Object.keys(domain.values).some((name) => keyId(name, windows) === keyId(row.key, windows))).map((domain) => domain.id);
+				return {
+					key: row.key,
+					status: row.status,
+					plugin: row.pluginValue === void 0 ? void 0 : {
+						value: pluginMasked ? "****" : row.pluginValue,
+						masked: pluginMasked,
+						kind: row.pluginKind,
+						strategy: row.pluginStrategy
+					},
+					os: row.osValue === void 0 ? void 0 : {
+						value: osMasked ? "****" : row.osValue,
+						masked: osMasked,
+						domains: sources
+					}
+				};
+			});
+			const auditKeys = [];
+			for (const row of rows) {
+				const secretPlugin = row.plugin !== void 0 && row.plugin.masked === false && (row.plugin.kind === "secret" || row.plugin.kind === "ref");
+				const secretOs = row.os !== void 0 && row.os.masked === false && isSecretName(row.key);
+				if (secretPlugin || secretOs) auditKeys.push(row.key);
+			}
+			const warnings = showValues ? await auditReveal(core, scope, auditKeys, "tool:env_os") : [];
+			return asJson({
+				platform: read.platform,
+				scope,
+				domains: read.rows.map((domain) => ({
+					id: domain.id,
+					available: domain.available,
+					reason: domain.reason,
+					writable: domain.writable,
+					count: Object.keys(domain.values).length,
+					source: domain.source,
+					unresolved: domain.unresolved?.length ?? 0
+				})),
+				rows,
+				summary: diff.summary,
+				osDuplicates: diff.osDuplicates,
+				reveal: showValues,
+				...read.scan ? { scan: read.scan } : {},
+				...warnings.length > 0 ? { warnings } : {},
+				hint: wantsReveal && !approved ? "Reveal was not approved; values stay masked." : "Import os-only keys with action=import, or pass keys explicitly."
+			});
+		}
+	});
+}
+// src/tool-env-terminal.ts
+function envTerminalTool(ctx, options, shellEnv) {
+	return defineTool({
+		name: "env_terminal",
+		description: "Inspect and configure the host terminal integration. action=read (default) returns detected local shells, startup-file metadata (never variable values), sampling state, the managed DSH_* runtime-home contributor, why PATH cannot be injected, and read-only launch environment provenance (source layer and file path for DSH_HOME, PATH and DSH_ENV_*_BIN; values are never returned). action=sample runs one fixed shell sample only when sampling is enabled and returns counts only. action=configure toggles samplingEnabled, samplingMode or shellEnvContribution through host settings when available.",
+		parameters: {
+			action: {
+				type: "string",
+				description: "read (default), sample, or configure."
+			},
+			samplingEnabled: {
+				type: "boolean",
+				description: "configure: enable or disable fixed-command shell sampling."
+			},
+			samplingMode: {
+				type: "string",
+				description: "configure: clean (skip rc files) or login (run login startup files)."
+			},
+			shellEnvContribution: {
+				type: "boolean",
+				description: "configure: expose managed runtime homes to model shells as DSH_* facts."
+			}
+		},
+		output: {
+			schema: OUT,
+			render: renderJson
+		},
+		async execute(args) {
+			const action = args.action ?? "read";
+			if (action !== "read" && action !== "sample" && action !== "configure") throw new EnvError(ErrorCode.valueInvalid, `unknown action ${JSON.stringify(String(action))}; use read, sample or configure`);
+			const system = systemOf(ctx);
+			if (action === "configure") {
+				const wantsSampling = typeof args.samplingEnabled === "boolean" || args.samplingMode !== void 0;
+				const wantsContribution = typeof args.shellEnvContribution === "boolean";
+				if (!wantsSampling && !wantsContribution) throw new EnvError(ErrorCode.valueInvalid, "configure needs shellEnvContribution, samplingEnabled or samplingMode");
+				if (args.samplingMode !== void 0 && args.samplingMode !== "clean" && args.samplingMode !== "login") throw new EnvError(ErrorCode.valueInvalid, `unknown samplingMode ${JSON.stringify(String(args.samplingMode))}; use clean or login`);
+				const results = [];
+				if (wantsSampling) {
+					if (!system?.configureSampling) results.push({
+						field: "sampling",
+						updated: false,
+						reason: "host_service_unavailable"
+					});
+					else {
+						const row = await system.configureSampling({
+							...typeof args.samplingEnabled === "boolean" ? { enabled: args.samplingEnabled } : {},
+							...args.samplingMode === "clean" || args.samplingMode === "login" ? { mode: args.samplingMode } : {}
+						});
+						results.push({
+							field: "sampling",
+							updated: row.updated,
+							...row.namespace !== void 0 ? { namespace: row.namespace } : {},
+							...row.reason !== void 0 ? { reason: row.reason } : {},
+							...row.message !== void 0 ? { message: row.message } : {},
+							...row.conflict !== void 0 ? { conflict: row.conflict } : {}
+						});
+					}
+				}
+				if (wantsContribution) {
+					if (!shellEnv) results.push({
+						field: "shellEnvContribution",
+						updated: false,
+						reason: "host_service_unavailable"
+					});
+					else {
+						const row = await configureShellEnvContribution(ctx, args.shellEnvContribution === true);
+						results.push({
+							field: "shellEnvContribution",
+							updated: row.updated,
+							...row.namespace !== void 0 ? { namespace: row.namespace } : {},
+							...row.reason !== void 0 ? { reason: row.reason } : {},
+							...row.message !== void 0 ? { message: row.message } : {},
+							...row.conflict !== void 0 ? { conflict: row.conflict } : {}
+						});
+						await shellEnv.refresh();
+					}
+				}
+				return asJson({
+					action: "configure",
+					updated: results.some((row) => row.updated),
+					results,
+					sampling: (system?.terminalInfo ? await system.terminalInfo() : fallbackTerminalReport(system)).sampling,
+					shellEnv: shellEnv?.report() ?? shellEnvUnavailableReport(options.shellEnvContribution !== false)
+				});
+			}
+			if (action === "sample") {
+				if (!system?.sampleTerminal) throw new EnvError(ErrorCode.providerFailed, "the host does not expose terminal sampling");
+				const summary = await system.sampleTerminal();
+				return asJson({
+					action: "sample",
+					...summary,
+					hint: summary.sampled ? "Raw sampled values are not returned; only counts and PATH segment metadata leave the operation." : "Shell sampling is disabled; enable samplingEnabled with action=configure first."
+				});
+			}
+			if (shellEnv) await shellEnv.refresh();
+			return asJson({
+				action: "read",
+				terminal: system?.terminalInfo ? await system.terminalInfo() : fallbackTerminalReport(system),
+				hostShell: {
+					shellEnv: shellEnv?.report() ?? shellEnvUnavailableReport(options.shellEnvContribution !== false),
+					pathInjection: PATH_INJECTION_BOUNDARY,
+					launchEnvironment: describeLaunchEnvironment(ctx, [
+						"DSH_HOME",
+						"PATH",
+						...ADAPTER_COMMAND_ENV_KEYS
+					])
+				}
+			});
+		}
+	});
+}
 // src/env-core-tools.ts
 function envCoreTools(ctx, options, shellEnv) {
 	return [
-		defineTool({
-			name: "env_list",
-			description: "List entries owned by one environment scope, with secrets masked by default. Revealed clear-text secrets are recorded in the audit journal by key name.",
-			parameters: {
-				scope: readScopeParam,
-				prefix: {
-					type: "string",
-					description: "Only keys that start with this prefix."
-				},
-				limit: {
-					type: "integer",
-					description: "Maximum rows to return, default 200."
-				},
-				reveal: {
-					type: "boolean",
-					description: "Show secret values in clear text."
-				},
-				confirmReveal: {
-					type: "boolean",
-					description: "Second confirmation required when the plugin protects secret reveal."
-				}
-			},
-			output: {
-				schema: OUT,
-				render: renderJson
-			},
-			async execute(args, exec) {
-				const core = coreOf(ctx);
-				const scope = args.scope ?? options.defaultScope;
-				const approved = args.reveal !== true || await approveReveal(ctx, exec, {
-					revealRequiresApproval: options.revealRequiresApproval,
-					confirmReveal: args.confirmReveal
-				}, "env_list", `reveal secrets in ${scope}`);
-				const revealed = args.reveal === true && approved;
-				const data = await core.list(scope, {
-					prefix: args.prefix,
-					limit: args.limit,
-					reveal: revealed
-				});
-				const warnings = revealed ? await auditReveal(core, scope, revealedSecretKeys(data.entries), "tool:env_list") : [];
-				return asJson(warnings.length > 0 ? {
-					...data,
-					warnings
-				} : data);
-			}
-		}),
-		defineTool({
-			name: "env_get",
-			description: "Read one resolved environment value with its provenance chain and one row per layer showing value, strategy, priority and whether it wins, is shadowed, composes PATH or is masked. A clear-text secret reveal is recorded in the audit journal by key name.",
-			parameters: {
-				key: {
-					type: "string",
-					description: "Variable name.",
-					required: true
-				},
-				scope: readScopeParam,
-				reveal: {
-					type: "boolean",
-					description: "Show a secret value in clear text."
-				},
-				confirmReveal: {
-					type: "boolean",
-					description: "Second confirmation required when the plugin protects secret reveal."
-				}
-			},
-			output: {
-				schema: OUT,
-				render: renderJson
-			},
-			async execute(args, exec) {
-				const core = coreOf(ctx);
-				const scope = args.scope ?? options.defaultScope;
-				const wantsReveal = args.reveal === true;
-				const approved = wantsReveal && await approveReveal(ctx, exec, {
-					revealRequiresApproval: options.revealRequiresApproval,
-					confirmReveal: args.confirmReveal
-				}, "env_get", `reveal ${args.key}`);
-				if (wantsReveal && !approved) return asJson({
-					...await core.get(args.key, scope, { reveal: false }),
-					hint: "Secret reveal was not approved. Use the approval prompt or confirmReveal."
-				});
-				const value = await core.get(args.key, scope, { reveal: wantsReveal });
-				const revealed = wantsReveal && value.masked === false;
-				if (value.kind === "ref" && wantsReveal) {
-					const ref = value.value;
-					if (!ref) return asJson({
-						...value,
-						secret: true,
-						masked: true
-					});
-					const resolved = await resolveVaultRef(ctx, ref);
-					if (!resolved) return asJson({
-						...value,
-						value: void 0,
-						secret: true,
-						masked: true,
-						ref,
-						warning: `vault reference ${ref} is not configured`
-					});
-					const warnings = await auditReveal(core, scope, [args.key], "tool:env_get");
-					return asJson({
-						...value,
-						value: resolved.value,
-						secret: true,
-						masked: false,
-						ref,
-						source: resolved.source,
-						...warnings.length > 0 ? { warnings } : {}
-					});
-				}
-				const warnings = revealed ? await auditReveal(core, scope, [args.key], "tool:env_get") : [];
-				return asJson(warnings.length > 0 ? {
-					...value,
-					warnings
-				} : value);
-			}
-		}),
-		defineTool({
-			name: "env_os",
-			description: "Read the operating-system environment domains (process, user, sys, volatile, shell) without writing, compare them with one plugin scope, and stage a plan that imports selected OS values. The safety action reports the write guard's protected keys and a values-free PATH risk scan; extraUserDirs adds caller-supplied user-writable roots for that scan. The snapshots action lists retained encrypted pre-write OS snapshots (values-free metadata); restore previews or applies one snapshot back through the guard, scope lock and a pre-restore snapshot; pass dryRun=true to preview the set/unset keys without writing. Volatile and shell domains are read-only; import writes through the normal plan/apply path.",
-			parameters: {
-				action: {
-					type: "string",
-					description: "read (default) compares domains with a scope; import stages a plan; safety reports the write guard and PATH risk; snapshots lists retained OS snapshots; restore previews or applies one snapshot revision back to the OS (dryRun=true previews)."
-				},
-				scope: {
-					type: "string",
-					description: "Plugin scope to compare or import into; default user. For snapshots: omit for all, or user/sys. For restore: the OS scope (user or sys), default user."
-				},
-				domains: {
-					type: "array",
-					items: { type: "string" },
-					description: "Domains to read: process, user, sys, volatile, shell. Defaults follow the host capabilities: user+sys+volatile+shell on Windows, user+shell elsewhere."
-				},
-				refresh: {
-					type: "boolean",
-					description: "Read the OS now instead of reusing the 30-second inventory cache. Best effort on hosts that expose only domains()."
-				},
-				keys: {
-					type: "array",
-					items: { type: "string" },
-					description: "Keys to import. Defaults to keys that exist only in the OS."
-				},
-				secret: {
-					type: "boolean",
-					description: "Mark every imported value as a secret. Required when a key looks sensitive."
-				},
-				reveal: {
-					type: "boolean",
-					description: "Show values that are masked by default."
-				},
-				confirmReveal: {
-					type: "boolean",
-					description: "Second confirmation required when the plugin protects secret reveal."
-				},
-				dryRun: dryRunParam,
-				revision: {
-					type: "number",
-					description: "Positive snapshot revision for the restore action (see action=snapshots). Required by restore."
-				},
-				extraUserDirs: {
-					type: "array",
-					items: { type: "string" },
-					description: "Additional user-writable roots checked by action=safety (combined with configured roots and environment roots)."
-				}
-			},
-			output: {
-				schema: OUT,
-				render: renderJson
-			},
-			async execute(args, exec) {
-				const core = coreOf(ctx);
-				const action = args.action ?? "read";
-				if (action !== "read" && action !== "import" && action !== "safety" && action !== "snapshots" && action !== "restore") throw new EnvError(ErrorCode.valueInvalid, `unknown action ${JSON.stringify(String(action))}; use read, import, safety, snapshots, or restore`);
-				if (action === "safety") {
-					const system = systemOf(ctx);
-					if (!system?.safetyReport) throw new EnvError(ErrorCode.providerFailed, "the host does not expose the environment write guard");
-					const rawUserDirs = args.extraUserDirs;
-					if (rawUserDirs !== void 0) {
-						if (!Array.isArray(rawUserDirs) || !rawUserDirs.every((item) => typeof item === "string")) throw new EnvError(ErrorCode.valueInvalid, "extraUserDirs must be an array of strings");
-						return asJson(await system.safetyReport({ extraUserDirs: rawUserDirs }));
-					}
-					return asJson(await system.safetyReport());
-				}
-				if (action === "snapshots") {
-					const system = systemOf(ctx);
-					if (!system?.osSnapshots) throw new EnvError(ErrorCode.providerFailed, "the host does not expose OS snapshot storage");
-					const rawScope = args.scope;
-					if (rawScope !== void 0 && rawScope !== "user" && rawScope !== "sys") throw new EnvError(ErrorCode.valueInvalid, `snapshots supports only the user or sys OS scope, got ${JSON.stringify(String(rawScope))}`);
-					return asJson({ snapshots: await system.osSnapshots(rawScope) });
-				}
-				if (action === "restore") {
-					const system = systemOf(ctx);
-					if (!system?.restoreOsSnapshot) throw new EnvError(ErrorCode.providerFailed, "the host does not expose OS snapshot restore");
-					const rawScope = args.scope ?? "user";
-					if (rawScope !== "user" && rawScope !== "sys") throw new EnvError(ErrorCode.valueInvalid, `restore supports only the user or sys OS scope, got ${JSON.stringify(String(rawScope))}`);
-					const revision = args.revision;
-					if (typeof revision !== "number" || !Number.isInteger(revision) || revision <= 0) throw new EnvError(ErrorCode.valueInvalid, "restore requires a positive integer revision from action=snapshots");
-					return asJson(args.dryRun === true ? await system.restoreOsSnapshot(rawScope, revision, { dryRun: true }) : await system.restoreOsSnapshot(rawScope, revision));
-				}
-				const wantsReveal = args.reveal === true;
-				const approved = wantsReveal && await approveReveal(ctx, exec, {
-					revealRequiresApproval: options.revealRequiresApproval,
-					confirmReveal: args.confirmReveal
-				}, "env_os", "reveal operating-system environment values");
-				const requested = normalizeOsDomains(args.domains, defaultOsDomains(ctx));
-				if (!requested.ok) throw new EnvError(ErrorCode.valueInvalid, requested.message);
-				const scope = args.scope ?? "user";
-				const read = await readDomainRows(ctx, requested.domains, { force: args.refresh === true });
-				if (!read) throw new EnvError(ErrorCode.providerFailed, "the host does not expose an environment-domain reader");
-				const windows = read.platform === "win32";
-				const merged = mergeDomains(read.rows, windows);
-				const entries = await core.rawEntries(scope);
-				const diff = diffScopeWithOs(entries, merged, { windows });
-				if (action === "import") {
-					const selected = args.keys?.length ? args.keys.map((key) => validateKey(key)) : diff.rows.filter((row) => row.status === "os-only").map((row) => row.key);
-					if (selected.length === 0) throw new EnvError(ErrorCode.valueInvalid, "nothing to import: pass keys, or the OS holds keys absent from the scope");
-					const values = {};
-					const skipped = [];
-					const existing = new Map(Object.keys(entries).map((key) => [key.toLowerCase(), key]));
-					const seen = /* @__PURE__ */ new Map();
-					const unresolved = read.rows.flatMap((row) => row.available ? row.unresolved ?? [] : []);
-					for (const key of selected) {
-						const lower = key.toLowerCase();
-						const conflict = importCaseConflict(windows, key, seen.get(lower), existing.get(lower));
-						if (conflict) {
-							skipped.push(conflict);
-							continue;
-						}
-						seen.set(lower, key);
-						const value = findOsValue(merged, key, windows);
-						if (value === void 0) {
-							skipped.push(`${key}: 系统域没有该变量`);
-							continue;
-						}
-						if (hasControlChars(value)) {
-							skipped.push(`${key}: 值包含控制字符，不能写入单行环境`);
-							continue;
-						}
-						if (osValueUnresolved(unresolved, key, windows)) {
-							skipped.push(`${key}: 值仍是 shell 表达式，未展开前不能导入`);
-							continue;
-						}
-						values[key] = value;
-					}
-					const keys = Object.keys(values);
-					if (keys.length === 0) throw new EnvError(ErrorCode.valueInvalid, `no importable values (${skipped.join("; ")})`);
-					const sensitive = keys.filter((key) => isSecretName(key));
-					if (sensitive.length > 0 && args.secret !== true) throw new EnvError(ErrorCode.valueInvalid, `keys look sensitive (${sensitive.join(", ")}); pass secret=true to store them masked`);
-					const imported = await core.importEnv(scope, toDotenv(values), {
-						kind: args.secret === true ? "secret" : void 0,
-						actor: "tool:env_os"
-					});
-					const planRow = {
-						planId: imported.plan.id,
-						scope: imported.plan.scope,
-						baseRevision: imported.plan.baseRevision,
-						diff: imported.plan.diff,
-						expiresAt: imported.plan.expiresAt,
-						count: imported.count,
-						keys: imported.keys,
-						skipped
-					};
-					if (args.dryRun ?? options.dryRunByDefault) return asJson(planRow);
-					return asJson(await applyPlan(ctx, core, imported.plan.id, "tool:env_os", options));
-				}
-				const showValues = wantsReveal && approved;
-				const rows = diff.rows.map((row) => {
-					const pluginMasked = !showValues && (row.pluginKind === "secret" || row.pluginKind === "ref");
-					const osMasked = !showValues && isSecretName(row.key);
-					const sources = read.rows.filter((domain) => domain.available && Object.keys(domain.values).some((name) => keyId(name, windows) === keyId(row.key, windows))).map((domain) => domain.id);
-					return {
-						key: row.key,
-						status: row.status,
-						plugin: row.pluginValue === void 0 ? void 0 : {
-							value: pluginMasked ? "****" : row.pluginValue,
-							masked: pluginMasked,
-							kind: row.pluginKind,
-							strategy: row.pluginStrategy
-						},
-						os: row.osValue === void 0 ? void 0 : {
-							value: osMasked ? "****" : row.osValue,
-							masked: osMasked,
-							domains: sources
-						}
-					};
-				});
-				const auditKeys = [];
-				for (const row of rows) {
-					const secretPlugin = row.plugin !== void 0 && row.plugin.masked === false && (row.plugin.kind === "secret" || row.plugin.kind === "ref");
-					const secretOs = row.os !== void 0 && row.os.masked === false && isSecretName(row.key);
-					if (secretPlugin || secretOs) auditKeys.push(row.key);
-				}
-				const warnings = showValues ? await auditReveal(core, scope, auditKeys, "tool:env_os") : [];
-				return asJson({
-					platform: read.platform,
-					scope,
-					domains: read.rows.map((domain) => ({
-						id: domain.id,
-						available: domain.available,
-						reason: domain.reason,
-						writable: domain.writable,
-						count: Object.keys(domain.values).length,
-						source: domain.source,
-						unresolved: domain.unresolved?.length ?? 0
-					})),
-					rows,
-					summary: diff.summary,
-					osDuplicates: diff.osDuplicates,
-					reveal: showValues,
-					...read.scan ? { scan: read.scan } : {},
-					...warnings.length > 0 ? { warnings } : {},
-					hint: wantsReveal && !approved ? "Reveal was not approved; values stay masked." : "Import os-only keys with action=import, or pass keys explicitly."
-				});
-			}
-		}),
-		defineTool({
-			name: "env_terminal",
-			description: "Inspect and configure the host terminal integration. action=read (default) returns detected local shells, startup-file metadata (never variable values), sampling state, the managed DSH_* runtime-home contributor, why PATH cannot be injected, and read-only launch environment provenance (source layer and file path for DSH_HOME, PATH and DSH_ENV_*_BIN; values are never returned). action=sample runs one fixed shell sample only when sampling is enabled and returns counts only. action=configure toggles samplingEnabled, samplingMode or shellEnvContribution through host settings when available.",
-			parameters: {
-				action: {
-					type: "string",
-					description: "read (default), sample, or configure."
-				},
-				samplingEnabled: {
-					type: "boolean",
-					description: "configure: enable or disable fixed-command shell sampling."
-				},
-				samplingMode: {
-					type: "string",
-					description: "configure: clean (skip rc files) or login (run login startup files)."
-				},
-				shellEnvContribution: {
-					type: "boolean",
-					description: "configure: expose managed runtime homes to model shells as DSH_* facts."
-				}
-			},
-			output: {
-				schema: OUT,
-				render: renderJson
-			},
-			async execute(args) {
-				const action = args.action ?? "read";
-				if (action !== "read" && action !== "sample" && action !== "configure") throw new EnvError(ErrorCode.valueInvalid, `unknown action ${JSON.stringify(String(action))}; use read, sample or configure`);
-				const system = systemOf(ctx);
-				if (action === "configure") {
-					const wantsSampling = typeof args.samplingEnabled === "boolean" || args.samplingMode !== void 0;
-					const wantsContribution = typeof args.shellEnvContribution === "boolean";
-					if (!wantsSampling && !wantsContribution) throw new EnvError(ErrorCode.valueInvalid, "configure needs shellEnvContribution, samplingEnabled or samplingMode");
-					if (args.samplingMode !== void 0 && args.samplingMode !== "clean" && args.samplingMode !== "login") throw new EnvError(ErrorCode.valueInvalid, `unknown samplingMode ${JSON.stringify(String(args.samplingMode))}; use clean or login`);
-					const results = [];
-					if (wantsSampling) {
-						if (!system?.configureSampling) results.push({
-							field: "sampling",
-							updated: false,
-							reason: "host_service_unavailable"
-						});
-						else {
-							const row = await system.configureSampling({
-								...typeof args.samplingEnabled === "boolean" ? { enabled: args.samplingEnabled } : {},
-								...args.samplingMode === "clean" || args.samplingMode === "login" ? { mode: args.samplingMode } : {}
-							});
-							results.push({
-								field: "sampling",
-								updated: row.updated,
-								...row.namespace !== void 0 ? { namespace: row.namespace } : {},
-								...row.reason !== void 0 ? { reason: row.reason } : {},
-								...row.message !== void 0 ? { message: row.message } : {},
-								...row.conflict !== void 0 ? { conflict: row.conflict } : {}
-							});
-						}
-					}
-					if (wantsContribution) {
-						if (!shellEnv) results.push({
-							field: "shellEnvContribution",
-							updated: false,
-							reason: "host_service_unavailable"
-						});
-						else {
-							const row = await configureShellEnvContribution(ctx, args.shellEnvContribution === true);
-							results.push({
-								field: "shellEnvContribution",
-								updated: row.updated,
-								...row.namespace !== void 0 ? { namespace: row.namespace } : {},
-								...row.reason !== void 0 ? { reason: row.reason } : {},
-								...row.message !== void 0 ? { message: row.message } : {},
-								...row.conflict !== void 0 ? { conflict: row.conflict } : {}
-							});
-							await shellEnv.refresh();
-						}
-					}
-					return asJson({
-						action: "configure",
-						updated: results.some((row) => row.updated),
-						results,
-						sampling: (system?.terminalInfo ? await system.terminalInfo() : fallbackTerminalReport(system)).sampling,
-						shellEnv: shellEnv?.report() ?? shellEnvUnavailableReport(options.shellEnvContribution !== false)
-					});
-				}
-				if (action === "sample") {
-					if (!system?.sampleTerminal) throw new EnvError(ErrorCode.providerFailed, "the host does not expose terminal sampling");
-					const summary = await system.sampleTerminal();
-					return asJson({
-						action: "sample",
-						...summary,
-						hint: summary.sampled ? "Raw sampled values are not returned; only counts and PATH segment metadata leave the operation." : "Shell sampling is disabled; enable samplingEnabled with action=configure first."
-					});
-				}
-				if (shellEnv) await shellEnv.refresh();
-				return asJson({
-					action: "read",
-					terminal: system?.terminalInfo ? await system.terminalInfo() : fallbackTerminalReport(system),
-					hostShell: {
-						shellEnv: shellEnv?.report() ?? shellEnvUnavailableReport(options.shellEnvContribution !== false),
-						pathInjection: PATH_INJECTION_BOUNDARY,
-						launchEnvironment: describeLaunchEnvironment(ctx, [
-							"DSH_HOME",
-							"PATH",
-							...ADAPTER_COMMAND_ENV_KEYS
-						])
-					}
-				});
-			}
-		})
+		envListTool(ctx, options),
+		envGetTool(ctx, options),
+		envOsTool(ctx, options),
+		envTerminalTool(ctx, options, shellEnv)
 	];
 }
 // src/env-mutation-tools.ts
@@ -2809,465 +2826,494 @@ function runtimePathTools(ctx) {
 		})
 	];
 }
+// src/runtime-admin-tools.ts
+function runtimeAddTool(ctx) {
+	return defineTool({
+		name: "runtime_add",
+		description: "Register a custom runtime family (envKey, root, executable, version args, sources) without changing plugin code. Re-registering the same id replaces it.",
+		parameters: {
+			runtimeId: runtimeIdParam,
+			displayName: {
+				type: "string",
+				description: "Label shown in the panel.",
+				required: true
+			},
+			envKey: {
+				type: "string",
+				description: "Home variable, e.g. MY_SDK_HOME.",
+				required: true
+			},
+			root: {
+				type: "string",
+				description: "Primary directory holding <version> folders.",
+				required: true
+			},
+			installRoots: {
+				type: "array",
+				items: { type: "string" },
+				description: "Additional read-only directories that already hold <version> folders; versions there stay visible and can be activated but are not deleted by runtime_remove."
+			},
+			env: {
+				type: "array",
+				description: "Auxiliary variables written on activation: [{key,value}]. Values support {home} and {version}; adapter-owned keys win on conflict.",
+				items: {
+					type: "object",
+					additionalProperties: true
+				}
+			},
+			exe: {
+				type: "string",
+				description: "Executable path relative to the version root.",
+				required: true
+			},
+			binSubdir: {
+				type: "string",
+				description: "Executable subdirectory, e.g. bin."
+			},
+			versionArgs: {
+				type: "array",
+				items: { type: "string" },
+				description: "Arguments that print a version; defaults to --version."
+			},
+			adapter: {
+				type: "string",
+				description: "native, auto, nvm, fnm, volta, sdkman, pyenv, pyenv-win, gvm or rustup."
+			},
+			pathTemplate: {
+				type: "string",
+				description: "PATH segment template; tokens {env}/{home} expand to the variable reference and {bin} to the executable subdirectory. Defaults to the variable reference."
+			},
+			pathSegments: {
+				type: "array",
+				items: { type: "string" },
+				description: "Multiple PATH segments (first is primary); {env:NAME} references another variable, e.g. {env}/{bin} plus {env:CARGO_HOME}/{bin} for Rust."
+			},
+			pathPriority: {
+				type: "number",
+				description: "Managed PATH ordering weight; higher stays ahead. Package managers use 100 so their shims survive a later Node switch."
+			},
+			launchers: {
+				type: "array",
+				description: "Command shims for package-manager archives: [{name,script}], script relative to the version root. npm/pnpm tarballs need these because they carry JS entry points.",
+				items: {
+					type: "object",
+					additionalProperties: true
+				}
+			},
+			probeHidden: {
+				type: "boolean",
+				description: "Hide the console window while running the version command; default true."
+			},
+			probeUnknown: {
+				type: "boolean",
+				description: "Probe the executable for an exact version when a version directory has no full semver name; default false."
+			},
+			sources: {
+				type: "array",
+				description: "Version indexes: {id,url,format,kind}.",
+				items: {
+					type: "object",
+					additionalProperties: true
+				}
+			}
+		},
+		output: {
+			schema: OUT,
+			render: renderJson
+		},
+		async execute(args) {
+			const runtime = runtimeOf(ctx);
+			const spec = {
+				id: args.runtimeId,
+				displayName: args.displayName,
+				adapter: args.adapter ?? "auto",
+				envKey: args.envKey,
+				root: args.root,
+				installRoots: (args.installRoots ?? []).map((item) => item.trim()).filter(Boolean),
+				binSubdir: args.binSubdir ?? "",
+				exe: args.exe,
+				versionArgs: args.versionArgs?.length ? args.versionArgs : ["--version"],
+				env: (args.env ?? []).map((item) => ({
+					key: String(item.key ?? "").trim(),
+					value: String(item.value ?? "").trim()
+				})).filter((item) => item.key),
+				pathTemplate: args.pathTemplate?.trim() || void 0,
+				pathSegments: (args.pathSegments ?? []).map((item) => item.trim()).filter(Boolean),
+				pathPriority: args.pathPriority ?? 0,
+				launchers: (args.launchers ?? []).map((item) => ({
+					name: String(item.name ?? "").trim(),
+					script: String(item.script ?? "").trim()
+				})).filter((item) => item.name && item.script),
+				probeHidden: args.probeHidden ?? true,
+				probeUnknown: args.probeUnknown === true,
+				sources: (args.sources ?? []).map((source) => ({
+					id: String(source.id ?? ""),
+					kind: String(source.kind ?? "custom"),
+					url: String(source.url ?? ""),
+					format: String(source.format ?? "json")
+				}))
+			};
+			return asJson({ runtime: await runtime.addRuntime(spec) });
+		}
+	});
+}
+function runtimeUnregisterTool(ctx) {
+	return defineTool({
+		name: "runtime_unregister",
+		description: "Forget one user-added runtime family. Built-in families stay in Config; a family with installed versions requires force.",
+		parameters: {
+			runtimeId: runtimeIdParam,
+			force: {
+				type: "boolean",
+				description: "Forget the family even when installed versions remain on disk."
+			}
+		},
+		output: {
+			schema: OUT,
+			render: renderJson
+		},
+		async execute(args) {
+			return asJson(await runtimeOf(ctx).removeRuntime(args.runtimeId, { force: args.force }));
+		}
+	});
+}
+function runtimeSetRootTool(ctx) {
+	return defineTool({
+		name: "runtime_set_root",
+		description: "Configure a built-in runtime family: set the primary install root (native adapter), add or remove an additional read-only scan root (any adapter), change the home environment variable (for example NODE_HOME to NODEJS_HOME), or switch the adapter mode (auto / native / a manager). Existing versions are not moved and changing the home variable does not rewrite previously activated variables until the next runtime_use.",
+		parameters: {
+			runtimeId: runtimeIdParam,
+			action: {
+				type: "string",
+				description: "set (default) configures the family, add adds a read-only scan root, remove deletes a user-added scan root."
+			},
+			root: {
+				type: "string",
+				description: "Directory for set/add/remove; empty set restores the default root. Additional roots are scanned but never receive installs or deletion."
+			},
+			envKey: {
+				type: "string",
+				description: "Home environment variable name for action=set; empty restores the built-in name. Must be a valid variable name and must not collide with another runtime."
+			},
+			adapter: {
+				type: "string",
+				description: "Adapter setting for action=set: auto, native, nvm, fnm, volta, sdkman, pyenv, pyenv-win, gvm or rustup; empty restores the built-in setting."
+			}
+		},
+		output: {
+			schema: OUT,
+			render: renderJson
+		},
+		async execute(args) {
+			const runtime = runtimeOf(ctx);
+			const root = args.root?.trim() || "";
+			const action = args.action === "add" || args.action === "remove" ? args.action : "set";
+			if (action === "add") {
+				if (!root) throw new EnvError(ErrorCode.valueInvalid, "root is required for action=add");
+				return asJson({ runtime: await runtime.addInstallRoot(args.runtimeId, root) });
+			}
+			if (action === "remove") {
+				if (!root) throw new EnvError(ErrorCode.valueInvalid, "root is required for action=remove");
+				return asJson({ runtime: await runtime.removeInstallRoot(args.runtimeId, root) });
+			}
+			const hasEnvKey = args.envKey !== void 0;
+			const hasAdapter = args.adapter !== void 0;
+			if (hasEnvKey || hasAdapter) {
+				const patch = {};
+				if (args.root !== void 0) patch.root = root || null;
+				if (hasEnvKey) patch.envKey = args.envKey?.trim() || null;
+				if (hasAdapter) {
+					const adapter = args.adapter?.trim() || "";
+					patch.adapter = adapter ? adapter : null;
+				}
+				return asJson({ runtime: await runtime.configureRuntime(args.runtimeId, patch) });
+			}
+			return asJson({ runtime: await runtime.setInstallRoot(args.runtimeId, root || null) });
+		}
+	});
+}
+function runtimeDetectTool(ctx) {
+	return defineTool({
+		name: "runtime_detect",
+		description: "Run the installed binary to detect the version it reports.",
+		parameters: { runtimeId: runtimeIdParam },
+		output: {
+			schema: OUT,
+			render: renderJson
+		},
+		async execute(args) {
+			const found = await runtimeOf(ctx).detect(args.runtimeId);
+			return asJson({
+				runtimeId: args.runtimeId,
+				found: found ?? null
+			});
+		}
+	});
+}
+function runtimeMetricsTool(ctx) {
+	return defineTool({
+		name: "runtime_metrics",
+		description: "Read aggregate trust/index observability counters (signature attempts/accepted/rejected, revoked/expired keys, threshold failures, GPG attempts, cache hits/misses, replay rejections). Counters carry no URLs, key material or payloads. Set export=true for the canonical audit rows.",
+		parameters: { export: {
+			type: "boolean",
+			description: "Return the canonical audit export rows with a generation timestamp."
+		} },
+		output: {
+			schema: OUT,
+			render: renderJson
+		},
+		async execute(args) {
+			const runtime = runtimeOf(ctx);
+			return asJson(args.export === true ? { audit: runtime.metricsAudit() } : { metrics: runtime.metrics() });
+		}
+	});
+}
+// src/runtime-source-tools.ts
+function sourceListTool(ctx) {
+	return defineTool({
+		name: "source_list",
+		description: "List version sources of one runtime.",
+		parameters: { runtimeId: runtimeIdParam },
+		output: {
+			schema: OUT,
+			render: renderJson
+		},
+		async execute(args) {
+			const runtime = runtimeOf(ctx);
+			return asJson({
+				runtimeId: args.runtimeId,
+				sources: await runtime.sources(args.runtimeId)
+			});
+		}
+	});
+}
+function sourceAddTool(ctx) {
+	return defineTool({
+		name: "source_add",
+		description: "Add or update a custom version index to one runtime.",
+		parameters: {
+			runtimeId: runtimeIdParam,
+			id: {
+				type: "string",
+				description: "Source id; re-adding the same id updates it.",
+				required: true
+			},
+			url: {
+				type: "string",
+				description: "HTTP(S) URL of the index.",
+				required: true
+			},
+			format: {
+				type: "string",
+				description: "Index format: node, go, maven, gradle, npm, adoptium, python, github, html, json or text.",
+				required: true
+			},
+			kind: {
+				type: "string",
+				description: "official, custom or mirror. Defaults to custom."
+			},
+			priority: {
+				type: "number",
+				description: "Higher values are tried first when installing. Defaults to 0."
+			},
+			checksumPolicy: {
+				type: "string",
+				description: "inherit (default), off, warn or require. require refuses artifacts without SHA-256/SHA-512."
+			},
+			signatureAlgorithm: {
+				type: "string",
+				description: "Optional detached signature algorithm: ed25519-sha256 (default) or gpg. ed25519-sha256 requires signaturePublicKey/signaturePublicKeys and signatureUrl; gpg requires signatureGpgKeyring and signatureUrl and verifies the archive file with the system gpg."
+			},
+			signaturePublicKey: {
+				type: "string",
+				description: "Ed25519 public key: PEM SPKI or base64 raw 32-byte key. Required with signatureAlgorithm unless signaturePublicKeys supplies keys."
+			},
+			signaturePublicKeys: {
+				type: "array",
+				description: "Additional trusted Ed25519 keys for overlap rotation: [{id?,publicKey,notAfter?,revoked?}]. Any one active key may verify; at most 8 keys total including signaturePublicKey. ids are unique labels. notAfter is a canonical UTC ISO expiry; revoked:true keeps the key for audit but never verifies.",
+				items: {
+					type: "object",
+					additionalProperties: true
+				}
+			},
+			signatureUrl: {
+				type: "string",
+				description: "Signature URL template; {url} is replaced with the archive's full URL. Use {url}.sig for a sibling signature. Required with signatureAlgorithm."
+			},
+			indexSignatureAlgorithm: {
+				type: "string",
+				description: "Optional detached signature over the index body: ed25519-sha256. Requires indexSignaturePublicKey and indexSignatureUrl."
+			},
+			indexSignaturePublicKey: {
+				type: "string",
+				description: "Ed25519 public key for the index signature: PEM SPKI or base64 raw 32-byte key."
+			},
+			indexSignaturePublicKeys: {
+				type: "array",
+				description: "Additional trusted Ed25519 keys for index-signature overlap rotation: [{id?,publicKey,notAfter?,revoked?}]. Any one active key may verify; at most 8 keys total including indexSignaturePublicKey. notAfter is a canonical UTC ISO expiry; revoked:true never verifies.",
+				items: {
+					type: "object",
+					additionalProperties: true
+				}
+			},
+			indexSignatureUrl: {
+				type: "string",
+				description: "Index signature URL template; {url} is replaced with the index URL. Use {url}.sig for a sibling signature."
+			},
+			indexSignatureFormat: {
+				type: "string",
+				description: "Index signature format: raw (default) or manifest. manifest verifies a JSON envelope with issuedAt, expiresAt and a monotonic sequence to reject stale replays."
+			},
+			indexSignatureMaxValidityMs: {
+				type: "number",
+				description: "Manifest only: maximum accepted expiresAt-issuedAt window in milliseconds. Defaults to 30 days; 0 disables the cap explicitly."
+			},
+			signatureRevokedKeyIds: {
+				type: "array",
+				description: "Offline revocation list for the archive signature: key ids revoked source-wide. A key whose id appears here never verifies, even without a per-key revoked flag.",
+				items: { type: "string" }
+			},
+			signatureThreshold: {
+				type: "number",
+				description: "Raw Ed25519 only: require at least this many distinct active keys (M-of-N), 1-8, default 1. Above 1 the signature payload is a JSON {signatures:[{keyId?,signature}]} bundle."
+			},
+			signatureGpgKeyring: {
+				type: "string",
+				description: "GPG only (signatureAlgorithm=gpg): path to a trusted keyring file used as the trust root. Verification fails closed when gpg or the keyring is unavailable."
+			},
+			signatureGpgHome: {
+				type: "string",
+				description: "GPG only: optional GNUPGHOME directory; a temporary home is used otherwise."
+			},
+			indexSignatureRevokedKeyIds: {
+				type: "array",
+				description: "Offline revocation list for the index signature: key ids revoked source-wide.",
+				items: { type: "string" }
+			},
+			indexSignatureThreshold: {
+				type: "number",
+				description: "Raw Ed25519 index signature only: require at least this many distinct active keys (M-of-N), 1-8, default 1."
+			}
+		},
+		output: {
+			schema: OUT,
+			render: renderJson
+		},
+		async execute(args) {
+			const runtime = runtimeOf(ctx);
+			const keyList = (value) => {
+				if (!Array.isArray(value) || value.length === 0) return void 0;
+				return value.map((item) => {
+					const record = item;
+					const id = String(record.id ?? "").trim();
+					const notAfter = String(record.notAfter ?? "").trim();
+					return {
+						...id ? { id } : {},
+						publicKey: String(record.publicKey ?? "").trim(),
+						...notAfter ? { notAfter } : {},
+						...record.revoked === true ? { revoked: true } : {}
+					};
+				});
+			};
+			const stringList = (value) => {
+				if (!Array.isArray(value) || value.length === 0) return void 0;
+				const rows = value.map((item) => String(item).trim()).filter(Boolean);
+				return rows.length ? rows : void 0;
+			};
+			const signatureKeys = keyList(args.signaturePublicKeys);
+			const signatureRevoked = stringList(args.signatureRevokedKeyIds);
+			const signature = args.signatureAlgorithm || args.signaturePublicKey || args.signatureUrl || signatureKeys || signatureRevoked || args.signatureGpgKeyring || args.signatureThreshold !== void 0 ? {
+				algorithm: args.signatureAlgorithm ?? "ed25519-sha256",
+				...args.signaturePublicKey ? { publicKey: args.signaturePublicKey } : {},
+				...signatureKeys ? { publicKeys: signatureKeys } : {},
+				url: args.signatureUrl ?? "",
+				...signatureRevoked ? { revokedKeyIds: signatureRevoked } : {},
+				...args.signatureThreshold !== void 0 ? { threshold: args.signatureThreshold } : {},
+				...args.signatureGpgKeyring ? { gpgKeyring: args.signatureGpgKeyring } : {},
+				...args.signatureGpgHome ? { gpgHome: args.signatureGpgHome } : {}
+			} : void 0;
+			const indexKeys = keyList(args.indexSignaturePublicKeys);
+			const indexRevoked = stringList(args.indexSignatureRevokedKeyIds);
+			const indexSignature = args.indexSignatureAlgorithm || args.indexSignaturePublicKey || args.indexSignatureUrl || args.indexSignatureFormat || indexKeys || indexRevoked || args.indexSignatureThreshold !== void 0 || args.indexSignatureMaxValidityMs !== void 0 ? {
+				algorithm: args.indexSignatureAlgorithm ?? "ed25519-sha256",
+				...args.indexSignaturePublicKey ? { publicKey: args.indexSignaturePublicKey } : {},
+				...indexKeys ? { publicKeys: indexKeys } : {},
+				url: args.indexSignatureUrl ?? "",
+				format: args.indexSignatureFormat ?? "raw",
+				...args.indexSignatureMaxValidityMs !== void 0 ? { maxValidityMs: args.indexSignatureMaxValidityMs } : {},
+				...indexRevoked ? { revokedKeyIds: indexRevoked } : {},
+				...args.indexSignatureThreshold !== void 0 ? { threshold: args.indexSignatureThreshold } : {}
+			} : void 0;
+			return asJson({ added: await runtime.addSource(args.runtimeId, {
+				id: args.id,
+				url: args.url,
+				format: args.format,
+				kind: args.kind ?? "custom",
+				priority: args.priority,
+				checksumPolicy: args.checksumPolicy ?? "inherit",
+				...signature ? { signature } : {},
+				...indexSignature ? { indexSignature } : {}
+			}) });
+		}
+	});
+}
+function sourceRemoveTool(ctx) {
+	return defineTool({
+		name: "source_remove",
+		description: "Remove one user-added version index; built-in sources stay in Config.",
+		parameters: {
+			runtimeId: runtimeIdParam,
+			sourceId: {
+				type: "string",
+				description: "Source id to remove.",
+				required: true
+			}
+		},
+		output: {
+			schema: OUT,
+			render: renderJson
+		},
+		async execute(args) {
+			return asJson(await runtimeOf(ctx).removeSource(args.runtimeId, args.sourceId));
+		}
+	});
+}
+function sourceTestTool(ctx) {
+	return defineTool({
+		name: "source_test",
+		description: "Probe one or every source of a runtime, reporting entry counts and the measured index round-trip latency in milliseconds; successful probes feed the latency-aware source score.",
+		parameters: {
+			runtimeId: runtimeIdParam,
+			sourceId: {
+				type: "string",
+				description: "Probe only this source."
+			}
+		},
+		output: {
+			schema: OUT,
+			render: renderJson
+		},
+		async execute(args) {
+			const runtime = runtimeOf(ctx);
+			return asJson({
+				runtimeId: args.runtimeId,
+				probes: await runtime.testSources(args.runtimeId, args.sourceId)
+			});
+		}
+	});
+}
 // src/runtime-tools-registry.ts
 function runtimeRegistryTools(ctx) {
 	return [
-		defineTool({
-			name: "runtime_add",
-			description: "Register a custom runtime family (envKey, root, executable, version args, sources) without changing plugin code. Re-registering the same id replaces it.",
-			parameters: {
-				runtimeId: runtimeIdParam,
-				displayName: {
-					type: "string",
-					description: "Label shown in the panel.",
-					required: true
-				},
-				envKey: {
-					type: "string",
-					description: "Home variable, e.g. MY_SDK_HOME.",
-					required: true
-				},
-				root: {
-					type: "string",
-					description: "Primary directory holding <version> folders.",
-					required: true
-				},
-				installRoots: {
-					type: "array",
-					items: { type: "string" },
-					description: "Additional read-only directories that already hold <version> folders; versions there stay visible and can be activated but are not deleted by runtime_remove."
-				},
-				env: {
-					type: "array",
-					description: "Auxiliary variables written on activation: [{key,value}]. Values support {home} and {version}; adapter-owned keys win on conflict.",
-					items: {
-						type: "object",
-						additionalProperties: true
-					}
-				},
-				exe: {
-					type: "string",
-					description: "Executable path relative to the version root.",
-					required: true
-				},
-				binSubdir: {
-					type: "string",
-					description: "Executable subdirectory, e.g. bin."
-				},
-				versionArgs: {
-					type: "array",
-					items: { type: "string" },
-					description: "Arguments that print a version; defaults to --version."
-				},
-				adapter: {
-					type: "string",
-					description: "native, auto, nvm, fnm, volta, sdkman, pyenv, pyenv-win, gvm or rustup."
-				},
-				pathTemplate: {
-					type: "string",
-					description: "PATH segment template; tokens {env}/{home} expand to the variable reference and {bin} to the executable subdirectory. Defaults to the variable reference."
-				},
-				pathSegments: {
-					type: "array",
-					items: { type: "string" },
-					description: "Multiple PATH segments (first is primary); {env:NAME} references another variable, e.g. {env}/{bin} plus {env:CARGO_HOME}/{bin} for Rust."
-				},
-				pathPriority: {
-					type: "number",
-					description: "Managed PATH ordering weight; higher stays ahead. Package managers use 100 so their shims survive a later Node switch."
-				},
-				launchers: {
-					type: "array",
-					description: "Command shims for package-manager archives: [{name,script}], script relative to the version root. npm/pnpm tarballs need these because they carry JS entry points.",
-					items: {
-						type: "object",
-						additionalProperties: true
-					}
-				},
-				probeHidden: {
-					type: "boolean",
-					description: "Hide the console window while running the version command; default true."
-				},
-				probeUnknown: {
-					type: "boolean",
-					description: "Probe the executable for an exact version when a version directory has no full semver name; default false."
-				},
-				sources: {
-					type: "array",
-					description: "Version indexes: {id,url,format,kind}.",
-					items: {
-						type: "object",
-						additionalProperties: true
-					}
-				}
-			},
-			output: {
-				schema: OUT,
-				render: renderJson
-			},
-			async execute(args) {
-				const runtime = runtimeOf(ctx);
-				const spec = {
-					id: args.runtimeId,
-					displayName: args.displayName,
-					adapter: args.adapter ?? "auto",
-					envKey: args.envKey,
-					root: args.root,
-					installRoots: (args.installRoots ?? []).map((item) => item.trim()).filter(Boolean),
-					binSubdir: args.binSubdir ?? "",
-					exe: args.exe,
-					versionArgs: args.versionArgs?.length ? args.versionArgs : ["--version"],
-					env: (args.env ?? []).map((item) => ({
-						key: String(item.key ?? "").trim(),
-						value: String(item.value ?? "").trim()
-					})).filter((item) => item.key),
-					pathTemplate: args.pathTemplate?.trim() || void 0,
-					pathSegments: (args.pathSegments ?? []).map((item) => item.trim()).filter(Boolean),
-					pathPriority: args.pathPriority ?? 0,
-					launchers: (args.launchers ?? []).map((item) => ({
-						name: String(item.name ?? "").trim(),
-						script: String(item.script ?? "").trim()
-					})).filter((item) => item.name && item.script),
-					probeHidden: args.probeHidden ?? true,
-					probeUnknown: args.probeUnknown === true,
-					sources: (args.sources ?? []).map((source) => ({
-						id: String(source.id ?? ""),
-						kind: String(source.kind ?? "custom"),
-						url: String(source.url ?? ""),
-						format: String(source.format ?? "json")
-					}))
-				};
-				return asJson({ runtime: await runtime.addRuntime(spec) });
-			}
-		}),
-		defineTool({
-			name: "runtime_unregister",
-			description: "Forget one user-added runtime family. Built-in families stay in Config; a family with installed versions requires force.",
-			parameters: {
-				runtimeId: runtimeIdParam,
-				force: {
-					type: "boolean",
-					description: "Forget the family even when installed versions remain on disk."
-				}
-			},
-			output: {
-				schema: OUT,
-				render: renderJson
-			},
-			async execute(args) {
-				return asJson(await runtimeOf(ctx).removeRuntime(args.runtimeId, { force: args.force }));
-			}
-		}),
-		defineTool({
-			name: "runtime_set_root",
-			description: "Configure a built-in runtime family: set the primary install root (native adapter), add or remove an additional read-only scan root (any adapter), change the home environment variable (for example NODE_HOME to NODEJS_HOME), or switch the adapter mode (auto / native / a manager). Existing versions are not moved and changing the home variable does not rewrite previously activated variables until the next runtime_use.",
-			parameters: {
-				runtimeId: runtimeIdParam,
-				action: {
-					type: "string",
-					description: "set (default) configures the family, add adds a read-only scan root, remove deletes a user-added scan root."
-				},
-				root: {
-					type: "string",
-					description: "Directory for set/add/remove; empty set restores the default root. Additional roots are scanned but never receive installs or deletion."
-				},
-				envKey: {
-					type: "string",
-					description: "Home environment variable name for action=set; empty restores the built-in name. Must be a valid variable name and must not collide with another runtime."
-				},
-				adapter: {
-					type: "string",
-					description: "Adapter setting for action=set: auto, native, nvm, fnm, volta, sdkman, pyenv, pyenv-win, gvm or rustup; empty restores the built-in setting."
-				}
-			},
-			output: {
-				schema: OUT,
-				render: renderJson
-			},
-			async execute(args) {
-				const runtime = runtimeOf(ctx);
-				const root = args.root?.trim() || "";
-				const action = args.action === "add" || args.action === "remove" ? args.action : "set";
-				if (action === "add") {
-					if (!root) throw new EnvError(ErrorCode.valueInvalid, "root is required for action=add");
-					return asJson({ runtime: await runtime.addInstallRoot(args.runtimeId, root) });
-				}
-				if (action === "remove") {
-					if (!root) throw new EnvError(ErrorCode.valueInvalid, "root is required for action=remove");
-					return asJson({ runtime: await runtime.removeInstallRoot(args.runtimeId, root) });
-				}
-				const hasEnvKey = args.envKey !== void 0;
-				const hasAdapter = args.adapter !== void 0;
-				if (hasEnvKey || hasAdapter) {
-					const patch = {};
-					if (args.root !== void 0) patch.root = root || null;
-					if (hasEnvKey) patch.envKey = args.envKey?.trim() || null;
-					if (hasAdapter) {
-						const adapter = args.adapter?.trim() || "";
-						patch.adapter = adapter ? adapter : null;
-					}
-					return asJson({ runtime: await runtime.configureRuntime(args.runtimeId, patch) });
-				}
-				return asJson({ runtime: await runtime.setInstallRoot(args.runtimeId, root || null) });
-			}
-		}),
-		defineTool({
-			name: "runtime_detect",
-			description: "Run the installed binary to detect the version it reports.",
-			parameters: { runtimeId: runtimeIdParam },
-			output: {
-				schema: OUT,
-				render: renderJson
-			},
-			async execute(args) {
-				const found = await runtimeOf(ctx).detect(args.runtimeId);
-				return asJson({
-					runtimeId: args.runtimeId,
-					found: found ?? null
-				});
-			}
-		}),
-		defineTool({
-			name: "source_list",
-			description: "List version sources of one runtime.",
-			parameters: { runtimeId: runtimeIdParam },
-			output: {
-				schema: OUT,
-				render: renderJson
-			},
-			async execute(args) {
-				const runtime = runtimeOf(ctx);
-				return asJson({
-					runtimeId: args.runtimeId,
-					sources: await runtime.sources(args.runtimeId)
-				});
-			}
-		}),
-		defineTool({
-			name: "source_add",
-			description: "Add or update a custom version index to one runtime.",
-			parameters: {
-				runtimeId: runtimeIdParam,
-				id: {
-					type: "string",
-					description: "Source id; re-adding the same id updates it.",
-					required: true
-				},
-				url: {
-					type: "string",
-					description: "HTTP(S) URL of the index.",
-					required: true
-				},
-				format: {
-					type: "string",
-					description: "Index format: node, go, maven, gradle, npm, adoptium, python, github, html, json or text.",
-					required: true
-				},
-				kind: {
-					type: "string",
-					description: "official, custom or mirror. Defaults to custom."
-				},
-				priority: {
-					type: "number",
-					description: "Higher values are tried first when installing. Defaults to 0."
-				},
-				checksumPolicy: {
-					type: "string",
-					description: "inherit (default), off, warn or require. require refuses artifacts without SHA-256/SHA-512."
-				},
-				signatureAlgorithm: {
-					type: "string",
-					description: "Optional detached signature algorithm: ed25519-sha256 (default) or gpg. ed25519-sha256 requires signaturePublicKey/signaturePublicKeys and signatureUrl; gpg requires signatureGpgKeyring and signatureUrl and verifies the archive file with the system gpg."
-				},
-				signaturePublicKey: {
-					type: "string",
-					description: "Ed25519 public key: PEM SPKI or base64 raw 32-byte key. Required with signatureAlgorithm unless signaturePublicKeys supplies keys."
-				},
-				signaturePublicKeys: {
-					type: "array",
-					description: "Additional trusted Ed25519 keys for overlap rotation: [{id?,publicKey,notAfter?,revoked?}]. Any one active key may verify; at most 8 keys total including signaturePublicKey. ids are unique labels. notAfter is a canonical UTC ISO expiry; revoked:true keeps the key for audit but never verifies.",
-					items: {
-						type: "object",
-						additionalProperties: true
-					}
-				},
-				signatureUrl: {
-					type: "string",
-					description: "Signature URL template; {url} is replaced with the archive's full URL. Use {url}.sig for a sibling signature. Required with signatureAlgorithm."
-				},
-				indexSignatureAlgorithm: {
-					type: "string",
-					description: "Optional detached signature over the index body: ed25519-sha256. Requires indexSignaturePublicKey and indexSignatureUrl."
-				},
-				indexSignaturePublicKey: {
-					type: "string",
-					description: "Ed25519 public key for the index signature: PEM SPKI or base64 raw 32-byte key."
-				},
-				indexSignaturePublicKeys: {
-					type: "array",
-					description: "Additional trusted Ed25519 keys for index-signature overlap rotation: [{id?,publicKey,notAfter?,revoked?}]. Any one active key may verify; at most 8 keys total including indexSignaturePublicKey. notAfter is a canonical UTC ISO expiry; revoked:true never verifies.",
-					items: {
-						type: "object",
-						additionalProperties: true
-					}
-				},
-				indexSignatureUrl: {
-					type: "string",
-					description: "Index signature URL template; {url} is replaced with the index URL. Use {url}.sig for a sibling signature."
-				},
-				indexSignatureFormat: {
-					type: "string",
-					description: "Index signature format: raw (default) or manifest. manifest verifies a JSON envelope with issuedAt, expiresAt and a monotonic sequence to reject stale replays."
-				},
-				indexSignatureMaxValidityMs: {
-					type: "number",
-					description: "Manifest only: maximum accepted expiresAt-issuedAt window in milliseconds. Defaults to 30 days; 0 disables the cap explicitly."
-				},
-				signatureRevokedKeyIds: {
-					type: "array",
-					description: "Offline revocation list for the archive signature: key ids revoked source-wide. A key whose id appears here never verifies, even without a per-key revoked flag.",
-					items: { type: "string" }
-				},
-				signatureThreshold: {
-					type: "number",
-					description: "Raw Ed25519 only: require at least this many distinct active keys (M-of-N), 1-8, default 1. Above 1 the signature payload is a JSON {signatures:[{keyId?,signature}]} bundle."
-				},
-				signatureGpgKeyring: {
-					type: "string",
-					description: "GPG only (signatureAlgorithm=gpg): path to a trusted keyring file used as the trust root. Verification fails closed when gpg or the keyring is unavailable."
-				},
-				signatureGpgHome: {
-					type: "string",
-					description: "GPG only: optional GNUPGHOME directory; a temporary home is used otherwise."
-				},
-				indexSignatureRevokedKeyIds: {
-					type: "array",
-					description: "Offline revocation list for the index signature: key ids revoked source-wide.",
-					items: { type: "string" }
-				},
-				indexSignatureThreshold: {
-					type: "number",
-					description: "Raw Ed25519 index signature only: require at least this many distinct active keys (M-of-N), 1-8, default 1."
-				}
-			},
-			output: {
-				schema: OUT,
-				render: renderJson
-			},
-			async execute(args) {
-				const runtime = runtimeOf(ctx);
-				const keyList = (value) => {
-					if (!Array.isArray(value) || value.length === 0) return void 0;
-					return value.map((item) => {
-						const record = item;
-						const id = String(record.id ?? "").trim();
-						const notAfter = String(record.notAfter ?? "").trim();
-						return {
-							...id ? { id } : {},
-							publicKey: String(record.publicKey ?? "").trim(),
-							...notAfter ? { notAfter } : {},
-							...record.revoked === true ? { revoked: true } : {}
-						};
-					});
-				};
-				const stringList = (value) => {
-					if (!Array.isArray(value) || value.length === 0) return void 0;
-					const rows = value.map((item) => String(item).trim()).filter(Boolean);
-					return rows.length ? rows : void 0;
-				};
-				const signatureKeys = keyList(args.signaturePublicKeys);
-				const signatureRevoked = stringList(args.signatureRevokedKeyIds);
-				const signature = args.signatureAlgorithm || args.signaturePublicKey || args.signatureUrl || signatureKeys || signatureRevoked || args.signatureGpgKeyring || args.signatureThreshold !== void 0 ? {
-					algorithm: args.signatureAlgorithm ?? "ed25519-sha256",
-					...args.signaturePublicKey ? { publicKey: args.signaturePublicKey } : {},
-					...signatureKeys ? { publicKeys: signatureKeys } : {},
-					url: args.signatureUrl ?? "",
-					...signatureRevoked ? { revokedKeyIds: signatureRevoked } : {},
-					...args.signatureThreshold !== void 0 ? { threshold: args.signatureThreshold } : {},
-					...args.signatureGpgKeyring ? { gpgKeyring: args.signatureGpgKeyring } : {},
-					...args.signatureGpgHome ? { gpgHome: args.signatureGpgHome } : {}
-				} : void 0;
-				const indexKeys = keyList(args.indexSignaturePublicKeys);
-				const indexRevoked = stringList(args.indexSignatureRevokedKeyIds);
-				const indexSignature = args.indexSignatureAlgorithm || args.indexSignaturePublicKey || args.indexSignatureUrl || args.indexSignatureFormat || indexKeys || indexRevoked || args.indexSignatureThreshold !== void 0 || args.indexSignatureMaxValidityMs !== void 0 ? {
-					algorithm: args.indexSignatureAlgorithm ?? "ed25519-sha256",
-					...args.indexSignaturePublicKey ? { publicKey: args.indexSignaturePublicKey } : {},
-					...indexKeys ? { publicKeys: indexKeys } : {},
-					url: args.indexSignatureUrl ?? "",
-					format: args.indexSignatureFormat ?? "raw",
-					...args.indexSignatureMaxValidityMs !== void 0 ? { maxValidityMs: args.indexSignatureMaxValidityMs } : {},
-					...indexRevoked ? { revokedKeyIds: indexRevoked } : {},
-					...args.indexSignatureThreshold !== void 0 ? { threshold: args.indexSignatureThreshold } : {}
-				} : void 0;
-				return asJson({ added: await runtime.addSource(args.runtimeId, {
-					id: args.id,
-					url: args.url,
-					format: args.format,
-					kind: args.kind ?? "custom",
-					priority: args.priority,
-					checksumPolicy: args.checksumPolicy ?? "inherit",
-					...signature ? { signature } : {},
-					...indexSignature ? { indexSignature } : {}
-				}) });
-			}
-		}),
-		defineTool({
-			name: "source_remove",
-			description: "Remove one user-added version index; built-in sources stay in Config.",
-			parameters: {
-				runtimeId: runtimeIdParam,
-				sourceId: {
-					type: "string",
-					description: "Source id to remove.",
-					required: true
-				}
-			},
-			output: {
-				schema: OUT,
-				render: renderJson
-			},
-			async execute(args) {
-				return asJson(await runtimeOf(ctx).removeSource(args.runtimeId, args.sourceId));
-			}
-		}),
-		defineTool({
-			name: "source_test",
-			description: "Probe one or every source of a runtime, reporting entry counts and the measured index round-trip latency in milliseconds; successful probes feed the latency-aware source score.",
-			parameters: {
-				runtimeId: runtimeIdParam,
-				sourceId: {
-					type: "string",
-					description: "Probe only this source."
-				}
-			},
-			output: {
-				schema: OUT,
-				render: renderJson
-			},
-			async execute(args) {
-				const runtime = runtimeOf(ctx);
-				return asJson({
-					runtimeId: args.runtimeId,
-					probes: await runtime.testSources(args.runtimeId, args.sourceId)
-				});
-			}
-		}),
-		defineTool({
-			name: "runtime_metrics",
-			description: "Read aggregate trust/index observability counters (signature attempts/accepted/rejected, revoked/expired keys, threshold failures, GPG attempts, cache hits/misses, replay rejections). Counters carry no URLs, key material or payloads. Set export=true for the canonical audit rows.",
-			parameters: { export: {
-				type: "boolean",
-				description: "Return the canonical audit export rows with a generation timestamp."
-			} },
-			output: {
-				schema: OUT,
-				render: renderJson
-			},
-			async execute(args) {
-				const runtime = runtimeOf(ctx);
-				return asJson(args.export === true ? { audit: runtime.metricsAudit() } : { metrics: runtime.metrics() });
-			}
-		})
+		runtimeAddTool(ctx),
+		runtimeUnregisterTool(ctx),
+		runtimeSetRootTool(ctx),
+		runtimeDetectTool(ctx),
+		sourceListTool(ctx),
+		sourceAddTool(ctx),
+		sourceRemoveTool(ctx),
+		sourceTestTool(ctx),
+		runtimeMetricsTool(ctx)
 	];
 }
 // src/runtime-tools.ts

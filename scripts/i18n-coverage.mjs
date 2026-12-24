@@ -115,11 +115,24 @@ function walk(dir, out = []) {
   return out;
 }
 
-const known = new Set([...objectKeys(join(root, "text.ts")), ...objectKeys(join(root, "text-more.ts"))]);
+// R43 split the literal catalogue across text-en-*.ts; add them as dictionary
+// modules and skip them (plus i18n dictionaries/patterns) when scanning source literals.
+const dictionaryFiles = [
+  "text.ts",
+  "text-more.ts",
+  "text-en-base.ts",
+  "text-en-2.ts",
+  "text-en-3.ts",
+  "text-en-4.ts",
+  "text-patterns.ts",
+];
+const i18nFiles = new Set(["i18n.ts", "i18n-zh.ts", "i18n-en.ts", ...dictionaryFiles]);
+const known = new Set(dictionaryFiles.flatMap((name) => [...objectKeys(join(root, name))]));
 const missing = [];
 const templates = [];
 for (const file of walk(root)) {
-  if (/[\\/](i18n|text|text-more)\.ts$/u.test(file)) continue;
+  const name = file.slice(Math.max(file.lastIndexOf("/"), file.lastIndexOf("\\")) + 1);
+  if (i18nFiles.has(name)) continue;
   const source = stripComments(readFileSync(file, "utf8"));
   source.split("\n").forEach((line, index) => {
     for (const match of line.matchAll(/"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`((?:[^`\\]|\\.)*)`/gu)) {

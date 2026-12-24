@@ -1,4 +1,3 @@
-import type { Context } from "@deepseek-ai/cordis";
 import { type CoreFace, type SystemFace, type ToolRegistry } from "./faces.js";
 interface ScopeEntries {
     id: string;
@@ -70,12 +69,4 @@ export declare function buildOsView(tools: ToolRegistry, options?: {
     refresh?: boolean;
     system?: SystemFace;
 }): Promise<Record<string, unknown>>;
-/**
- * Metadata stamp of the durable documents plus core's change marker. It
- * deliberately uses size and mtime, never content: the overview cache only
- * needs to notice that *some* writer changed a file, not what it holds.
- */
-export declare function documentStamp(dataDir: string | undefined): Promise<string>;
-/** Human-only machine-write status. The opt-in lives in the current process. */
-export declare function buildMachineStatus(ctx: Context): Promise<Record<string, unknown>>;
-export {};
+export { buildMachineStatus, documentStamp } from "./views-machine.js";

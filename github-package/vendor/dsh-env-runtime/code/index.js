@@ -1,16 +1,27 @@
 import { EnvError, ErrorCode, configureSettings, defaultDataDir, joinPath, keyId, liveConfig, normalizeSegment, sanitizeDiagnosticText, splitPath } from "dsh-env-core";
 import { chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, rename, rm, stat, statfs, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
-import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
 import { Service } from "@deepseek-ai/cordis";
-import { sanitizeEnv, syncSystemScope } from "dsh-env-system";
-import { createReadStream, createWriteStream } from "node:fs";
-import { Readable, Transform } from "node:stream";
-import { pipeline } from "node:stream/promises";
+import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
 import { execFile } from "node:child_process";
 import { homedir, tmpdir } from "node:os";
 import { promisify } from "node:util";
+import { sanitizeEnv, syncSystemScope } from "dsh-env-system";
+import { createReadStream, createWriteStream } from "node:fs";
+import { pipeline } from "node:stream/promises";
 import Schema from "@deepseek-ai/schemastery";
+import { Readable, Transform } from "node:stream";
+// \0rolldown/runtime.js
+var __defProp = Object.defineProperty;
+var __exportAll = (all, flags) => {
+	let target = Object.setPrototypeOf({}, null);
+	for (var name in all) __defProp(target, name, {
+		get: all[name],
+		enumerable: true
+	});
+	if (!(flags & 1)) __defProp(target, Symbol.toStringTag, { value: "Module" });
+	return flags & 2 ? target : Object.preventExtensions(target);
+};
 // src/metrics.ts
 const counters = {
 	signatureAttempts: 0,
@@ -58,6 +69,43 @@ function metricsAuditRows(now = Date.now()) {
 	return {
 		generatedAt: new Date(now).toISOString(),
 		rows
+	};
+}
+// src/idle-timeout.ts
+/** Create an inactivity watchdog; external aborts propagate immediately. */
+function idleTimeout(timeoutMs, external) {
+	const controller = new AbortController();
+	let timedOut = false;
+	let timer;
+	const onAbort = () => controller.abort(external?.reason);
+	if (external) {
+		if (external.aborted) controller.abort(external.reason);
+		else external.addEventListener("abort", onAbort, { once: true });
+	}
+	const arm = () => {
+		if (controller.signal.aborted) return;
+		timer = setTimeout(() => {
+			timedOut = true;
+			controller.abort(/* @__PURE__ */ new Error(`no data received for ${timeoutMs} ms`));
+		}, timeoutMs);
+		timer.unref?.();
+	};
+	arm();
+	return {
+		signal: controller.signal,
+		timedOut: () => timedOut,
+		reset: () => {
+			if (controller.signal.aborted) return;
+			if (timer) clearTimeout(timer);
+			arm();
+		},
+		dispose: () => {
+			if (timer) {
+				clearTimeout(timer);
+				timer = void 0;
+			}
+			external?.removeEventListener("abort", onAbort);
+		}
 	};
 }
 // src/fsx.ts
@@ -137,8 +185,7 @@ async function removeFile(target, remover = rm) {
 		throw removalError(target, error);
 	}
 }
-// src/signature.ts
-const execFileAsync$2 = promisify(execFile);
+// src/signature-keys.ts
 /** Size cap for a detached signature file or base64 payload. */
 const MAX_SOURCE_SIGNATURE_BYTES = 65536;
 /** Hard cap for one signature keyring; bounds per-archive verify attempts. */
@@ -146,8 +193,6 @@ const MAX_SIGNATURE_KEYS = 8;
 /** Schema name and version of a signed index manifest. */
 const INDEX_MANIFEST_SCHEMA = "dsh-env-index-manifest";
 const INDEX_MANIFEST_VERSION = 1;
-/** Allowed clock skew for a manifest issued slightly in the future. */
-const MANIFEST_CLOCK_SKEW_MS = 3e5;
 /**
 * Default cap for the signed `expiresAt - issuedAt` window. A publisher cannot
 * silently sign a decade-long manifest; a longer window needs an explicit
@@ -263,6 +308,23 @@ function signatureUrlFor(spec, archiveUrl) {
 	return parsed.toString();
 }
 /** Read a response body without ever buffering more than the signature cap. */
+/** Stable SHA-256 fingerprint of a key's DER SubjectPublicKeyInfo. */
+function keyFingerprint(key) {
+	const der = key.export({
+		type: "spki",
+		format: "der"
+	});
+	return createHash("sha256").update(der).digest("hex");
+}
+/**
+* Stable identity of one parsed key for threshold distinctness. Identity is
+* always derived from key material, never from the optional rotation label:
+* two labels pointing at the same physical key must count as one signer.
+*/
+function keyIdentity(entry) {
+	return `fp:${keyFingerprint(entry.key)}`;
+}
+// src/signature-manifest.ts
 async function readSignatureBytes(body) {
 	if (!body) return Buffer.alloc(0);
 	const reader = body.getReader();
@@ -374,7 +436,7 @@ function verifyManifestPayload(payload, digest, keys, targetUrl, maxValidityMs) 
 	if (!matched) throw new EnvError(ErrorCode.signatureInvalid, `signature does not match ${targetUrl} (tried ${keys.length} key${keys.length === 1 ? "" : "s"})`);
 	const now = Date.now();
 	if (expires <= now) throw new EnvError(ErrorCode.signatureInvalid, `index manifest expired at ${expiresAt}`);
-	if (issued > now + MANIFEST_CLOCK_SKEW_MS) throw new EnvError(ErrorCode.signatureInvalid, `index manifest issuedAt is in the future: ${issuedAt}`);
+	if (issued > now + 3e5) throw new EnvError(ErrorCode.signatureInvalid, `index manifest issuedAt is in the future: ${issuedAt}`);
 	return {
 		sequence: manifest.sequence,
 		digest: manifest.sha256,
@@ -390,21 +452,6 @@ async function sha256Digest(file) {
 	return hash.digest();
 }
 /** SHA-256 fingerprint of a public key's canonical SPKI DER encoding. */
-function keyFingerprint(key) {
-	const der = key.export({
-		type: "spki",
-		format: "der"
-	});
-	return createHash("sha256").update(der).digest("hex");
-}
-/**
-* Stable identity of one parsed key for threshold distinctness. Identity is
-* always derived from key material, never from the optional rotation label:
-* two labels pointing at the same physical key must count as one signer.
-*/
-function keyIdentity(entry) {
-	return `fp:${keyFingerprint(entry.key)}`;
-}
 /** Validate the M-of-N threshold policy shared by config and verification. */
 function thresholdOf(signature, format) {
 	const threshold = signature.threshold ?? 1;
@@ -520,6 +567,8 @@ function verifyThresholdBundle(payload, digest, keys, targetUrl, threshold) {
 		throw new EnvError(ErrorCode.signatureInvalid, `signature threshold not met for ${targetUrl} (${verified.size}/${threshold} distinct keys)`);
 	}
 }
+// src/signature.ts
+const execFileAsync$2 = promisify(execFile);
 /** Default GPG runner: system `gpg` with a sanitized environment. */
 const defaultGpgRunner = async (args, timeoutMs, signal) => {
 	try {
@@ -615,161 +664,40 @@ async function verifySourceSignatureBytes(content, signature, targetUrl, options
 	}
 	return verifyDigestSignature(createHash("sha256").update(content).digest(), signature, targetUrl, options);
 }
-// src/idle-timeout.ts
-/** Create an inactivity watchdog; external aborts propagate immediately. */
-function idleTimeout(timeoutMs, external) {
-	const controller = new AbortController();
-	let timedOut = false;
-	let timer;
-	const onAbort = () => controller.abort(external?.reason);
-	if (external) {
-		if (external.aborted) controller.abort(external.reason);
-		else external.addEventListener("abort", onAbort, { once: true });
-	}
-	const arm = () => {
-		if (controller.signal.aborted) return;
-		timer = setTimeout(() => {
-			timedOut = true;
-			controller.abort(/* @__PURE__ */ new Error(`no data received for ${timeoutMs} ms`));
-		}, timeoutMs);
-		timer.unref?.();
-	};
-	arm();
-	return {
-		signal: controller.signal,
-		timedOut: () => timedOut,
-		reset: () => {
-			if (controller.signal.aborted) return;
-			if (timer) clearTimeout(timer);
-			arm();
-		},
-		dispose: () => {
-			if (timer) {
-				clearTimeout(timer);
-				timer = void 0;
-			}
-			external?.removeEventListener("abort", onAbort);
-		}
-	};
-}
-// src/url-safety.ts
-/**
-* Return true when a string contains a C0 control character or DEL (U+0000 to
-* U+001F, U+007F). Shared by URL validators and archive entry guards so the
-* forbidden byte set stays identical across runtime inputs without a control
-* character regular expression.
-*/
-function hasControlCharacters(value) {
-	for (let index = 0; index < value.length; index += 1) {
-		const code = value.charCodeAt(index);
-		if (code <= 31 || code === 127) return true;
-	}
-	return false;
-}
-// src/download-errors.ts
-/** Thrown when a response body exceeds the caller's byte cap. */
-var DownloadTooLarge = class extends Error {
-	cap;
-	constructor(cap) {
-		super(`download exceeded ${cap} bytes`);
-		this.cap = cap;
-		this.name = "DownloadTooLarge";
-	}
-};
-/** Retryable network failures; a checksum or size failure is decided, not flaky. */
-function retryable(error) {
-	if (!(error instanceof EnvError)) return false;
-	if (error.code === ErrorCode.aborted) return false;
-	if (error.code !== ErrorCode.network) return false;
-	const details = error.details;
-	if (details?.retryable === false) return false;
-	const status = details?.status;
-	if (typeof status === "number" && status !== 429 && status < 500) return false;
-	return true;
-}
-/** Wait between attempts without ignoring a cancelled caller. */
-function pause(ms, signal) {
-	return new Promise((resolve, reject) => {
-		if (signal?.aborted) {
-			reject(new EnvError(ErrorCode.aborted, "download aborted"));
-			return;
-		}
-		const timer = setTimeout(() => {
-			signal?.removeEventListener("abort", onAbort);
-			resolve();
-		}, ms);
-		const onAbort = () => {
-			clearTimeout(timer);
-			reject(new EnvError(ErrorCode.aborted, "download aborted"));
-		};
-		signal?.addEventListener("abort", onAbort, { once: true });
-	});
-}
-/** Message used when the destination stream closes before it finished flushing. */
-const WRITE_CLOSED_MESSAGE = "write stream closed before finish";
-/**
-* Errno codes produced by local file operations while a transfer is written.
-* Socket/DNS codes (ECONNRESET, ETIMEDOUT, ...) stay network failures; only
-* codes a write stream or rename can raise appear here.
-*/
-const LOCAL_WRITE_CODES = /* @__PURE__ */ new Set([
-	"ENOSPC",
-	"EDQUOT",
-	"EACCES",
-	"EPERM",
-	"EISDIR",
-	"EROFS",
-	"ENOENT",
-	"ENOTDIR",
-	"EEXIST",
-	"EIO",
-	"EMFILE",
-	"ENFILE",
-	"EFBIG",
-	"ENAMETOOLONG",
-	"ELOOP",
-	"EBADF",
-	"EINVAL",
-	"EXDEV",
-	"EBUSY"
-]);
-const DISK_FULL_PATTERN = /no space left on device|not enough space on the disk|enospc|disk full|磁盘空间不足/iu;
-/**
-* Whether an error reports exhausted storage, either as an errno code or as
-* text printed by `tar` on stderr.
-*/
-function isDiskFullError(error) {
-	const code = error?.code;
-	if (code === "ENOSPC" || code === "EDQUOT") return true;
-	const stderr = error?.stderr;
-	const message = error instanceof Error ? error.message : "";
-	return DISK_FULL_PATTERN.test(`${message}\n${typeof stderr === "string" ? stderr : ""}`);
-}
-/**
-* Classify a failure raised while writing or publishing the local target file.
-*
-* Returns `E_DISK_FULL` for exhausted storage, `E_FS_WRITE_FAILED` for other
-* local write errors (permissions, a directory in the way, a writer closed
-* before finish), and `undefined` for network/stream errors that must keep the
-* retryable `E_NETWORK` meaning.
-*/
-function localWriteError(error) {
-	if (error instanceof Error && error.message === "write stream closed before finish") return new EnvError(ErrorCode.fsWrite, `download could not write the local file: ${error.message}`);
-	const code = error?.code;
-	if (typeof code !== "string" || !LOCAL_WRITE_CODES.has(code)) return void 0;
-	if (isDiskFullError(error)) return new EnvError(ErrorCode.diskFull, `download failed: no space left on device (${code})`, { cause: error });
-	return new EnvError(ErrorCode.fsWrite, `download could not write the local file (${code}): ${error.message}`, { cause: error });
-}
-/**
-* Whether a failed source attempt ends the whole install instead of falling
-* through to the next mirror: a cancelled caller, a full disk, or an unwritable
-* local destination would fail identically for every remaining source.
-*/
-function isFatalTransferError(error, aborted) {
-	if (aborted) return true;
-	if (!(error instanceof EnvError)) return false;
-	return error.code === ErrorCode.aborted || error.code === ErrorCode.diskFull || error.code === ErrorCode.fsWrite;
-}
+// src/types-source.ts
+const SOURCE_FORMATS = [
+	"node",
+	"go",
+	"json",
+	"npm",
+	"text",
+	"adoptium",
+	"python",
+	"maven",
+	"gradle",
+	"github",
+	"html"
+];
+/** Detached signature algorithms accepted by the runtime downloader. */
+const SOURCE_SIGNATURE_ALGORITHMS = ["ed25519-sha256", "gpg"];
+/** Payload shape of a detached source signature. */
+const SOURCE_SIGNATURE_FORMATS = ["raw", "manifest"];
+/** One auxiliary environment variable written by runtime activation. */
+// src/types.ts
+/** Version managers that can own an installed runtime. */
+const ADAPTER_IDS = [
+	"native",
+	"nvm",
+	"fnm",
+	"volta",
+	"sdkman",
+	"pyenv",
+	"pyenv-win",
+	"gvm",
+	"rustup"
+];
+/** Configured adapter, including the auto-detect selector. */
+const ADAPTER_KINDS = ["auto", ...ADAPTER_IDS];
 // src/versions.ts
 const SEMVER = /v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\+[0-9A-Za-z.-]+)?/;
 /** Extract the first semantic version from text. */
@@ -995,1071 +923,21 @@ function selectVersion(rows, request, options = {}) {
 		};
 	}
 }
-// src/platform.ts
-const execFileAsync$1 = promisify(execFile);
-const WINDOWS = process.platform === "win32";
-const EXE = WINDOWS ? ".exe" : "";
-/** Numeric major component of a semantic version, if one can be parsed. */
-function majorOf(version) {
-	if (!version) return void 0;
-	const parsed = parseVersion(version);
-	if (!parsed) return void 0;
-	const major = Number.parseInt(parsed.split(".")[0] ?? "", 10);
-	return Number.isFinite(major) ? major : void 0;
-}
-// src/archive.ts
-const WINDOWS_RESERVED_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/iu;
+// src/url-safety.ts
 /**
-* Reject archive member names that could escape the staging directory or, on
-* Windows, resolve to a device/alternate-data-stream path. The `windows` flag
-* is injectable so POSIX tests can exercise the Windows rules deterministically.
+* Return true when a string contains a C0 control character or DEL (U+0000 to
+* U+001F, U+007F). Shared by URL validators and archive entry guards so the
+* forbidden byte set stays identical across runtime inputs without a control
+* character regular expression.
 */
-function assertSafeEntryName(name, windows = process.platform === "win32") {
-	const normalized = name.replace(/\\/g, "/");
-	if (!normalized || normalized.includes("\0")) throw new EnvError(ErrorCode.archiveUnsafe, `unsafe archive entry: ${JSON.stringify(name)}`);
-	if (hasControlCharacters(normalized)) throw new EnvError(ErrorCode.archiveUnsafe, `unsafe archive entry with control characters: ${JSON.stringify(name)}`);
-	if (normalized.startsWith("/") || /^[A-Za-z]:/.test(normalized)) throw new EnvError(ErrorCode.archiveUnsafe, `absolute archive entry: ${name}`);
-	const parts = normalized.split("/");
-	if (parts.some((part) => part === "..")) throw new EnvError(ErrorCode.archiveUnsafe, `parent-directory entry: ${name}`);
-	if (!windows) return;
-	for (const part of parts) {
-		if (!part || part === ".") continue;
-		if (part.endsWith(".") || part.endsWith(" ")) throw new EnvError(ErrorCode.archiveUnsafe, `unsafe archive entry (Windows trailing dot or space): ${JSON.stringify(name)}`);
-		if (part.includes(":")) throw new EnvError(ErrorCode.archiveUnsafe, `unsafe archive entry (Windows drive or alternate data stream): ${JSON.stringify(name)}`);
-		const dot = part.indexOf(".");
-		const base = (dot < 0 ? part : part.slice(0, dot)).trimEnd();
-		if (WINDOWS_RESERVED_NAME.test(base)) throw new EnvError(ErrorCode.archiveUnsafe, `unsafe archive entry (Windows reserved device name): ${JSON.stringify(name)}`);
+function hasControlCharacters(value) {
+	for (let index = 0; index < value.length; index += 1) {
+		const code = value.charCodeAt(index);
+		if (code <= 31 || code === 127) return true;
 	}
+	return false;
 }
-async function listArchiveEntries(archive, run = execFileAsync$1) {
-	const args = archive.endsWith(".zip") ? ["-tf", archive] : ["-tzf", archive];
-	try {
-		const { stdout } = await run("tar", args, {
-			windowsHide: true,
-			timeout: 3e5,
-			maxBuffer: 16777216,
-			env: sanitizeEnv(process.env)
-		});
-		return stdout.split(/\r?\n/).filter((line) => line.length > 0);
-	} catch (error) {
-		if (error instanceof EnvError) throw error;
-		throw new EnvError(ErrorCode.providerFailed, `cannot list archive ${basename(archive)}: ${error.message}`, { cause: error });
-	}
-}
-async function assertSafeArchive(archive, run = execFileAsync$1) {
-	for (const name of await listArchiveEntries(archive, run)) assertSafeEntryName(name);
-}
-/** Whether a link at `linkPath` whose raw target is `link` leaves `root`. */
-function symlinkEscapes(root, linkPath, link) {
-	if (isAbsolute(link)) return true;
-	const base = resolve(root);
-	const target = resolve(dirname(linkPath), link);
-	return target === base || !target.startsWith(`${base}${sep}`);
-}
-/** Reject symlinks whose resolved target lies outside the staging directory. */
-async function assertContainedSymlinks(root) {
-	const base = resolve(root);
-	const walk = async (dir) => {
-		for (const name of await readdir(dir)) {
-			const full = join(dir, name);
-			const info = await lstat(full);
-			if (info.isSymbolicLink()) {
-				const link = await readlink(full);
-				if (symlinkEscapes(base, full, link)) throw new EnvError(ErrorCode.archiveUnsafe, `symlink escapes staging directory: ${name} -> ${link}`);
-				continue;
-			}
-			if (info.isDirectory()) await walk(full);
-		}
-	};
-	await walk(base);
-}
-/** Extract an archive into `target` and strip a single top-level directory. */
-async function extractArchive(archive, target, options = {}) {
-	const run = options.run ?? execFileAsync$1;
-	const remove = options.remove ?? removeTree;
-	await assertSafeArchive(archive, run);
-	await mkdir(dirname(target), { recursive: true });
-	const staging = await mkdtemp(join(dirname(target), `.${basename(target)}.staging-`));
-	try {
-		await run("tar", archive.endsWith(".zip") ? [
-			"-xf",
-			archive,
-			"-C",
-			staging
-		] : [
-			"-xzf",
-			archive,
-			"-C",
-			staging
-		], {
-			windowsHide: true,
-			timeout: 3e5,
-			env: sanitizeEnv(process.env)
-		});
-		await assertContainedSymlinks(staging);
-		const entries = await readdir(staging);
-		if (entries.length === 1 && entries[0]) {
-			const inner = join(staging, entries[0]);
-			if ((await stat(inner)).isDirectory()) {
-				await rename(inner, target);
-				await remove(staging).catch(() => void 0);
-				return;
-			}
-		}
-		await rename(staging, target);
-	} catch (error) {
-		let cleanupError;
-		try {
-			await remove(staging);
-		} catch (cleanup) {
-			cleanupError = cleanup;
-		}
-		const cleanupNote = cleanupError === void 0 ? "" : `; staging cleanup failed: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`;
-		if (error instanceof EnvError) {
-			if (cleanupNote === "") throw error;
-			throw new EnvError(error.code, `${error.message}${cleanupNote}`, {
-				...error.details === void 0 ? {} : { details: error.details },
-				cause: error
-			});
-		}
-		if (isDiskFullError(error)) throw new EnvError(ErrorCode.diskFull, `extract failed: no space left on device (${basename(archive)})${cleanupNote}`, { cause: error instanceof Error ? error : void 0 });
-		throw new EnvError(ErrorCode.providerFailed, `extract failed: ${error.message}${cleanupNote}`);
-	}
-}
-// src/download.ts
-/**
-* Free-space reserve for chunked responses whose total size is unknown.
-* Known-length downloads compare against the announced length; unknown ones
-* keep this safety margin so a response without Content-Length cannot consume
-* the last bytes of the destination volume before failing.
-*/
-const UNKNOWN_LENGTH_FREE_RESERVE_BYTES = 16777216;
-/** Bytes written between free-space probes during an unknown-length transfer. */
-const DISK_MONITOR_INTERVAL_BYTES = 4194304;
-/** Hash one file with SHA-256. */
-async function sha256File(file) {
-	const hash = createHash("sha256");
-	await pipeline(createReadStream(file), hash);
-	return hash.digest("hex");
-}
-/** Hash one file with SHA-512, used by npm registry integrity metadata. */
-async function sha512File(file) {
-	const hash = createHash("sha512");
-	await pipeline(createReadStream(file), hash);
-	return hash.digest("hex");
-}
-/** Stable `.part` path for one URL and target, so different sources never mix bytes. */
-function partialPath(url, target) {
-	return `${target}.${createHash("sha1").update(url).digest("hex").slice(0, 12)}.part`;
-}
-/** Derive a safe cache filename from a URL, ignoring query and fragment. */
-function archiveNameFor(url, fallback) {
-	let name = "";
-	try {
-		name = new URL(url).pathname.split("/").pop() ?? "";
-	} catch {
-		name = url.split(/[?#]/u)[0]?.split("/").pop() ?? "";
-	}
-	const safe = name.trim();
-	if (!safe || safe === "." || safe === ".." || safe.includes("/") || safe.includes("\\")) return fallback;
-	return safe;
-}
-/** Parse a non-negative safe-integer Content-Length; malformed values mean "unknown". */
-function parseContentLength(header) {
-	const text = header?.trim();
-	if (!text || !/^\d+$/u.test(text)) return void 0;
-	const value = Number(text);
-	return Number.isSafeInteger(value) ? value : void 0;
-}
-/** Strictly parse a single-range `Content-Range`; malformed values return undefined. */
-function parseContentRange(header) {
-	const match = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/iu.exec(header?.trim() ?? "");
-	if (!match) return void 0;
-	const start = Number(match[1]);
-	const end = Number(match[2]);
-	if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end < start) return void 0;
-	if (match[3] === "*") return {
-		start,
-		end
-	};
-	const total = Number(match[3]);
-	if (!Number.isSafeInteger(total) || total <= end) return void 0;
-	return {
-		start,
-		end,
-		total
-	};
-}
-/** Display label for transfer messages: strips query/fragment credentials from the URL. */
-function transferLabel(url) {
-	return archiveNameFor(url, "download");
-}
-/** Remove stale or oversized `.part` files in one cache directory; returns deleted count. */
-async function sweepPartials(dir, options = {}) {
-	let names;
-	try {
-		names = await readdir(dir);
-	} catch {
-		return 0;
-	}
-	let removed = 0;
-	await Promise.all(names.filter((name) => name.endsWith(".part")).map(async (name) => {
-		const file = join(dir, name);
-		try {
-			const info = await stat(file);
-			const tooOld = options.maxAgeMs !== 0 && Date.now() - info.mtimeMs > (options.maxAgeMs ?? 864e5);
-			const tooLarge = options.maxBytes !== 0 && info.size > (options.maxBytes ?? 0x40000000);
-			if (info.isFile() && (tooOld || tooLarge)) {
-				await removeFile(file);
-				removed += 1;
-			}
-		} catch {}
-	}));
-	return removed;
-}
-/**
-* Create the destination directory before a transfer starts. Pure local
-* failures are classified like write failures; anything else propagates
-* unchanged.
-*/
-async function ensureTargetDir(dir) {
-	try {
-		await mkdir(dir, { recursive: true });
-	} catch (error) {
-		const local = localWriteError(error);
-		if (local) throw local;
-		throw error;
-	}
-}
-/**
-* Move a finished `.part` file onto its final target, replacing an older file.
-* Failures from the local rename are classified like write failures (a missing
-* part file or a rename across volumes); an `E_FS_REMOVE_FAILED` raised while
-* clearing the old target already carries its own actionable contract and is
-* rethrown unchanged.
-*/
-async function publishPartial(part, target) {
-	try {
-		await rename(part, target);
-		return;
-	} catch (error) {
-		const code = error.code;
-		let needsFallback = typeof code === "string" && (/* @__PURE__ */ new Set([
-			"EEXIST",
-			"EPERM",
-			"EACCES",
-			"EISDIR",
-			"ENOTEMPTY",
-			"EBUSY"
-		])).has(code);
-		if (needsFallback) try {
-			await stat(target);
-		} catch {
-			needsFallback = false;
-		}
-		if (!needsFallback) {
-			const local = localWriteError(error);
-			if (local) throw local;
-			throw error;
-		}
-		try {
-			await removeFile(target);
-			await rename(part, target);
-		} catch (retryError) {
-			const local = localWriteError(retryError);
-			if (local) throw local;
-			throw retryError;
-		}
-	}
-}
-/** Free bytes available to the current user under `dir`, or `undefined` when unknown. */
-async function defaultDiskFree(dir) {
-	try {
-		const stats = await statfs(dir);
-		const free = Number(stats.bavail) * Number(stats.bsize);
-		return Number.isFinite(free) ? free : void 0;
-	} catch {
-		return;
-	}
-}
-/**
-* Download a URL to a file and return its size. Supports HTTP Range resume,
-* bounded retries with resume, and a streaming byte cap.
-*
-* A retry reuses the `.part` file when a checksum is known, so a dropped
-* connection costs one round trip instead of the whole archive. `maxBytes`
-* protects the disk from a server that keeps streaming: the cap is enforced
-* per chunk, not after the file grew to its final size.
-*/
-async function download(url, target, options) {
-	if (hasControlCharacters(url)) throw new EnvError(ErrorCode.valueInvalid, "download URL must not contain control characters");
-	let parsedUrl;
-	try {
-		parsedUrl = new URL(url);
-	} catch {
-		throw new EnvError(ErrorCode.valueInvalid, "download URL must be an absolute URL");
-	}
-	if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:" || parsedUrl.hostname.length === 0) throw new EnvError(ErrorCode.valueInvalid, "download URL must use http or https");
-	const attempts = 1 + Math.max(0, Math.floor(options.retries ?? 0));
-	const retryDelayMs = options.retryDelayMs ?? 300;
-	let lastError;
-	for (let attempt = 0; attempt < attempts; attempt += 1) try {
-		return await downloadOnce(url, target, options);
-	} catch (error) {
-		lastError = error;
-		if (!retryable(error) || attempt + 1 >= attempts) throw error;
-		options.onProgress?.(0, void 0);
-		await pause(retryDelayMs * (attempt + 1), options.signal);
-	}
-	throw lastError;
-}
-/**
-* Pipe a response body into the target file while keeping every byte the
-* client already accepted when the body fails mid-stream.
-*
-* `stream.pipeline` destroys the destination on the first error, which drops
-* chunks that were handed to the write stream but not yet flushed to disk; the
-* `.part` file then stays empty even though the transfer received data, so the
-* next attempt has to download those bytes again. Here a source error ends the
-* transform and waits for the write stream to finish flushing before the error
-* is reported. A local failure (cap violation, disk error) still destroys the
-* writer so a rejected file is never kept.
-*
-* @param source response body stream
-* @param transform byte-counting transform between source and writer
-* @param writer `.part` or target file write stream
-* @returns resolves once the writer finished; rejects with the first error
-*   after the bytes accepted so far have been flushed or discarded
-*/
-function pipeResponseToFile(source, transform, writer) {
-	return new Promise((resolve, reject) => {
-		let settled = false;
-		let failure;
-		let sourceEnded = false;
-		const settle = (error) => {
-			if (settled) return;
-			settled = true;
-			if (error === void 0) resolve();
-			else reject(error);
-		};
-		const fail = (error, flush) => {
-			if (settled) return;
-			const first = failure === void 0;
-			if (first) {
-				failure = { error };
-				source.unpipe(transform);
-				source.destroy();
-			}
-			if (!flush) {
-				transform.destroy();
-				writer.destroy();
-			} else if (first && !transform.writableEnded) transform.end();
-		};
-		source.on("end", () => {
-			sourceEnded = true;
-		});
-		source.on("error", (error) => fail(error, true));
-		source.on("close", () => {
-			if (!sourceEnded && failure === void 0) fail(/* @__PURE__ */ new Error("response stream closed before end"), true);
-		});
-		transform.on("error", (error) => fail(error, false));
-		writer.on("error", (error) => fail(error, false));
-		writer.on("finish", () => settle(failure?.error));
-		writer.on("close", () => {
-			if (failure !== void 0) settle(failure.error);
-			else if (!writer.writableFinished) settle(/* @__PURE__ */ new Error(WRITE_CLOSED_MESSAGE));
-		});
-		source.pipe(transform).pipe(writer);
-	});
-}
-/** One attempt; the caller owns retry policy. */
-async function downloadOnce(url, target, options) {
-	const watchdog = idleTimeout(options.timeoutMs, options.signal);
-	const signal = watchdog.signal;
-	const label = transferLabel(url);
-	const cap = options.maxBytes !== void 0 && options.maxBytes > 0 ? options.maxBytes : void 0;
-	const window = options.timeoutMs >= 1e3 ? `${Math.round(options.timeoutMs / 1e3)}s` : `${options.timeoutMs}ms`;
-	const stalled = () => new EnvError(ErrorCode.network, `download stalled: no data received for ${window}`);
-	try {
-		const resume = options.resume !== false;
-		const part = resume ? partialPath(url, target) : target;
-		await ensureTargetDir(dirname(target));
-		let start = 0;
-		if (resume && !options.expectedSha256 && !options.expectedSha512) await removeFile(part);
-		else if (resume) try {
-			const info = await stat(part);
-			const tooOld = info.isFile() && options.partialMaxAgeMs !== 0 && Date.now() - info.mtimeMs > (options.partialMaxAgeMs ?? 864e5);
-			const tooLarge = info.isFile() && (options.partialMaxBytes !== 0 && info.size > (options.partialMaxBytes ?? 0x40000000) || cap !== void 0 && info.size > cap);
-			if (info.isFile() && !tooOld && !tooLarge) start = info.size;
-			else await removeFile(part);
-		} catch {}
-		else await removeFile(part);
-		const request = async (from) => {
-			watchdog.reset();
-			try {
-				const headers = { "accept-encoding": "identity" };
-				if (from > 0) headers.range = `bytes=${from}-`;
-				const response = await fetch(url, {
-					signal,
-					redirect: "follow",
-					headers
-				});
-				watchdog.reset();
-				return response;
-			} catch (error) {
-				if (options.signal?.aborted) throw new EnvError(ErrorCode.aborted, "download aborted");
-				if (watchdog.timedOut()) throw stalled();
-				throw new EnvError(ErrorCode.network, `download failed: ${error.message}`);
-			}
-		};
-		const restart = async (response) => {
-			await response.body?.cancel();
-			start = 0;
-			await removeFile(part);
-			return request(0);
-		};
-		const freeSpace = Promise.resolve().then(() => (options.diskFree ?? defaultDiskFree)(dirname(part))).catch(() => void 0);
-		let response = await request(start);
-		if (response.status === 416 && start > 0) response = await restart(response);
-		if (!response.ok || !response.body) throw new EnvError(ErrorCode.network, `download failed: HTTP ${response.status}`, { details: { status: response.status } });
-		if (response.status === 206 && start > 0) {
-			const range = parseContentRange(response.headers.get("content-range"));
-			if (!range || range.start !== start || range.total !== void 0 && range.end !== range.total - 1) {
-				response = await restart(response);
-				if (!response.ok || !response.body) throw new EnvError(ErrorCode.network, `download failed: HTTP ${response.status}`, { details: { status: response.status } });
-			}
-		} else if (response.status === 200 && start > 0) start = 0;
-		if (response.status === 206) {
-			const range = parseContentRange(response.headers.get("content-range"));
-			if (!(range !== void 0 && range.start === start && (start > 0 ? range.total === void 0 || range.end === range.total - 1 : range.total !== void 0 && range.end === range.total - 1))) {
-				await response.body?.cancel();
-				throw new EnvError(ErrorCode.network, `download refused an invalid partial response for ${label}`, { details: {
-					status: 206,
-					retryable: false
-				} });
-			}
-		}
-		const encoding = response.headers.get("content-encoding")?.trim().toLowerCase();
-		if (encoding && encoding !== "identity") {
-			await response.body?.cancel();
-			throw new EnvError(ErrorCode.network, `download refused compressed response for ${label}: content-encoding ${encoding} (raw archive bytes required)`, { details: {
-				status: response.status,
-				contentEncoding: encoding,
-				retryable: false
-			} });
-		}
-		const length = parseContentLength(response.headers.get("content-length"));
-		const total = length === void 0 ? void 0 : start + length;
-		let monitorDisk = false;
-		if (length !== void 0) {
-			const free = await freeSpace;
-			if (free !== void 0 && free < length) {
-				await response.body?.cancel();
-				throw new EnvError(ErrorCode.diskFull, `not enough disk space for ${label}: need ${length} bytes, ${Math.max(0, Math.floor(free))} free`);
-			}
-		} else {
-			const free = await freeSpace;
-			if (free !== void 0 && free < UNKNOWN_LENGTH_FREE_RESERVE_BYTES) {
-				await response.body?.cancel();
-				throw new EnvError(ErrorCode.diskFull, `not enough disk space for ${label}: size unknown, need at least ${UNKNOWN_LENGTH_FREE_RESERVE_BYTES} bytes free, ${Math.max(0, Math.floor(free))} free`);
-			}
-			monitorDisk = free !== void 0;
-		}
-		const body = Readable.fromWeb(response.body);
-		const probeDisk = options.diskFree ?? defaultDiskFree;
-		const unknownLengthDiskFull = (free) => new EnvError(ErrorCode.diskFull, `not enough disk space for ${label}: size unknown, need at least ${UNKNOWN_LENGTH_FREE_RESERVE_BYTES} bytes free, ${Math.max(0, Math.floor(free))} free`);
-		let received = start;
-		let lastReport = 0;
-		let lastDiskProbe = start;
-		const transform = new Transform({ transform(chunk, _encoding, callback) {
-			watchdog.reset();
-			received += chunk.length;
-			if (cap !== void 0 && received > cap) {
-				callback(new DownloadTooLarge(cap));
-				return;
-			}
-			const now = Date.now();
-			if (options.onProgress && now - lastReport >= 500) {
-				lastReport = now;
-				options.onProgress(received, total);
-			}
-			if (!monitorDisk || received - lastDiskProbe < DISK_MONITOR_INTERVAL_BYTES) {
-				callback(null, chunk);
-				return;
-			}
-			lastDiskProbe = received;
-			Promise.resolve().then(() => probeDisk(dirname(part))).then((free) => {
-				if (free === void 0) {
-					monitorDisk = false;
-					callback(null, chunk);
-					return;
-				}
-				callback(free < UNKNOWN_LENGTH_FREE_RESERVE_BYTES ? unknownLengthDiskFull(free) : null, chunk);
-			}, () => {
-				monitorDisk = false;
-				callback(null, chunk);
-			});
-		} });
-		try {
-			await pipeResponseToFile(body, transform, createWriteStream(part, { flags: start > 0 ? "a" : "w" }));
-		} catch (error) {
-			if (error instanceof DownloadTooLarge) {
-				await removeFile(part);
-				throw new EnvError(ErrorCode.valueInvalid, `download exceeded ${error.cap} bytes for ${label}; raise downloadMaxBytes or fix the source`);
-			}
-			if (error instanceof EnvError && error.code === ErrorCode.diskFull) {
-				await removeFile(part).catch(() => void 0);
-				throw error;
-			}
-			if (watchdog.timedOut()) throw stalled();
-			if (options.signal?.aborted) throw new EnvError(ErrorCode.aborted, "download aborted");
-			const local = localWriteError(error);
-			if (local) throw local;
-			throw new EnvError(ErrorCode.network, `download interrupted: ${error.message}`);
-		}
-		watchdog.dispose();
-		options.onProgress?.(received, total);
-		const info = await stat(part);
-		if (options.expectedSha256) {
-			const actual = await sha256File(part);
-			if (actual.toLowerCase() !== options.expectedSha256.toLowerCase()) {
-				await removeFile(part);
-				throw new EnvError(ErrorCode.checksumMismatch, `checksum mismatch for ${label}: expected ${options.expectedSha256}, got ${actual}`);
-			}
-		}
-		if (options.expectedSha512) {
-			const actual = await sha512File(part);
-			if (actual.toLowerCase() !== options.expectedSha512.toLowerCase()) {
-				await removeFile(part);
-				throw new EnvError(ErrorCode.checksumMismatch, `checksum mismatch for ${label}: expected ${options.expectedSha512}, got ${actual}`);
-			}
-		}
-		if (options.signature) try {
-			await verifySourceSignature(part, options.signature, url, {
-				timeoutMs: options.timeoutMs,
-				signal: options.signal
-			});
-		} catch (error) {
-			await removeFile(part);
-			throw error;
-		}
-		if (part !== target) await publishPartial(part, target);
-		return info.size;
-	} finally {
-		watchdog.dispose();
-	}
-}
-/**
-* Sweep a runtime download cache.
-*
-* Two leaks are possible and both are bounded here: stale `.part` files from
-* interrupted downloads, and complete archives left behind when a process died
-* between download and extraction. `maxTotalBytes` evicts oldest-first but
-* never touches a file younger than `minAgeMs`, so two concurrent installs of
-* different versions cannot delete each other's fresh archive.
-*/
-async function sweepCache(dir, options = {}) {
-	let names;
-	try {
-		names = await readdir(dir);
-	} catch {
-		return {
-			removed: 0,
-			bytes: 0
-		};
-	}
-	const survivors = [];
-	let removed = 0;
-	let bytes = 0;
-	await Promise.all(names.map(async (name) => {
-		const file = join(dir, name);
-		try {
-			const info = await lstat(file);
-			if (!info.isFile()) return;
-			const age = Date.now() - info.mtimeMs;
-			const tooOld = options.maxAgeMs !== 0 && age > (options.maxAgeMs ?? 864e5);
-			const tooLarge = options.maxBytes !== 0 && info.size > (options.maxBytes ?? 0x40000000);
-			if (tooOld || tooLarge) {
-				await removeFile(file);
-				removed += 1;
-				bytes += info.size;
-				return;
-			}
-			survivors.push({
-				file,
-				size: info.size,
-				mtimeMs: info.mtimeMs
-			});
-		} catch {}
-	}));
-	const cap = options.maxTotalBytes ?? 0;
-	if (cap <= 0) return {
-		removed,
-		bytes
-	};
-	const minAge = options.minAgeMs ?? 6e5;
-	const total = survivors.reduce((sum, item) => sum + item.size, 0);
-	if (total <= cap) return {
-		removed,
-		bytes
-	};
-	let excess = total - cap;
-	for (const item of survivors.sort((left, right) => left.mtimeMs - right.mtimeMs)) {
-		if (excess <= 0) break;
-		if (Date.now() - item.mtimeMs < minAge) continue;
-		await removeFile(item.file).catch(() => void 0);
-		removed += 1;
-		bytes += item.size;
-		excess -= item.size;
-	}
-	return {
-		removed,
-		bytes
-	};
-}
-// src/adapters.ts
-const COMMANDS = {
-	nvm: "nvm",
-	fnm: "fnm",
-	volta: "volta",
-	sdkman: "sdk",
-	pyenv: "pyenv",
-	"pyenv-win": "pyenv",
-	gvm: "gvm",
-	rustup: "rustup"
-};
-const COMMAND_ENV = {
-	nvm: "DSH_ENV_NVM_BIN",
-	fnm: "DSH_ENV_FNM_BIN",
-	volta: "DSH_ENV_VOLTA_BIN",
-	sdkman: "DSH_ENV_SDKMAN_BIN",
-	pyenv: "DSH_ENV_PYENV_BIN",
-	"pyenv-win": "DSH_ENV_PYENV_WIN_BIN",
-	gvm: "DSH_ENV_GVM_BIN",
-	rustup: "DSH_ENV_RUSTUP_BIN"
-};
-/** Environment keys that can override version-manager commands, in adapter order. */
-const ADAPTER_COMMAND_ENV_KEYS = Object.freeze(Object.values(COMMAND_ENV));
-function commandFor(kind) {
-	return process.env[COMMAND_ENV[kind]] ?? COMMANDS[kind];
-}
-/** Reject ids that could escape a version directory or look like a flag. */
-function isSafeVersion(version) {
-	return version.length > 0 && version.length <= 128 && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(version) && !version.includes("..");
-}
-async function exists$1(path) {
-	try {
-		await stat(path);
-		return true;
-	} catch {
-		return false;
-	}
-}
-function lines(text) {
-	return text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-}
-/** Whether one version manager answers its version command. */
-async function adapterAvailable(kind, run) {
-	if (kind === "native") return true;
-	const args = kind === "nvm" || kind === "sdkman" || kind === "gvm" ? ["version"] : ["--version"];
-	try {
-		await run(commandFor(kind), args, { timeoutMs: 1e4 });
-		return true;
-	} catch {
-		return false;
-	}
-}
-/** Parse `nvm list` or `fnm list` output into plain versions. */
-function parseNvmList(text) {
-	const rows = /* @__PURE__ */ new Set();
-	for (const line of lines(text)) {
-		const match = line.match(/^(?:\*|->)?\s*v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/);
-		if (match?.[1]) rows.add(match[1]);
-	}
-	return [...rows];
-}
-/** FNM uses the same `vX` row shape as nvm, optionally with a default marker. */
-function parseFnmList(text) {
-	return parseNvmList(text);
-}
-/** Parse `volta list node` output into plain versions. */
-function parseVoltaList(text) {
-	const rows = /* @__PURE__ */ new Set();
-	for (const line of lines(text)) for (const match of line.matchAll(/v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/g)) if (match[1]) rows.add(match[1]);
-	return [...rows];
-}
-/** Strip a leading `v` from a Volta image directory name. */
-function parseVersionName$1(name) {
-	return name.match(/^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/)?.[1];
-}
-/** Parse `nvm root` output into an absolute directory. */
-function parseNvmRoot(text) {
-	for (const line of lines(text).reverse()) {
-		const index = line.indexOf(":");
-		if (index > 0) {
-			const value = line.slice(index + 1).trim();
-			if (/^[A-Za-z]:[\\/]|^\//.test(value)) return value;
-		}
-		if (/^[A-Za-z]:[\\/]|^\//.test(line)) return line;
-	}
-}
-/** Parse `nvm ls-remote` output into plain versions. */
-function parseNvmRemote(text) {
-	const rows = /* @__PURE__ */ new Set();
-	for (const line of lines(text)) {
-		const match = line.match(/^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/);
-		if (match?.[1]) rows.add(match[1]);
-	}
-	return [...rows];
-}
-/** Parse `pyenv versions --bare --skip-aliases`. */
-function parsePyenvVersions(text) {
-	return lines(text).filter((line) => line !== "system" && !line.endsWith("/envs") && isSafeVersion(line));
-}
-/** Parse `pyenv install -l`, dropping the heading and helper aliases. */
-function parsePyenvRemote(text) {
-	const rows = /* @__PURE__ */ new Set();
-	for (const line of lines(text)) {
-		if (/^available versions:?$/i.test(line)) continue;
-		if (!isSafeVersion(line)) continue;
-		rows.add(line);
-	}
-	return [...rows];
-}
-/** Parse `rustup toolchain list` into toolchain names. */
-function parseRustupToolchains(text) {
-	const rows = /* @__PURE__ */ new Set();
-	for (const line of lines(text)) {
-		const name = line.split(/\s+/)[0];
-		if (name && isSafeVersion(name)) rows.add(name);
-	}
-	return [...rows];
-}
-/** Pick the concrete toolchain name for a requested version. */
-function resolveToolchain(installed, version) {
-	return installed.find((item) => item === version) ?? installed.find((item) => item.startsWith(`${version}-`)) ?? version;
-}
-const SDKMAN_VENDORS = /^\d+(?:\.\d+){0,3}-(?:tem|amzn|zulu|ibr|corretto|open|graal|nik|ms|sapmachine|ea|albba|kona)$/i;
-/** Strip ANSI color from manager output before parsing tables. */
-function stripAnsi(text) {
-	const esc = String.fromCharCode(27);
-	return text.replace(new RegExp(`${esc}\\[[0-9;]*m`, "g"), "");
-}
-/** Parse `sdk list java` rows into SDKMAN candidate ids. */
-function parseSdkmanRemote(text) {
-	const rows = /* @__PURE__ */ new Set();
-	for (const line of lines(stripAnsi(text))) for (const token of line.split(/[^A-Za-z0-9._-]+/)) if (SDKMAN_VENDORS.test(token)) rows.add(token);
-	return [...rows];
-}
-/** Normalize installed SDKMAN candidate directory names. */
-function parseSdkmanInstalled(names) {
-	return names.filter((name) => name !== "current" && SDKMAN_VENDORS.test(name));
-}
-/** Parse `gvm listall` / `gvm list` rows into plain Go versions. */
-function parseGvmRemote(text) {
-	const rows = /* @__PURE__ */ new Set();
-	for (const line of lines(stripAnsi(text))) {
-		const token = line.replace(/=>|->|[*]/g, " ").trim().split(/\s+/)[0];
-		if (!token) continue;
-		const name = token.startsWith("go") ? token.slice(2) : token;
-		if (/^\d+\.\d+(?:\.\d+)?$/.test(name)) rows.add(name);
-	}
-	return [...rows];
-}
-async function nvmRoot(run) {
-	try {
-		const { stdout } = await run(commandFor("nvm"), ["root"], { timeoutMs: 1e4 });
-		const parsed = parseNvmRoot(stdout);
-		if (parsed) return parsed;
-	} catch {}
-	return process.env.NVM_DIR ?? join(homedir(), ".nvm");
-}
-async function pyenvRoot(run) {
-	try {
-		const { stdout } = await run(commandFor("pyenv"), ["root"], { timeoutMs: 1e4 });
-		const parsed = parseNvmRoot(stdout);
-		if (parsed) return parsed;
-	} catch {}
-	return process.env.PYENV_ROOT ?? join(homedir(), ".pyenv");
-}
-async function rustupHome(run) {
-	try {
-		const { stdout } = await run(commandFor("rustup"), ["show", "home"], { timeoutMs: 1e4 });
-		const parsed = lines(stdout).find((line) => /^[A-Za-z]:[\\/]|^\//.test(line));
-		if (parsed) return parsed;
-	} catch {}
-	return process.env.RUSTUP_HOME ?? join(homedir(), ".rustup");
-}
-/** FNM root. The installer uses APPDATA on Windows and XDG data on Unix. */
-function fnmRoot() {
-	return process.env.FNM_DIR?.trim() || (process.platform === "win32" ? join(process.env.APPDATA?.trim() || join(homedir(), "AppData", "Roaming"), "fnm") : join(homedir(), ".local", "share", "fnm"));
-}
-/** Volta root. Windows uses LOCALAPPDATA, Unix uses ~/.volta. */
-function voltaRoot() {
-	return process.env.VOLTA_HOME?.trim() || (process.platform === "win32" ? join(process.env.LOCALAPPDATA?.trim() || join(homedir(), "AppData", "Local"), "Volta") : join(homedir(), ".volta"));
-}
-/** pyenv-win keeps its versions below `<root>/pyenv-win/versions`. */
-function pyenvWinRootSync() {
-	const configured = process.env.PYENV_ROOT?.trim() || join(homedir(), ".pyenv");
-	return basename(configured).toLowerCase() === "pyenv-win" ? configured : join(configured, "pyenv-win");
-}
-/** Resolve pyenv-win's root, preferring its own command when available. */
-async function pyenvWinRoot(run) {
-	try {
-		const { stdout } = await run(commandFor("pyenv-win"), ["root"], { timeoutMs: 1e4 });
-		const parsed = parseNvmRoot(stdout);
-		if (parsed) return basename(parsed).toLowerCase() === "pyenv-win" ? parsed : join(parsed, "pyenv-win");
-	} catch {}
-	return pyenvWinRootSync();
-}
-/** SDKMAN candidate directory for Java. */
-function sdkmanRoot() {
-	return process.env.SDKMAN_CANDIDATES_DIR_JAVA ?? join(process.env.SDKMAN_CANDIDATES_DIR ?? join(homedir(), ".sdkman", "candidates"), "java");
-}
-/** GVM install root, which holds `gos/go<version>` directories. */
-function gvmRoot() {
-	return process.env.GVM_ROOT ?? join(homedir(), ".gvm");
-}
-/** Root directory that contains versions managed by one adapter. */
-async function adapterRoot(kind, run) {
-	if (kind === "nvm") return nvmRoot(run);
-	if (kind === "fnm") return fnmRoot();
-	if (kind === "volta") return voltaRoot();
-	if (kind === "sdkman") return sdkmanRoot();
-	if (kind === "pyenv") return pyenvRoot(run);
-	if (kind === "pyenv-win") return pyenvWinRoot(run);
-	if (kind === "gvm") return join(gvmRoot(), "gos");
-	if (kind === "rustup") return rustupHome(run);
-	return "";
-}
-/** Installed versions reported by one manager. */
-async function adapterInstalled(kind, run) {
-	if (kind === "nvm") {
-		const { stdout } = await run(commandFor("nvm"), ["list"], { timeoutMs: 15e3 });
-		return parseNvmList(stdout);
-	}
-	if (kind === "fnm") {
-		const { stdout } = await run(commandFor("fnm"), ["list"], { timeoutMs: 15e3 });
-		return parseFnmList(stdout);
-	}
-	if (kind === "volta") try {
-		const { stdout } = await run(commandFor("volta"), [
-			"list",
-			"node",
-			"--format",
-			"plain"
-		], { timeoutMs: 15e3 });
-		return parseVoltaList(stdout);
-	} catch {
-		try {
-			return (await readdir(join(voltaRoot(), "tools", "image", "node"))).map((name) => parseVersionName$1(name)).filter((name) => Boolean(name));
-		} catch {
-			return [];
-		}
-	}
-	if (kind === "pyenv" || kind === "pyenv-win") {
-		const { stdout } = await run(commandFor(kind), [
-			"versions",
-			"--bare",
-			"--skip-aliases"
-		], { timeoutMs: 15e3 });
-		return parsePyenvVersions(stdout);
-	}
-	if (kind === "sdkman") try {
-		return parseSdkmanInstalled(await readdir(sdkmanRoot()));
-	} catch {
-		return [];
-	}
-	if (kind === "gvm") try {
-		return parseGvmRemote((await readdir(join(gvmRoot(), "gos"))).join("\n"));
-	} catch {
-		return [];
-	}
-	if (kind === "rustup") {
-		const { stdout } = await run(commandFor("rustup"), ["toolchain", "list"], { timeoutMs: 15e3 });
-		return parseRustupToolchains(stdout);
-	}
-	return [];
-}
-/** Remote versions advertised by one manager. */
-async function adapterRemote(kind, run, timeoutMs) {
-	if (kind === "nvm") {
-		const { stdout } = await run(commandFor("nvm"), ["ls-remote"], { timeoutMs });
-		return parseNvmRemote(stdout);
-	}
-	if (kind === "fnm") {
-		const { stdout } = await run(commandFor("fnm"), ["list-remote"], { timeoutMs });
-		return parseNvmRemote(stdout);
-	}
-	if (kind === "volta") return [];
-	if (kind === "pyenv" || kind === "pyenv-win") {
-		const { stdout } = await run(commandFor(kind), ["install", "-l"], { timeoutMs });
-		return parsePyenvRemote(stdout);
-	}
-	if (kind === "sdkman") {
-		const { stdout } = await run(commandFor("sdkman"), ["list", "java"], { timeoutMs });
-		return parseSdkmanRemote(stdout);
-	}
-	if (kind === "gvm") {
-		const { stdout } = await run(commandFor("gvm"), ["listall"], { timeoutMs });
-		return parseGvmRemote(stdout);
-	}
-	if (kind === "rustup") return [
-		"stable",
-		"beta",
-		"nightly"
-	];
-	return [];
-}
-/** Directory that holds one concrete version. */
-async function adapterVersionPath(kind, version, run) {
-	if (kind === "nvm") {
-		const root = await nvmRoot(run);
-		const windows = join(root, `v${version}`);
-		if (await exists$1(windows)) return windows;
-		return join(root, "versions", "node", `v${version}`);
-	}
-	if (kind === "fnm") return join(fnmRoot(), "node-versions", `v${version}`, "installation");
-	if (kind === "volta") {
-		const root = join(voltaRoot(), "tools", "image", "node");
-		const withoutV = join(root, version);
-		if (await exists$1(withoutV)) return withoutV;
-		return join(root, `v${version}`);
-	}
-	if (kind === "pyenv") return join(await pyenvRoot(run), "versions", version);
-	if (kind === "pyenv-win") return join(await pyenvWinRoot(run), "versions", version);
-	if (kind === "sdkman") return join(sdkmanRoot(), version);
-	if (kind === "gvm") return join(gvmRoot(), "gos", `go${version}`);
-	if (kind === "rustup") {
-		const home = await rustupHome(run);
-		const installed = await adapterInstalled("rustup", run);
-		return join(home, "toolchains", resolveToolchain(installed, version));
-	}
-	return version;
-}
-/** Install one version through the manager. */
-async function adapterInstall(kind, version, run, options) {
-	if (kind === "nvm") await run(commandFor("nvm"), ["install", version], options);
-	else if (kind === "fnm") await run(commandFor("fnm"), ["install", version], options);
-	else if (kind === "volta") await run(commandFor("volta"), ["install", `node@${version}`], options);
-	else if (kind === "pyenv") await run(commandFor("pyenv"), [
-		"install",
-		"-s",
-		version
-	], options);
-	else if (kind === "pyenv-win") await run(commandFor("pyenv-win"), [
-		"install",
-		"-s",
-		version
-	], options);
-	else if (kind === "sdkman") await run(commandFor("sdkman"), [
-		"install",
-		"java",
-		version
-	], options);
-	else if (kind === "gvm") await run(commandFor("gvm"), ["install", `go${version}`], options);
-	else if (kind === "rustup") await run(commandFor("rustup"), [
-		"toolchain",
-		"install",
-		version,
-		"--profile",
-		"minimal"
-	], options);
-	else throw new Error(`adapter ${kind} cannot install`);
-	return {
-		path: await adapterVersionPath(kind, version, run),
-		source: kind
-	};
-}
-/** Remove one version through the manager. */
-async function adapterRemove(kind, version, run, timeoutMs) {
-	if (kind === "nvm") await run(commandFor("nvm"), ["uninstall", version], { timeoutMs });
-	else if (kind === "fnm") await run(commandFor("fnm"), ["uninstall", version], { timeoutMs });
-	else if (kind === "volta") await removeTree(await adapterVersionPath("volta", version, run));
-	else if (kind === "pyenv") await run(commandFor("pyenv"), [
-		"uninstall",
-		"-f",
-		version
-	], { timeoutMs });
-	else if (kind === "pyenv-win") await run(commandFor("pyenv-win"), [
-		"uninstall",
-		"-f",
-		version
-	], { timeoutMs });
-	else if (kind === "sdkman") await run(commandFor("sdkman"), [
-		"uninstall",
-		"java",
-		version
-	], { timeoutMs });
-	else if (kind === "gvm") await run(commandFor("gvm"), ["uninstall", `go${version}`], { timeoutMs });
-	else if (kind === "rustup") await run(commandFor("rustup"), [
-		"toolchain",
-		"uninstall",
-		version
-	], { timeoutMs });
-	else throw new Error(`adapter ${kind} cannot remove`);
-}
-/** Extra variables a manager needs in addition to PATH and its home variable. */
-function adapterEnvPatch(kind, version) {
-	if (kind === "pyenv") return { PYENV_VERSION: version };
-	if (kind === "pyenv-win") return {
-		PYENV_VERSION: version,
-		PYENV_ROOT: dirname(pyenvWinRootSync())
-	};
-	if (kind === "fnm") return { FNM_DIR: fnmRoot() };
-	if (kind === "volta") return { VOLTA_HOME: voltaRoot() };
-	if (kind === "sdkman") return { SDKMAN_CANDIDATES_DIR: join(sdkmanRoot(), "..") };
-	if (kind === "gvm") return { GVM_ROOT: gvmRoot() };
-	if (kind === "rustup") return {
-		RUSTUP_TOOLCHAIN: version,
-		CARGO_HOME: process.env.CARGO_HOME?.trim() || join(homedir(), ".cargo")
-	};
-	return {};
-}
-/** Executable subdirectory relative to the version directory. */
-function adapterBinSubdir(kind, platform = process.platform) {
-	if (kind === "nvm" || kind === "fnm" || kind === "volta") return platform === "win32" ? "" : "bin";
-	if (kind === "pyenv") return "bin";
-	if (kind === "pyenv-win") return platform === "win32" ? "" : "bin";
-	if (kind === "sdkman") return "bin";
-	if (kind === "gvm") return "bin";
-	if (kind === "rustup") return "bin";
-	return "";
-}
-// src/types.ts
-/** Version managers that can own an installed runtime. */
-const ADAPTER_IDS = [
-	"native",
-	"nvm",
-	"fnm",
-	"volta",
-	"sdkman",
-	"pyenv",
-	"pyenv-win",
-	"gvm",
-	"rustup"
-];
-/** Configured adapter, including the auto-detect selector. */
-const ADAPTER_KINDS = ["auto", ...ADAPTER_IDS];
-/** Index formats understood by the resolver. */
-const SOURCE_FORMATS = [
-	"node",
-	"go",
-	"json",
-	"npm",
-	"text",
-	"adoptium",
-	"python",
-	"maven",
-	"gradle",
-	"github",
-	"html"
-];
-/** Detached signature algorithms accepted by the runtime downloader. */
-const SOURCE_SIGNATURE_ALGORITHMS = ["ed25519-sha256", "gpg"];
-/** Payload shape of a detached source signature. */
-const SOURCE_SIGNATURE_FORMATS = ["raw", "manifest"];
-// src/sources.ts
+// src/source-index-shared.ts
 /** Hard cap for one index response body; protects memory from runaway indexes. */
 const MAX_SOURCE_INDEX_BYTES = 16777216;
 /**
@@ -2180,9 +1058,7 @@ const GITHUB_ARCH_TOKENS = {
 	]
 };
 /** True when `value` names one of the supported index formats. */
-function isSourceFormat(value) {
-	return SOURCE_FORMATS.includes(value);
-}
+// src/source-formats-web.ts
 /** Match a separator-delimited token without letting `darwin` match `win`. */
 function hasToken(name, tokens) {
 	for (const token of tokens) {
@@ -2306,6 +1182,72 @@ function htmlEntries(payload, sourceUrl) {
 	return rows;
 }
 /** Pick the archive that matches this platform. */
+function integrityToSha512(value) {
+	if (typeof value !== "string") return void 0;
+	const match = /^sha512-([A-Za-z0-9+/=]+)$/u.exec(value.trim());
+	if (!match?.[1]) return void 0;
+	try {
+		return Buffer.from(match[1], "base64").toString("hex");
+	} catch {
+		return;
+	}
+}
+/** Parse an npm registry packument for one package. */
+function npmEntries(payload) {
+	let data;
+	try {
+		data = JSON.parse(payload);
+	} catch {
+		throw new EnvError(ErrorCode.providerFailed, "npm index is not valid JSON");
+	}
+	if (!data || typeof data !== "object" || Array.isArray(data)) throw new EnvError(ErrorCode.providerFailed, "npm index must be an object");
+	const versions = data.versions;
+	if (!versions || typeof versions !== "object" || Array.isArray(versions)) throw new EnvError(ErrorCode.providerFailed, "npm index has no versions object");
+	const rows = [];
+	const packageName = typeof data.name === "string" ? data.name : "";
+	for (const [rawVersion, raw] of Object.entries(versions)) {
+		const version = parseVersion(rawVersion);
+		if (!version || !raw || typeof raw !== "object") continue;
+		const record = raw;
+		const dist = record.dist;
+		if (!dist || typeof dist !== "object") continue;
+		const distRecord = dist;
+		if (typeof distRecord.tarball !== "string") continue;
+		pushRow(rows, {
+			version,
+			url: distRecord.tarball,
+			sha512: integrityToSha512(distRecord.integrity),
+			size: typeof distRecord.unpackedSize === "number" ? distRecord.unpackedSize : void 0,
+			bin: npmBin(record.bin, packageName)
+		});
+	}
+	return rows;
+}
+/** Normalize npm's string-or-object `bin` field into command -> script. */
+function npmBin(value, packageName) {
+	if (typeof value === "string" && value.trim()) {
+		const name = packageName.split("/").pop() || packageName;
+		return name ? { [name]: value.trim() } : void 0;
+	}
+	if (!value || typeof value !== "object" || Array.isArray(value)) return void 0;
+	const entries = Object.entries(value).filter((entry) => typeof entry[1] === "string" && entry[1].trim() !== "").map(([name, script]) => [name, script.trim()]);
+	return entries.length > 0 ? Object.fromEntries(entries) : void 0;
+}
+function genericEntry(raw) {
+	const version = typeof raw.version === "string" ? parseVersion(raw.version) : void 0;
+	const url = typeof raw.url === "string" ? raw.url : void 0;
+	if (!version || !url) return void 0;
+	return {
+		version,
+		url,
+		sha256: typeof raw.sha256 === "string" ? raw.sha256 : void 0,
+		sha512: typeof raw.sha512 === "string" ? raw.sha512 : void 0,
+		size: typeof raw.size === "number" ? raw.size : void 0,
+		lts: typeof raw.lts === "string" && raw.lts ? raw.lts : raw.lts === true ? true : void 0,
+		channel: typeof raw.channel === "string" ? raw.channel : void 0
+	};
+}
+// src/source-formats-json.ts
 function nodeEntry(raw, platform, arch) {
 	const version = raw.version ? parseVersion(raw.version) : void 0;
 	if (!version) return void 0;
@@ -2457,70 +1399,9 @@ function gradleEntries(payload) {
 	return rows;
 }
 /** Decode npm's SRI `sha512-<base64>` integrity into a hexadecimal digest. */
-function integrityToSha512(value) {
-	if (typeof value !== "string") return void 0;
-	const match = /^sha512-([A-Za-z0-9+/=]+)$/u.exec(value.trim());
-	if (!match?.[1]) return void 0;
-	try {
-		return Buffer.from(match[1], "base64").toString("hex");
-	} catch {
-		return;
-	}
-}
-/** Parse an npm registry packument for one package. */
-function npmEntries(payload) {
-	let data;
-	try {
-		data = JSON.parse(payload);
-	} catch {
-		throw new EnvError(ErrorCode.providerFailed, "npm index is not valid JSON");
-	}
-	if (!data || typeof data !== "object" || Array.isArray(data)) throw new EnvError(ErrorCode.providerFailed, "npm index must be an object");
-	const versions = data.versions;
-	if (!versions || typeof versions !== "object" || Array.isArray(versions)) throw new EnvError(ErrorCode.providerFailed, "npm index has no versions object");
-	const rows = [];
-	const packageName = typeof data.name === "string" ? data.name : "";
-	for (const [rawVersion, raw] of Object.entries(versions)) {
-		const version = parseVersion(rawVersion);
-		if (!version || !raw || typeof raw !== "object") continue;
-		const record = raw;
-		const dist = record.dist;
-		if (!dist || typeof dist !== "object") continue;
-		const distRecord = dist;
-		if (typeof distRecord.tarball !== "string") continue;
-		pushRow(rows, {
-			version,
-			url: distRecord.tarball,
-			sha512: integrityToSha512(distRecord.integrity),
-			size: typeof distRecord.unpackedSize === "number" ? distRecord.unpackedSize : void 0,
-			bin: npmBin(record.bin, packageName)
-		});
-	}
-	return rows;
-}
-/** Normalize npm's string-or-object `bin` field into command -> script. */
-function npmBin(value, packageName) {
-	if (typeof value === "string" && value.trim()) {
-		const name = packageName.split("/").pop() || packageName;
-		return name ? { [name]: value.trim() } : void 0;
-	}
-	if (!value || typeof value !== "object" || Array.isArray(value)) return void 0;
-	const entries = Object.entries(value).filter((entry) => typeof entry[1] === "string" && entry[1].trim() !== "").map(([name, script]) => [name, script.trim()]);
-	return entries.length > 0 ? Object.fromEntries(entries) : void 0;
-}
-function genericEntry(raw) {
-	const version = typeof raw.version === "string" ? parseVersion(raw.version) : void 0;
-	const url = typeof raw.url === "string" ? raw.url : void 0;
-	if (!version || !url) return void 0;
-	return {
-		version,
-		url,
-		sha256: typeof raw.sha256 === "string" ? raw.sha256 : void 0,
-		sha512: typeof raw.sha512 === "string" ? raw.sha512 : void 0,
-		size: typeof raw.size === "number" ? raw.size : void 0,
-		lts: typeof raw.lts === "string" && raw.lts ? raw.lts : raw.lts === true ? true : void 0,
-		channel: typeof raw.channel === "string" ? raw.channel : void 0
-	};
+// src/source-parser.ts
+function isSourceFormat(value) {
+	return SOURCE_FORMATS.includes(value);
 }
 /** Parse one index payload into normalized entries. */
 function parseIndex(format, payload, platform = process.platform, arch = process.arch, sourceUrl) {
@@ -2564,6 +1445,7 @@ function parseIndex(format, payload, platform = process.platform, arch = process
 	}
 	return finishIndex(rows, sourceUrl);
 }
+// src/sources.ts
 /** Read an index body with a hard cap, cancelling the stream once it is exceeded. */
 async function readIndexBody(response, url, onActivity) {
 	const length = Number(response.headers.get("content-length") ?? "0") || void 0;
@@ -2878,1069 +1760,6 @@ var SourceIndexStore = class {
 		return this.health.size;
 	}
 };
-// src/config.ts
-function defaultRuntimes(dataDir) {
-	const home = dataDir ?? defaultDataDir();
-	const adoptOs = WINDOWS ? "windows" : process.platform === "darwin" ? "mac" : "linux";
-	const adoptArch = process.arch === "arm64" ? "aarch64" : "x64";
-	const adoptium = (feature) => ({
-		id: `java-${feature}`,
-		kind: "official",
-		url: `https://api.adoptium.net/v3/assets/latest/${feature}/hotspot?architecture=${adoptArch}&image_type=jdk&os=${adoptOs}&vendor=eclipse`,
-		format: "adoptium"
-	});
-	return [
-		{
-			id: "node",
-			displayName: "Node.js",
-			adapter: "auto",
-			envKey: "NODE_HOME",
-			root: join(home, "runtimes", "node"),
-			binSubdir: WINDOWS ? "" : "bin",
-			exe: `node${EXE}`,
-			versionArgs: ["--version"],
-			sources: [{
-				id: "node-official",
-				kind: "official",
-				url: "https://nodejs.org/dist/index.json",
-				format: "node"
-			}]
-		},
-		{
-			id: "npm",
-			displayName: "npm",
-			adapter: "native",
-			envKey: "NPM_HOME",
-			root: join(home, "runtimes", "npm"),
-			binSubdir: "",
-			exe: WINDOWS ? "npm.cmd" : "npm",
-			versionArgs: ["--version"],
-			pathPriority: 100,
-			launchers: [{
-				name: "npm",
-				script: "bin/npm-cli.js"
-			}, {
-				name: "npx",
-				script: "bin/npx-cli.js"
-			}],
-			sources: [{
-				id: "npm-registry",
-				kind: "official",
-				url: "https://registry.npmjs.org/npm",
-				format: "npm"
-			}]
-		},
-		{
-			id: "pnpm",
-			displayName: "pnpm",
-			adapter: "native",
-			envKey: "PNPM_HOME",
-			root: join(home, "runtimes", "pnpm"),
-			binSubdir: "",
-			exe: WINDOWS ? "pnpm.cmd" : "pnpm",
-			versionArgs: ["--version"],
-			pathPriority: 100,
-			launchers: [
-				{
-					name: "pnpm",
-					script: "bin/pnpm.mjs"
-				},
-				{
-					name: "pnpx",
-					script: "bin/pnpx.mjs"
-				},
-				{
-					name: "pn",
-					script: "bin/pnpm.mjs"
-				},
-				{
-					name: "pnx",
-					script: "bin/pnpx.mjs"
-				}
-			],
-			sources: [{
-				id: "pnpm-registry",
-				kind: "official",
-				url: "https://registry.npmjs.org/pnpm",
-				format: "npm"
-			}]
-		},
-		{
-			id: "python",
-			displayName: "Python",
-			adapter: "auto",
-			envKey: "PYTHON_HOME",
-			root: join(home, "runtimes", "python"),
-			binSubdir: WINDOWS ? "" : "bin",
-			exe: WINDOWS ? "python.exe" : "python3",
-			versionArgs: ["--version"],
-			probeUnknown: true,
-			pathSegments: WINDOWS ? ["{env}", "{env}/Scripts"] : ["{env}/{bin}"],
-			sources: [{
-				id: "python-standalone",
-				kind: "official",
-				url: "https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest",
-				format: "python"
-			}]
-		},
-		{
-			id: "java",
-			displayName: "Java (Temurin JDK)",
-			adapter: "auto",
-			envKey: "JAVA_HOME",
-			root: join(home, "runtimes", "java"),
-			binSubdir: "bin",
-			exe: `java${EXE}`,
-			versionArgs: ["-version"],
-			probeUnknown: true,
-			sources: [
-				8,
-				17,
-				21,
-				25
-			].map(adoptium)
-		},
-		{
-			id: "maven",
-			displayName: "Maven",
-			adapter: "native",
-			envKey: "MAVEN_HOME",
-			root: join(home, "runtimes", "maven"),
-			binSubdir: "bin",
-			exe: WINDOWS ? "mvn.cmd" : "mvn",
-			versionArgs: ["--version"],
-			env: [{
-				key: "M2_HOME",
-				value: "{home}"
-			}],
-			sources: [{
-				id: "maven-central",
-				kind: "official",
-				url: "https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/maven-metadata.xml",
-				format: "maven"
-			}]
-		},
-		{
-			id: "gradle",
-			displayName: "Gradle",
-			adapter: "native",
-			envKey: "GRADLE_HOME",
-			root: join(home, "runtimes", "gradle"),
-			binSubdir: "bin",
-			exe: WINDOWS ? "gradle.bat" : "gradle",
-			versionArgs: ["--version"],
-			sources: [{
-				id: "gradle-services",
-				kind: "official",
-				url: "https://services.gradle.org/versions/all",
-				format: "gradle"
-			}]
-		},
-		{
-			id: "go",
-			displayName: "Go",
-			adapter: "auto",
-			envKey: "GO_HOME",
-			root: join(home, "runtimes", "go"),
-			binSubdir: "bin",
-			exe: `go${EXE}`,
-			versionArgs: ["version"],
-			probeUnknown: true,
-			env: [{
-				key: "GOROOT",
-				value: "{home}"
-			}],
-			sources: [{
-				id: "go-official",
-				kind: "official",
-				url: "https://go.dev/dl/?mode=json",
-				format: "go"
-			}]
-		},
-		{
-			id: "rust",
-			displayName: "Rust",
-			adapter: "auto",
-			envKey: "RUST_HOME",
-			root: join(home, "runtimes", "rust"),
-			binSubdir: "bin",
-			exe: `rustc${EXE}`,
-			versionArgs: ["--version"],
-			pathSegments: ["{env}/{bin}", "{env:CARGO_HOME}/{bin}"],
-			sources: []
-		}
-	];
-}
-/**
-* Default `<TOOL>_HOME` variables used before R27. They stay in the removable
-* PATH set so re-activating a runtime clears `%DSH_NODE_HOME%\bin`-style
-* segments left by earlier releases without touching user-owned variables.
-*/
-const LEGACY_DEFAULT_ENV_KEYS = {
-	node: "DSH_NODE_HOME",
-	npm: "DSH_NPM_HOME",
-	pnpm: "DSH_PNPM_HOME",
-	python: "DSH_PYTHON_HOME",
-	go: "DSH_GO_HOME",
-	rust: "DSH_RUST_HOME"
-};
-/**
-* Family aliases allowed to name a PATH directory segment for each built-in
-* runtime. Keeping the list per family prevents a Node/nvm directory on PATH
-* from being reported as the active version of npm, Python, Maven or any other
-* runtime (R27).
-*/
-const RUNTIME_FAMILY_ALIASES = {
-	node: [
-		"node",
-		"nodejs",
-		"nvm",
-		"fnm",
-		"volta"
-	],
-	npm: ["npm"],
-	pnpm: ["pnpm"],
-	python: [
-		"python",
-		"python3",
-		"cpython",
-		"pyenv",
-		"py"
-	],
-	java: [
-		"java",
-		"jdk",
-		"jre",
-		"temurin",
-		"corretto",
-		"zulu",
-		"sdkman",
-		"graalvm"
-	],
-	maven: [
-		"maven",
-		"apache-maven",
-		"m2"
-	],
-	gradle: ["gradle"],
-	go: ["go", "golang"],
-	rust: [
-		"rust",
-		"rustup",
-		"rustc",
-		"cargo"
-	]
-};
-function escapeRegExp(value) {
-	return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-}
-function legacyEnvKeys(spec) {
-	const legacy = LEGACY_DEFAULT_ENV_KEYS[spec.id];
-	return legacy && legacy !== spec.envKey ? [legacy] : [];
-}
-function runtimeFamilyPattern(spec) {
-	const body = (RUNTIME_FAMILY_ALIASES[spec.id.toLowerCase()] ?? [spec.id]).map((alias) => escapeRegExp(alias)).join("|");
-	return new RegExp(`^(?:${body})(?:$|[-_.\\d])`, "i");
-}
-const SignatureKeySchema = Schema.object({
-	id: Schema.string(),
-	publicKey: Schema.string().required(),
-	notAfter: Schema.string(),
-	revoked: Schema.boolean()
-});
-/** Shared shape of the archive and index signature configuration. */
-const SignatureSchema = Schema.object({
-	algorithm: Schema.union([...SOURCE_SIGNATURE_ALGORITHMS]).required(),
-	publicKey: Schema.string(),
-	publicKeys: Schema.array(SignatureKeySchema),
-	url: Schema.string().required(),
-	format: Schema.union([...SOURCE_SIGNATURE_FORMATS]).default("raw"),
-	maxValidityMs: Schema.natural(),
-	revokedKeyIds: Schema.array(Schema.string()),
-	threshold: Schema.natural(),
-	gpgKeyring: Schema.string(),
-	gpgHome: Schema.string()
-});
-const SourceSchema = Schema.object({
-	id: Schema.string().required(),
-	kind: Schema.union([
-		"official",
-		"custom",
-		"mirror"
-	]).default("custom"),
-	url: Schema.string().required(),
-	/** Higher values are tried first during install; defaults to 0. */
-	priority: Schema.number().default(0),
-	format: Schema.union([...SOURCE_FORMATS]).default("json"),
-	/** Per-source override; inherit keeps the service-wide policy. */
-	checksumPolicy: Schema.union([
-		"inherit",
-		"off",
-		"warn",
-		"require"
-	]).default("inherit"),
-	/** Optional detached signature; every archive must verify when present. */
-	signature: SignatureSchema.required(false).default(void 0),
-	/** Optional detached signature over the raw index body. */
-	indexSignature: SignatureSchema.required(false).default(void 0)
-});
-const RuntimeEnvSchema = Schema.object({
-	key: Schema.string().required(),
-	value: Schema.string().required()
-});
-const LauncherSchema = Schema.object({
-	name: Schema.string().required(),
-	script: Schema.string().required()
-});
-const RuntimeSchema = Schema.object({
-	id: Schema.string().required(),
-	displayName: Schema.string().required(),
-	adapter: Schema.union([
-		"native",
-		"auto",
-		"nvm",
-		"fnm",
-		"volta",
-		"sdkman",
-		"pyenv",
-		"pyenv-win",
-		"gvm",
-		"rustup"
-	]).default("auto"),
-	envKey: Schema.string().required(),
-	root: Schema.string().required(),
-	installRoots: Schema.array(Schema.string()).default([]),
-	binSubdir: Schema.string().default(""),
-	exe: Schema.string().required(),
-	versionArgs: Schema.array(Schema.string()).default(["--version"]),
-	sources: Schema.array(SourceSchema).default([]),
-	env: Schema.array(RuntimeEnvSchema).default([]),
-	pathTemplate: Schema.string(),
-	pathSegments: Schema.array(Schema.string()).default([]),
-	pathPriority: Schema.natural().default(0),
-	launchers: Schema.array(LauncherSchema).default([]),
-	probeHidden: Schema.boolean().default(true),
-	probeUnknown: Schema.boolean().default(false)
-});
-/** Schemastery schema of {@link Config}. */
-const Config = Schema.object({
-	runtimes: Schema.array(RuntimeSchema).default([]),
-	defaultMirror: Schema.union(["official", "custom"]).default("official"),
-	offline: Schema.boolean().default(false).volatile().description("Refuse all network access"),
-	dataDir: Schema.string(),
-	downloadTimeoutMs: Schema.natural().default(18e4).volatile().description("Archive download inactivity timeout in milliseconds (reset on progress)"),
-	partialMaxAgeMs: Schema.natural().default(864e5).volatile().description("Discard a .part file older than this (0 disables)"),
-	partialMaxBytes: Schema.natural().default(0x40000000).volatile().description("Discard a .part file larger than this (0 disables)"),
-	downloadMaxBytes: Schema.natural().default(0x80000000).volatile().description("Hard cap on one archive download in bytes (0 disables)"),
-	downloadRetries: Schema.natural().default(1).volatile().description("Extra attempts after a retryable download failure"),
-	cacheMaxBytes: Schema.natural().default(0x80000000).volatile().description("Download-cache budget per runtime; oldest archives evicted first (0 disables)"),
-	indexTimeoutMs: Schema.natural().default(3e4).volatile().description("Version index inactivity timeout in milliseconds (reset on progress)"),
-	probeTimeoutMs: Schema.natural().default(1e4).volatile().description("One version probe timeout in milliseconds"),
-	probeBudgetMs: Schema.natural().default(15e3).volatile().description("Wall-clock budget of one PATH probe in milliseconds"),
-	checksumPolicy: Schema.union([
-		"off",
-		"warn",
-		"require"
-	]).default("warn"),
-	runtimeCacheMs: Schema.natural().default(6e4).volatile().description("Installed-version cache TTL in milliseconds"),
-	lockTimeoutMs: Schema.natural().default(5e3).volatile().description("runtime.json lock wait in milliseconds"),
-	lockStaleMs: Schema.natural().default(3e4).volatile().description("Age after which an abandoned runtime.json lock may be removed"),
-	lockRetryMs: Schema.natural().default(25).volatile().description("Poll interval while another process holds the runtime.json lock"),
-	indexCacheMs: Schema.natural().default(6e5).volatile().description("Remote index cache TTL in milliseconds")
-});
-/** Bounded backoff for a failed `runtime.json` save; exhausted stays visible. */
-const SAVE_RETRY_DELAYS = [
-	500,
-	1e3,
-	2e3,
-	4e3,
-	8e3
-];
-/** Canonical JSON so key order from disk or memory cannot fake a change. */
-function canonicalJson(value) {
-	if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-	if (value && typeof value === "object") return `{${Object.entries(value).sort(([left], [right]) => left.localeCompare(right)).map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(",")}}`;
-	return JSON.stringify(value) ?? "null";
-}
-function conflictPreview(value) {
-	let text;
-	try {
-		text = JSON.stringify(value) ?? "null";
-	} catch {
-		text = String(value);
-	}
-	return text.length > 2e3 ? `${text.slice(0, 1997)}...` : text;
-}
-function configConflictField(path, base, mine, disk) {
-	return {
-		path: path || "<root>",
-		base: conflictPreview(base),
-		mine: conflictPreview(mine),
-		disk: conflictPreview(disk)
-	};
-}
-/** Apply a panel choice or record the field for a later decision. */
-function resolveConflict(path, base, mine, disk, conflicts, choices) {
-	const key = path || "<root>";
-	if (choices?.[key] === "disk") return {
-		resolved: true,
-		value: disk
-	};
-	if (choices?.[key] === "mine") return {
-		resolved: true,
-		value: mine
-	};
-	conflicts.push(configConflictField(key, base, mine, disk));
-	return {
-		resolved: false,
-		value: mine
-	};
-}
-function isRecord(value) {
-	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-/** Deep, JSON-safe copy of the configuration half of a runtime document. */
-function configOf(doc) {
-	const copy = { ...doc };
-	delete copy.jobs;
-	return JSON.parse(JSON.stringify(copy));
-}
-/** Fingerprint everything except the mergeable job history. */
-function configFingerprint(doc) {
-	return canonicalJson(configOf(doc));
-}
-/**
-* Merge arrays of records that carry a unique string `id` (source lists). The
-* id is the identity, so two windows adding different sources do not conflict.
-* Arrays without ids, or with duplicate ids, stay conservative and conflict.
-*/
-function mergeConfigArray(base, memory, disk, path, conflicts, choices) {
-	const keyed = (value) => isRecord(value) && typeof value.id === "string";
-	if (![
-		...base,
-		...memory,
-		...disk
-	].every(keyed)) return resolveConflict(path, base, memory, disk, conflicts, choices).value;
-	const index = (items) => {
-		const map = /* @__PURE__ */ new Map();
-		for (const item of items) {
-			if (!keyed(item) || map.has(item.id)) return /* @__PURE__ */ new Map();
-			map.set(item.id, item);
-		}
-		return map;
-	};
-	const baseItems = index(base);
-	const memoryItems = index(memory);
-	const diskItems = index(disk);
-	if (baseItems.size !== base.length || memoryItems.size !== memory.length || diskItems.size !== disk.length) return resolveConflict(path, base, memory, disk, conflicts, choices).value;
-	const ids = /* @__PURE__ */ new Set([
-		...baseItems.keys(),
-		...memoryItems.keys(),
-		...diskItems.keys()
-	]);
-	const merged = [];
-	for (const id of ids) {
-		const value = mergeConfigValue(baseItems.get(id), memoryItems.get(id), diskItems.get(id), `${path}[${id}]`, conflicts, choices);
-		if (value !== void 0) merged.push(value);
-	}
-	return merged;
-}
-/**
-* Three-way merge one configuration value. If only one side moved from the
-* baseline, that side wins. If both moved identically, the value is stable.
-* Plain records merge recursively and id-keyed arrays merge by id, so two
-* windows editing different runtimes, fields or sources do not discard each
-* other; arrays and scalars that both moved differently are genuine conflicts.
-*/
-function mergeConfigValue(base, memory, disk, path, conflicts, choices) {
-	const memoryJson = canonicalJson(memory);
-	const diskJson = canonicalJson(disk);
-	const baseJson = canonicalJson(base);
-	if (memoryJson === diskJson) return memory;
-	if (memoryJson === baseJson) return disk;
-	if (diskJson === baseJson) return memory;
-	if (Array.isArray(memory) && Array.isArray(disk) && (base === void 0 || Array.isArray(base))) return mergeConfigArray(Array.isArray(base) ? base : [], memory, disk, path, conflicts, choices);
-	if (isRecord(memory) && isRecord(disk) && (base === void 0 || isRecord(base))) {
-		const baseRecord = isRecord(base) ? base : {};
-		const merged = {};
-		const keys = /* @__PURE__ */ new Set([
-			...Object.keys(baseRecord),
-			...Object.keys(memory),
-			...Object.keys(disk)
-		]);
-		for (const key of keys) {
-			const value = mergeConfigValue(baseRecord[key], memory[key], disk[key], path ? `${path}.${key}` : key, conflicts, choices);
-			if (value !== void 0) merged[key] = value;
-		}
-		return merged;
-	}
-	return resolveConflict(path, base, memory, disk, conflicts, choices).value;
-}
-/** Merge the configuration halves; conflicts list overlapping field paths. */
-function mergeConfig(base, memory, disk, choices) {
-	const conflicts = [];
-	return {
-		value: mergeConfigValue(base, memory, disk, "", conflicts, choices),
-		conflicts
-	};
-}
-/** Pick the more advanced record when merging job history from two processes. */
-function preferredJob(left, right) {
-	const leftRunning = left.status === "running";
-	if (leftRunning !== (right.status === "running")) return leftRunning ? right : left;
-	return (right.finishedAt ?? 0) > (left.finishedAt ?? 0) ? right : left;
-}
-// src/pathprobe.ts
-const execFileAsync = promisify(execFile);
-/** Every scope a probe may read. */
-const PATH_SCOPES = [
-	"process",
-	"user",
-	"sys"
-];
-/** Run one version command and return the combined output. */
-async function runVersionCommand(binary, args, timeoutMs, options = {}) {
-	const needsShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(binary);
-	const command = needsShell ? process.env.ComSpec ?? "cmd.exe" : binary;
-	const argv = needsShell ? [
-		"/d",
-		"/s",
-		"/c",
-		`""${binary}" ${args.map((arg) => `"${arg}"`).join(" ")}"`
-	] : [...args];
-	const { stdout, stderr } = await execFileAsync(command, argv, {
-		windowsHide: options.hidden !== false,
-		windowsVerbatimArguments: needsShell,
-		timeout: timeoutMs,
-		maxBuffer: 4194304,
-		env: sanitizeEnv(process.env)
-	});
-	return `${stdout}\n${stderr}`.trim();
-}
-/** Expand `%VAR%` on Windows and `$VAR` / `${VAR}` elsewhere. */
-function expandPathValue(value, env = process.env, windows = process.platform === "win32") {
-	if (!windows) return value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/gu, (match, braced, plain) => env[braced ?? plain ?? ""] ?? match);
-	const lookup = (name) => {
-		const wanted = name.toUpperCase();
-		for (const key of Object.keys(env)) if (key.toUpperCase() === wanted) return env[key];
-	};
-	return value.replace(/%([^%]+)%/gu, (match, name) => lookup(name) ?? match);
-}
-/**
-* Drop the quote pair some legacy PATH writers wrap around one segment.
-* `"C:\Program Files\x"` and `'~/bin'` both reach the prober as raw text.
-*/
-function cleanPathSegment(segment) {
-	const value = segment.trim();
-	const head = value[0];
-	if (value.length >= 2 && (head === "\"" || head === "'") && value.endsWith(head)) return value.slice(1, -1).trim();
-	return value;
-}
-/** Version carried by a directory name, or by its parent for `bin` folders. */
-function folderVersion(dir) {
-	for (const candidate of [basename(dir), basename(dirname(dir))]) {
-		const parsed = parseVersion(candidate);
-		if (parsed) return parsed;
-		const loose = candidate.match(/(\d+(?:\.\d+){1,3})/u);
-		if (loose?.[1]) return loose[1];
-	}
-}
-/** Executable names a directory may contain for one runtime family. */
-function exeNames(spec, windows) {
-	const base = basename(spec.exe);
-	const stem = base.replace(/\.(exe|cmd|bat|ps1)$/iu, "");
-	const names = /* @__PURE__ */ new Set([base]);
-	if (windows) for (const ext of [
-		".exe",
-		".cmd",
-		".bat",
-		".ps1"
-	]) names.add(`${stem}${ext}`);
-	else names.add(stem);
-	return [...names];
-}
-/** Directory that a runtime's executables live in below one version root. */
-function exeDirOf(versionPath, binSubdir) {
-	return binSubdir ? join(versionPath, binSubdir) : versionPath;
-}
-/** Executable subdirectory inferred from the spec when none is configured. */
-function exeSubdirOf(spec, kindSubdir = "") {
-	const configured = kindSubdir.trim() || spec.binSubdir?.trim() || "";
-	if (configured) return configured;
-	const dir = dirname(spec.exe);
-	return dir === "." || dir === "" ? "" : dir;
-}
-/**
-* Render the PATH segment for one runtime. The default keeps the variable
-* reference instead of the absolute install path, so PATH reads as
-* `%JAVA_HOME%\bin` (Windows) or `$JAVA_HOME/bin` (POSIX) and the install
-* location stays in one place: the home variable.
-*
-* Custom templates accept `{env}` / `{home}` (variable reference), `{bin}`
-* (executable subdirectory), `{env:NAME}` (reference to another variable) and
-* literal separators.
-*/
-function renderPathSegment(envKey, binSubdir, windows, template) {
-	const env = windows ? `%${envKey}%` : `$${envKey}`;
-	const bin = binSubdir.trim().replace(/^[\\/]+|[\\/]+$/gu, "");
-	const sep = windows ? "\\" : "/";
-	const custom = template?.trim();
-	if (!custom) return bin ? `${env}${sep}${bin}` : env;
-	let text = custom.replace(/\{env:([A-Za-z_][A-Za-z0-9_]*)\}/giu, (_match, name) => windows ? `%${name}%` : `$${name}`).replace(/\{env\}/giu, env).replace(/\{home\}/giu, env).replace(/\{bin\}/giu, bin);
-	text = text.replace(/\\+/gu, "\\").replace(/\/+/gu, "/");
-	if (windows) text = text.replace(/\//gu, "\\").replace(/\\+/gu, "\\");
-	text = text.replace(/[\\/]+$/gu, "");
-	return text;
-}
-async function isDirectory(path) {
-	try {
-		return (await stat(path)).isDirectory();
-	} catch {
-		return false;
-	}
-}
-async function exists(path) {
-	try {
-		await stat(path);
-		return true;
-	} catch {
-		return false;
-	}
-}
-/** Find the runtime executables that a directory contains. */
-async function matchExecutables(dir, specs, windows) {
-	let entries;
-	try {
-		entries = (await readdir(dir, { withFileTypes: true })).filter((entry) => !entry.isDirectory()).map((entry) => entry.name);
-	} catch {
-		return [];
-	}
-	const present = new Map(entries.map((name) => [name.toLowerCase(), name]));
-	const found = [];
-	for (const spec of specs) for (const name of exeNames(spec, windows)) {
-		const actual = present.get(name.toLowerCase());
-		if (actual) {
-			found.push({
-				spec,
-				exe: actual
-			});
-			break;
-		}
-	}
-	return found;
-}
-/** Probe one directory: existence plus every runtime executable inside it. */
-async function probeDirectory(dir, specs, options = {}) {
-	const windows = options.windows ?? process.platform === "win32";
-	const runner = options.runner ?? runVersionCommand;
-	const timeoutMs = options.timeoutMs ?? 1e4;
-	const present = await exists(dir);
-	const directory = present && await isDirectory(dir);
-	if (!directory) return {
-		exists: present,
-		isDirectory: directory,
-		hits: []
-	};
-	const hits = [];
-	const inferred = folderVersion(dir);
-	for (const { spec, exe } of await matchExecutables(dir, specs, windows)) {
-		const hit = {
-			runtimeId: spec.id,
-			exe,
-			shadowed: false,
-			verified: false
-		};
-		if (inferred) hit.folderVersion = inferred;
-		if (options.verify !== false && (options.verifyGuard?.() ?? true)) try {
-			const raw = await runner(join(dir, exe), spec.versionArgs, timeoutMs, { hidden: spec.probeHidden !== false });
-			const detected = parseVersion(raw);
-			if (detected) {
-				hit.version = detected;
-				hit.verified = true;
-			} else {
-				hit.version = inferred;
-				hit.error = `无法从输出中识别版本: ${raw.slice(0, 120)}`;
-			}
-		} catch (error) {
-			hit.version = inferred;
-			hit.error = error.message.slice(0, 120);
-		}
-		else hit.version = inferred;
-		hits.push(hit);
-	}
-	return {
-		exists: present,
-		isDirectory: directory,
-		hits
-	};
-}
-function normalize(dir, windows) {
-	return normalizeSegment(dir, windows);
-}
-function managedByOf(dir, managed, windows) {
-	if (!managed) return void 0;
-	const target = normalize(dir, windows);
-	for (const [runtimeId, segment] of Object.entries(managed)) {
-		const base = normalize(segment, windows);
-		if (!base) continue;
-		if (target === base || target.startsWith(`${base}${windows ? "\\" : "/"}`)) return runtimeId;
-	}
-}
-/**
-* Probe the selected PATH scopes and manual roots, then report per-runtime
-* shadowing and multi-version conflicts.
-*/
-async function probePath(input) {
-	const windows = input.windows ?? process.platform === "win32";
-	const env = input.env ?? process.env;
-	const warnings = [];
-	const segments = [];
-	const sourceCounts = /* @__PURE__ */ new Map();
-	const seen = /* @__PURE__ */ new Map();
-	const timeoutMs = input.timeoutMs ?? 1e4;
-	const maxVerifyRuns = input.maxVerifyRuns ?? 40;
-	const budget = input.budgetMs ?? 2e4;
-	const deadline = input.verify === false ? Number.POSITIVE_INFINITY : Date.now() + budget;
-	let verifyRuns = 0;
-	let verifySkipped = 0;
-	const allowVerify = () => {
-		if (input.verify === false) return false;
-		if (verifyRuns >= maxVerifyRuns || Date.now() >= deadline) {
-			verifySkipped += 1;
-			return false;
-		}
-		verifyRuns += 1;
-		return true;
-	};
-	const push = async (raw, source) => {
-		const text = raw.trim();
-		if (!text) return;
-		const dir = cleanPathSegment(text);
-		if (!dir) return;
-		if (source !== "manual") sourceCounts.set(source, (sourceCounts.get(source) ?? 0) + 1);
-		const key = normalize(dir, windows);
-		const existing = seen.get(key);
-		if (existing) {
-			const sameSource = existing.source === source;
-			segments.push({
-				index: segments.length,
-				source,
-				raw: text,
-				dir,
-				exists: segments[existing.index]?.exists ?? false,
-				isDirectory: segments[existing.index]?.isDirectory ?? false,
-				duplicate: sameSource,
-				sharedWith: sameSource ? void 0 : [existing.source],
-				hits: []
-			});
-			if (sameSource) warnings.push(`同一来源内重复出现：${dir}`);
-			else {
-				const owner = segments[existing.index];
-				if (owner) owner.sharedWith = [.../* @__PURE__ */ new Set([...owner.sharedWith ?? [], source])];
-			}
-			return;
-		}
-		seen.set(key, {
-			index: segments.length,
-			source
-		});
-		const probed = await probeDirectory(dir, input.specs, {
-			verify: input.verify,
-			timeoutMs,
-			windows,
-			runner: input.runner,
-			verifyGuard: allowVerify
-		});
-		if (!probed.exists) warnings.push(`PATH 目录不存在：${dir}`);
-		const companionFor = Object.entries(input.companions ?? {}).find(([, dirs]) => dirs.some((item) => normalizeSegment(item, windows) === normalizeSegment(dir, windows)))?.[0];
-		segments.push({
-			index: segments.length,
-			source,
-			raw,
-			dir,
-			exists: probed.exists,
-			isDirectory: probed.isDirectory,
-			duplicate: false,
-			managedBy: managedByOf(dir, input.managed, windows) ?? companionFor,
-			companion: Boolean(companionFor),
-			hits: probed.hits
-		});
-	};
-	const ordered = [...input.paths];
-	for (const value of ordered) {
-		if (value.available === false) continue;
-		if (!value.value) continue;
-		const expanded = expandPathValue(value.value, env, windows);
-		for (const segment of splitPath(expanded, windows)) await push(segment, value.source);
-	}
-	for (const root of input.manualRoots ?? []) await push(root, "manual");
-	if (verifySkipped > 0) warnings.push(`执行校验已达上限（${maxVerifyRuns} 次 / ${Math.round(budget / 1e3)} 秒），${verifySkipped} 个命中改用目录名推断版本`);
-	const firstHit = /* @__PURE__ */ new Map();
-	for (const segment of segments) {
-		if (segment.duplicate || segment.source === "manual" || segment.companion) continue;
-		for (const hit of segment.hits) if (firstHit.get(hit.runtimeId) === void 0) firstHit.set(hit.runtimeId, segment.index);
-		else hit.shadowed = true;
-	}
-	const conflicts = [];
-	for (const spec of input.specs) {
-		const rows = segments.filter((segment) => !segment.duplicate && !segment.companion && segment.source !== "manual" && segment.hits.some((hit) => hit.runtimeId === spec.id));
-		if (rows.length < 2) continue;
-		const versions = rows.map((segment) => segment.hits.find((hit) => hit.runtimeId === spec.id)?.version).filter((value) => Boolean(value));
-		const first = rows[0].hits.find((hit) => hit.runtimeId === spec.id);
-		const highest = versions.length ? [...versions].sort((a, b) => compareVersions(b, a))[0] : void 0;
-		const autoFixable = Boolean(highest && first?.version && compareVersions(first.version, highest) === 0);
-		conflicts.push({
-			runtimeId: spec.id,
-			code: new Set(versions).size > 1 ? "C_ver" : "C_dup",
-			segments: rows.map((segment) => segment.index),
-			versions,
-			autoFixable,
-			message: `${spec.displayName || spec.id}：PATH 中有 ${rows.length} 个目录提供 ${spec.id}（${rows.map((segment) => `#${segment.index + 1}`).join("、")}），` + (versions.length ? `版本 ${versions.join(" / ")}；` : "") + "只有最靠前的目录生效"
-		});
-	}
-	const runtimes = new Set(segments.flatMap((segment) => segment.hits.map((hit) => hit.runtimeId)));
-	const summary = {
-		segments: segments.length,
-		missing: segments.filter((segment) => !segment.exists).length,
-		duplicates: segments.filter((segment) => segment.duplicate).length,
-		runtimes: runtimes.size,
-		shadowed: segments.reduce((total, segment) => total + segment.hits.filter((hit) => hit.shadowed).length, 0)
-	};
-	const scopeRows = ordered.map((value) => ({
-		source: value.source,
-		available: value.available !== false,
-		reason: value.reason,
-		count: sourceCounts.get(value.source) ?? 0
-	}));
-	return {
-		platform: windows ? "win32" : "posix",
-		sources: scopeRows,
-		segments,
-		conflicts,
-		warnings,
-		summary
-	};
-}
-// src/activation-path.ts
-/** Executable subdirectory of one runtime on this platform. */
-function exeSubdir(spec, kind) {
-	return exeSubdirOf(spec, kind === "native" ? "" : adapterBinSubdir(kind));
-}
-/**
-* Managed PATH segments of every runtime: the literal home, the executable
-* directory and every rendered reference (primary plus secondary segments
-* such as CARGO_HOME/bin). Callers expand these against the activation env.
-*/
-function managedSegments(specs, managed, env) {
-	return Object.entries(managed).flatMap(([id, segment]) => {
-		const spec = specs.find((item) => item.id === id);
-		if (!spec) return [segment];
-		const kind = spec.adapter && spec.adapter !== "auto" ? spec.adapter : "native";
-		const sub = exeSubdirOf(spec, kind === "native" ? "" : adapterBinSubdir(kind));
-		const templates = spec.pathSegments && spec.pathSegments.length > 0 ? spec.pathSegments : [spec.pathTemplate ?? ""];
-		const rendered = templates.map((template) => renderPathSegment(spec.envKey, sub, WINDOWS, template));
-		const legacy = spec.pathTemplate ? [renderPathSegment(spec.envKey, sub, WINDOWS, spec.pathTemplate)] : [];
-		const legacyDefault = legacyEnvKeys(spec).flatMap((key) => {
-			const refs = templates.map((template) => renderPathSegment(key, sub, WINDOWS, template));
-			if (spec.pathTemplate) refs.push(renderPathSegment(key, sub, WINDOWS, spec.pathTemplate));
-			return [
-				...refs,
-				...refs.map((reference) => expandPathValue(reference, env, WINDOWS)),
-				...refs.map((reference) => expandPathValue(reference, {
-					...env,
-					[key]: segment
-				}, WINDOWS))
-			];
-		});
-		return [
-			segment,
-			exeDirOf(segment, sub),
-			...rendered,
-			...legacy,
-			...rendered.map((reference) => expandPathValue(reference, env, WINDOWS)),
-			...legacy.map((reference) => expandPathValue(reference, env, WINDOWS)),
-			...legacyDefault
-		];
-	});
-}
-/** Expanded secondary segments (Rust cargo bin, Python Scripts) per family. */
-function companionSegments(specs, managed, env) {
-	const out = {};
-	for (const [id, home] of Object.entries(managed)) {
-		const spec = specs.find((item) => item.id === id);
-		if (!spec?.pathSegments || spec.pathSegments.length < 2) continue;
-		const kind = spec.adapter && spec.adapter !== "auto" ? spec.adapter : "native";
-		const sub = exeSubdirOf(spec, kind === "native" ? "" : adapterBinSubdir(kind));
-		const scoped = {
-			...env,
-			[spec.envKey]: home
-		};
-		const list = [];
-		for (const [index, template] of spec.pathSegments.entries()) {
-			if (index === 0) continue;
-			const ref = renderPathSegment(spec.envKey, sub, WINDOWS, template);
-			const expanded = expandPathValue(ref, scoped, WINDOWS);
-			if (!expanded || expanded === ref) continue;
-			list.push(expanded);
-		}
-		if (list.length > 0) out[id] = list;
-	}
-	return out;
-}
-/**
-* Environment used to expand PATH references: process env first, then every
-* managed home as a fallback, then the authoritative scope view, then adapter
-* extras and the activation home. The scope wins over stale ledger homes so
-* `%VAR%\bin` expands to the value the user actually has.
-*/
-function activationEnv(specs, values, managed, spec, home, extra) {
-	const env = { ...process.env };
-	for (const [id, dir] of Object.entries(managed)) {
-		const target = specs.find((item) => item.id === id);
-		if (target) env[target.envKey] = dir;
-	}
-	for (const [key, entry] of Object.entries(values)) if (entry?.value !== void 0) env[key] = entry.value;
-	Object.assign(env, extra);
-	env[spec.envKey] = home;
-	return env;
-}
-/** Drop managed/duplicate entries, then prepend every new segment in order. */
-function composePath(current, next, own, env) {
-	const keyOf = (segment) => {
-		const expanded = expandPathValue(cleanPathSegment(segment), env, WINDOWS);
-		return normalizeSegment(expanded, WINDOWS);
-	};
-	const ownKeys = new Set(own.map(keyOf).filter(Boolean));
-	const nextList = [];
-	const seen = /* @__PURE__ */ new Set();
-	for (const segment of next) {
-		const key = keyOf(segment);
-		if (!key || seen.has(key)) continue;
-		seen.add(key);
-		nextList.push(segment);
-	}
-	const kept = [];
-	for (const segment of splitPath(current, WINDOWS)) {
-		const key = keyOf(segment);
-		if (!key || ownKeys.has(key) || seen.has(key)) continue;
-		seen.add(key);
-		kept.push(segment);
-	}
-	return joinPath([...nextList, ...kept], WINDOWS);
-}
-/**
-* Keep package-manager shims ahead of the Node segment and keep ordinary
-* runtimes behind higher-priority managed segments. Unmanaged PATH entries
-* always stay after the managed block.
-*/
-function orderPath(specs, current, spec, managed, env) {
-	const priority = spec.pathPriority ?? 0;
-	const priorities = /* @__PURE__ */ new Map();
-	for (const [id, home] of Object.entries(managed)) {
-		const owner = specs.find((item) => item.id === id);
-		if (!owner) continue;
-		const ownerPriority = owner.pathPriority ?? 0;
-		for (const segment of managedSegments(specs, { [id]: home }, env)) {
-			const key = normalizeSegment(expandPathValue(cleanPathSegment(segment), env, WINDOWS), WINDOWS);
-			if (key) priorities.set(key, ownerPriority);
-		}
-	}
-	const segments = splitPath(current, WINDOWS);
-	if (segments.length < 2) return current;
-	const primary = segments[0];
-	const rest = segments.slice(1);
-	const keyOf = (segment) => normalizeSegment(expandPathValue(cleanPathSegment(segment), env, WINDOWS), WINDOWS);
-	let index = 0;
-	if (priority > 0) {
-		const firstLower = rest.findIndex((segment) => {
-			const ownerPriority = priorities.get(keyOf(segment));
-			return ownerPriority !== void 0 && ownerPriority < priority;
-		});
-		if (firstLower >= 0) index = firstLower;
-	} else {
-		let lastHigher = -1;
-		for (const [indexInRest, segment] of rest.entries()) {
-			const ownerPriority = priorities.get(keyOf(segment));
-			if (ownerPriority !== void 0 && ownerPriority > priority) lastHigher = indexInRest;
-		}
-		if (lastHigher >= 0) index = lastHigher + 1;
-	}
-	return joinPath([
-		...rest.slice(0, index),
-		primary,
-		...rest.slice(index)
-	], WINDOWS);
-}
-// src/source-validation.ts
-/**
-* Validate and normalize one user-supplied custom source before it is persisted.
-* Built-in source ids are rejected because those must be overridden in Config.
-* Signature key material and keyring structure keep the established
-* `E_SIGNATURE_INVALID` contract: a bad trust root is a configuration error,
-* not a generic value error.
-*/
-function normalizeSourceInput(runtimeId, source, builtinSources) {
-	let parsedUrl;
-	try {
-		parsedUrl = new URL(source.url);
-	} catch {
-		parsedUrl = void 0;
-	}
-	if (!parsedUrl || parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") throw new EnvError(ErrorCode.valueInvalid, "source URL must use http or https");
-	if (!isSourceFormat(source.format)) throw new EnvError(ErrorCode.valueInvalid, `unsupported source format: ${String(source.format)}; expected ${SOURCE_FORMATS.join(", ")}`);
-	if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(source.id)) throw new EnvError(ErrorCode.valueInvalid, "source id must be 1-64 letters, digits, dots, underscores or dashes");
-	const priority = source.priority ?? 0;
-	if (!Number.isFinite(priority)) throw new EnvError(ErrorCode.valueInvalid, "source priority must be a finite number");
-	const checksumPolicy = source.checksumPolicy ?? "inherit";
-	if (![
-		"inherit",
-		"off",
-		"warn",
-		"require"
-	].includes(checksumPolicy)) throw new EnvError(ErrorCode.valueInvalid, `unsupported checksum policy: ${String(checksumPolicy)}; expected inherit, off, warn or require`);
-	if (builtinSources.some((item) => item.id === source.id)) throw new EnvError(ErrorCode.valueInvalid, `source ${source.id} is built into ${runtimeId}; override it in Config`);
-	if (source.signature || source.indexSignature) {
-		if ((source.signature?.format ?? "raw") === "manifest") throw new EnvError(ErrorCode.valueInvalid, "manifest signature format is only supported for indexSignature");
-		for (const signature of [source.signature, source.indexSignature]) {
-			if (!signature) continue;
-			if (!SOURCE_SIGNATURE_ALGORITHMS.includes(signature.algorithm)) throw new EnvError(ErrorCode.valueInvalid, `unsupported signature algorithm: ${String(signature.algorithm)}`);
-			const format = signature.format ?? "raw";
-			if (!SOURCE_SIGNATURE_FORMATS.includes(format)) throw new EnvError(ErrorCode.valueInvalid, `unsupported signature format: ${String(format)}`);
-			if (signature.algorithm === "gpg") {
-				if (signature !== source.signature) throw new EnvError(ErrorCode.valueInvalid, "gpg signatures are only supported for archive signatures, not indexSignature");
-				if (format !== "raw") throw new EnvError(ErrorCode.valueInvalid, "gpg signatures must use the raw format");
-				if (signature.threshold !== void 0 && signature.threshold > 1) throw new EnvError(ErrorCode.valueInvalid, "gpg signatures do not support a threshold above 1");
-				if (!signature.gpgKeyring?.trim()) throw new EnvError(ErrorCode.signatureInvalid, "gpg signature requires a gpgKeyring");
-				signatureUrlFor(signature, "https://example.test/archive");
-				continue;
-			}
-			if (signature.maxValidityMs !== void 0) {
-				if (signature !== source.indexSignature || format !== "manifest") throw new EnvError(ErrorCode.valueInvalid, "maxValidityMs is only valid for a manifest index signature");
-				if (!Number.isSafeInteger(signature.maxValidityMs) || signature.maxValidityMs < 0) throw new EnvError(ErrorCode.valueInvalid, "maxValidityMs must be a non-negative safe integer");
-			}
-			const threshold = signature.threshold ?? 1;
-			if (!Number.isInteger(threshold) || threshold < 1 || threshold > 8) throw new EnvError(ErrorCode.signatureInvalid, `threshold must be an integer between 1 and 8`);
-			if (threshold > 1 && format !== "raw") throw new EnvError(ErrorCode.signatureInvalid, "threshold above 1 is only valid for raw Ed25519 signatures");
-			const parsedKeys = signatureKeyList(signature);
-			if (parsedKeys.every((key) => key.revoked)) throw new EnvError(ErrorCode.signatureInvalid, "all signature keys are revoked");
-			if (threshold > parsedKeys.length) throw new EnvError(ErrorCode.signatureInvalid, `threshold ${threshold} exceeds the ${parsedKeys.length} configured keys`);
-			signatureUrlFor(signature, "https://example.test/archive");
-		}
-	}
-	return {
-		...source,
-		priority,
-		checksumPolicy,
-		...source.signature ? { signature: {
-			...source.signature,
-			format: source.signature.format ?? "raw"
-		} } : {},
-		...source.indexSignature ? { indexSignature: {
-			...source.indexSignature,
-			format: source.indexSignature.format ?? "raw"
-		} } : {}
-	};
-}
 // src/file-lock.ts
 /**
 * Advisory cross-process lock for one file.
@@ -4359,29 +2178,2023 @@ var RuntimeJobs = class {
 		};
 	}
 };
-// src/version-files.ts
+// src/platform.ts
+const execFileAsync$1 = promisify(execFile);
+const WINDOWS = process.platform === "win32";
+const EXE = WINDOWS ? ".exe" : "";
+/** Numeric major component of a semantic version, if one can be parsed. */
+function majorOf(version) {
+	if (!version) return void 0;
+	const parsed = parseVersion(version);
+	if (!parsed) return void 0;
+	const major = Number.parseInt(parsed.split(".")[0] ?? "", 10);
+	return Number.isFinite(major) ? major : void 0;
+}
+// src/config-defaults.ts
+function defaultRuntimes(dataDir) {
+	const home = dataDir ?? defaultDataDir();
+	const adoptOs = WINDOWS ? "windows" : process.platform === "darwin" ? "mac" : "linux";
+	const adoptArch = process.arch === "arm64" ? "aarch64" : "x64";
+	const adoptium = (feature) => ({
+		id: `java-${feature}`,
+		kind: "official",
+		url: `https://api.adoptium.net/v3/assets/latest/${feature}/hotspot?architecture=${adoptArch}&image_type=jdk&os=${adoptOs}&vendor=eclipse`,
+		format: "adoptium"
+	});
+	return [
+		{
+			id: "node",
+			displayName: "Node.js",
+			adapter: "auto",
+			envKey: "NODE_HOME",
+			root: join(home, "runtimes", "node"),
+			binSubdir: WINDOWS ? "" : "bin",
+			exe: `node${EXE}`,
+			versionArgs: ["--version"],
+			sources: [{
+				id: "node-official",
+				kind: "official",
+				url: "https://nodejs.org/dist/index.json",
+				format: "node"
+			}]
+		},
+		{
+			id: "npm",
+			displayName: "npm",
+			adapter: "native",
+			envKey: "NPM_HOME",
+			root: join(home, "runtimes", "npm"),
+			binSubdir: "",
+			exe: WINDOWS ? "npm.cmd" : "npm",
+			versionArgs: ["--version"],
+			pathPriority: 100,
+			launchers: [{
+				name: "npm",
+				script: "bin/npm-cli.js"
+			}, {
+				name: "npx",
+				script: "bin/npx-cli.js"
+			}],
+			sources: [{
+				id: "npm-registry",
+				kind: "official",
+				url: "https://registry.npmjs.org/npm",
+				format: "npm"
+			}]
+		},
+		{
+			id: "pnpm",
+			displayName: "pnpm",
+			adapter: "native",
+			envKey: "PNPM_HOME",
+			root: join(home, "runtimes", "pnpm"),
+			binSubdir: "",
+			exe: WINDOWS ? "pnpm.cmd" : "pnpm",
+			versionArgs: ["--version"],
+			pathPriority: 100,
+			launchers: [
+				{
+					name: "pnpm",
+					script: "bin/pnpm.mjs"
+				},
+				{
+					name: "pnpx",
+					script: "bin/pnpx.mjs"
+				},
+				{
+					name: "pn",
+					script: "bin/pnpm.mjs"
+				},
+				{
+					name: "pnx",
+					script: "bin/pnpx.mjs"
+				}
+			],
+			sources: [{
+				id: "pnpm-registry",
+				kind: "official",
+				url: "https://registry.npmjs.org/pnpm",
+				format: "npm"
+			}]
+		},
+		{
+			id: "python",
+			displayName: "Python",
+			adapter: "auto",
+			envKey: "PYTHON_HOME",
+			root: join(home, "runtimes", "python"),
+			binSubdir: WINDOWS ? "" : "bin",
+			exe: WINDOWS ? "python.exe" : "python3",
+			versionArgs: ["--version"],
+			probeUnknown: true,
+			pathSegments: WINDOWS ? ["{env}", "{env}/Scripts"] : ["{env}/{bin}"],
+			sources: [{
+				id: "python-standalone",
+				kind: "official",
+				url: "https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest",
+				format: "python"
+			}]
+		},
+		{
+			id: "java",
+			displayName: "Java (Temurin JDK)",
+			adapter: "auto",
+			envKey: "JAVA_HOME",
+			root: join(home, "runtimes", "java"),
+			binSubdir: "bin",
+			exe: `java${EXE}`,
+			versionArgs: ["-version"],
+			probeUnknown: true,
+			sources: [
+				8,
+				17,
+				21,
+				25
+			].map(adoptium)
+		},
+		{
+			id: "maven",
+			displayName: "Maven",
+			adapter: "native",
+			envKey: "MAVEN_HOME",
+			root: join(home, "runtimes", "maven"),
+			binSubdir: "bin",
+			exe: WINDOWS ? "mvn.cmd" : "mvn",
+			versionArgs: ["--version"],
+			env: [{
+				key: "M2_HOME",
+				value: "{home}"
+			}],
+			sources: [{
+				id: "maven-central",
+				kind: "official",
+				url: "https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/maven-metadata.xml",
+				format: "maven"
+			}]
+		},
+		{
+			id: "gradle",
+			displayName: "Gradle",
+			adapter: "native",
+			envKey: "GRADLE_HOME",
+			root: join(home, "runtimes", "gradle"),
+			binSubdir: "bin",
+			exe: WINDOWS ? "gradle.bat" : "gradle",
+			versionArgs: ["--version"],
+			sources: [{
+				id: "gradle-services",
+				kind: "official",
+				url: "https://services.gradle.org/versions/all",
+				format: "gradle"
+			}]
+		},
+		{
+			id: "go",
+			displayName: "Go",
+			adapter: "auto",
+			envKey: "GO_HOME",
+			root: join(home, "runtimes", "go"),
+			binSubdir: "bin",
+			exe: `go${EXE}`,
+			versionArgs: ["version"],
+			probeUnknown: true,
+			env: [{
+				key: "GOROOT",
+				value: "{home}"
+			}],
+			sources: [{
+				id: "go-official",
+				kind: "official",
+				url: "https://go.dev/dl/?mode=json",
+				format: "go"
+			}]
+		},
+		{
+			id: "rust",
+			displayName: "Rust",
+			adapter: "auto",
+			envKey: "RUST_HOME",
+			root: join(home, "runtimes", "rust"),
+			binSubdir: "bin",
+			exe: `rustc${EXE}`,
+			versionArgs: ["--version"],
+			pathSegments: ["{env}/{bin}", "{env:CARGO_HOME}/{bin}"],
+			sources: []
+		}
+	];
+}
+// src/config-merge.ts
+function conflictPreview(value) {
+	let text;
+	try {
+		text = JSON.stringify(value) ?? "null";
+	} catch {
+		text = String(value);
+	}
+	return text.length > 2e3 ? `${text.slice(0, 1997)}...` : text;
+}
+function configConflictField(path, base, mine, disk) {
+	return {
+		path: path || "<root>",
+		base: conflictPreview(base),
+		mine: conflictPreview(mine),
+		disk: conflictPreview(disk)
+	};
+}
+/** Apply a panel choice or record the field for a later decision. */
+function resolveConflict(path, base, mine, disk, conflicts, choices) {
+	const key = path || "<root>";
+	if (choices?.[key] === "disk") return {
+		resolved: true,
+		value: disk
+	};
+	if (choices?.[key] === "mine") return {
+		resolved: true,
+		value: mine
+	};
+	conflicts.push(configConflictField(key, base, mine, disk));
+	return {
+		resolved: false,
+		value: mine
+	};
+}
+function isRecord(value) {
+	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+/** Deep, JSON-safe copy of the configuration half of a runtime document. */
+function configOf(doc) {
+	const copy = { ...doc };
+	delete copy.jobs;
+	return JSON.parse(JSON.stringify(copy));
+}
+/** Fingerprint everything except the mergeable job history. */
+function configFingerprint(doc) {
+	return canonicalJson(configOf(doc));
+}
 /**
-* Read-only import of ecosystem version files.
-*
-* The parser never writes the source files. It maps common version pins
-* (`.nvmrc`, `.python-version`, `.tool-versions`, `global.json`, ...) to the
-* runtime families this plugin manages, so a project can be inspected before
-* any scope is changed.
+* Merge arrays of records that carry a unique string `id` (source lists). The
+* id is the identity, so two windows adding different sources do not conflict.
+* Arrays without ids, or with duplicate ids, stay conservative and conflict.
 */
-/** File formats understood by the importer. */
-const VERSION_FILE_FORMATS = [
-	"nvm",
-	"node-version",
-	"python-version",
-	"ruby-version",
-	"mise",
-	"tool-versions",
-	"rust-toolchain",
-	"global-json",
-	"sdkman",
-	"java-version",
-	"package-json"
+function mergeConfigArray(base, memory, disk, path, conflicts, choices) {
+	const keyed = (value) => isRecord(value) && typeof value.id === "string";
+	if (![
+		...base,
+		...memory,
+		...disk
+	].every(keyed)) return resolveConflict(path, base, memory, disk, conflicts, choices).value;
+	const index = (items) => {
+		const map = /* @__PURE__ */ new Map();
+		for (const item of items) {
+			if (!keyed(item) || map.has(item.id)) return /* @__PURE__ */ new Map();
+			map.set(item.id, item);
+		}
+		return map;
+	};
+	const baseItems = index(base);
+	const memoryItems = index(memory);
+	const diskItems = index(disk);
+	if (baseItems.size !== base.length || memoryItems.size !== memory.length || diskItems.size !== disk.length) return resolveConflict(path, base, memory, disk, conflicts, choices).value;
+	const ids = /* @__PURE__ */ new Set([
+		...baseItems.keys(),
+		...memoryItems.keys(),
+		...diskItems.keys()
+	]);
+	const merged = [];
+	for (const id of ids) {
+		const value = mergeConfigValue(baseItems.get(id), memoryItems.get(id), diskItems.get(id), `${path}[${id}]`, conflicts, choices);
+		if (value !== void 0) merged.push(value);
+	}
+	return merged;
+}
+/**
+* Three-way merge one configuration value. If only one side moved from the
+* baseline, that side wins. If both moved identically, the value is stable.
+* Plain records merge recursively and id-keyed arrays merge by id, so two
+* windows editing different runtimes, fields or sources do not discard each
+* other; arrays and scalars that both moved differently are genuine conflicts.
+*/
+function mergeConfigValue(base, memory, disk, path, conflicts, choices) {
+	const memoryJson = canonicalJson(memory);
+	const diskJson = canonicalJson(disk);
+	const baseJson = canonicalJson(base);
+	if (memoryJson === diskJson) return memory;
+	if (memoryJson === baseJson) return disk;
+	if (diskJson === baseJson) return memory;
+	if (Array.isArray(memory) && Array.isArray(disk) && (base === void 0 || Array.isArray(base))) return mergeConfigArray(Array.isArray(base) ? base : [], memory, disk, path, conflicts, choices);
+	if (isRecord(memory) && isRecord(disk) && (base === void 0 || isRecord(base))) {
+		const baseRecord = isRecord(base) ? base : {};
+		const merged = {};
+		const keys = /* @__PURE__ */ new Set([
+			...Object.keys(baseRecord),
+			...Object.keys(memory),
+			...Object.keys(disk)
+		]);
+		for (const key of keys) {
+			const value = mergeConfigValue(baseRecord[key], memory[key], disk[key], path ? `${path}.${key}` : key, conflicts, choices);
+			if (value !== void 0) merged[key] = value;
+		}
+		return merged;
+	}
+	return resolveConflict(path, base, memory, disk, conflicts, choices).value;
+}
+/** Merge the configuration halves; conflicts list overlapping field paths. */
+function mergeConfig(base, memory, disk, choices) {
+	const conflicts = [];
+	return {
+		value: mergeConfigValue(base, memory, disk, "", conflicts, choices),
+		conflicts
+	};
+}
+/** Pick the more advanced record when merging job history from two processes. */
+function preferredJob(left, right) {
+	const leftRunning = left.status === "running";
+	if (leftRunning !== (right.status === "running")) return leftRunning ? right : left;
+	return (right.finishedAt ?? 0) > (left.finishedAt ?? 0) ? right : left;
+}
+// src/config.ts
+/**
+* Default `<TOOL>_HOME` variables used before R27. They stay in the removable
+* PATH set so re-activating a runtime clears `%DSH_NODE_HOME%\bin`-style
+* segments left by earlier releases without touching user-owned variables.
+*/
+const LEGACY_DEFAULT_ENV_KEYS = {
+	node: "DSH_NODE_HOME",
+	npm: "DSH_NPM_HOME",
+	pnpm: "DSH_PNPM_HOME",
+	python: "DSH_PYTHON_HOME",
+	go: "DSH_GO_HOME",
+	rust: "DSH_RUST_HOME"
+};
+/**
+* Family aliases allowed to name a PATH directory segment for each built-in
+* runtime. Keeping the list per family prevents a Node/nvm directory on PATH
+* from being reported as the active version of npm, Python, Maven or any other
+* runtime (R27).
+*/
+const RUNTIME_FAMILY_ALIASES = {
+	node: [
+		"node",
+		"nodejs",
+		"nvm",
+		"fnm",
+		"volta"
+	],
+	npm: ["npm"],
+	pnpm: ["pnpm"],
+	python: [
+		"python",
+		"python3",
+		"cpython",
+		"pyenv",
+		"py"
+	],
+	java: [
+		"java",
+		"jdk",
+		"jre",
+		"temurin",
+		"corretto",
+		"zulu",
+		"sdkman",
+		"graalvm"
+	],
+	maven: [
+		"maven",
+		"apache-maven",
+		"m2"
+	],
+	gradle: ["gradle"],
+	go: ["go", "golang"],
+	rust: [
+		"rust",
+		"rustup",
+		"rustc",
+		"cargo"
+	]
+};
+function escapeRegExp(value) {
+	return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+function legacyEnvKeys(spec) {
+	const legacy = LEGACY_DEFAULT_ENV_KEYS[spec.id];
+	return legacy && legacy !== spec.envKey ? [legacy] : [];
+}
+function runtimeFamilyPattern(spec) {
+	const body = (RUNTIME_FAMILY_ALIASES[spec.id.toLowerCase()] ?? [spec.id]).map((alias) => escapeRegExp(alias)).join("|");
+	return new RegExp(`^(?:${body})(?:$|[-_.\\d])`, "i");
+}
+const SignatureKeySchema = Schema.object({
+	id: Schema.string(),
+	publicKey: Schema.string().required(),
+	notAfter: Schema.string(),
+	revoked: Schema.boolean()
+});
+/** Shared shape of the archive and index signature configuration. */
+const SignatureSchema = Schema.object({
+	algorithm: Schema.union([...SOURCE_SIGNATURE_ALGORITHMS]).required(),
+	publicKey: Schema.string(),
+	publicKeys: Schema.array(SignatureKeySchema),
+	url: Schema.string().required(),
+	format: Schema.union([...SOURCE_SIGNATURE_FORMATS]).default("raw"),
+	maxValidityMs: Schema.natural(),
+	revokedKeyIds: Schema.array(Schema.string()),
+	threshold: Schema.natural(),
+	gpgKeyring: Schema.string(),
+	gpgHome: Schema.string()
+});
+const SourceSchema = Schema.object({
+	id: Schema.string().required(),
+	kind: Schema.union([
+		"official",
+		"custom",
+		"mirror"
+	]).default("custom"),
+	url: Schema.string().required(),
+	/** Higher values are tried first during install; defaults to 0. */
+	priority: Schema.number().default(0),
+	format: Schema.union([...SOURCE_FORMATS]).default("json"),
+	/** Per-source override; inherit keeps the service-wide policy. */
+	checksumPolicy: Schema.union([
+		"inherit",
+		"off",
+		"warn",
+		"require"
+	]).default("inherit"),
+	/** Optional detached signature; every archive must verify when present. */
+	signature: SignatureSchema.required(false).default(void 0),
+	/** Optional detached signature over the raw index body. */
+	indexSignature: SignatureSchema.required(false).default(void 0)
+});
+const RuntimeEnvSchema = Schema.object({
+	key: Schema.string().required(),
+	value: Schema.string().required()
+});
+const LauncherSchema = Schema.object({
+	name: Schema.string().required(),
+	script: Schema.string().required()
+});
+const RuntimeSchema = Schema.object({
+	id: Schema.string().required(),
+	displayName: Schema.string().required(),
+	adapter: Schema.union([
+		"native",
+		"auto",
+		"nvm",
+		"fnm",
+		"volta",
+		"sdkman",
+		"pyenv",
+		"pyenv-win",
+		"gvm",
+		"rustup"
+	]).default("auto"),
+	envKey: Schema.string().required(),
+	root: Schema.string().required(),
+	installRoots: Schema.array(Schema.string()).default([]),
+	binSubdir: Schema.string().default(""),
+	exe: Schema.string().required(),
+	versionArgs: Schema.array(Schema.string()).default(["--version"]),
+	sources: Schema.array(SourceSchema).default([]),
+	env: Schema.array(RuntimeEnvSchema).default([]),
+	pathTemplate: Schema.string(),
+	pathSegments: Schema.array(Schema.string()).default([]),
+	pathPriority: Schema.natural().default(0),
+	launchers: Schema.array(LauncherSchema).default([]),
+	probeHidden: Schema.boolean().default(true),
+	probeUnknown: Schema.boolean().default(false)
+});
+/** Schemastery schema of {@link Config}. */
+const Config = Schema.object({
+	runtimes: Schema.array(RuntimeSchema).default([]),
+	defaultMirror: Schema.union(["official", "custom"]).default("official"),
+	offline: Schema.boolean().default(false).volatile().description("Refuse all network access"),
+	dataDir: Schema.string(),
+	downloadTimeoutMs: Schema.natural().default(18e4).volatile().description("Archive download inactivity timeout in milliseconds (reset on progress)"),
+	partialMaxAgeMs: Schema.natural().default(864e5).volatile().description("Discard a .part file older than this (0 disables)"),
+	partialMaxBytes: Schema.natural().default(0x40000000).volatile().description("Discard a .part file larger than this (0 disables)"),
+	downloadMaxBytes: Schema.natural().default(0x80000000).volatile().description("Hard cap on one archive download in bytes (0 disables)"),
+	downloadRetries: Schema.natural().default(1).volatile().description("Extra attempts after a retryable download failure"),
+	cacheMaxBytes: Schema.natural().default(0x80000000).volatile().description("Download-cache budget per runtime; oldest archives evicted first (0 disables)"),
+	indexTimeoutMs: Schema.natural().default(3e4).volatile().description("Version index inactivity timeout in milliseconds (reset on progress)"),
+	probeTimeoutMs: Schema.natural().default(1e4).volatile().description("One version probe timeout in milliseconds"),
+	probeBudgetMs: Schema.natural().default(15e3).volatile().description("Wall-clock budget of one PATH probe in milliseconds"),
+	checksumPolicy: Schema.union([
+		"off",
+		"warn",
+		"require"
+	]).default("warn"),
+	runtimeCacheMs: Schema.natural().default(6e4).volatile().description("Installed-version cache TTL in milliseconds"),
+	lockTimeoutMs: Schema.natural().default(5e3).volatile().description("runtime.json lock wait in milliseconds"),
+	lockStaleMs: Schema.natural().default(3e4).volatile().description("Age after which an abandoned runtime.json lock may be removed"),
+	lockRetryMs: Schema.natural().default(25).volatile().description("Poll interval while another process holds the runtime.json lock"),
+	indexCacheMs: Schema.natural().default(6e5).volatile().description("Remote index cache TTL in milliseconds")
+});
+/** Bounded backoff for a failed `runtime.json` save; exhausted stays visible. */
+const SAVE_RETRY_DELAYS = [
+	500,
+	1e3,
+	2e3,
+	4e3,
+	8e3
 ];
+/** Canonical JSON so key order from disk or memory cannot fake a change. */
+function canonicalJson(value) {
+	if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+	if (value && typeof value === "object") return `{${Object.entries(value).sort(([left], [right]) => left.localeCompare(right)).map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(",")}}`;
+	return JSON.stringify(value) ?? "null";
+}
+// src/service-base.ts
+var RuntimeServiceBase = class extends Service {
+	config;
+	specs;
+	doc = {
+		version: 1,
+		sources: {},
+		locks: {}
+	};
+	/** Canonical configuration seen at load or last successful save. */
+	configBaseline;
+	docPath;
+	loaded;
+	locks = /* @__PURE__ */ new Map();
+	adapterCache = /* @__PURE__ */ new Map();
+	rootCache = /* @__PURE__ */ new Map();
+	installedCache = /* @__PURE__ */ new Map();
+	locationCache = /* @__PURE__ */ new Map();
+	versionPathCache = /* @__PURE__ */ new Map();
+	sourceIndex;
+	jobs;
+	persistenceFailure;
+	saveRetryTimer;
+	saveRetryAttempts = 0;
+	/** Incremented by explicit conflict actions to invalidate queued/in-flight retries. */
+	saveRetryEpoch = 0;
+	jobsRefreshAt = 0;
+	jobsRefresh;
+	/** True after the plugin fiber unloaded; blocks timers and late document writes. */
+	disposed = false;
+	/**
+	* Cordis context exposed to package-internal domain modules only (never package API).
+	*/
+	get pluginContext() {
+		return this.ctx;
+	}
+	/**
+	* Effective data directory. Public so the panel can watch `runtime.json`
+	* even when `config.dataDir` is left to the service default.
+	*/
+	get dataDir() {
+		return dirname(this.docPath);
+	}
+	constructor(ctx, config) {
+		super(ctx, "envRuntime");
+		this.config = liveConfig(config);
+		this.specs = this.config.runtimes.length > 0 ? this.config.runtimes : defaultRuntimes(this.config.dataDir);
+		this.docPath = join(this.config.dataDir ?? defaultDataDir(), "runtime.json");
+		this.sourceIndex = new SourceIndexStore({
+			config: this.config,
+			document: () => this.doc,
+			lock: (key, task) => this.lock(key, task),
+			saveDocument: () => this.saveDoc()
+		});
+		this.jobs = new RuntimeJobs(20, { save: (views) => {
+			this.loaded.then(() => {
+				this.doc.jobs = [...views];
+				return this.saveDoc();
+			}).catch(() => void 0);
+		} }, (view) => {
+			try {
+				const host = this.ctx;
+				const core = host.envCore ?? host.get?.("envCore");
+				const keys = [view.request?.runtimeId, view.request?.version].filter((value) => typeof value === "string" && value.length > 0);
+				core?.recordFailure?.({
+					source: "runtime-job",
+					op: `job:${view.kind}`,
+					code: view.error?.code ?? "E_PROVIDER_FAILED",
+					message: view.error?.message ?? `background job ${view.id} failed`,
+					...keys.length > 0 ? { keys } : {}
+				});
+			} catch {}
+		});
+		this.loaded = this.loadDoc();
+		this.loaded.catch(() => void 0);
+	}
+	/**
+	* Release plugin-owned work when the cordis fiber unloads or hot-reloads:
+	* cancel the persistence retry timer, interrupt running background jobs and
+	* refuse further document writes so a stale service instance cannot overwrite
+	* the next instance's runtime.json. Synchronous and idempotent.
+	*/
+	dispose() {
+		if (this.disposed) return;
+		this.disposed = true;
+		this.saveRetryEpoch += 1;
+		if (this.saveRetryTimer) {
+			clearTimeout(this.saveRetryTimer);
+			this.saveRetryTimer = void 0;
+		}
+		this.jobs.shutdown("plugin unloaded");
+		this.clearCaches();
+	}
+	/**
+	* Drop read-side caches so a hot-reloaded or unloaded instance stops holding
+	* adapter probes, install directories, source indexes and health records.
+	* The lock queue is intentionally left alone: it self-cleans once its
+	* in-flight promise settles.
+	*/
+	clearCaches() {
+		this.adapterCache.clear();
+		this.rootCache.clear();
+		this.installedCache.clear();
+		this.locationCache.clear();
+		this.versionPathCache.clear();
+		this.sourceIndex.clear();
+	}
+	/** Serialize mutations sharing one runtime/version key; settled slots self-clean. */
+	lock(key, task) {
+		const next = (this.locks.get(key) ?? Promise.resolve()).then(task, task);
+		const settled = next.catch(() => void 0).finally(() => {
+			if (this.locks.get(key) === settled) this.locks.delete(key);
+		});
+		this.locks.set(key, settled);
+		return next;
+	}
+	core() {
+		const core = this.ctx.envCore;
+		if (!core) throw new EnvError(ErrorCode.stateInconsistent, "envCore service is not available");
+		return core;
+	}
+	async exists(path) {
+		try {
+			await stat(path);
+			return true;
+		} catch {
+			return false;
+		}
+	}
+	emit(name, payload) {
+		try {
+			this.ctx.emit?.(name, payload);
+		} catch {}
+	}
+};
+// src/service-api.ts
+/** Domain module alias -> exported function names delegated through EnvRuntimeService.prototype. */
+const RUNTIME_SERVICE_DELEGATES = {
+	persistence: [
+		"normalizeDoc",
+		"saveDoc",
+		"persistRuntimeConfig",
+		"resolveConfigConflict",
+		"discardConfigChanges",
+		"persistenceWarning",
+		"healthSnapshot",
+		"cancelSaveRetry",
+		"scheduleSaveRetry",
+		"readDiskDoc",
+		"mergeJobsWithDisk",
+		"runCommand"
+	],
+	config: [
+		"preferredAdapters",
+		"adapter",
+		"root",
+		"list",
+		"allSpecs",
+		"isSelected",
+		"chosen",
+		"select",
+		"spec",
+		"configureRuntime",
+		"setInstallRoot",
+		"addInstallRoot",
+		"removeInstallRoot",
+		"addRuntime",
+		"removeRuntime"
+	],
+	sourceDomain: [
+		"sourcesFor",
+		"sourceViews",
+		"metrics",
+		"metricsAudit",
+		"sources",
+		"nativeLocations",
+		"installedVersions",
+		"invalidateRuntime",
+		"canonicalVersion",
+		"versionPath",
+		"binaryPath",
+		"versionOfSegment",
+		"addSource",
+		"removeSource",
+		"testSources"
+	],
+	versions: [
+		"active",
+		"versions",
+		"previewVersionFiles",
+		"applyVersionFiles"
+	],
+	updates: [
+		"checkUpdates",
+		"update",
+		"updateOf"
+	],
+	install: ["install"],
+	jobs: [
+		"launchersFor",
+		"materializeLaunchers",
+		"installBackground",
+		"refreshJobsFromDisk",
+		"jobList",
+		"jobGet",
+		"jobCancel",
+		"jobRetry"
+	],
+	activation: [
+		"remove",
+		"use",
+		"usePath",
+		"runtimeEnv",
+		"activate",
+		"withNotes",
+		"undoActivation",
+		"managedSegments",
+		"companionSegments",
+		"exeSubdir",
+		"activationEnv",
+		"composePath",
+		"orderPath"
+	],
+	pathActivation: [
+		"pathSegmentsFor",
+		"syncScopeKeys",
+		"snapshotRefs",
+		"newestSnapshot",
+		"verifyActivation",
+		"tryVersion"
+	],
+	pathSettings: [
+		"pathProbe",
+		"pathSettings",
+		"pathSettingsNow",
+		"normalizeSources",
+		"cleanRoots",
+		"setPathSettings",
+		"systemTarget",
+		"readOsScopeValues",
+		"readScopeOsPath",
+		"mergePathBaseline"
+	],
+	pathScan: [
+		"versionFromEnvValues",
+		"readOsVersion",
+		"readPathScopes",
+		"scanVersions",
+		"resolveOnPath"
+	],
+	runtimeDetect: [
+		"safeReaddir",
+		"isDirectory",
+		"detect",
+		"currentWithOs",
+		"current",
+		"currentMany"
+	],
+	lock: [
+		"lockVersion",
+		"listLocks",
+		"lockPath",
+		"readRuntimeLock",
+		"recordInstall",
+		"lockChecksum",
+		"exportRuntimeLock",
+		"lockRow",
+		"verifyRuntimeLock",
+		"applyRuntimeLock"
+	]
+};
+// src/service-persistence.ts
+var service_persistence_exports = /* @__PURE__ */ __exportAll({
+	cancelSaveRetry: () => cancelSaveRetry,
+	discardConfigChanges: () => discardConfigChanges,
+	healthSnapshot: () => healthSnapshot,
+	loadDoc: () => loadDoc,
+	mergeJobsWithDisk: () => mergeJobsWithDisk,
+	normalizeDoc: () => normalizeDoc,
+	persistRuntimeConfig: () => persistRuntimeConfig,
+	persistenceWarning: () => persistenceWarning,
+	readDiskDoc: () => readDiskDoc,
+	resolveConfigConflict: () => resolveConfigConflict,
+	runCommand: () => runCommand,
+	saveDoc: () => saveDoc,
+	scheduleSaveRetry: () => scheduleSaveRetry
+});
+function normalizeDoc(host, parsed) {
+	const doc = {
+		...parsed,
+		locks: parsed.locks ?? {}
+	};
+	const overrides = doc.envKeyOverrides;
+	if (overrides) {
+		const kept = Object.entries(overrides).filter(([id, key]) => host.specs.find((spec) => spec.id === id)?.envKey !== key);
+		if (kept.length === 0) delete doc.envKeyOverrides;
+		else doc.envKeyOverrides = Object.fromEntries(kept);
+	}
+	return doc;
+}
+async function loadDoc(host) {
+	try {
+		const text = await readFile(host.docPath, "utf8");
+		const parsed = JSON.parse(text);
+		if (parsed && parsed.version === 1 && parsed.sources) host.doc = host.normalizeDoc(parsed);
+	} catch (error) {
+		if (error.code !== "ENOENT") throw error;
+	}
+	const stored = host.doc.jobs ?? [];
+	host.configBaseline = configOf(host.doc);
+	host.jobs.restore(stored);
+	if (stored.some((job) => job.status === "running")) {
+		host.doc.jobs = host.jobs.list();
+		host.saveDoc().catch(() => void 0);
+	}
+}
+async function saveDoc(host) {
+	if (host.disposed) throw new EnvError(ErrorCode.aborted, "runtime service disposed");
+	if (host.saveRetryTimer) {
+		clearTimeout(host.saveRetryTimer);
+		host.saveRetryTimer = void 0;
+	}
+	const retryEpoch = host.saveRetryEpoch;
+	return host.lock("doc-save", async () => {
+		let fileLock;
+		let configDirty = false;
+		try {
+			configDirty = host.configBaseline === void 0 || configFingerprint(host.doc) !== canonicalJson(host.configBaseline);
+			await mkdir(dirname(host.docPath), { recursive: true });
+			fileLock = await acquireFileLock(`${host.docPath}.lock`, {
+				timeoutMs: host.config.lockTimeoutMs,
+				staleMs: host.config.lockStaleMs,
+				retryMs: host.config.lockRetryMs
+			});
+			const disk = await host.readDiskDoc();
+			let nextConfig = configOf(host.doc);
+			if (disk) {
+				const base = host.configBaseline;
+				if (base) {
+					const merged = mergeConfig(base, configOf(host.doc), configOf(disk));
+					if (merged.conflicts.length > 0) throw new EnvError(ErrorCode.stateInconsistent, `runtime.json configuration changed by another DSH window in overlapping fields (${merged.conflicts.map((field) => field.path).join(", ")}); reopen the panel before saving`, { details: { conflicts: merged.conflicts } });
+					nextConfig = merged.value;
+				} else nextConfig = configOf(disk);
+			}
+			await host.persistRuntimeConfig(nextConfig);
+		} catch (error) {
+			const message = error.message ?? String(error);
+			const conflict = error instanceof EnvError && error.code === ErrorCode.stateInconsistent && message.includes("configuration changed");
+			host.persistenceFailure = `${configDirty ? "runtime configuration and job history" : "job history"} not saved${host.saveRetryAttempts > 0 ? ` after ${host.saveRetryAttempts} retries` : ""}: ${message}`;
+			if (!conflict && host.saveRetryEpoch === retryEpoch) host.scheduleSaveRetry(retryEpoch);
+			throw error;
+		} finally {
+			await fileLock?.release();
+		}
+	});
+}
+async function persistRuntimeConfig(host, value) {
+	host.doc = {
+		...value,
+		jobs: host.doc.jobs
+	};
+	host.doc.jobs = await host.mergeJobsWithDisk(host.doc.jobs ?? []);
+	const tmp = `${host.docPath}.tmp-${randomUUID().slice(0, 8)}`;
+	try {
+		await writeFile(tmp, JSON.stringify(host.doc, null, 2), { mode: 384 });
+		await rename(tmp, host.docPath);
+	} catch (error) {
+		await rm(tmp, { force: true }).catch(() => void 0);
+		throw error;
+	}
+	host.configBaseline = configOf(host.doc);
+	host.persistenceFailure = void 0;
+	host.saveRetryAttempts = 0;
+}
+async function resolveConfigConflict(host, choices) {
+	await host.loaded;
+	host.cancelSaveRetry();
+	return host.lock("doc-save", async () => {
+		let fileLock;
+		try {
+			await mkdir(dirname(host.docPath), { recursive: true });
+			fileLock = await acquireFileLock(`${host.docPath}.lock`, {
+				timeoutMs: host.config.lockTimeoutMs,
+				staleMs: host.config.lockStaleMs,
+				retryMs: host.config.lockRetryMs
+			});
+			const disk = await host.readDiskDoc();
+			const base = host.configBaseline;
+			if (!disk || !base) throw new EnvError(ErrorCode.stateInconsistent, "runtime.json is unavailable; reload the panel before resolving conflicts");
+			const merged = mergeConfig(base, configOf(host.doc), configOf(disk), choices);
+			if (merged.conflicts.length > 0) throw new EnvError(ErrorCode.stateInconsistent, `runtime.json still has overlapping fields (${merged.conflicts.map((field) => field.path).join(", ")}); choose mine or disk for every field`, { details: { conflicts: merged.conflicts } });
+			await host.persistRuntimeConfig(merged.value);
+			return { resolved: Object.keys(choices) };
+		} finally {
+			await fileLock?.release();
+		}
+	});
+}
+async function discardConfigChanges(host) {
+	await host.loaded;
+	host.cancelSaveRetry();
+	await host.lock("doc-save", async () => {
+		const disk = await host.readDiskDoc();
+		if (!disk) throw new EnvError(ErrorCode.stateInconsistent, "runtime.json is unavailable; there is nothing to reload");
+		host.doc = {
+			...disk,
+			jobs: host.doc.jobs
+		};
+		host.configBaseline = configOf(host.doc);
+		host.persistenceFailure = void 0;
+		host.saveRetryAttempts = 0;
+	});
+}
+function persistenceWarning(host) {
+	return host.persistenceFailure;
+}
+function healthSnapshot(host) {
+	const jobs = host.jobs.list();
+	const failure = host.persistenceFailure ? sanitizeDiagnosticText(host.persistenceFailure, 240) : void 0;
+	return {
+		status: failure ? "degraded" : "ok",
+		...failure ? { persistenceFailure: failure } : {},
+		jobs: {
+			total: jobs.length,
+			running: jobs.filter((job) => job.status === "running").length,
+			failed: jobs.filter((job) => job.status === "failed").length,
+			interrupted: jobs.filter((job) => job.status === "interrupted").length
+		}
+	};
+}
+function cancelSaveRetry(host) {
+	host.saveRetryEpoch += 1;
+	if (host.saveRetryTimer) {
+		clearTimeout(host.saveRetryTimer);
+		host.saveRetryTimer = void 0;
+	}
+}
+function scheduleSaveRetry(host, epoch) {
+	const index = host.saveRetryAttempts;
+	if (index >= SAVE_RETRY_DELAYS.length) return;
+	const delay = SAVE_RETRY_DELAYS[index];
+	host.saveRetryAttempts += 1;
+	host.saveRetryTimer = setTimeout(() => {
+		host.saveRetryTimer = void 0;
+		if (host.saveRetryEpoch !== epoch) return;
+		host.saveDoc().catch(() => void 0);
+	}, delay);
+	host.saveRetryTimer.unref?.();
+}
+async function readDiskDoc(host) {
+	try {
+		const parsed = JSON.parse(await readFile(host.docPath, "utf8"));
+		if (!parsed || parsed.version !== 1 || !parsed.sources) return void 0;
+		return host.normalizeDoc(parsed);
+	} catch {
+		return;
+	}
+}
+async function mergeJobsWithDisk(host, memory) {
+	let disk = [];
+	try {
+		const parsed = JSON.parse(await readFile(host.docPath, "utf8"));
+		disk = Array.isArray(parsed.jobs) ? parsed.jobs : [];
+	} catch {}
+	const byId = /* @__PURE__ */ new Map();
+	for (const view of [...disk, ...memory]) {
+		if (!view || typeof view.id !== "string") continue;
+		const current = byId.get(view.id);
+		byId.set(view.id, current ? preferredJob(current, view) : view);
+	}
+	return [...byId.values()].sort((left, right) => right.startedAt - left.startedAt);
+}
+async function runCommand(host, command, args, options) {
+	try {
+		const { stdout, stderr } = await execFileAsync$1(command, args, {
+			windowsHide: true,
+			timeout: options.timeoutMs,
+			signal: options.signal,
+			maxBuffer: 0xa00000,
+			env: sanitizeEnv(process.env)
+		});
+		return {
+			stdout,
+			stderr
+		};
+	} catch (error) {
+		const failure = error;
+		if (failure.name === "AbortError") throw new EnvError(ErrorCode.aborted, `${command} was cancelled`);
+		const detail = `${failure.stderr ?? ""} ${failure.stdout ?? ""} ${failure.message ?? ""}`.trim();
+		throw new EnvError(ErrorCode.providerFailed, `${command} failed: ${detail}`);
+	}
+}
+/** Reject ids that could escape a version directory or look like a flag. */
+function isSafeVersion(version) {
+	return version.length > 0 && version.length <= 128 && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(version) && !version.includes("..");
+}
+function lines(text) {
+	return text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+}
+// src/adapter-parsers.ts
+function parseNvmList(text) {
+	const rows = /* @__PURE__ */ new Set();
+	for (const line of lines(text)) {
+		const match = line.match(/^(?:\*|->)?\s*v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/);
+		if (match?.[1]) rows.add(match[1]);
+	}
+	return [...rows];
+}
+/** FNM uses the same `vX` row shape as nvm, optionally with a default marker. */
+function parseFnmList(text) {
+	return parseNvmList(text);
+}
+/** Parse `volta list node` output into plain versions. */
+function parseVoltaList(text) {
+	const rows = /* @__PURE__ */ new Set();
+	for (const line of lines(text)) for (const match of line.matchAll(/v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/g)) if (match[1]) rows.add(match[1]);
+	return [...rows];
+}
+/** Strip a leading `v` from a Volta image directory name. */
+function parseVersionName$1(name) {
+	return name.match(/^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/)?.[1];
+}
+/** Parse `nvm root` output into an absolute directory. */
+function parseNvmRoot(text) {
+	for (const line of lines(text).reverse()) {
+		const index = line.indexOf(":");
+		if (index > 0) {
+			const value = line.slice(index + 1).trim();
+			if (/^[A-Za-z]:[\\/]|^\//.test(value)) return value;
+		}
+		if (/^[A-Za-z]:[\\/]|^\//.test(line)) return line;
+	}
+}
+/** Parse `nvm ls-remote` output into plain versions. */
+function parseNvmRemote(text) {
+	const rows = /* @__PURE__ */ new Set();
+	for (const line of lines(text)) {
+		const match = line.match(/^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/);
+		if (match?.[1]) rows.add(match[1]);
+	}
+	return [...rows];
+}
+/** Parse `pyenv versions --bare --skip-aliases`. */
+function parsePyenvVersions(text) {
+	return lines(text).filter((line) => line !== "system" && !line.endsWith("/envs") && isSafeVersion(line));
+}
+/** Parse `pyenv install -l`, dropping the heading and helper aliases. */
+function parsePyenvRemote(text) {
+	const rows = /* @__PURE__ */ new Set();
+	for (const line of lines(text)) {
+		if (/^available versions:?$/i.test(line)) continue;
+		if (!isSafeVersion(line)) continue;
+		rows.add(line);
+	}
+	return [...rows];
+}
+/** Parse `rustup toolchain list` into toolchain names. */
+function parseRustupToolchains(text) {
+	const rows = /* @__PURE__ */ new Set();
+	for (const line of lines(text)) {
+		const name = line.split(/\s+/)[0];
+		if (name && isSafeVersion(name)) rows.add(name);
+	}
+	return [...rows];
+}
+/** Pick the concrete toolchain name for a requested version. */
+function resolveToolchain(installed, version) {
+	return installed.find((item) => item === version) ?? installed.find((item) => item.startsWith(`${version}-`)) ?? version;
+}
+const SDKMAN_VENDORS = /^\d+(?:\.\d+){0,3}-(?:tem|amzn|zulu|ibr|corretto|open|graal|nik|ms|sapmachine|ea|albba|kona)$/i;
+/** Strip ANSI color from manager output before parsing tables. */
+function stripAnsi(text) {
+	const esc = String.fromCharCode(27);
+	return text.replace(new RegExp(`${esc}\\[[0-9;]*m`, "g"), "");
+}
+/** Parse `sdk list java` rows into SDKMAN candidate ids. */
+function parseSdkmanRemote(text) {
+	const rows = /* @__PURE__ */ new Set();
+	for (const line of lines(stripAnsi(text))) for (const token of line.split(/[^A-Za-z0-9._-]+/)) if (SDKMAN_VENDORS.test(token)) rows.add(token);
+	return [...rows];
+}
+/** Normalize installed SDKMAN candidate directory names. */
+function parseSdkmanInstalled(names) {
+	return names.filter((name) => name !== "current" && SDKMAN_VENDORS.test(name));
+}
+/** Parse `gvm listall` / `gvm list` rows into plain Go versions. */
+function parseGvmRemote(text) {
+	const rows = /* @__PURE__ */ new Set();
+	for (const line of lines(stripAnsi(text))) {
+		const token = line.replace(/=>|->|[*]/g, " ").trim().split(/\s+/)[0];
+		if (!token) continue;
+		const name = token.startsWith("go") ? token.slice(2) : token;
+		if (/^\d+\.\d+(?:\.\d+)?$/.test(name)) rows.add(name);
+	}
+	return [...rows];
+}
+// src/adapters.ts
+async function exists$1(path) {
+	try {
+		await stat(path);
+		return true;
+	} catch {
+		return false;
+	}
+}
+const COMMANDS = {
+	nvm: "nvm",
+	fnm: "fnm",
+	volta: "volta",
+	sdkman: "sdk",
+	pyenv: "pyenv",
+	"pyenv-win": "pyenv",
+	gvm: "gvm",
+	rustup: "rustup"
+};
+const COMMAND_ENV = {
+	nvm: "DSH_ENV_NVM_BIN",
+	fnm: "DSH_ENV_FNM_BIN",
+	volta: "DSH_ENV_VOLTA_BIN",
+	sdkman: "DSH_ENV_SDKMAN_BIN",
+	pyenv: "DSH_ENV_PYENV_BIN",
+	"pyenv-win": "DSH_ENV_PYENV_WIN_BIN",
+	gvm: "DSH_ENV_GVM_BIN",
+	rustup: "DSH_ENV_RUSTUP_BIN"
+};
+/** Environment keys that can override version-manager commands, in adapter order. */
+const ADAPTER_COMMAND_ENV_KEYS = Object.freeze(Object.values(COMMAND_ENV));
+function commandFor(kind) {
+	return process.env[COMMAND_ENV[kind]] ?? COMMANDS[kind];
+}
+/** Upper bound for one version directory name accepted from managers or callers. */
+/** Whether one version manager answers its version command. */
+async function adapterAvailable(kind, run) {
+	if (kind === "native") return true;
+	const args = kind === "nvm" || kind === "sdkman" || kind === "gvm" ? ["version"] : ["--version"];
+	try {
+		await run(commandFor(kind), args, { timeoutMs: 1e4 });
+		return true;
+	} catch {
+		return false;
+	}
+}
+/** Parse `nvm list` or `fnm list` output into plain versions. */
+async function nvmRoot(run) {
+	try {
+		const { stdout } = await run(commandFor("nvm"), ["root"], { timeoutMs: 1e4 });
+		const parsed = parseNvmRoot(stdout);
+		if (parsed) return parsed;
+	} catch {}
+	return process.env.NVM_DIR ?? join(homedir(), ".nvm");
+}
+async function pyenvRoot(run) {
+	try {
+		const { stdout } = await run(commandFor("pyenv"), ["root"], { timeoutMs: 1e4 });
+		const parsed = parseNvmRoot(stdout);
+		if (parsed) return parsed;
+	} catch {}
+	return process.env.PYENV_ROOT ?? join(homedir(), ".pyenv");
+}
+async function rustupHome(run) {
+	try {
+		const { stdout } = await run(commandFor("rustup"), ["show", "home"], { timeoutMs: 1e4 });
+		const parsed = lines(stdout).find((line) => /^[A-Za-z]:[\\/]|^\//.test(line));
+		if (parsed) return parsed;
+	} catch {}
+	return process.env.RUSTUP_HOME ?? join(homedir(), ".rustup");
+}
+/** FNM root. The installer uses APPDATA on Windows and XDG data on Unix. */
+function fnmRoot() {
+	return process.env.FNM_DIR?.trim() || (process.platform === "win32" ? join(process.env.APPDATA?.trim() || join(homedir(), "AppData", "Roaming"), "fnm") : join(homedir(), ".local", "share", "fnm"));
+}
+/** Volta root. Windows uses LOCALAPPDATA, Unix uses ~/.volta. */
+function voltaRoot() {
+	return process.env.VOLTA_HOME?.trim() || (process.platform === "win32" ? join(process.env.LOCALAPPDATA?.trim() || join(homedir(), "AppData", "Local"), "Volta") : join(homedir(), ".volta"));
+}
+/** pyenv-win keeps its versions below `<root>/pyenv-win/versions`. */
+function pyenvWinRootSync() {
+	const configured = process.env.PYENV_ROOT?.trim() || join(homedir(), ".pyenv");
+	return basename(configured).toLowerCase() === "pyenv-win" ? configured : join(configured, "pyenv-win");
+}
+/** Resolve pyenv-win's root, preferring its own command when available. */
+async function pyenvWinRoot(run) {
+	try {
+		const { stdout } = await run(commandFor("pyenv-win"), ["root"], { timeoutMs: 1e4 });
+		const parsed = parseNvmRoot(stdout);
+		if (parsed) return basename(parsed).toLowerCase() === "pyenv-win" ? parsed : join(parsed, "pyenv-win");
+	} catch {}
+	return pyenvWinRootSync();
+}
+/** SDKMAN candidate directory for Java. */
+function sdkmanRoot() {
+	return process.env.SDKMAN_CANDIDATES_DIR_JAVA ?? join(process.env.SDKMAN_CANDIDATES_DIR ?? join(homedir(), ".sdkman", "candidates"), "java");
+}
+/** GVM install root, which holds `gos/go<version>` directories. */
+function gvmRoot() {
+	return process.env.GVM_ROOT ?? join(homedir(), ".gvm");
+}
+/** Root directory that contains versions managed by one adapter. */
+async function adapterRoot(kind, run) {
+	if (kind === "nvm") return nvmRoot(run);
+	if (kind === "fnm") return fnmRoot();
+	if (kind === "volta") return voltaRoot();
+	if (kind === "sdkman") return sdkmanRoot();
+	if (kind === "pyenv") return pyenvRoot(run);
+	if (kind === "pyenv-win") return pyenvWinRoot(run);
+	if (kind === "gvm") return join(gvmRoot(), "gos");
+	if (kind === "rustup") return rustupHome(run);
+	return "";
+}
+/** Installed versions reported by one manager. */
+async function adapterInstalled(kind, run) {
+	if (kind === "nvm") {
+		const { stdout } = await run(commandFor("nvm"), ["list"], { timeoutMs: 15e3 });
+		return parseNvmList(stdout);
+	}
+	if (kind === "fnm") {
+		const { stdout } = await run(commandFor("fnm"), ["list"], { timeoutMs: 15e3 });
+		return parseFnmList(stdout);
+	}
+	if (kind === "volta") try {
+		const { stdout } = await run(commandFor("volta"), [
+			"list",
+			"node",
+			"--format",
+			"plain"
+		], { timeoutMs: 15e3 });
+		return parseVoltaList(stdout);
+	} catch {
+		try {
+			return (await readdir(join(voltaRoot(), "tools", "image", "node"))).map((name) => parseVersionName$1(name)).filter((name) => Boolean(name));
+		} catch {
+			return [];
+		}
+	}
+	if (kind === "pyenv" || kind === "pyenv-win") {
+		const { stdout } = await run(commandFor(kind), [
+			"versions",
+			"--bare",
+			"--skip-aliases"
+		], { timeoutMs: 15e3 });
+		return parsePyenvVersions(stdout);
+	}
+	if (kind === "sdkman") try {
+		return parseSdkmanInstalled(await readdir(sdkmanRoot()));
+	} catch {
+		return [];
+	}
+	if (kind === "gvm") try {
+		return parseGvmRemote((await readdir(join(gvmRoot(), "gos"))).join("\n"));
+	} catch {
+		return [];
+	}
+	if (kind === "rustup") {
+		const { stdout } = await run(commandFor("rustup"), ["toolchain", "list"], { timeoutMs: 15e3 });
+		return parseRustupToolchains(stdout);
+	}
+	return [];
+}
+/** Remote versions advertised by one manager. */
+async function adapterRemote(kind, run, timeoutMs) {
+	if (kind === "nvm") {
+		const { stdout } = await run(commandFor("nvm"), ["ls-remote"], { timeoutMs });
+		return parseNvmRemote(stdout);
+	}
+	if (kind === "fnm") {
+		const { stdout } = await run(commandFor("fnm"), ["list-remote"], { timeoutMs });
+		return parseNvmRemote(stdout);
+	}
+	if (kind === "volta") return [];
+	if (kind === "pyenv" || kind === "pyenv-win") {
+		const { stdout } = await run(commandFor(kind), ["install", "-l"], { timeoutMs });
+		return parsePyenvRemote(stdout);
+	}
+	if (kind === "sdkman") {
+		const { stdout } = await run(commandFor("sdkman"), ["list", "java"], { timeoutMs });
+		return parseSdkmanRemote(stdout);
+	}
+	if (kind === "gvm") {
+		const { stdout } = await run(commandFor("gvm"), ["listall"], { timeoutMs });
+		return parseGvmRemote(stdout);
+	}
+	if (kind === "rustup") return [
+		"stable",
+		"beta",
+		"nightly"
+	];
+	return [];
+}
+/** Directory that holds one concrete version. */
+async function adapterVersionPath(kind, version, run) {
+	if (kind === "nvm") {
+		const root = await nvmRoot(run);
+		const windows = join(root, `v${version}`);
+		if (await exists$1(windows)) return windows;
+		return join(root, "versions", "node", `v${version}`);
+	}
+	if (kind === "fnm") return join(fnmRoot(), "node-versions", `v${version}`, "installation");
+	if (kind === "volta") {
+		const root = join(voltaRoot(), "tools", "image", "node");
+		const withoutV = join(root, version);
+		if (await exists$1(withoutV)) return withoutV;
+		return join(root, `v${version}`);
+	}
+	if (kind === "pyenv") return join(await pyenvRoot(run), "versions", version);
+	if (kind === "pyenv-win") return join(await pyenvWinRoot(run), "versions", version);
+	if (kind === "sdkman") return join(sdkmanRoot(), version);
+	if (kind === "gvm") return join(gvmRoot(), "gos", `go${version}`);
+	if (kind === "rustup") {
+		const home = await rustupHome(run);
+		const installed = await adapterInstalled("rustup", run);
+		return join(home, "toolchains", resolveToolchain(installed, version));
+	}
+	return version;
+}
+/** Install one version through the manager. */
+async function adapterInstall(kind, version, run, options) {
+	if (kind === "nvm") await run(commandFor("nvm"), ["install", version], options);
+	else if (kind === "fnm") await run(commandFor("fnm"), ["install", version], options);
+	else if (kind === "volta") await run(commandFor("volta"), ["install", `node@${version}`], options);
+	else if (kind === "pyenv") await run(commandFor("pyenv"), [
+		"install",
+		"-s",
+		version
+	], options);
+	else if (kind === "pyenv-win") await run(commandFor("pyenv-win"), [
+		"install",
+		"-s",
+		version
+	], options);
+	else if (kind === "sdkman") await run(commandFor("sdkman"), [
+		"install",
+		"java",
+		version
+	], options);
+	else if (kind === "gvm") await run(commandFor("gvm"), ["install", `go${version}`], options);
+	else if (kind === "rustup") await run(commandFor("rustup"), [
+		"toolchain",
+		"install",
+		version,
+		"--profile",
+		"minimal"
+	], options);
+	else throw new Error(`adapter ${kind} cannot install`);
+	return {
+		path: await adapterVersionPath(kind, version, run),
+		source: kind
+	};
+}
+/** Remove one version through the manager. */
+async function adapterRemove(kind, version, run, timeoutMs) {
+	if (kind === "nvm") await run(commandFor("nvm"), ["uninstall", version], { timeoutMs });
+	else if (kind === "fnm") await run(commandFor("fnm"), ["uninstall", version], { timeoutMs });
+	else if (kind === "volta") await removeTree(await adapterVersionPath("volta", version, run));
+	else if (kind === "pyenv") await run(commandFor("pyenv"), [
+		"uninstall",
+		"-f",
+		version
+	], { timeoutMs });
+	else if (kind === "pyenv-win") await run(commandFor("pyenv-win"), [
+		"uninstall",
+		"-f",
+		version
+	], { timeoutMs });
+	else if (kind === "sdkman") await run(commandFor("sdkman"), [
+		"uninstall",
+		"java",
+		version
+	], { timeoutMs });
+	else if (kind === "gvm") await run(commandFor("gvm"), ["uninstall", `go${version}`], { timeoutMs });
+	else if (kind === "rustup") await run(commandFor("rustup"), [
+		"toolchain",
+		"uninstall",
+		version
+	], { timeoutMs });
+	else throw new Error(`adapter ${kind} cannot remove`);
+}
+/** Extra variables a manager needs in addition to PATH and its home variable. */
+function adapterEnvPatch(kind, version) {
+	if (kind === "pyenv") return { PYENV_VERSION: version };
+	if (kind === "pyenv-win") return {
+		PYENV_VERSION: version,
+		PYENV_ROOT: dirname(pyenvWinRootSync())
+	};
+	if (kind === "fnm") return { FNM_DIR: fnmRoot() };
+	if (kind === "volta") return { VOLTA_HOME: voltaRoot() };
+	if (kind === "sdkman") return { SDKMAN_CANDIDATES_DIR: join(sdkmanRoot(), "..") };
+	if (kind === "gvm") return { GVM_ROOT: gvmRoot() };
+	if (kind === "rustup") return {
+		RUSTUP_TOOLCHAIN: version,
+		CARGO_HOME: process.env.CARGO_HOME?.trim() || join(homedir(), ".cargo")
+	};
+	return {};
+}
+/** Executable subdirectory relative to the version directory. */
+function adapterBinSubdir(kind, platform = process.platform) {
+	if (kind === "nvm" || kind === "fnm" || kind === "volta") return platform === "win32" ? "" : "bin";
+	if (kind === "pyenv") return "bin";
+	if (kind === "pyenv-win") return platform === "win32" ? "" : "bin";
+	if (kind === "sdkman") return "bin";
+	if (kind === "gvm") return "bin";
+	if (kind === "rustup") return "bin";
+	return "";
+}
+// src/service-config.ts
+var service_config_exports = /* @__PURE__ */ __exportAll({
+	adapter: () => adapter,
+	addInstallRoot: () => addInstallRoot,
+	addRuntime: () => addRuntime,
+	allSpecs: () => allSpecs,
+	chosen: () => chosen,
+	configureRuntime: () => configureRuntime,
+	isSelected: () => isSelected,
+	list: () => list,
+	preferredAdapters: () => preferredAdapters,
+	removeInstallRoot: () => removeInstallRoot,
+	removeRuntime: () => removeRuntime,
+	root: () => root,
+	select: () => select,
+	setInstallRoot: () => setInstallRoot,
+	spec: () => spec
+});
+function preferredAdapters(host, spec) {
+	if (spec.id === "node") return [
+		"nvm",
+		"fnm",
+		"volta"
+	];
+	if (spec.id === "java") return ["sdkman"];
+	if (spec.id === "python") return ["pyenv", "pyenv-win"];
+	if (spec.id === "go") return ["gvm"];
+	if (spec.id === "rust") return ["rustup"];
+	return ["native"];
+}
+async function adapter(host, spec) {
+	const configured = spec.adapter ?? "auto";
+	if (configured !== "auto") return configured;
+	const cached = host.adapterCache.get(spec.id);
+	if (cached) return cached;
+	const resolved = (async () => {
+		for (const preferred of host.preferredAdapters(spec)) {
+			if (preferred === "native") return "native";
+			if (await adapterAvailable(preferred, host.runCommand)) return preferred;
+		}
+		return "native";
+	})();
+	host.adapterCache.set(spec.id, resolved);
+	return resolved;
+}
+async function root(host, spec) {
+	const kind = await host.adapter(spec);
+	if (kind === "native") return spec.root;
+	const cached = host.rootCache.get(kind);
+	if (cached) return cached;
+	const resolved = adapterRoot(kind, host.runCommand);
+	host.rootCache.set(kind, resolved);
+	return resolved;
+}
+async function list(host) {
+	await host.loaded;
+	const rows = [];
+	const [sysValues, userValues] = await Promise.all([host.readOsScopeValues("sys"), host.readOsScopeValues("user")]);
+	const osValues = {
+		sys: sysValues,
+		user: userValues
+	};
+	for (const base of host.allSpecs()) {
+		const spec = host.spec(base.id);
+		const installed = await host.installedVersions(spec);
+		const adapter = await host.adapter(spec);
+		const root = await host.root(spec);
+		const nativeRoot = resolve(spec.root);
+		const nativeInstalled = [...(await host.nativeLocations(spec)).keys()].sort((a, b) => compareVersions(b, a));
+		const builtin = host.specs.find((item) => item.id === base.id);
+		rows.push({
+			...spec,
+			adapter,
+			adapterSetting: spec.adapter ?? "auto",
+			defaultAdapter: builtin?.adapter,
+			adapterOverride: host.doc.adapterOverrides?.[spec.id],
+			root,
+			nativeRoot,
+			...adapter === "native" ? {} : { adapterRoot: resolve(root) },
+			nativeInstalled,
+			defaultRoot: builtin?.root,
+			rootOverride: host.doc.rootOverrides?.[spec.id],
+			defaultEnvKey: builtin?.envKey,
+			envKeyOverride: host.doc.envKeyOverrides?.[spec.id],
+			extraRoots: host.doc.extraRoots?.[spec.id] ?? [],
+			installed,
+			active: await host.active(spec, osValues),
+			locked: host.doc.locks?.[spec.id],
+			selected: host.isSelected(spec.id),
+			custom: (host.doc.custom ?? []).some((item) => item.id === spec.id),
+			sources: host.sourceViews(spec)
+		});
+	}
+	return rows;
+}
+function allSpecs(host) {
+	return [...host.specs, ...host.doc.custom ?? []];
+}
+function isSelected(host, id) {
+	return host.doc.selected === void 0 || host.doc.selected.includes(id);
+}
+async function chosen(host) {
+	await host.loaded;
+	return host.doc.selected === void 0 ? host.allSpecs().map((item) => item.id) : [...host.doc.selected];
+}
+async function select(host, ids) {
+	await host.loaded;
+	const known = new Set(host.allSpecs().map((item) => item.id));
+	const next = [...new Set(ids.map((id) => id.trim()).filter(Boolean))];
+	for (const id of next) if (!known.has(id)) throw new EnvError(ErrorCode.versionNotFound, `unknown runtime: ${id}`);
+	host.doc.selected = next;
+	await host.saveDoc();
+	return host.list();
+}
+function spec(host, id) {
+	const found = host.allSpecs().find((item) => item.id === id);
+	if (!found) throw new EnvError(ErrorCode.versionNotFound, `unknown runtime: ${id}`);
+	const builtin = host.specs.some((item) => item.id === id);
+	const override = builtin ? host.doc.rootOverrides?.[id] : void 0;
+	const envKeyOverride = builtin ? host.doc.envKeyOverrides?.[id] : void 0;
+	const adapterOverride = builtin ? host.doc.adapterOverrides?.[id] : void 0;
+	const extra = builtin ? host.doc.extraRoots?.[id] ?? [] : [];
+	let merged = {
+		...found,
+		installRoots: [.../* @__PURE__ */ new Set([...found.installRoots ?? [], ...extra])]
+	};
+	if (override) merged = {
+		...merged,
+		root: override
+	};
+	if (envKeyOverride) merged = {
+		...merged,
+		envKey: envKeyOverride
+	};
+	if (adapterOverride) merged = {
+		...merged,
+		adapter: adapterOverride
+	};
+	return merged;
+}
+async function configureRuntime(host, id, patch) {
+	await host.loaded;
+	const base = host.specs.find((item) => item.id === id);
+	if (!base) throw new EnvError(ErrorCode.valueInvalid, `${id} is a custom runtime; edit its fields with runtime_add`);
+	const current = host.spec(id);
+	let nextAdapterSetting = current.adapter ?? "auto";
+	if ("adapter" in patch) {
+		const raw = patch.adapter?.trim() || "";
+		if (!raw) nextAdapterSetting = base.adapter ?? "auto";
+		else if (!ADAPTER_KINDS.includes(raw)) throw new EnvError(ErrorCode.valueInvalid, `invalid adapter: ${raw}`);
+		else nextAdapterSetting = raw;
+	}
+	let nextEnvKey = current.envKey;
+	if ("envKey" in patch) {
+		const raw = patch.envKey?.trim() || "";
+		if (!raw) nextEnvKey = base.envKey;
+		else {
+			if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(raw) || raw.toUpperCase() === "PATH") throw new EnvError(ErrorCode.valueInvalid, `invalid envKey: ${raw}`);
+			const normalized = WINDOWS ? raw.toLowerCase() : raw;
+			if (host.allSpecs().some((other) => {
+				if (other.id === id) return false;
+				const otherSpec = host.spec(other.id);
+				return [otherSpec.envKey, ...(otherSpec.env ?? []).map((item) => item.key)].some((key) => (WINDOWS ? key.toLowerCase() : key) === normalized);
+			})) throw new EnvError(ErrorCode.valueInvalid, `envKey conflicts with another runtime variable: ${raw}`);
+			nextEnvKey = raw;
+		}
+	}
+	let nextRootOverride = host.doc.rootOverrides?.[id];
+	if ("root" in patch) {
+		const raw = patch.root?.trim() || "";
+		if (!raw) nextRootOverride = void 0;
+		else nextRootOverride = resolve(raw);
+	}
+	const candidate = {
+		...current,
+		root: nextRootOverride ?? base.root,
+		envKey: nextEnvKey,
+		adapter: nextAdapterSetting
+	};
+	host.adapterCache.delete(id);
+	const resolved = await host.adapter(candidate);
+	host.adapterCache.delete(id);
+	if (resolved !== "native") {
+		if ("root" in patch && patch.root?.trim()) throw new EnvError(ErrorCode.valueInvalid, `${id} is managed by ${resolved}; its install root belongs to that version manager`);
+		nextRootOverride = void 0;
+	}
+	if ("root" in patch || resolved !== "native") {
+		if (!nextRootOverride || resolve(nextRootOverride) === resolve(base.root)) {
+			if (host.doc.rootOverrides) delete host.doc.rootOverrides[id];
+		} else host.doc.rootOverrides = {
+			...host.doc.rootOverrides,
+			[id]: nextRootOverride
+		};
+	}
+	if (nextEnvKey === base.envKey) {
+		if (host.doc.envKeyOverrides) delete host.doc.envKeyOverrides[id];
+	} else host.doc.envKeyOverrides = {
+		...host.doc.envKeyOverrides,
+		[id]: nextEnvKey
+	};
+	if (nextAdapterSetting === (base.adapter ?? "auto")) {
+		if (host.doc.adapterOverrides) delete host.doc.adapterOverrides[id];
+	} else host.doc.adapterOverrides = {
+		...host.doc.adapterOverrides,
+		[id]: nextAdapterSetting
+	};
+	for (const key of [
+		"rootOverrides",
+		"envKeyOverrides",
+		"adapterOverrides"
+	]) {
+		const map = host.doc[key];
+		if (map && Object.keys(map).length === 0) delete host.doc[key];
+	}
+	await host.saveDoc();
+	host.invalidateRuntime(id);
+	return (await host.list()).find((row) => row.id === id);
+}
+async function setInstallRoot(host, id, root) {
+	return host.configureRuntime(id, { root });
+}
+async function addInstallRoot(host, id, root) {
+	await host.loaded;
+	if (!host.specs.find((item) => item.id === id)) throw new EnvError(ErrorCode.valueInvalid, `${id} is a custom runtime; edit its install roots with runtime_add`);
+	const spec = host.spec(id);
+	const raw = root.trim();
+	if (!raw) throw new EnvError(ErrorCode.valueInvalid, "install root cannot be empty");
+	const target = resolve(raw);
+	if ([...spec.installRoots ?? [], spec.root].map((item) => resolve(item)).some((item) => item === target)) throw new EnvError(ErrorCode.valueInvalid, `${target} is already an install root`);
+	const current = host.doc.extraRoots?.[id] ?? [];
+	if (current.length >= 8) throw new EnvError(ErrorCode.valueInvalid, "at most 8 extra install roots are allowed");
+	host.doc.extraRoots = {
+		...host.doc.extraRoots,
+		[id]: [...current, target]
+	};
+	await host.saveDoc();
+	host.invalidateRuntime(id);
+	return (await host.list()).find((row) => row.id === id);
+}
+async function removeInstallRoot(host, id, root) {
+	await host.loaded;
+	const raw = root.trim();
+	if (!raw) throw new EnvError(ErrorCode.valueInvalid, "install root cannot be empty");
+	const target = resolve(raw);
+	const current = host.doc.extraRoots?.[id] ?? [];
+	const next = current.filter((item) => resolve(item) !== target);
+	if (next.length === current.length) throw new EnvError(ErrorCode.valueInvalid, `${target} is not a user-added install root`);
+	if (next.length > 0) host.doc.extraRoots = {
+		...host.doc.extraRoots,
+		[id]: next
+	};
+	else if (host.doc.extraRoots) delete host.doc.extraRoots[id];
+	await host.saveDoc();
+	host.invalidateRuntime(id);
+	return (await host.list()).find((row) => row.id === id);
+}
+async function addRuntime(host, spec) {
+	await host.loaded;
+	if (!spec.id || !/^[a-z][a-z0-9_-]*$/u.test(spec.id)) throw new EnvError(ErrorCode.valueInvalid, `invalid runtime id: ${spec.id}`);
+	if (host.specs.some((item) => item.id === spec.id)) throw new EnvError(ErrorCode.valueInvalid, `${spec.id} is a built-in runtime`);
+	if (!spec.envKey || !spec.root || !spec.exe) throw new EnvError(ErrorCode.valueInvalid, "envKey, root and exe are required");
+	if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(spec.envKey) || spec.envKey.toUpperCase() === "PATH") throw new EnvError(ErrorCode.valueInvalid, `invalid envKey: ${spec.envKey}`);
+	const seenEnv = /* @__PURE__ */ new Set();
+	for (const item of spec.env ?? []) {
+		const key = item.key.trim();
+		if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(key)) throw new EnvError(ErrorCode.valueInvalid, `invalid auxiliary env key: ${item.key}`);
+		if (key.toUpperCase() === "PATH" || key === spec.envKey) throw new EnvError(ErrorCode.valueInvalid, `auxiliary env key conflicts with a reserved variable: ${key}`);
+		const normalized = WINDOWS ? key.toLowerCase() : key;
+		if (seenEnv.has(normalized)) throw new EnvError(ErrorCode.valueInvalid, `duplicate auxiliary env key: ${key}`);
+		seenEnv.add(normalized);
+	}
+	if (!Array.isArray(spec.versionArgs) || spec.versionArgs.length === 0) throw new EnvError(ErrorCode.valueInvalid, "versionArgs must not be empty");
+	host.doc.custom = [...(host.doc.custom ?? []).filter((item) => item.id !== spec.id), spec];
+	if (host.doc.rootOverrides) delete host.doc.rootOverrides[spec.id];
+	if (host.doc.envKeyOverrides) delete host.doc.envKeyOverrides[spec.id];
+	if (host.doc.adapterOverrides) delete host.doc.adapterOverrides[spec.id];
+	if (host.doc.extraRoots) delete host.doc.extraRoots[spec.id];
+	await host.saveDoc();
+	host.invalidateRuntime(spec.id);
+	host.sourceIndex.invalidate(spec.id);
+	const adapter = await host.adapter(spec);
+	const root = await host.root(spec);
+	return {
+		...spec,
+		adapter,
+		adapterSetting: spec.adapter ?? "auto",
+		adapterOverride: host.doc.adapterOverrides?.[spec.id],
+		root,
+		nativeRoot: resolve(spec.root),
+		...adapter === "native" ? {} : { adapterRoot: resolve(root) },
+		nativeInstalled: [...(await host.nativeLocations(spec)).keys()].sort((a, b) => compareVersions(b, a)),
+		rootOverride: host.doc.rootOverrides?.[spec.id],
+		envKeyOverride: host.doc.envKeyOverrides?.[spec.id],
+		extraRoots: host.doc.extraRoots?.[spec.id] ?? [],
+		installed: await host.installedVersions(spec),
+		active: await host.active(spec),
+		locked: host.doc.locks?.[spec.id],
+		selected: host.isSelected(spec.id),
+		custom: true,
+		sources: host.sourceViews(spec)
+	};
+}
+async function removeRuntime(host, id, options = {}) {
+	await host.loaded;
+	if (host.specs.some((item) => item.id === id)) throw new EnvError(ErrorCode.valueInvalid, `${id} is a built-in runtime`);
+	const spec = host.spec(id);
+	const installed = await host.installedVersions(spec).catch(() => []);
+	if (installed.length > 0 && options.force !== true) throw new EnvError(ErrorCode.stateInconsistent, `${id} still has ${installed.length} installed version(s); pass force to forget it`);
+	host.doc.custom = (host.doc.custom ?? []).filter((item) => item.id !== id);
+	if (host.doc.locks) delete host.doc.locks[id];
+	if (host.doc.installs) delete host.doc.installs[id];
+	if (host.doc.rootOverrides) delete host.doc.rootOverrides[id];
+	if (host.doc.envKeyOverrides) delete host.doc.envKeyOverrides[id];
+	if (host.doc.adapterOverrides) delete host.doc.adapterOverrides[id];
+	if (host.doc.extraRoots) delete host.doc.extraRoots[id];
+	delete host.doc.sources[id];
+	host.sourceIndex.forgetSequences(id);
+	await host.saveDoc();
+	host.invalidateRuntime(id);
+	host.sourceIndex.invalidate(id);
+	host.emit("runtime/removed-family", { runtimeId: id });
+	return {
+		runtimeId: id,
+		removed: true
+	};
+}
+// src/source-validation.ts
+/**
+* Validate and normalize one user-supplied custom source before it is persisted.
+* Built-in source ids are rejected because those must be overridden in Config.
+* Signature key material and keyring structure keep the established
+* `E_SIGNATURE_INVALID` contract: a bad trust root is a configuration error,
+* not a generic value error.
+*/
+function normalizeSourceInput(runtimeId, source, builtinSources) {
+	let parsedUrl;
+	try {
+		parsedUrl = new URL(source.url);
+	} catch {
+		parsedUrl = void 0;
+	}
+	if (!parsedUrl || parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") throw new EnvError(ErrorCode.valueInvalid, "source URL must use http or https");
+	if (!isSourceFormat(source.format)) throw new EnvError(ErrorCode.valueInvalid, `unsupported source format: ${String(source.format)}; expected ${SOURCE_FORMATS.join(", ")}`);
+	if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(source.id)) throw new EnvError(ErrorCode.valueInvalid, "source id must be 1-64 letters, digits, dots, underscores or dashes");
+	const priority = source.priority ?? 0;
+	if (!Number.isFinite(priority)) throw new EnvError(ErrorCode.valueInvalid, "source priority must be a finite number");
+	const checksumPolicy = source.checksumPolicy ?? "inherit";
+	if (![
+		"inherit",
+		"off",
+		"warn",
+		"require"
+	].includes(checksumPolicy)) throw new EnvError(ErrorCode.valueInvalid, `unsupported checksum policy: ${String(checksumPolicy)}; expected inherit, off, warn or require`);
+	if (builtinSources.some((item) => item.id === source.id)) throw new EnvError(ErrorCode.valueInvalid, `source ${source.id} is built into ${runtimeId}; override it in Config`);
+	if (source.signature || source.indexSignature) {
+		if ((source.signature?.format ?? "raw") === "manifest") throw new EnvError(ErrorCode.valueInvalid, "manifest signature format is only supported for indexSignature");
+		for (const signature of [source.signature, source.indexSignature]) {
+			if (!signature) continue;
+			if (!SOURCE_SIGNATURE_ALGORITHMS.includes(signature.algorithm)) throw new EnvError(ErrorCode.valueInvalid, `unsupported signature algorithm: ${String(signature.algorithm)}`);
+			const format = signature.format ?? "raw";
+			if (!SOURCE_SIGNATURE_FORMATS.includes(format)) throw new EnvError(ErrorCode.valueInvalid, `unsupported signature format: ${String(format)}`);
+			if (signature.algorithm === "gpg") {
+				if (signature !== source.signature) throw new EnvError(ErrorCode.valueInvalid, "gpg signatures are only supported for archive signatures, not indexSignature");
+				if (format !== "raw") throw new EnvError(ErrorCode.valueInvalid, "gpg signatures must use the raw format");
+				if (signature.threshold !== void 0 && signature.threshold > 1) throw new EnvError(ErrorCode.valueInvalid, "gpg signatures do not support a threshold above 1");
+				if (!signature.gpgKeyring?.trim()) throw new EnvError(ErrorCode.signatureInvalid, "gpg signature requires a gpgKeyring");
+				signatureUrlFor(signature, "https://example.test/archive");
+				continue;
+			}
+			if (signature.maxValidityMs !== void 0) {
+				if (signature !== source.indexSignature || format !== "manifest") throw new EnvError(ErrorCode.valueInvalid, "maxValidityMs is only valid for a manifest index signature");
+				if (!Number.isSafeInteger(signature.maxValidityMs) || signature.maxValidityMs < 0) throw new EnvError(ErrorCode.valueInvalid, "maxValidityMs must be a non-negative safe integer");
+			}
+			const threshold = signature.threshold ?? 1;
+			if (!Number.isInteger(threshold) || threshold < 1 || threshold > 8) throw new EnvError(ErrorCode.signatureInvalid, `threshold must be an integer between 1 and 8`);
+			if (threshold > 1 && format !== "raw") throw new EnvError(ErrorCode.signatureInvalid, "threshold above 1 is only valid for raw Ed25519 signatures");
+			const parsedKeys = signatureKeyList(signature);
+			if (parsedKeys.every((key) => key.revoked)) throw new EnvError(ErrorCode.signatureInvalid, "all signature keys are revoked");
+			if (threshold > parsedKeys.length) throw new EnvError(ErrorCode.signatureInvalid, `threshold ${threshold} exceeds the ${parsedKeys.length} configured keys`);
+			signatureUrlFor(signature, "https://example.test/archive");
+		}
+	}
+	return {
+		...source,
+		priority,
+		checksumPolicy,
+		...source.signature ? { signature: {
+			...source.signature,
+			format: source.signature.format ?? "raw"
+		} } : {},
+		...source.indexSignature ? { indexSignature: {
+			...source.indexSignature,
+			format: source.indexSignature.format ?? "raw"
+		} } : {}
+	};
+}
+// src/service-sources.ts
+var service_sources_exports = /* @__PURE__ */ __exportAll({
+	addSource: () => addSource,
+	binaryPath: () => binaryPath,
+	canonicalVersion: () => canonicalVersion,
+	installedVersions: () => installedVersions,
+	invalidateRuntime: () => invalidateRuntime,
+	metrics: () => metrics,
+	metricsAudit: () => metricsAudit,
+	nativeLocations: () => nativeLocations,
+	removeSource: () => removeSource,
+	sourceViews: () => sourceViews,
+	sources: () => sources,
+	sourcesFor: () => sourcesFor,
+	testSources: () => testSources,
+	versionOfSegment: () => versionOfSegment,
+	versionPath: () => versionPath
+});
+function sourcesFor(host, spec) {
+	return [...spec.sources, ...host.doc.sources[spec.id] ?? []];
+}
+function sourceViews(host, spec) {
+	return [...spec.sources.map((source) => {
+		const health = host.sourceIndex.healthByKey(host.sourceIndex.key(spec.id, source));
+		return {
+			...source,
+			builtin: true,
+			health,
+			score: host.sourceIndex.score(source, health)
+		};
+	}), ...(host.doc.sources[spec.id] ?? []).map((source) => {
+		const health = host.sourceIndex.healthByKey(host.sourceIndex.key(spec.id, source));
+		return {
+			...source,
+			builtin: false,
+			health,
+			score: host.sourceIndex.score(source, health)
+		};
+	})];
+}
+function metrics(_host) {
+	return metricsSnapshot();
+}
+function metricsAudit(_host) {
+	return metricsAuditRows();
+}
+async function sources(host, runtimeId) {
+	await host.loaded;
+	return host.sourceViews(host.spec(runtimeId));
+}
+async function nativeLocations(host, spec, force = false) {
+	const cached = host.locationCache.get(spec.id);
+	if (!force && cached && Date.now() - cached.at < host.config.runtimeCacheMs) return cached.locations;
+	const found = /* @__PURE__ */ new Map();
+	const roots = [...new Set([spec.root, ...spec.installRoots ?? []].map((item) => resolve(item)))];
+	for (const root of roots) {
+		let entries;
+		try {
+			entries = await readdir(root, { withFileTypes: true });
+		} catch {
+			continue;
+		}
+		for (const entry of entries) {
+			if (!entry.isDirectory()) continue;
+			const dir = join(root, entry.name);
+			const binary = join(dir, spec.binSubdir, spec.exe);
+			if (!await host.exists(binary)) continue;
+			const named = parseVersion(entry.name);
+			let version = named;
+			let rank = named ? 0 : 3;
+			if (!version && spec.probeUnknown === true) {
+				const raw = await host.tryVersion(binary, spec.versionArgs, spec.probeHidden !== false);
+				const probed = raw ? parseVersion(raw) : void 0;
+				if (probed) {
+					version = probed;
+					rank = 1;
+				}
+			}
+			if (!version) {
+				const fromName = parseVersionName(entry.name, spec.id);
+				if (!fromName) continue;
+				version = fromName;
+				rank = 2;
+			}
+			const existing = found.get(version);
+			if (!existing || rank < existing.rank) found.set(version, {
+				dir,
+				rank
+			});
+		}
+	}
+	const locations = new Map([...found].map(([version, entry]) => [version, entry.dir]));
+	host.locationCache.set(spec.id, {
+		at: Date.now(),
+		locations
+	});
+	return locations;
+}
+async function installedVersions(host, spec, force = false) {
+	const cached = host.installedCache.get(spec.id);
+	if (!force && cached && Date.now() - cached.at < host.config.runtimeCacheMs) return [...cached.versions];
+	const kind = await host.adapter(spec);
+	const native = [...(await host.nativeLocations(spec, force)).keys()];
+	let versions = native;
+	if (kind !== "native") try {
+		versions = [.../* @__PURE__ */ new Set([...await adapterInstalled(kind, host.runCommand), ...native])];
+	} catch {
+		versions = native;
+	}
+	versions = [...versions].sort((a, b) => compareVersions(b, a));
+	host.installedCache.set(spec.id, {
+		at: Date.now(),
+		versions
+	});
+	return [...versions];
+}
+function invalidateRuntime(host, id) {
+	host.installedCache.delete(id);
+	host.locationCache.delete(id);
+	host.adapterCache.delete(id);
+	host.rootCache.delete(id);
+	for (const key of host.versionPathCache.keys()) if (key.startsWith(`${id}@`)) host.versionPathCache.delete(key);
+}
+async function canonicalVersion(host, spec, version) {
+	const installed = await host.installedVersions(spec);
+	return installed.find((item) => item === version) ?? installed.find((item) => item.startsWith(`${version}.`)) ?? installed.find((item) => item.startsWith(`${version}-`)) ?? version;
+}
+async function versionPath(host, spec, version) {
+	const cacheKey = `${spec.id}@${version}`;
+	const cached = host.versionPathCache.get(cacheKey);
+	if (cached) return cached;
+	const kind = await host.adapter(spec);
+	const path = (await host.nativeLocations(spec)).get(version) ?? (kind === "native" ? join(spec.root, version) : await adapterVersionPath(kind, version, host.runCommand));
+	host.versionPathCache.set(cacheKey, path);
+	return path;
+}
+async function binaryPath(host, spec, version) {
+	const kind = await host.adapter(spec);
+	const dir = await host.versionPath(spec, version);
+	const native = (await host.nativeLocations(spec)).get(version);
+	const binSubdir = kind === "native" || native !== void 0 && resolve(native) === resolve(dir) ? spec.binSubdir : adapterBinSubdir(kind);
+	return join(dir, binSubdir, spec.exe);
+}
+function versionOfSegment(host, segment) {
+	const parts = segment.split(/[\\/]/).filter(Boolean);
+	const base = parts.pop() ?? segment;
+	const parent = parts.pop();
+	return parseVersion(base) ?? (parent ? parseVersion(parent) : void 0) ?? base;
+}
+async function addSource(host, runtimeId, source) {
+	await host.loaded;
+	const next = normalizeSourceInput(runtimeId, source, host.spec(runtimeId).sources);
+	const userSources = host.doc.sources[runtimeId] ?? [];
+	host.doc.sources[runtimeId] = [...userSources.filter((item) => item.id !== source.id), next];
+	await host.saveDoc();
+	host.sourceIndex.invalidate(runtimeId);
+	host.emit("runtime/source-added", {
+		runtimeId,
+		source: next
+	});
+	return next;
+}
+async function removeSource(host, runtimeId, sourceId) {
+	await host.loaded;
+	if (host.spec(runtimeId).sources.some((item) => item.id === sourceId)) throw new EnvError(ErrorCode.valueInvalid, `source ${sourceId} is built into ${runtimeId}; change it in Config`);
+	const current = host.doc.sources[runtimeId] ?? [];
+	const next = current.filter((item) => item.id !== sourceId);
+	if (next.length === current.length) throw new EnvError(ErrorCode.valueInvalid, `source ${sourceId} not found for ${runtimeId}`);
+	if (next.length > 0) host.doc.sources[runtimeId] = next;
+	else delete host.doc.sources[runtimeId];
+	host.sourceIndex.forgetSequences(runtimeId, sourceId);
+	await host.saveDoc();
+	host.sourceIndex.invalidate(runtimeId);
+	host.emit("runtime/source-removed", {
+		runtimeId,
+		sourceId
+	});
+	return {
+		runtimeId,
+		sourceId,
+		removed: true
+	};
+}
+async function testSources(host, runtimeId, sourceId) {
+	await host.loaded;
+	const spec = host.spec(runtimeId);
+	const sources = host.sourcesFor(spec).filter((item) => !sourceId || item.id === sourceId);
+	const rows = [];
+	for (const source of sources) rows.push(await host.sourceIndex.probe(runtimeId, source));
+	return rows;
+}
+// src/version-files-parsers.ts
 /** Runtime id aliases used by asdf/mise-style files. */
 const TOOL_ALIASES = {
 	node: "node",
@@ -4730,6 +4543,29 @@ function parseLines(file, format, text, runtimeId) {
 		warnings
 	};
 }
+// src/version-files.ts
+/**
+* Read-only import of ecosystem version files.
+*
+* The parser never writes the source files. It maps common version pins
+* (`.nvmrc`, `.python-version`, `.tool-versions`, `global.json`, ...) to the
+* runtime families this plugin manages, so a project can be inspected before
+* any scope is changed.
+*/
+/** File formats understood by the importer. */
+const VERSION_FILE_FORMATS = [
+	"nvm",
+	"node-version",
+	"python-version",
+	"ruby-version",
+	"mise",
+	"tool-versions",
+	"rust-toolchain",
+	"global-json",
+	"sdkman",
+	"java-version",
+	"package-json"
+];
 /** Parse a single version file. */
 function parseVersionFile(file, format, text) {
 	return parseVersionFileText(file, format, text.replace(/^\uFEFF/u, ""));
@@ -4988,6 +4824,2857 @@ async function scanVersionFiles(root) {
 	result.warnings.unshift(...skipped);
 	return result;
 }
+// src/service-versions.ts
+var service_versions_exports = /* @__PURE__ */ __exportAll({
+	active: () => active,
+	applyVersionFiles: () => applyVersionFiles,
+	previewVersionFiles: () => previewVersionFiles,
+	versions: () => versions
+});
+async function active(host, spec, preloaded) {
+	if (preloaded) for (const osScope of ["sys", "user"]) {
+		const values = preloaded[osScope];
+		if (values) {
+			const fromOs = await host.versionFromEnvValues(spec, values);
+			if (fromOs) return fromOs;
+		}
+	}
+	else for (const osScope of ["sys", "user"]) {
+		const fromOs = await host.readOsVersion(spec, osScope);
+		if (fromOs) return fromOs;
+	}
+	const core = host.core();
+	for (const scope of [
+		"project",
+		"session",
+		"profile",
+		"dshGlobal",
+		"sys",
+		"user"
+	]) try {
+		const managed = (await core.ledger(scope)).managed[spec.id];
+		if (managed) return host.versionOfSegment(managed);
+	} catch {}
+}
+async function versions(host, id, options = {}) {
+	await host.loaded;
+	const spec = host.spec(id);
+	const kind = await host.adapter(spec);
+	const installed = new Set(await host.installedVersions(spec));
+	const active = await host.active(spec);
+	const root = resolve(spec.root);
+	const adapterRoot = kind === "native" ? root : resolve(await host.root(spec));
+	const internalPath = (target) => {
+		const normalized = resolve(target);
+		return [root, adapterRoot].some((base) => normalized === base || normalized.startsWith(`${base}${sep}`));
+	};
+	const rows = /* @__PURE__ */ new Map();
+	for (const version of installed) {
+		const path = await host.versionPath(spec, version);
+		rows.set(version, {
+			version,
+			display: version.includes(".") ? `v${version}` : version,
+			installed: true,
+			path,
+			external: !internalPath(path),
+			active: active === version
+		});
+	}
+	let warning;
+	if (!host.config.offline) {
+		if (kind === "pyenv" || kind === "pyenv-win" || kind === "rustup" || kind === "sdkman" || kind === "gvm" || kind === "fnm") try {
+			for (const version of await adapterRemote(kind, host.runCommand, host.config.indexTimeoutMs)) {
+				if (rows.has(version)) continue;
+				rows.set(version, {
+					version,
+					display: version.includes(".") ? `v${version}` : version,
+					installed: false,
+					active: active === version
+				});
+			}
+		} catch (error) {
+			warning = error.message;
+		}
+		else {
+			const sources = host.sourcesFor(spec);
+			if (sources.length === 0) warning = `no source configured for ${id}; showing installed versions only`;
+			else {
+				const ranked = sources.map((source) => ({
+					source,
+					score: host.sourceIndex.score(source, host.sourceIndex.healthByKey(host.sourceIndex.key(id, source)))
+				})).sort((left, right) => right.score - left.score);
+				const results = await Promise.allSettled(ranked.map(({ source }) => host.sourceIndex.indexFor(id, source, void 0, options.force === true)));
+				for (const [index, result] of results.entries()) {
+					const source = ranked[index].source;
+					if (result.status === "rejected") {
+						warning ??= result.reason.message;
+						continue;
+					}
+					const health = host.sourceIndex.healthByKey(host.sourceIndex.key(id, source));
+					if (health?.stale) warning ??= `索引 ${source.id} 离线，使用缓存：${health.error ?? "unknown"}`;
+					for (const entry of result.value) {
+						const existing = rows.get(entry.version);
+						if (existing?.url) continue;
+						rows.set(entry.version, {
+							version: entry.version,
+							display: `v${entry.version}`,
+							url: entry.url,
+							sha256: entry.sha256,
+							sha512: entry.sha512,
+							size: entry.size,
+							installed: existing?.installed ?? false,
+							path: existing?.path,
+							external: existing?.external,
+							active: active === entry.version,
+							sourceId: source.id,
+							lts: entry.lts ?? existing?.lts,
+							channel: entry.channel ?? existing?.channel
+						});
+					}
+				}
+			}
+		}
+	}
+	const stableOnly = options.prerelease !== true;
+	const rowsOut = [...rows.values()].filter((row) => row.installed || !stableOnly || !row.version.includes("-"));
+	const nativeInstalled = [...(await host.nativeLocations(spec)).keys()].sort((a, b) => compareVersions(b, a));
+	return {
+		versions: sortVersions(rowsOut),
+		warning,
+		adapter: kind,
+		root: adapterRoot,
+		nativeRoot: root,
+		...kind === "native" ? {} : { adapterRoot },
+		nativeInstalled
+	};
+}
+async function previewVersionFiles(host, cwd, scope = "project") {
+	await host.loaded;
+	const root = resolve(cwd);
+	let info;
+	try {
+		info = await stat(root);
+	} catch {
+		throw new EnvError(ErrorCode.valueInvalid, `project directory not found: ${cwd}`);
+	}
+	if (!info.isDirectory()) throw new EnvError(ErrorCode.valueInvalid, `project path is not a directory: ${cwd}`);
+	const scan = await scanVersionFiles(root);
+	const known = new Set(host.allSpecs().map((item) => item.id));
+	const rows = [];
+	for (const pin of scan.pins) {
+		if (!known.has(pin.runtimeId)) {
+			rows.push({
+				...pin,
+				installed: false,
+				action: "missing-runtime",
+				note: `未配置 ${pin.runtimeId} 运行时族`
+			});
+			continue;
+		}
+		const spec = host.spec(pin.runtimeId);
+		const installed = await host.installedVersions(spec);
+		const resolved = installed.find((version) => version === pin.requested) ?? selectVersion(installed.map((version) => ({ version })), pin.requested)?.row.version;
+		const current = await host.current(pin.runtimeId, scope).catch(() => void 0);
+		const action = pin.shadowed ? "shadowed" : !resolved ? pin.range ? "range-unmatched" : "install" : current === resolved ? "current" : "use";
+		rows.push({
+			...pin,
+			installed: resolved !== void 0,
+			resolved,
+			current,
+			action,
+			note: action === "install" ? `未安装 ${pin.requested}；先运行 runtime_install` : action === "range-unmatched" ? `兼容范围 ${pin.requested} 未匹配已安装版本；不会自动安装范围` : pin.shadowed ? "被更高优先级的文件覆盖" : void 0
+		});
+	}
+	return {
+		root,
+		scope,
+		files: scan.files,
+		pins: rows,
+		warnings: scan.warnings
+	};
+}
+async function applyVersionFiles(host, cwd, scope, options = {}) {
+	const preview = await host.previewVersionFiles(cwd, scope);
+	const applied = [];
+	const skipped = [];
+	if (options.apply !== true) return {
+		...preview,
+		applied,
+		skipped
+	};
+	const wanted = new Set((options.runtimes ?? []).map((id) => id.trim()).filter(Boolean));
+	const done = /* @__PURE__ */ new Set();
+	for (const row of preview.pins) {
+		if (done.has(row.runtimeId)) {
+			if (row.shadowed) skipped.push({
+				runtimeId: row.runtimeId,
+				requested: row.requested,
+				reason: "被更高优先级的文件覆盖"
+			});
+			continue;
+		}
+		done.add(row.runtimeId);
+		if (wanted.size > 0 && !wanted.has(row.runtimeId)) {
+			skipped.push({
+				runtimeId: row.runtimeId,
+				requested: row.requested,
+				reason: "未选择"
+			});
+			continue;
+		}
+		if (row.action === "current") {
+			skipped.push({
+				runtimeId: row.runtimeId,
+				requested: row.requested,
+				reason: "已是当前版本"
+			});
+			continue;
+		}
+		if (row.action !== "use" || !row.resolved) {
+			skipped.push({
+				runtimeId: row.runtimeId,
+				requested: row.requested,
+				reason: row.note ?? "不可应用"
+			});
+			continue;
+		}
+		try {
+			await host.use(row.runtimeId, row.resolved, scope, {
+				force: options.force,
+				actor: "tool:runtime_import"
+			});
+			applied.push({
+				runtimeId: row.runtimeId,
+				version: row.resolved,
+				scope
+			});
+		} catch (error) {
+			skipped.push({
+				runtimeId: row.runtimeId,
+				requested: row.requested,
+				reason: error.message
+			});
+		}
+	}
+	return {
+		...preview,
+		applied,
+		skipped
+	};
+}
+// src/service-updates.ts
+var service_updates_exports = /* @__PURE__ */ __exportAll({
+	checkUpdates: () => checkUpdates,
+	update: () => update,
+	updateOf: () => updateOf
+});
+async function checkUpdates(host, options = {}) {
+	await host.loaded;
+	const requested = [...new Set((options.runtimeIds ?? []).map((id) => id.trim()).filter(Boolean))];
+	const ids = requested.length ? requested : host.allSpecs().map((spec) => spec.id);
+	const collected = [];
+	const warnings = [];
+	let cursor = 0;
+	const limit = Math.max(1, Math.min(options.concurrency ?? 4, ids.length));
+	const worker = async () => {
+		while (cursor < ids.length) {
+			const index = cursor;
+			cursor += 1;
+			const id = ids[index];
+			try {
+				collected.push({
+					index,
+					row: await host.updateOf(id, options.prerelease === true)
+				});
+			} catch (error) {
+				const message = error.message;
+				warnings.push(`${id}: ${message}`);
+				collected.push({
+					index,
+					row: {
+						runtimeId: id,
+						displayName: id,
+						status: "unavailable",
+						currentSource: "none",
+						warning: message
+					}
+				});
+			}
+		}
+	};
+	await Promise.all(Array.from({ length: limit }, () => worker()));
+	const runtimes = collected.sort((left, right) => left.index - right.index).map((row) => row.row);
+	return {
+		checkedAt: (/* @__PURE__ */ new Date()).toISOString(),
+		runtimes,
+		warnings
+	};
+}
+async function update(host, id, options) {
+	await host.loaded;
+	const { versions, warning } = await host.versions(id, { prerelease: options.prerelease === true });
+	const installed = versions.filter((row) => row.installed).map((row) => row.version).sort((a, b) => compareVersions(b, a));
+	const current = await host.current(id, options.scope) ?? versions.find((row) => row.active)?.version ?? installed[0];
+	if (!current) throw new EnvError(ErrorCode.versionNotFound, `${id} has no current version; install and select a version before updating`);
+	const currentMajor = majorOf(current);
+	const sameMajorRow = versions.find((row) => majorOf(row.version) === currentMajor);
+	const latestSameMajor = sameMajorRow && compareVersions(sameMajorRow.version, current) > 0 ? sameMajorRow.version : current;
+	const latestRow = versions[0];
+	const nextMajor = latestRow && majorOf(latestRow.version) !== currentMajor ? latestRow.version : void 0;
+	const base = {
+		runtimeId: id,
+		scope: options.scope,
+		current,
+		latest: latestSameMajor
+	};
+	if (host.config.offline) return {
+		...base,
+		status: "unavailable",
+		warning: "offline mode skips remote indexes"
+	};
+	if (!latestRow || warning && !versions.some((row) => !row.installed)) return {
+		...base,
+		status: "unavailable",
+		warning: warning ?? "no version rows"
+	};
+	if (currentMajor === void 0) return {
+		...base,
+		status: "unavailable",
+		warning: `cannot parse a major version from ${current}`
+	};
+	const targetRow = options.allowMajor ? latestRow && compareVersions(latestRow.version, current) > 0 ? latestRow : void 0 : versions.find((row) => majorOf(row.version) === currentMajor && compareVersions(row.version, current) > 0);
+	if (!targetRow) return nextMajor ? {
+		...base,
+		status: "major-available",
+		nextMajor,
+		warning
+	} : {
+		...base,
+		status: "current",
+		warning
+	};
+	const target = targetRow.version;
+	const installedBefore = targetRow.installed === true;
+	const resultBase = {
+		...base,
+		status: options.apply === true ? "updated" : "preview",
+		target,
+		installed: installedBefore,
+		nextMajor,
+		warning
+	};
+	if (options.apply !== true) return resultBase;
+	const locked = host.doc.locks?.[id];
+	if (locked && locked !== target && options.force !== true) throw new EnvError(ErrorCode.versionLocked, `${id} is locked to ${locked}; update with force or unlock it first`);
+	if (!installedBefore) await host.install(id, target, options.sourceId, options.signal, options.onProgress);
+	const activation = await host.use(id, target, options.scope, {
+		force: options.force,
+		actor: "tool:runtime_update"
+	});
+	return {
+		...resultBase,
+		installed: true,
+		activation
+	};
+}
+async function updateOf(host, id, prerelease) {
+	const spec = host.spec(id);
+	const { versions, warning } = await host.versions(id, { prerelease });
+	const active = versions.find((row) => row.active)?.version;
+	const installed = versions.filter((row) => row.installed).map((row) => row.version).sort((a, b) => compareVersions(b, a));
+	const current = active ?? installed[0];
+	const currentSource = active ? "active" : current ? "installed" : "none";
+	const latestRow = versions[0];
+	const latest = latestRow?.version;
+	const currentMajor = majorOf(current);
+	const sameMajorRow = versions.find((row) => majorOf(row.version) === currentMajor);
+	const latestSameMajor = sameMajorRow && current && compareVersions(sameMajorRow.version, current) > 0 ? sameMajorRow.version : current;
+	const nextMajor = latest && majorOf(latest) !== currentMajor ? latest : void 0;
+	const base = {
+		runtimeId: id,
+		displayName: spec.displayName,
+		currentSource
+	};
+	if (host.config.offline) return {
+		...base,
+		current,
+		latest,
+		latestSameMajor,
+		nextMajor,
+		status: "unavailable",
+		warning: "offline mode skips remote indexes"
+	};
+	if (warning && !versions.some((row) => !row.installed)) return {
+		...base,
+		current,
+		latest,
+		latestSameMajor,
+		nextMajor,
+		status: "unavailable",
+		warning
+	};
+	if (!latest) return {
+		...base,
+		current,
+		status: "unavailable",
+		warning: warning ?? "no version rows"
+	};
+	if (!current) return {
+		...base,
+		latest,
+		latestInstalled: latestRow?.installed,
+		status: "available",
+		warning
+	};
+	return {
+		...base,
+		current,
+		latest,
+		latestSameMajor,
+		nextMajor,
+		latestInstalled: latestRow?.installed,
+		status: compareVersions(latest, current) > 0 ? "update" : "current",
+		warning
+	};
+}
+// src/download-errors.ts
+/** Thrown when a response body exceeds the caller's byte cap. */
+var DownloadTooLarge = class extends Error {
+	cap;
+	constructor(cap) {
+		super(`download exceeded ${cap} bytes`);
+		this.cap = cap;
+		this.name = "DownloadTooLarge";
+	}
+};
+/** Retryable network failures; a checksum or size failure is decided, not flaky. */
+function retryable(error) {
+	if (!(error instanceof EnvError)) return false;
+	if (error.code === ErrorCode.aborted) return false;
+	if (error.code !== ErrorCode.network) return false;
+	const details = error.details;
+	if (details?.retryable === false) return false;
+	const status = details?.status;
+	if (typeof status === "number" && status !== 429 && status < 500) return false;
+	return true;
+}
+/** Wait between attempts without ignoring a cancelled caller. */
+function pause(ms, signal) {
+	return new Promise((resolve, reject) => {
+		if (signal?.aborted) {
+			reject(new EnvError(ErrorCode.aborted, "download aborted"));
+			return;
+		}
+		const timer = setTimeout(() => {
+			signal?.removeEventListener("abort", onAbort);
+			resolve();
+		}, ms);
+		const onAbort = () => {
+			clearTimeout(timer);
+			reject(new EnvError(ErrorCode.aborted, "download aborted"));
+		};
+		signal?.addEventListener("abort", onAbort, { once: true });
+	});
+}
+/** Message used when the destination stream closes before it finished flushing. */
+const WRITE_CLOSED_MESSAGE = "write stream closed before finish";
+/**
+* Errno codes produced by local file operations while a transfer is written.
+* Socket/DNS codes (ECONNRESET, ETIMEDOUT, ...) stay network failures; only
+* codes a write stream or rename can raise appear here.
+*/
+const LOCAL_WRITE_CODES = /* @__PURE__ */ new Set([
+	"ENOSPC",
+	"EDQUOT",
+	"EACCES",
+	"EPERM",
+	"EISDIR",
+	"EROFS",
+	"ENOENT",
+	"ENOTDIR",
+	"EEXIST",
+	"EIO",
+	"EMFILE",
+	"ENFILE",
+	"EFBIG",
+	"ENAMETOOLONG",
+	"ELOOP",
+	"EBADF",
+	"EINVAL",
+	"EXDEV",
+	"EBUSY"
+]);
+const DISK_FULL_PATTERN = /no space left on device|not enough space on the disk|enospc|disk full|磁盘空间不足/iu;
+/**
+* Whether an error reports exhausted storage, either as an errno code or as
+* text printed by `tar` on stderr.
+*/
+function isDiskFullError(error) {
+	const code = error?.code;
+	if (code === "ENOSPC" || code === "EDQUOT") return true;
+	const stderr = error?.stderr;
+	const message = error instanceof Error ? error.message : "";
+	return DISK_FULL_PATTERN.test(`${message}\n${typeof stderr === "string" ? stderr : ""}`);
+}
+/**
+* Classify a failure raised while writing or publishing the local target file.
+*
+* Returns `E_DISK_FULL` for exhausted storage, `E_FS_WRITE_FAILED` for other
+* local write errors (permissions, a directory in the way, a writer closed
+* before finish), and `undefined` for network/stream errors that must keep the
+* retryable `E_NETWORK` meaning.
+*/
+function localWriteError(error) {
+	if (error instanceof Error && error.message === "write stream closed before finish") return new EnvError(ErrorCode.fsWrite, `download could not write the local file: ${error.message}`);
+	const code = error?.code;
+	if (typeof code !== "string" || !LOCAL_WRITE_CODES.has(code)) return void 0;
+	if (isDiskFullError(error)) return new EnvError(ErrorCode.diskFull, `download failed: no space left on device (${code})`, { cause: error });
+	return new EnvError(ErrorCode.fsWrite, `download could not write the local file (${code}): ${error.message}`, { cause: error });
+}
+/**
+* Whether a failed source attempt ends the whole install instead of falling
+* through to the next mirror: a cancelled caller, a full disk, or an unwritable
+* local destination would fail identically for every remaining source.
+*/
+function isFatalTransferError(error, aborted) {
+	if (aborted) return true;
+	if (!(error instanceof EnvError)) return false;
+	return error.code === ErrorCode.aborted || error.code === ErrorCode.diskFull || error.code === ErrorCode.fsWrite;
+}
+// src/download-file.ts
+/**
+* Free-space reserve for chunked responses whose total size is unknown.
+* Known-length downloads compare against the announced length; unknown ones
+* keep this safety margin so a response without Content-Length cannot consume
+* the last bytes of the destination volume before failing.
+*/
+const UNKNOWN_LENGTH_FREE_RESERVE_BYTES = 16777216;
+/** Hash one file with SHA-256. */
+async function sha256File(file) {
+	const hash = createHash("sha256");
+	await pipeline(createReadStream(file), hash);
+	return hash.digest("hex");
+}
+/** Hash one file with SHA-512, used by npm registry integrity metadata. */
+async function sha512File(file) {
+	const hash = createHash("sha512");
+	await pipeline(createReadStream(file), hash);
+	return hash.digest("hex");
+}
+/** Stable `.part` path for one URL and target, so different sources never mix bytes. */
+function partialPath(url, target) {
+	return `${target}.${createHash("sha1").update(url).digest("hex").slice(0, 12)}.part`;
+}
+/** Derive a safe cache filename from a URL, ignoring query and fragment. */
+function archiveNameFor(url, fallback) {
+	let name = "";
+	try {
+		name = new URL(url).pathname.split("/").pop() ?? "";
+	} catch {
+		name = url.split(/[?#]/u)[0]?.split("/").pop() ?? "";
+	}
+	const safe = name.trim();
+	if (!safe || safe === "." || safe === ".." || safe.includes("/") || safe.includes("\\")) return fallback;
+	return safe;
+}
+/** Parse a non-negative safe-integer Content-Length; malformed values mean "unknown". */
+function parseContentLength(header) {
+	const text = header?.trim();
+	if (!text || !/^\d+$/u.test(text)) return void 0;
+	const value = Number(text);
+	return Number.isSafeInteger(value) ? value : void 0;
+}
+/** Strictly parse a single-range `Content-Range`; malformed values return undefined. */
+function parseContentRange(header) {
+	const match = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/iu.exec(header?.trim() ?? "");
+	if (!match) return void 0;
+	const start = Number(match[1]);
+	const end = Number(match[2]);
+	if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end < start) return void 0;
+	if (match[3] === "*") return {
+		start,
+		end
+	};
+	const total = Number(match[3]);
+	if (!Number.isSafeInteger(total) || total <= end) return void 0;
+	return {
+		start,
+		end,
+		total
+	};
+}
+/** Display label for transfer messages: strips query/fragment credentials from the URL. */
+function transferLabel(url) {
+	return archiveNameFor(url, "download");
+}
+/** Remove stale or oversized `.part` files in one cache directory; returns deleted count. */
+async function sweepPartials(dir, options = {}) {
+	let names;
+	try {
+		names = await readdir(dir);
+	} catch {
+		return 0;
+	}
+	let removed = 0;
+	await Promise.all(names.filter((name) => name.endsWith(".part")).map(async (name) => {
+		const file = join(dir, name);
+		try {
+			const info = await stat(file);
+			const tooOld = options.maxAgeMs !== 0 && Date.now() - info.mtimeMs > (options.maxAgeMs ?? 864e5);
+			const tooLarge = options.maxBytes !== 0 && info.size > (options.maxBytes ?? 0x40000000);
+			if (info.isFile() && (tooOld || tooLarge)) {
+				await removeFile(file);
+				removed += 1;
+			}
+		} catch {}
+	}));
+	return removed;
+}
+/**
+* Create the destination directory before a transfer starts. Pure local
+* failures are classified like write failures; anything else propagates
+* unchanged.
+*/
+async function ensureTargetDir(dir) {
+	try {
+		await mkdir(dir, { recursive: true });
+	} catch (error) {
+		const local = localWriteError(error);
+		if (local) throw local;
+		throw error;
+	}
+}
+/**
+* Move a finished `.part` file onto its final target, replacing an older file.
+* Failures from the local rename are classified like write failures (a missing
+* part file or a rename across volumes); an `E_FS_REMOVE_FAILED` raised while
+* clearing the old target already carries its own actionable contract and is
+* rethrown unchanged.
+*/
+async function publishPartial(part, target) {
+	try {
+		await rename(part, target);
+		return;
+	} catch (error) {
+		const code = error.code;
+		let needsFallback = typeof code === "string" && (/* @__PURE__ */ new Set([
+			"EEXIST",
+			"EPERM",
+			"EACCES",
+			"EISDIR",
+			"ENOTEMPTY",
+			"EBUSY"
+		])).has(code);
+		if (needsFallback) try {
+			await stat(target);
+		} catch {
+			needsFallback = false;
+		}
+		if (!needsFallback) {
+			const local = localWriteError(error);
+			if (local) throw local;
+			throw error;
+		}
+		try {
+			await removeFile(target);
+			await rename(part, target);
+		} catch (retryError) {
+			const local = localWriteError(retryError);
+			if (local) throw local;
+			throw retryError;
+		}
+	}
+}
+/** Free bytes available to the current user under `dir`, or `undefined` when unknown. */
+async function defaultDiskFree(dir) {
+	try {
+		const stats = await statfs(dir);
+		const free = Number(stats.bavail) * Number(stats.bsize);
+		return Number.isFinite(free) ? free : void 0;
+	} catch {
+		return;
+	}
+}
+/**
+* Download a URL to a file and return its size. Supports HTTP Range resume,
+* bounded retries with resume, and a streaming byte cap.
+*
+* A retry reuses the `.part` file when a checksum is known, so a dropped
+* connection costs one round trip instead of the whole archive. `maxBytes`
+* protects the disk from a server that keeps streaming: the cap is enforced
+* per chunk, not after the file grew to its final size.
+*/
+// src/download-transfer.ts
+async function download(url, target, options) {
+	if (hasControlCharacters(url)) throw new EnvError(ErrorCode.valueInvalid, "download URL must not contain control characters");
+	let parsedUrl;
+	try {
+		parsedUrl = new URL(url);
+	} catch {
+		throw new EnvError(ErrorCode.valueInvalid, "download URL must be an absolute URL");
+	}
+	if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:" || parsedUrl.hostname.length === 0) throw new EnvError(ErrorCode.valueInvalid, "download URL must use http or https");
+	const attempts = 1 + Math.max(0, Math.floor(options.retries ?? 0));
+	const retryDelayMs = options.retryDelayMs ?? 300;
+	let lastError;
+	for (let attempt = 0; attempt < attempts; attempt += 1) try {
+		return await downloadOnce(url, target, options);
+	} catch (error) {
+		lastError = error;
+		if (!retryable(error) || attempt + 1 >= attempts) throw error;
+		options.onProgress?.(0, void 0);
+		await pause(retryDelayMs * (attempt + 1), options.signal);
+	}
+	throw lastError;
+}
+/**
+* Pipe a response body into the target file while keeping every byte the
+* client already accepted when the body fails mid-stream.
+*
+* `stream.pipeline` destroys the destination on the first error, which drops
+* chunks that were handed to the write stream but not yet flushed to disk; the
+* `.part` file then stays empty even though the transfer received data, so the
+* next attempt has to download those bytes again. Here a source error ends the
+* transform and waits for the write stream to finish flushing before the error
+* is reported. A local failure (cap violation, disk error) still destroys the
+* writer so a rejected file is never kept.
+*
+* @param source response body stream
+* @param transform byte-counting transform between source and writer
+* @param writer `.part` or target file write stream
+* @returns resolves once the writer finished; rejects with the first error
+*   after the bytes accepted so far have been flushed or discarded
+*/
+function pipeResponseToFile(source, transform, writer) {
+	return new Promise((resolve, reject) => {
+		let settled = false;
+		let failure;
+		let sourceEnded = false;
+		const settle = (error) => {
+			if (settled) return;
+			settled = true;
+			if (error === void 0) resolve();
+			else reject(error);
+		};
+		const fail = (error, flush) => {
+			if (settled) return;
+			const first = failure === void 0;
+			if (first) {
+				failure = { error };
+				source.unpipe(transform);
+				source.destroy();
+			}
+			if (!flush) {
+				transform.destroy();
+				writer.destroy();
+			} else if (first && !transform.writableEnded) transform.end();
+		};
+		source.on("end", () => {
+			sourceEnded = true;
+		});
+		source.on("error", (error) => fail(error, true));
+		source.on("close", () => {
+			if (!sourceEnded && failure === void 0) fail(/* @__PURE__ */ new Error("response stream closed before end"), true);
+		});
+		transform.on("error", (error) => fail(error, false));
+		writer.on("error", (error) => fail(error, false));
+		writer.on("finish", () => settle(failure?.error));
+		writer.on("close", () => {
+			if (failure !== void 0) settle(failure.error);
+			else if (!writer.writableFinished) settle(/* @__PURE__ */ new Error(WRITE_CLOSED_MESSAGE));
+		});
+		source.pipe(transform).pipe(writer);
+	});
+}
+/** One attempt; the caller owns retry policy. */
+async function downloadOnce(url, target, options) {
+	const watchdog = idleTimeout(options.timeoutMs, options.signal);
+	const signal = watchdog.signal;
+	const label = transferLabel(url);
+	const cap = options.maxBytes !== void 0 && options.maxBytes > 0 ? options.maxBytes : void 0;
+	const window = options.timeoutMs >= 1e3 ? `${Math.round(options.timeoutMs / 1e3)}s` : `${options.timeoutMs}ms`;
+	const stalled = () => new EnvError(ErrorCode.network, `download stalled: no data received for ${window}`);
+	try {
+		const resume = options.resume !== false;
+		const part = resume ? partialPath(url, target) : target;
+		await ensureTargetDir(dirname(target));
+		let start = 0;
+		if (resume && !options.expectedSha256 && !options.expectedSha512) await removeFile(part);
+		else if (resume) try {
+			const info = await stat(part);
+			const tooOld = info.isFile() && options.partialMaxAgeMs !== 0 && Date.now() - info.mtimeMs > (options.partialMaxAgeMs ?? 864e5);
+			const tooLarge = info.isFile() && (options.partialMaxBytes !== 0 && info.size > (options.partialMaxBytes ?? 0x40000000) || cap !== void 0 && info.size > cap);
+			if (info.isFile() && !tooOld && !tooLarge) start = info.size;
+			else await removeFile(part);
+		} catch {}
+		else await removeFile(part);
+		const request = async (from) => {
+			watchdog.reset();
+			try {
+				const headers = { "accept-encoding": "identity" };
+				if (from > 0) headers.range = `bytes=${from}-`;
+				const response = await fetch(url, {
+					signal,
+					redirect: "follow",
+					headers
+				});
+				watchdog.reset();
+				return response;
+			} catch (error) {
+				if (options.signal?.aborted) throw new EnvError(ErrorCode.aborted, "download aborted");
+				if (watchdog.timedOut()) throw stalled();
+				throw new EnvError(ErrorCode.network, `download failed: ${error.message}`);
+			}
+		};
+		const restart = async (response) => {
+			await response.body?.cancel();
+			start = 0;
+			await removeFile(part);
+			return request(0);
+		};
+		const freeSpace = Promise.resolve().then(() => (options.diskFree ?? defaultDiskFree)(dirname(part))).catch(() => void 0);
+		let response = await request(start);
+		if (response.status === 416 && start > 0) response = await restart(response);
+		if (!response.ok || !response.body) throw new EnvError(ErrorCode.network, `download failed: HTTP ${response.status}`, { details: { status: response.status } });
+		if (response.status === 206 && start > 0) {
+			const range = parseContentRange(response.headers.get("content-range"));
+			if (!range || range.start !== start || range.total !== void 0 && range.end !== range.total - 1) {
+				response = await restart(response);
+				if (!response.ok || !response.body) throw new EnvError(ErrorCode.network, `download failed: HTTP ${response.status}`, { details: { status: response.status } });
+			}
+		} else if (response.status === 200 && start > 0) start = 0;
+		if (response.status === 206) {
+			const range = parseContentRange(response.headers.get("content-range"));
+			if (!(range !== void 0 && range.start === start && (start > 0 ? range.total === void 0 || range.end === range.total - 1 : range.total !== void 0 && range.end === range.total - 1))) {
+				await response.body?.cancel();
+				throw new EnvError(ErrorCode.network, `download refused an invalid partial response for ${label}`, { details: {
+					status: 206,
+					retryable: false
+				} });
+			}
+		}
+		const encoding = response.headers.get("content-encoding")?.trim().toLowerCase();
+		if (encoding && encoding !== "identity") {
+			await response.body?.cancel();
+			throw new EnvError(ErrorCode.network, `download refused compressed response for ${label}: content-encoding ${encoding} (raw archive bytes required)`, { details: {
+				status: response.status,
+				contentEncoding: encoding,
+				retryable: false
+			} });
+		}
+		const length = parseContentLength(response.headers.get("content-length"));
+		const total = length === void 0 ? void 0 : start + length;
+		let monitorDisk = false;
+		if (length !== void 0) {
+			const free = await freeSpace;
+			if (free !== void 0 && free < length) {
+				await response.body?.cancel();
+				throw new EnvError(ErrorCode.diskFull, `not enough disk space for ${label}: need ${length} bytes, ${Math.max(0, Math.floor(free))} free`);
+			}
+		} else {
+			const free = await freeSpace;
+			if (free !== void 0 && free < 16777216) {
+				await response.body?.cancel();
+				throw new EnvError(ErrorCode.diskFull, `not enough disk space for ${label}: size unknown, need at least ${UNKNOWN_LENGTH_FREE_RESERVE_BYTES} bytes free, ${Math.max(0, Math.floor(free))} free`);
+			}
+			monitorDisk = free !== void 0;
+		}
+		const body = Readable.fromWeb(response.body);
+		const probeDisk = options.diskFree ?? defaultDiskFree;
+		const unknownLengthDiskFull = (free) => new EnvError(ErrorCode.diskFull, `not enough disk space for ${label}: size unknown, need at least ${UNKNOWN_LENGTH_FREE_RESERVE_BYTES} bytes free, ${Math.max(0, Math.floor(free))} free`);
+		let received = start;
+		let lastReport = 0;
+		let lastDiskProbe = start;
+		const transform = new Transform({ transform(chunk, _encoding, callback) {
+			watchdog.reset();
+			received += chunk.length;
+			if (cap !== void 0 && received > cap) {
+				callback(new DownloadTooLarge(cap));
+				return;
+			}
+			const now = Date.now();
+			if (options.onProgress && now - lastReport >= 500) {
+				lastReport = now;
+				options.onProgress(received, total);
+			}
+			if (!monitorDisk || received - lastDiskProbe < 4194304) {
+				callback(null, chunk);
+				return;
+			}
+			lastDiskProbe = received;
+			Promise.resolve().then(() => probeDisk(dirname(part))).then((free) => {
+				if (free === void 0) {
+					monitorDisk = false;
+					callback(null, chunk);
+					return;
+				}
+				callback(free < 16777216 ? unknownLengthDiskFull(free) : null, chunk);
+			}, () => {
+				monitorDisk = false;
+				callback(null, chunk);
+			});
+		} });
+		try {
+			await pipeResponseToFile(body, transform, createWriteStream(part, { flags: start > 0 ? "a" : "w" }));
+		} catch (error) {
+			if (error instanceof DownloadTooLarge) {
+				await removeFile(part);
+				throw new EnvError(ErrorCode.valueInvalid, `download exceeded ${error.cap} bytes for ${label}; raise downloadMaxBytes or fix the source`);
+			}
+			if (error instanceof EnvError && error.code === ErrorCode.diskFull) {
+				await removeFile(part).catch(() => void 0);
+				throw error;
+			}
+			if (watchdog.timedOut()) throw stalled();
+			if (options.signal?.aborted) throw new EnvError(ErrorCode.aborted, "download aborted");
+			const local = localWriteError(error);
+			if (local) throw local;
+			throw new EnvError(ErrorCode.network, `download interrupted: ${error.message}`);
+		}
+		watchdog.dispose();
+		options.onProgress?.(received, total);
+		const info = await stat(part);
+		if (options.expectedSha256) {
+			const actual = await sha256File(part);
+			if (actual.toLowerCase() !== options.expectedSha256.toLowerCase()) {
+				await removeFile(part);
+				throw new EnvError(ErrorCode.checksumMismatch, `checksum mismatch for ${label}: expected ${options.expectedSha256}, got ${actual}`);
+			}
+		}
+		if (options.expectedSha512) {
+			const actual = await sha512File(part);
+			if (actual.toLowerCase() !== options.expectedSha512.toLowerCase()) {
+				await removeFile(part);
+				throw new EnvError(ErrorCode.checksumMismatch, `checksum mismatch for ${label}: expected ${options.expectedSha512}, got ${actual}`);
+			}
+		}
+		if (options.signature) try {
+			await verifySourceSignature(part, options.signature, url, {
+				timeoutMs: options.timeoutMs,
+				signal: options.signal
+			});
+		} catch (error) {
+			await removeFile(part);
+			throw error;
+		}
+		if (part !== target) await publishPartial(part, target);
+		return info.size;
+	} finally {
+		watchdog.dispose();
+	}
+}
+// src/archive.ts
+const WINDOWS_RESERVED_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/iu;
+/**
+* Reject archive member names that could escape the staging directory or, on
+* Windows, resolve to a device/alternate-data-stream path. The `windows` flag
+* is injectable so POSIX tests can exercise the Windows rules deterministically.
+*/
+function assertSafeEntryName(name, windows = process.platform === "win32") {
+	const normalized = name.replace(/\\/g, "/");
+	if (!normalized || normalized.includes("\0")) throw new EnvError(ErrorCode.archiveUnsafe, `unsafe archive entry: ${JSON.stringify(name)}`);
+	if (hasControlCharacters(normalized)) throw new EnvError(ErrorCode.archiveUnsafe, `unsafe archive entry with control characters: ${JSON.stringify(name)}`);
+	if (normalized.startsWith("/") || /^[A-Za-z]:/.test(normalized)) throw new EnvError(ErrorCode.archiveUnsafe, `absolute archive entry: ${name}`);
+	const parts = normalized.split("/");
+	if (parts.some((part) => part === "..")) throw new EnvError(ErrorCode.archiveUnsafe, `parent-directory entry: ${name}`);
+	if (!windows) return;
+	for (const part of parts) {
+		if (!part || part === ".") continue;
+		if (part.endsWith(".") || part.endsWith(" ")) throw new EnvError(ErrorCode.archiveUnsafe, `unsafe archive entry (Windows trailing dot or space): ${JSON.stringify(name)}`);
+		if (part.includes(":")) throw new EnvError(ErrorCode.archiveUnsafe, `unsafe archive entry (Windows drive or alternate data stream): ${JSON.stringify(name)}`);
+		const dot = part.indexOf(".");
+		const base = (dot < 0 ? part : part.slice(0, dot)).trimEnd();
+		if (WINDOWS_RESERVED_NAME.test(base)) throw new EnvError(ErrorCode.archiveUnsafe, `unsafe archive entry (Windows reserved device name): ${JSON.stringify(name)}`);
+	}
+}
+async function listArchiveEntries(archive, run = execFileAsync$1) {
+	const args = archive.endsWith(".zip") ? ["-tf", archive] : ["-tzf", archive];
+	try {
+		const { stdout } = await run("tar", args, {
+			windowsHide: true,
+			timeout: 3e5,
+			maxBuffer: 16777216,
+			env: sanitizeEnv(process.env)
+		});
+		return stdout.split(/\r?\n/).filter((line) => line.length > 0);
+	} catch (error) {
+		if (error instanceof EnvError) throw error;
+		throw new EnvError(ErrorCode.providerFailed, `cannot list archive ${basename(archive)}: ${error.message}`, { cause: error });
+	}
+}
+async function assertSafeArchive(archive, run = execFileAsync$1) {
+	for (const name of await listArchiveEntries(archive, run)) assertSafeEntryName(name);
+}
+/** Whether a link at `linkPath` whose raw target is `link` leaves `root`. */
+function symlinkEscapes(root, linkPath, link) {
+	if (isAbsolute(link)) return true;
+	const base = resolve(root);
+	const target = resolve(dirname(linkPath), link);
+	return target === base || !target.startsWith(`${base}${sep}`);
+}
+/** Reject symlinks whose resolved target lies outside the staging directory. */
+async function assertContainedSymlinks(root) {
+	const base = resolve(root);
+	const walk = async (dir) => {
+		for (const name of await readdir(dir)) {
+			const full = join(dir, name);
+			const info = await lstat(full);
+			if (info.isSymbolicLink()) {
+				const link = await readlink(full);
+				if (symlinkEscapes(base, full, link)) throw new EnvError(ErrorCode.archiveUnsafe, `symlink escapes staging directory: ${name} -> ${link}`);
+				continue;
+			}
+			if (info.isDirectory()) await walk(full);
+		}
+	};
+	await walk(base);
+}
+/** Extract an archive into `target` and strip a single top-level directory. */
+async function extractArchive(archive, target, options = {}) {
+	const run = options.run ?? execFileAsync$1;
+	const remove = options.remove ?? removeTree;
+	await assertSafeArchive(archive, run);
+	await mkdir(dirname(target), { recursive: true });
+	const staging = await mkdtemp(join(dirname(target), `.${basename(target)}.staging-`));
+	try {
+		await run("tar", archive.endsWith(".zip") ? [
+			"-xf",
+			archive,
+			"-C",
+			staging
+		] : [
+			"-xzf",
+			archive,
+			"-C",
+			staging
+		], {
+			windowsHide: true,
+			timeout: 3e5,
+			env: sanitizeEnv(process.env)
+		});
+		await assertContainedSymlinks(staging);
+		const entries = await readdir(staging);
+		if (entries.length === 1 && entries[0]) {
+			const inner = join(staging, entries[0]);
+			if ((await stat(inner)).isDirectory()) {
+				await rename(inner, target);
+				await remove(staging).catch(() => void 0);
+				return;
+			}
+		}
+		await rename(staging, target);
+	} catch (error) {
+		let cleanupError;
+		try {
+			await remove(staging);
+		} catch (cleanup) {
+			cleanupError = cleanup;
+		}
+		const cleanupNote = cleanupError === void 0 ? "" : `; staging cleanup failed: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`;
+		if (error instanceof EnvError) {
+			if (cleanupNote === "") throw error;
+			throw new EnvError(error.code, `${error.message}${cleanupNote}`, {
+				...error.details === void 0 ? {} : { details: error.details },
+				cause: error
+			});
+		}
+		if (isDiskFullError(error)) throw new EnvError(ErrorCode.diskFull, `extract failed: no space left on device (${basename(archive)})${cleanupNote}`, { cause: error instanceof Error ? error : void 0 });
+		throw new EnvError(ErrorCode.providerFailed, `extract failed: ${error.message}${cleanupNote}`);
+	}
+}
+// src/download.ts
+/**
+* Sweep a runtime download cache.
+*
+* Two leaks are possible and both are bounded here: stale `.part` files from
+* interrupted downloads, and complete archives left behind when a process died
+* between download and extraction. `maxTotalBytes` evicts oldest-first but
+* never touches a file younger than `minAgeMs`, so two concurrent installs of
+* different versions cannot delete each other's fresh archive.
+*/
+async function sweepCache(dir, options = {}) {
+	let names;
+	try {
+		names = await readdir(dir);
+	} catch {
+		return {
+			removed: 0,
+			bytes: 0
+		};
+	}
+	const survivors = [];
+	let removed = 0;
+	let bytes = 0;
+	await Promise.all(names.map(async (name) => {
+		const file = join(dir, name);
+		try {
+			const info = await lstat(file);
+			if (!info.isFile()) return;
+			const age = Date.now() - info.mtimeMs;
+			const tooOld = options.maxAgeMs !== 0 && age > (options.maxAgeMs ?? 864e5);
+			const tooLarge = options.maxBytes !== 0 && info.size > (options.maxBytes ?? 0x40000000);
+			if (tooOld || tooLarge) {
+				await removeFile(file);
+				removed += 1;
+				bytes += info.size;
+				return;
+			}
+			survivors.push({
+				file,
+				size: info.size,
+				mtimeMs: info.mtimeMs
+			});
+		} catch {}
+	}));
+	const cap = options.maxTotalBytes ?? 0;
+	if (cap <= 0) return {
+		removed,
+		bytes
+	};
+	const minAge = options.minAgeMs ?? 6e5;
+	const total = survivors.reduce((sum, item) => sum + item.size, 0);
+	if (total <= cap) return {
+		removed,
+		bytes
+	};
+	let excess = total - cap;
+	for (const item of survivors.sort((left, right) => left.mtimeMs - right.mtimeMs)) {
+		if (excess <= 0) break;
+		if (Date.now() - item.mtimeMs < minAge) continue;
+		await removeFile(item.file).catch(() => void 0);
+		removed += 1;
+		bytes += item.size;
+		excess -= item.size;
+	}
+	return {
+		removed,
+		bytes
+	};
+}
+// src/service-install.ts
+var service_install_exports = /* @__PURE__ */ __exportAll({ install: () => install });
+async function install(host, id, version, sourceId, signal, onProgress, expected) {
+	await host.loaded;
+	const spec = host.spec(id);
+	if (sourceId && expected?.sourceId && sourceId !== expected.sourceId) throw new EnvError(ErrorCode.valueInvalid, `source ${sourceId} does not match lock source ${expected.sourceId}`);
+	const wantedSource = sourceId ?? expected?.sourceId;
+	const kind = await host.adapter(spec);
+	const nativeRoot = resolve(spec.root);
+	const adapterRoot = kind === "native" ? nativeRoot : resolve(await host.root(spec));
+	const within = (base, target) => {
+		const normalized = resolve(target);
+		return normalized === base || normalized.startsWith(`${base}${sep}`);
+	};
+	let requested = kind === "native" ? parseVersion(version) : version.trim();
+	if (kind === "native" && !requested) {
+		const picked = selectVersion((await host.versions(id, { prerelease: true })).versions, version);
+		if (!picked) throw new EnvError(ErrorCode.versionNotFound, `${id} has no version matching ${version}`);
+		requested = picked.row.version;
+		onProgress?.(`版本 ${version} 解析为 ${requested}（${picked.matchedBy}）`);
+	}
+	if (!requested || !isSafeVersion(requested)) throw new EnvError(ErrorCode.versionNotFound, `invalid version: ${version}`);
+	return host.lock(`${id}@${requested}`, async () => {
+		const installed = await host.installedVersions(spec);
+		let targetVersion = installed.find((item) => item === requested) ?? installed.find((item) => item.startsWith(`${requested}.`)) ?? installed.find((item) => item.startsWith(`${requested}-`)) ?? requested;
+		let existingIsNative = kind === "native";
+		let existing;
+		const nativeHit = (await host.nativeLocations(spec)).get(targetVersion);
+		if (nativeHit) {
+			existing = nativeHit;
+			existingIsNative = true;
+		} else if (kind === "native") {
+			existing = join(spec.root, requested);
+			existingIsNative = true;
+		} else existing = await adapterVersionPath(kind, targetVersion, host.runCommand);
+		const tryReuse = async () => {
+			if (!await host.exists(existing)) return void 0;
+			if (spec.launchers && spec.launchers.length > 0 ? await host.exists(await host.binaryPath(spec, targetVersion)) : true) return {
+				runtimeId: id,
+				version: targetVersion,
+				path: existing,
+				bytes: 0,
+				source: "installed"
+			};
+			if (!within(existingIsNative ? nativeRoot : adapterRoot, existing)) throw new EnvError(ErrorCode.stateInconsistent, `${existing} is incomplete but outside the primary install root; refusing to delete it (add/repair that copy yourself, or remove the root)`);
+			await removeTree(existing);
+		};
+		const reused = await tryReuse();
+		if (reused) return reused;
+		if (host.config.offline) throw new EnvError(ErrorCode.network, "offline mode is enabled");
+		if (kind !== "native") {
+			onProgress?.(`通过 ${kind} 安装 ${requested}`);
+			try {
+				const result = await adapterInstall(kind, requested, host.runCommand, {
+					timeoutMs: host.config.downloadTimeoutMs,
+					signal
+				});
+				host.invalidateRuntime(id);
+				const resolved = await host.canonicalVersion(spec, requested);
+				const binary = await host.binaryPath(spec, resolved);
+				if (!await host.exists(binary)) throw new EnvError(ErrorCode.verifyFailed, `${kind} reported ${requested} but ${binary} is missing`);
+				host.emit("runtime/installed", {
+					runtimeId: id,
+					version: resolved,
+					path: result.path
+				});
+				host.invalidateRuntime(id);
+				return {
+					runtimeId: id,
+					version: resolved,
+					path: result.path,
+					bytes: 0,
+					source: result.source
+				};
+			} catch (error) {
+				if (signal?.aborted || error instanceof EnvError && error.code === ErrorCode.aborted || host.sourcesFor(spec).length === 0) throw error;
+				onProgress?.(`${kind} 安装失败：${error.message}；改用内置下载`);
+				const parsed = parseVersion(version);
+				if (parsed) targetVersion = parsed;
+				else {
+					const picked = selectVersion((await host.versions(id, { prerelease: true })).versions, version);
+					if (!picked) throw error;
+					targetVersion = picked.row.version;
+					onProgress?.(`版本 ${version} 解析为 ${targetVersion}（内置下载回退）`);
+				}
+				existingIsNative = true;
+				existing = (await host.nativeLocations(spec)).get(targetVersion) ?? join(spec.root, targetVersion);
+				const fallbackReused = await tryReuse();
+				if (fallbackReused) return fallbackReused;
+			}
+		}
+		const sources = host.sourcesFor(spec);
+		await sweepCache(join(spec.root, ".cache"), {
+			maxAgeMs: host.config.partialMaxAgeMs,
+			maxBytes: host.config.partialMaxBytes,
+			maxTotalBytes: host.config.cacheMaxBytes
+		});
+		const candidates = (wantedSource ? sources.filter((item) => item.id === wantedSource) : sources).slice().sort((a, b) => host.sourceIndex.score(b, host.sourceIndex.healthByKey(host.sourceIndex.key(id, b))) - host.sourceIndex.score(a, host.sourceIndex.healthByKey(host.sourceIndex.key(id, a))));
+		if (candidates.length === 0) throw new EnvError(ErrorCode.versionNotFound, `no source configured for ${id}`);
+		const matches = [];
+		let signatureError;
+		onProgress?.("读取远端版本索引");
+		for (const candidate of candidates) try {
+			const hit = (await host.sourceIndex.indexFor(id, candidate, signal)).find((item) => item.version === targetVersion);
+			if (hit) matches.push({
+				source: candidate,
+				entry: hit
+			});
+		} catch (error) {
+			if (error instanceof EnvError && error.code === ErrorCode.signatureInvalid) signatureError ??= error;
+			onProgress?.(`索引 ${candidate.id} 不可用：${error.message}`);
+		}
+		if (matches.length === 0) {
+			if (signatureError) throw signatureError;
+			throw new EnvError(ErrorCode.versionNotFound, `${id} ${targetVersion} is not in ${candidates.map((item) => item.id).join(", ")}`);
+		}
+		const failures = [];
+		let lastError;
+		for (const match of matches) {
+			const { source, entry } = match;
+			const checksumPolicy = source.checksumPolicy && source.checksumPolicy !== "inherit" ? source.checksumPolicy : host.config.checksumPolicy;
+			const expectedSha256 = expected?.sha256?.toLowerCase();
+			const expectedSha512 = expected?.sha512?.toLowerCase();
+			if (expectedSha256 && entry.sha256 && expectedSha256 !== entry.sha256.toLowerCase()) {
+				failures.push(`${source.id}: SHA-256 与 lock 不一致`);
+				lastError = new EnvError(ErrorCode.checksumMismatch, `${id} ${entry.version} SHA-256 differs from the lock file in source ${source.id}`);
+				continue;
+			}
+			if (expectedSha512 && entry.sha512 && expectedSha512 !== entry.sha512.toLowerCase()) {
+				failures.push(`${source.id}: SHA-512 与 lock 不一致`);
+				lastError = new EnvError(ErrorCode.checksumMismatch, `${id} ${entry.version} SHA-512 differs from the lock file in source ${source.id}`);
+				continue;
+			}
+			const hasExpected = Boolean(expectedSha256 || expectedSha512);
+			if (!entry.sha256 && !entry.sha512 && !hasExpected && checksumPolicy === "require") {
+				failures.push(`${source.id}: 缺少 SHA-256/SHA-512`);
+				lastError = new EnvError(ErrorCode.checksumRequired, `${id} ${entry.version} has no SHA-256 or SHA-512 in source ${source.id}`);
+				continue;
+			}
+			if (!entry.sha256 && !entry.sha512 && !hasExpected && checksumPolicy === "warn") onProgress?.(`警告：${source.id} 未提供 SHA-256/SHA-512，跳过校验`);
+			const verifiedSha256 = expectedSha256 ?? (checksumPolicy === "off" ? void 0 : entry.sha256);
+			const verifiedSha512 = expectedSha512 ?? (checksumPolicy === "off" ? void 0 : entry.sha512);
+			const archiveName = archiveNameFor(entry.url, `runtime-${targetVersion}`);
+			const archive = join(spec.root, ".cache", archiveName);
+			try {
+				const bytes = await download(entry.url, archive, {
+					timeoutMs: host.config.downloadTimeoutMs,
+					signal,
+					expectedSha256: verifiedSha256,
+					expectedSha512: verifiedSha512,
+					...source.signature ? { signature: source.signature } : {},
+					partialMaxAgeMs: host.config.partialMaxAgeMs,
+					partialMaxBytes: host.config.partialMaxBytes,
+					maxBytes: host.config.downloadMaxBytes,
+					retries: host.config.downloadRetries,
+					onProgress: (received, total) => {
+						const percent = total ? ` ${Math.round(received / total * 100)}%` : "";
+						onProgress?.(`下载 ${archiveName}: ${(received / 1048576).toFixed(1)} MiB${percent}`);
+					}
+				});
+				await mkdir(spec.root, { recursive: true });
+				onProgress?.("解压归档");
+				await extractArchive(archive, existing);
+				onProgress?.("生成命令入口");
+				await host.materializeLaunchers(existing, host.launchersFor(entry, spec));
+				onProgress?.("校验安装结果");
+				await removeFile(archive);
+				host.invalidateRuntime(id);
+				const binary = await host.binaryPath(spec, targetVersion);
+				if (!await host.exists(binary)) throw new EnvError(ErrorCode.verifyFailed, `archive did not contain ${spec.binSubdir}/${spec.exe}`);
+				const raw = await host.tryVersion(binary, spec.versionArgs, spec.probeHidden !== false);
+				if (raw !== void 0) {
+					const reported = parseVersion(raw);
+					if (reported && compareVersions(reported, targetVersion) !== 0) throw new EnvError(ErrorCode.verifyFailed, `${spec.id} reports ${reported}, expected ${targetVersion}`);
+				} else onProgress?.(`警告：${spec.exe} 无法执行，跳过安装后版本探测`);
+				host.emit("runtime/installed", {
+					runtimeId: id,
+					version: targetVersion,
+					path: existing
+				});
+				host.invalidateRuntime(id);
+				await host.recordInstall(id, targetVersion, {
+					sourceId: source.id,
+					adapter: "native",
+					url: entry.url,
+					sha256: expectedSha256 ?? entry.sha256,
+					sha512: expectedSha512 ?? entry.sha512,
+					installedAt: (/* @__PURE__ */ new Date()).toISOString()
+				}, onProgress);
+				return {
+					runtimeId: id,
+					version: targetVersion,
+					path: existing,
+					bytes,
+					source: source.id
+				};
+			} catch (error) {
+				lastError = error;
+				failures.push(`${source.id}: ${error.message}`);
+				await removeFile(archive).catch((cleanup) => {
+					failures.push(`${source.id}: 清理归档失败：${cleanup.message}`);
+				});
+				if (within(nativeRoot, existing)) await removeTree(existing);
+				if (isFatalTransferError(error, signal?.aborted === true)) break;
+				onProgress?.(`源 ${source.id} 失败，尝试下一个源`);
+			}
+		}
+		const detail = failures.length > 0 ? ` (${failures.join("; ")})` : "";
+		if (lastError instanceof EnvError) throw new EnvError(lastError.code, `${id} ${targetVersion} 安装失败${detail}`);
+		throw new EnvError(ErrorCode.network, `${id} ${targetVersion} 安装失败${detail}`);
+	});
+}
+// src/service-jobs.ts
+var service_jobs_exports = /* @__PURE__ */ __exportAll({
+	installBackground: () => installBackground,
+	jobCancel: () => jobCancel,
+	jobGet: () => jobGet,
+	jobList: () => jobList,
+	jobRetry: () => jobRetry,
+	launchersFor: () => launchersFor,
+	materializeLaunchers: () => materializeLaunchers,
+	refreshJobsFromDisk: () => refreshJobsFromDisk
+});
+function launchersFor(host, entry, spec) {
+	const dynamic = Object.entries(entry.bin ?? {}).filter(([, script]) => /\.(?:c|m)?js$/iu.test(script)).map(([name, script]) => ({
+		name,
+		script
+	}));
+	return dynamic.length > 0 ? dynamic : spec.launchers ?? [];
+}
+async function materializeLaunchers(host, target, launchers) {
+	if (launchers.length === 0) return;
+	const root = resolve(target);
+	for (const launcher of launchers) {
+		const name = launcher.name.trim();
+		const script = launcher.script.trim();
+		if (!/^[A-Za-z0-9._-]+$/u.test(name) || !script) throw new EnvError(ErrorCode.valueInvalid, `invalid launcher ${JSON.stringify(launcher)}`);
+		const scriptPath = resolve(root, script);
+		if (!scriptPath.startsWith(root + (WINDOWS ? "\\" : "/"))) throw new EnvError(ErrorCode.valueInvalid, `launcher script escapes ${target}`);
+		if (!await host.exists(scriptPath)) throw new EnvError(ErrorCode.verifyFailed, `launcher script ${scriptPath} is missing`);
+		const relative = script.replaceAll("\\", "/");
+		if (WINDOWS) await writeFile(join(root, `${name}.cmd`), `@echo off\r\nnode "%~dp0${relative.replaceAll("/", "\\")}" %*\r\n`);
+		const shell = `#!/bin/sh\nexec node "$(dirname "$0")/${relative}" "$@"\n`;
+		await writeFile(join(root, name), shell);
+		if (!WINDOWS) await chmod(join(root, name), 493);
+	}
+}
+function installBackground(host, id, version, sourceId) {
+	host.loaded;
+	host.spec(id);
+	return host.jobs.start("install", `安装 ${id} ${version}`, (context) => host.install(id, version, sourceId, context.signal, context.progress), {
+		runtimeId: id,
+		version,
+		sourceId
+	});
+}
+function refreshJobsFromDisk(host) {
+	const now = Date.now();
+	if (host.jobsRefresh || now - host.jobsRefreshAt < 500) return;
+	host.jobsRefreshAt = now;
+	host.jobsRefresh = host.loaded.then(() => host.readDiskDoc()).then((disk) => {
+		if (disk?.jobs) host.jobs.syncExternal(disk.jobs);
+	}).catch(() => void 0).finally(() => {
+		host.jobsRefresh = void 0;
+	});
+}
+function jobList(host) {
+	host.refreshJobsFromDisk();
+	return host.jobs.list();
+}
+function jobGet(host, id) {
+	host.refreshJobsFromDisk();
+	return host.jobs.get(id);
+}
+function jobCancel(host, id, reason) {
+	return host.jobs.cancel(id, reason);
+}
+function jobRetry(host, id) {
+	const job = host.jobs.get(id);
+	if (!job) throw new EnvError(ErrorCode.valueInvalid, `unknown job: ${id}`);
+	if (job.status !== "failed" && job.status !== "interrupted") throw new EnvError(ErrorCode.valueInvalid, `job ${id} is ${job.status}; only failed or interrupted jobs can be retried`);
+	if (!job.request) throw new EnvError(ErrorCode.valueInvalid, `job ${id} has no install request to replay`);
+	return host.installBackground(job.request.runtimeId, job.request.version, job.request.sourceId);
+}
+// src/pathprobe-utils.ts
+const execFileAsync = promisify(execFile);
+/** Run one version command and return the combined output. */
+async function runVersionCommand(binary, args, timeoutMs, options = {}) {
+	const needsShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(binary);
+	const command = needsShell ? process.env.ComSpec ?? "cmd.exe" : binary;
+	const argv = needsShell ? [
+		"/d",
+		"/s",
+		"/c",
+		`""${binary}" ${args.map((arg) => `"${arg}"`).join(" ")}"`
+	] : [...args];
+	const { stdout, stderr } = await execFileAsync(command, argv, {
+		windowsHide: options.hidden !== false,
+		windowsVerbatimArguments: needsShell,
+		timeout: timeoutMs,
+		maxBuffer: 4194304,
+		env: sanitizeEnv(process.env)
+	});
+	return `${stdout}\n${stderr}`.trim();
+}
+/** Expand `%VAR%` on Windows and `$VAR` / `${VAR}` elsewhere. */
+function expandPathValue(value, env = process.env, windows = process.platform === "win32") {
+	if (!windows) return value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/gu, (match, braced, plain) => env[braced ?? plain ?? ""] ?? match);
+	const lookup = (name) => {
+		const wanted = name.toUpperCase();
+		for (const key of Object.keys(env)) if (key.toUpperCase() === wanted) return env[key];
+	};
+	return value.replace(/%([^%]+)%/gu, (match, name) => lookup(name) ?? match);
+}
+/**
+* Drop the quote pair some legacy PATH writers wrap around one segment.
+* `"C:\Program Files\x"` and `'~/bin'` both reach the prober as raw text.
+*/
+function cleanPathSegment(segment) {
+	const value = segment.trim();
+	const head = value[0];
+	if (value.length >= 2 && (head === "\"" || head === "'") && value.endsWith(head)) return value.slice(1, -1).trim();
+	return value;
+}
+/** Version carried by a directory name, or by its parent for `bin` folders. */
+function folderVersion(dir) {
+	for (const candidate of [basename(dir), basename(dirname(dir))]) {
+		const parsed = parseVersion(candidate);
+		if (parsed) return parsed;
+		const loose = candidate.match(/(\d+(?:\.\d+){1,3})/u);
+		if (loose?.[1]) return loose[1];
+	}
+}
+/** Executable names a directory may contain for one runtime family. */
+function exeNames(spec, windows) {
+	const base = basename(spec.exe);
+	const stem = base.replace(/\.(exe|cmd|bat|ps1)$/iu, "");
+	const names = /* @__PURE__ */ new Set([base]);
+	if (windows) for (const ext of [
+		".exe",
+		".cmd",
+		".bat",
+		".ps1"
+	]) names.add(`${stem}${ext}`);
+	else names.add(stem);
+	return [...names];
+}
+/** Directory that a runtime's executables live in below one version root. */
+function exeDirOf(versionPath, binSubdir) {
+	return binSubdir ? join(versionPath, binSubdir) : versionPath;
+}
+/** Executable subdirectory inferred from the spec when none is configured. */
+function exeSubdirOf(spec, kindSubdir = "") {
+	const configured = kindSubdir.trim() || spec.binSubdir?.trim() || "";
+	if (configured) return configured;
+	const dir = dirname(spec.exe);
+	return dir === "." || dir === "" ? "" : dir;
+}
+/**
+* Render the PATH segment for one runtime. The default keeps the variable
+* reference instead of the absolute install path, so PATH reads as
+* `%JAVA_HOME%\bin` (Windows) or `$JAVA_HOME/bin` (POSIX) and the install
+* location stays in one place: the home variable.
+*
+* Custom templates accept `{env}` / `{home}` (variable reference), `{bin}`
+* (executable subdirectory), `{env:NAME}` (reference to another variable) and
+* literal separators.
+*/
+function renderPathSegment(envKey, binSubdir, windows, template) {
+	const env = windows ? `%${envKey}%` : `$${envKey}`;
+	const bin = binSubdir.trim().replace(/^[\\/]+|[\\/]+$/gu, "");
+	const sep = windows ? "\\" : "/";
+	const custom = template?.trim();
+	if (!custom) return bin ? `${env}${sep}${bin}` : env;
+	let text = custom.replace(/\{env:([A-Za-z_][A-Za-z0-9_]*)\}/giu, (_match, name) => windows ? `%${name}%` : `$${name}`).replace(/\{env\}/giu, env).replace(/\{home\}/giu, env).replace(/\{bin\}/giu, bin);
+	text = text.replace(/\\+/gu, "\\").replace(/\/+/gu, "/");
+	if (windows) text = text.replace(/\//gu, "\\").replace(/\\+/gu, "\\");
+	text = text.replace(/[\\/]+$/gu, "");
+	return text;
+}
+// src/pathprobe.ts
+/** Every scope a probe may read. */
+const PATH_SCOPES = [
+	"process",
+	"user",
+	"sys"
+];
+async function isDirectory$1(path) {
+	try {
+		return (await stat(path)).isDirectory();
+	} catch {
+		return false;
+	}
+}
+async function exists(path) {
+	try {
+		await stat(path);
+		return true;
+	} catch {
+		return false;
+	}
+}
+/** Find the runtime executables that a directory contains. */
+async function matchExecutables(dir, specs, windows) {
+	let entries;
+	try {
+		entries = (await readdir(dir, { withFileTypes: true })).filter((entry) => !entry.isDirectory()).map((entry) => entry.name);
+	} catch {
+		return [];
+	}
+	const present = new Map(entries.map((name) => [name.toLowerCase(), name]));
+	const found = [];
+	for (const spec of specs) for (const name of exeNames(spec, windows)) {
+		const actual = present.get(name.toLowerCase());
+		if (actual) {
+			found.push({
+				spec,
+				exe: actual
+			});
+			break;
+		}
+	}
+	return found;
+}
+/** Probe one directory: existence plus every runtime executable inside it. */
+async function probeDirectory(dir, specs, options = {}) {
+	const windows = options.windows ?? process.platform === "win32";
+	const runner = options.runner ?? runVersionCommand;
+	const timeoutMs = options.timeoutMs ?? 1e4;
+	const present = await exists(dir);
+	const directory = present && await isDirectory$1(dir);
+	if (!directory) return {
+		exists: present,
+		isDirectory: directory,
+		hits: []
+	};
+	const hits = [];
+	const inferred = folderVersion(dir);
+	for (const { spec, exe } of await matchExecutables(dir, specs, windows)) {
+		const hit = {
+			runtimeId: spec.id,
+			exe,
+			shadowed: false,
+			verified: false
+		};
+		if (inferred) hit.folderVersion = inferred;
+		if (options.verify !== false && (options.verifyGuard?.() ?? true)) try {
+			const raw = await runner(join(dir, exe), spec.versionArgs, timeoutMs, { hidden: spec.probeHidden !== false });
+			const detected = parseVersion(raw);
+			if (detected) {
+				hit.version = detected;
+				hit.verified = true;
+			} else {
+				hit.version = inferred;
+				hit.error = `无法从输出中识别版本: ${raw.slice(0, 120)}`;
+			}
+		} catch (error) {
+			hit.version = inferred;
+			hit.error = error.message.slice(0, 120);
+		}
+		else hit.version = inferred;
+		hits.push(hit);
+	}
+	return {
+		exists: present,
+		isDirectory: directory,
+		hits
+	};
+}
+function normalize(dir, windows) {
+	return normalizeSegment(dir, windows);
+}
+function managedByOf(dir, managed, windows) {
+	if (!managed) return void 0;
+	const target = normalize(dir, windows);
+	for (const [runtimeId, segment] of Object.entries(managed)) {
+		const base = normalize(segment, windows);
+		if (!base) continue;
+		if (target === base || target.startsWith(`${base}${windows ? "\\" : "/"}`)) return runtimeId;
+	}
+}
+/**
+* Probe the selected PATH scopes and manual roots, then report per-runtime
+* shadowing and multi-version conflicts.
+*/
+async function probePath(input) {
+	const windows = input.windows ?? process.platform === "win32";
+	const env = input.env ?? process.env;
+	const warnings = [];
+	const segments = [];
+	const sourceCounts = /* @__PURE__ */ new Map();
+	const seen = /* @__PURE__ */ new Map();
+	const timeoutMs = input.timeoutMs ?? 1e4;
+	const maxVerifyRuns = input.maxVerifyRuns ?? 40;
+	const budget = input.budgetMs ?? 2e4;
+	const deadline = input.verify === false ? Number.POSITIVE_INFINITY : Date.now() + budget;
+	let verifyRuns = 0;
+	let verifySkipped = 0;
+	const allowVerify = () => {
+		if (input.verify === false) return false;
+		if (verifyRuns >= maxVerifyRuns || Date.now() >= deadline) {
+			verifySkipped += 1;
+			return false;
+		}
+		verifyRuns += 1;
+		return true;
+	};
+	const push = async (raw, source) => {
+		const text = raw.trim();
+		if (!text) return;
+		const dir = cleanPathSegment(text);
+		if (!dir) return;
+		if (source !== "manual") sourceCounts.set(source, (sourceCounts.get(source) ?? 0) + 1);
+		const key = normalize(dir, windows);
+		const existing = seen.get(key);
+		if (existing) {
+			const sameSource = existing.source === source;
+			segments.push({
+				index: segments.length,
+				source,
+				raw: text,
+				dir,
+				exists: segments[existing.index]?.exists ?? false,
+				isDirectory: segments[existing.index]?.isDirectory ?? false,
+				duplicate: sameSource,
+				sharedWith: sameSource ? void 0 : [existing.source],
+				hits: []
+			});
+			if (sameSource) warnings.push(`同一来源内重复出现：${dir}`);
+			else {
+				const owner = segments[existing.index];
+				if (owner) owner.sharedWith = [.../* @__PURE__ */ new Set([...owner.sharedWith ?? [], source])];
+			}
+			return;
+		}
+		seen.set(key, {
+			index: segments.length,
+			source
+		});
+		const probed = await probeDirectory(dir, input.specs, {
+			verify: input.verify,
+			timeoutMs,
+			windows,
+			runner: input.runner,
+			verifyGuard: allowVerify
+		});
+		if (!probed.exists) warnings.push(`PATH 目录不存在：${dir}`);
+		const companionFor = Object.entries(input.companions ?? {}).find(([, dirs]) => dirs.some((item) => normalizeSegment(item, windows) === normalizeSegment(dir, windows)))?.[0];
+		segments.push({
+			index: segments.length,
+			source,
+			raw,
+			dir,
+			exists: probed.exists,
+			isDirectory: probed.isDirectory,
+			duplicate: false,
+			managedBy: managedByOf(dir, input.managed, windows) ?? companionFor,
+			companion: Boolean(companionFor),
+			hits: probed.hits
+		});
+	};
+	const ordered = [...input.paths];
+	for (const value of ordered) {
+		if (value.available === false) continue;
+		if (!value.value) continue;
+		const expanded = expandPathValue(value.value, env, windows);
+		for (const segment of splitPath(expanded, windows)) await push(segment, value.source);
+	}
+	for (const root of input.manualRoots ?? []) await push(root, "manual");
+	if (verifySkipped > 0) warnings.push(`执行校验已达上限（${maxVerifyRuns} 次 / ${Math.round(budget / 1e3)} 秒），${verifySkipped} 个命中改用目录名推断版本`);
+	const firstHit = /* @__PURE__ */ new Map();
+	for (const segment of segments) {
+		if (segment.duplicate || segment.source === "manual" || segment.companion) continue;
+		for (const hit of segment.hits) if (firstHit.get(hit.runtimeId) === void 0) firstHit.set(hit.runtimeId, segment.index);
+		else hit.shadowed = true;
+	}
+	const conflicts = [];
+	for (const spec of input.specs) {
+		const rows = segments.filter((segment) => !segment.duplicate && !segment.companion && segment.source !== "manual" && segment.hits.some((hit) => hit.runtimeId === spec.id));
+		if (rows.length < 2) continue;
+		const versions = rows.map((segment) => segment.hits.find((hit) => hit.runtimeId === spec.id)?.version).filter((value) => Boolean(value));
+		const first = rows[0].hits.find((hit) => hit.runtimeId === spec.id);
+		const highest = versions.length ? [...versions].sort((a, b) => compareVersions(b, a))[0] : void 0;
+		const autoFixable = Boolean(highest && first?.version && compareVersions(first.version, highest) === 0);
+		conflicts.push({
+			runtimeId: spec.id,
+			code: new Set(versions).size > 1 ? "C_ver" : "C_dup",
+			segments: rows.map((segment) => segment.index),
+			versions,
+			autoFixable,
+			message: `${spec.displayName || spec.id}：PATH 中有 ${rows.length} 个目录提供 ${spec.id}（${rows.map((segment) => `#${segment.index + 1}`).join("、")}），` + (versions.length ? `版本 ${versions.join(" / ")}；` : "") + "只有最靠前的目录生效"
+		});
+	}
+	const runtimes = new Set(segments.flatMap((segment) => segment.hits.map((hit) => hit.runtimeId)));
+	const summary = {
+		segments: segments.length,
+		missing: segments.filter((segment) => !segment.exists).length,
+		duplicates: segments.filter((segment) => segment.duplicate).length,
+		runtimes: runtimes.size,
+		shadowed: segments.reduce((total, segment) => total + segment.hits.filter((hit) => hit.shadowed).length, 0)
+	};
+	const scopeRows = ordered.map((value) => ({
+		source: value.source,
+		available: value.available !== false,
+		reason: value.reason,
+		count: sourceCounts.get(value.source) ?? 0
+	}));
+	return {
+		platform: windows ? "win32" : "posix",
+		sources: scopeRows,
+		segments,
+		conflicts,
+		warnings,
+		summary
+	};
+}
+// src/activation-path.ts
+/** Executable subdirectory of one runtime on this platform. */
+function exeSubdir$1(spec, kind) {
+	return exeSubdirOf(spec, kind === "native" ? "" : adapterBinSubdir(kind));
+}
+/**
+* Managed PATH segments of every runtime: the literal home, the executable
+* directory and every rendered reference (primary plus secondary segments
+* such as CARGO_HOME/bin). Callers expand these against the activation env.
+*/
+function managedSegments$1(specs, managed, env) {
+	return Object.entries(managed).flatMap(([id, segment]) => {
+		const spec = specs.find((item) => item.id === id);
+		if (!spec) return [segment];
+		const kind = spec.adapter && spec.adapter !== "auto" ? spec.adapter : "native";
+		const sub = exeSubdirOf(spec, kind === "native" ? "" : adapterBinSubdir(kind));
+		const templates = spec.pathSegments && spec.pathSegments.length > 0 ? spec.pathSegments : [spec.pathTemplate ?? ""];
+		const rendered = templates.map((template) => renderPathSegment(spec.envKey, sub, WINDOWS, template));
+		const legacy = spec.pathTemplate ? [renderPathSegment(spec.envKey, sub, WINDOWS, spec.pathTemplate)] : [];
+		const legacyDefault = legacyEnvKeys(spec).flatMap((key) => {
+			const refs = templates.map((template) => renderPathSegment(key, sub, WINDOWS, template));
+			if (spec.pathTemplate) refs.push(renderPathSegment(key, sub, WINDOWS, spec.pathTemplate));
+			return [
+				...refs,
+				...refs.map((reference) => expandPathValue(reference, env, WINDOWS)),
+				...refs.map((reference) => expandPathValue(reference, {
+					...env,
+					[key]: segment
+				}, WINDOWS))
+			];
+		});
+		return [
+			segment,
+			exeDirOf(segment, sub),
+			...rendered,
+			...legacy,
+			...rendered.map((reference) => expandPathValue(reference, env, WINDOWS)),
+			...legacy.map((reference) => expandPathValue(reference, env, WINDOWS)),
+			...legacyDefault
+		];
+	});
+}
+/** Expanded secondary segments (Rust cargo bin, Python Scripts) per family. */
+function companionSegments$1(specs, managed, env) {
+	const out = {};
+	for (const [id, home] of Object.entries(managed)) {
+		const spec = specs.find((item) => item.id === id);
+		if (!spec?.pathSegments || spec.pathSegments.length < 2) continue;
+		const kind = spec.adapter && spec.adapter !== "auto" ? spec.adapter : "native";
+		const sub = exeSubdirOf(spec, kind === "native" ? "" : adapterBinSubdir(kind));
+		const scoped = {
+			...env,
+			[spec.envKey]: home
+		};
+		const list = [];
+		for (const [index, template] of spec.pathSegments.entries()) {
+			if (index === 0) continue;
+			const ref = renderPathSegment(spec.envKey, sub, WINDOWS, template);
+			const expanded = expandPathValue(ref, scoped, WINDOWS);
+			if (!expanded || expanded === ref) continue;
+			list.push(expanded);
+		}
+		if (list.length > 0) out[id] = list;
+	}
+	return out;
+}
+/**
+* Environment used to expand PATH references: process env first, then every
+* managed home as a fallback, then the authoritative scope view, then adapter
+* extras and the activation home. The scope wins over stale ledger homes so
+* `%VAR%\bin` expands to the value the user actually has.
+*/
+function activationEnv$1(specs, values, managed, spec, home, extra) {
+	const env = { ...process.env };
+	for (const [id, dir] of Object.entries(managed)) {
+		const target = specs.find((item) => item.id === id);
+		if (target) env[target.envKey] = dir;
+	}
+	for (const [key, entry] of Object.entries(values)) if (entry?.value !== void 0) env[key] = entry.value;
+	Object.assign(env, extra);
+	env[spec.envKey] = home;
+	return env;
+}
+/** Drop managed/duplicate entries, then prepend every new segment in order. */
+function composePath$1(current, next, own, env) {
+	const keyOf = (segment) => {
+		const expanded = expandPathValue(cleanPathSegment(segment), env, WINDOWS);
+		return normalizeSegment(expanded, WINDOWS);
+	};
+	const ownKeys = new Set(own.map(keyOf).filter(Boolean));
+	const nextList = [];
+	const seen = /* @__PURE__ */ new Set();
+	for (const segment of next) {
+		const key = keyOf(segment);
+		if (!key || seen.has(key)) continue;
+		seen.add(key);
+		nextList.push(segment);
+	}
+	const kept = [];
+	for (const segment of splitPath(current, WINDOWS)) {
+		const key = keyOf(segment);
+		if (!key || ownKeys.has(key) || seen.has(key)) continue;
+		seen.add(key);
+		kept.push(segment);
+	}
+	return joinPath([...nextList, ...kept], WINDOWS);
+}
+/**
+* Keep package-manager shims ahead of the Node segment and keep ordinary
+* runtimes behind higher-priority managed segments. Unmanaged PATH entries
+* always stay after the managed block.
+*/
+function orderPath$1(specs, current, spec, managed, env) {
+	const priority = spec.pathPriority ?? 0;
+	const priorities = /* @__PURE__ */ new Map();
+	for (const [id, home] of Object.entries(managed)) {
+		const owner = specs.find((item) => item.id === id);
+		if (!owner) continue;
+		const ownerPriority = owner.pathPriority ?? 0;
+		for (const segment of managedSegments$1(specs, { [id]: home }, env)) {
+			const key = normalizeSegment(expandPathValue(cleanPathSegment(segment), env, WINDOWS), WINDOWS);
+			if (key) priorities.set(key, ownerPriority);
+		}
+	}
+	const segments = splitPath(current, WINDOWS);
+	if (segments.length < 2) return current;
+	const primary = segments[0];
+	const rest = segments.slice(1);
+	const keyOf = (segment) => normalizeSegment(expandPathValue(cleanPathSegment(segment), env, WINDOWS), WINDOWS);
+	let index = 0;
+	if (priority > 0) {
+		const firstLower = rest.findIndex((segment) => {
+			const ownerPriority = priorities.get(keyOf(segment));
+			return ownerPriority !== void 0 && ownerPriority < priority;
+		});
+		if (firstLower >= 0) index = firstLower;
+	} else {
+		let lastHigher = -1;
+		for (const [indexInRest, segment] of rest.entries()) {
+			const ownerPriority = priorities.get(keyOf(segment));
+			if (ownerPriority !== void 0 && ownerPriority > priority) lastHigher = indexInRest;
+		}
+		if (lastHigher >= 0) index = lastHigher + 1;
+	}
+	return joinPath([
+		...rest.slice(0, index),
+		primary,
+		...rest.slice(index)
+	], WINDOWS);
+}
+// src/service-activation.ts
+var service_activation_exports = /* @__PURE__ */ __exportAll({
+	activate: () => activate,
+	activationEnv: () => activationEnv,
+	companionSegments: () => companionSegments,
+	composePath: () => composePath,
+	exeSubdir: () => exeSubdir,
+	managedSegments: () => managedSegments,
+	orderPath: () => orderPath,
+	remove: () => remove,
+	runtimeEnv: () => runtimeEnv,
+	undoActivation: () => undoActivation,
+	use: () => use,
+	usePath: () => usePath,
+	withNotes: () => withNotes
+});
+async function remove(host, id, version, options = {}) {
+	await host.loaded;
+	const spec = host.spec(id);
+	const kind = await host.adapter(spec);
+	const requested = kind === "native" ? parseVersion(version) : version.trim();
+	if (!requested || !isSafeVersion(requested)) throw new EnvError(ErrorCode.versionNotFound, `invalid version: ${version}`);
+	const normalized = await host.canonicalVersion(spec, requested);
+	const target = await host.versionPath(spec, normalized);
+	const targetPath = resolve(target);
+	const within = (base) => targetPath === base || targetPath.startsWith(`${base}${sep}`);
+	const nativeRoot = resolve(spec.root);
+	const adapterRoot = kind === "native" ? nativeRoot : resolve(await host.root(spec));
+	const internalRoots = [.../* @__PURE__ */ new Set([nativeRoot, adapterRoot])];
+	const owner = [.../* @__PURE__ */ new Set([...internalRoots, ...(spec.installRoots ?? []).map((item) => resolve(item))])].find((item) => within(item));
+	if (!owner) throw new EnvError(ErrorCode.valueInvalid, `refusing to remove path outside ${internalRoots.join(" or ")}`);
+	if (!internalRoots.includes(owner) && options.allowExternal !== true) throw new EnvError(ErrorCode.valueInvalid, `${targetPath} is an external install under ${owner}; pass allowExternal to remove it`);
+	if (host.doc.locks?.[id] === normalized) throw new EnvError(ErrorCode.versionLocked, `${id} ${normalized} is locked; unlock it before removing it`);
+	if (await host.active(spec) === normalized) throw new EnvError(ErrorCode.providerFailed, `${id} ${normalized} is active; switch to another version first`);
+	if (!await host.exists(target)) throw new EnvError(ErrorCode.versionNotFound, `${id} ${normalized} is not installed`);
+	if (kind === "native" || within(nativeRoot)) await removeTree(target);
+	else {
+		await adapterRemove(kind, normalized, host.runCommand, host.config.downloadTimeoutMs);
+		if (await host.exists(target)) throw new EnvError(ErrorCode.verifyFailed, `${id} ${normalized} is still present`);
+	}
+	host.emit("runtime/removed", {
+		runtimeId: id,
+		version: normalized
+	});
+	host.invalidateRuntime(id);
+	host.sourceIndex.invalidate(id);
+	if (host.doc.installs?.[id]?.[normalized]) {
+		delete host.doc.installs[id][normalized];
+		await host.saveDoc().catch(() => {});
+	}
+}
+async function use(host, id, version, scope, options = {}) {
+	await host.loaded;
+	const spec = host.spec(id);
+	const kind = await host.adapter(spec);
+	const requested = kind === "native" ? parseVersion(version) : version.trim();
+	if (!requested || !isSafeVersion(requested)) throw new EnvError(ErrorCode.versionNotFound, `invalid version: ${version}`);
+	const normalized = await host.canonicalVersion(spec, requested);
+	const locked = host.doc.locks?.[id];
+	if (locked && locked !== normalized && options.force !== true) throw new EnvError(ErrorCode.versionLocked, `${id} is locked to ${locked}; switch with force or unlock it first`);
+	const target = await host.versionPath(spec, normalized);
+	const binary = await host.binaryPath(spec, normalized);
+	if (!await host.exists(binary)) throw new EnvError(ErrorCode.versionNotFound, `${id} ${normalized} is not installed`);
+	const extra = {
+		...host.runtimeEnv(spec, target, normalized),
+		...adapterEnvPatch(kind, normalized)
+	};
+	const result = await host.activate(spec, scope, {
+		home: target,
+		segment: dirname(binary),
+		version: normalized,
+		actor: options.actor ?? "tool:runtime_use",
+		kind,
+		extra,
+		verifyVersion: options.verify,
+		dryRun: options.dryRun
+	});
+	host.emit("runtime/activated", {
+		runtimeId: id,
+		version: normalized,
+		scope,
+		path: target,
+		verified: result.verified
+	});
+	return result;
+}
+async function usePath(host, id, dir, scope, options = {}) {
+	await host.loaded;
+	const spec = host.spec(id);
+	const kind = await host.adapter(spec);
+	const target = resolve(dir);
+	if (!await host.isDirectory(target)) throw new EnvError(ErrorCode.versionNotFound, `directory not found: ${target}`);
+	const hits = await matchExecutables(target, [spec], WINDOWS);
+	if (hits.length === 0) throw new EnvError(ErrorCode.versionNotFound, `${target} does not contain ${spec.exe}`);
+	const binSubdir = kind === "native" ? spec.binSubdir : adapterBinSubdir(kind);
+	const binName = binSubdir ? basename(binSubdir) : "";
+	const home = options.home?.trim() || (binName && normalizeSegment(basename(target), WINDOWS) === normalizeSegment(binName, WINDOWS) ? dirname(target) : target);
+	const folder = folderVersion(home);
+	const reported = await host.tryVersion(join(target, hits[0].exe), spec.versionArgs, spec.probeHidden !== false);
+	const version = folder ?? reported ?? basename(target);
+	const folderParsed = folder ? parseVersion(folder) : void 0;
+	const reportedParsed = reported ? parseVersion(reported) : void 0;
+	const mismatch = Boolean(folderParsed && reportedParsed && compareVersions(folderParsed, reportedParsed) !== 0);
+	const locked = host.doc.locks?.[id];
+	if (locked && options.force !== true) {
+		const pinned = parseVersion(locked);
+		const current = parseVersion(version);
+		if (!pinned || !current || compareVersions(pinned, current) !== 0) throw new EnvError(ErrorCode.versionLocked, `${id} is locked to ${locked}; switch with force or unlock it first`);
+	}
+	const result = await host.activate(spec, scope, {
+		home,
+		segment: target,
+		version,
+		actor: "tool:runtime_use_path",
+		kind,
+		extra: host.runtimeEnv(spec, home, version),
+		verifyVersion: options.verify,
+		dryRun: options.dryRun === true
+	});
+	if (mismatch) result.warnings.push(`目录名给出 ${folder}，但 ${spec.exe} 报告 ${reported}；记录采用目录版本 ${version}`);
+	if (result.dryRun !== true) host.emit("runtime/activated", {
+		runtimeId: id,
+		version,
+		scope,
+		path: target,
+		source: "path",
+		verified: result.verified
+	});
+	return result;
+}
+function runtimeEnv(host, spec, home, version) {
+	const out = {};
+	for (const item of spec.env ?? []) {
+		const key = item.key.trim();
+		if (!key) continue;
+		out[key] = item.value.replaceAll("{home}", home).replaceAll("{version}", version);
+	}
+	return out;
+}
+async function activate(host, spec, scope, options) {
+	const core = host.core();
+	const scopeKind = scope.split(":", 1)[0];
+	const osScope = scopeKind === "user" || scopeKind === "sys" ? scopeKind : void 0;
+	const osPathBefore = osScope ? await host.readScopeOsPath(osScope) : void 0;
+	const resolved = await core.resolve(scope);
+	const currentPath = host.mergePathBaseline(resolved.values[keyId("PATH")]?.value ?? "", osPathBefore);
+	const ledger = await core.ledger(scope);
+	const extra = options.extra;
+	const env = host.activationEnv(resolved.values, ledger.managed, spec, options.home, extra);
+	const ownPaths = host.managedSegments({ [spec.id]: ledger.managed[spec.id] ?? options.home }, env);
+	const chosen = await host.pathSegmentsFor(spec, options.kind, options.home, options.segment, env);
+	const next = host.composePath(currentPath, chosen.segments, ownPaths, env);
+	const ordered = host.orderPath(next, spec, ledger.managed, env);
+	const keys = [
+		"PATH",
+		spec.envKey,
+		...Object.keys(extra)
+	];
+	const warnings = [];
+	warnings.push(...chosen.warnings);
+	if (WINDOWS && ordered.length > 8191) warnings.push(`PATH 长度 ${ordered.length} 字符，可能超过系统写入上限，建议先清理重复目录`);
+	const plan = await core.planBatch(scope, {
+		PATH: ordered,
+		[spec.envKey]: options.home,
+		...extra
+	}, {
+		actor: options.actor,
+		managed: { [spec.id]: options.home },
+		order: [spec.id]
+	});
+	if (options.dryRun === true) return {
+		scope: plan.scope,
+		revision: plan.baseRevision,
+		applied: 0,
+		skipped: plan.ops.length,
+		diff: plan.diff,
+		verified: false,
+		warnings,
+		planId: plan.id,
+		dryRun: true
+	};
+	const before = await host.snapshotRefs(scope);
+	const result = await core.apply(plan.id, options.actor);
+	try {
+		const sync = await host.syncScopeKeys(scope, keys, { allowPathShrink: false });
+		if (sync && sync.written === false && sync.reason) warnings.push(`系统环境未写入：${sync.reason}`);
+	} catch (error) {
+		const notes = await host.undoActivation(scope, before, keys, osPathBefore);
+		throw host.withNotes(error, notes);
+	}
+	let reported;
+	try {
+		const verification = await host.verifyActivation(spec, scope, {
+			...options,
+			segments: chosen.segments,
+			expectedPath: ordered
+		});
+		reported = verification.reported;
+		warnings.push(...verification.warnings);
+	} catch (error) {
+		const notes = await host.undoActivation(scope, before, keys, osPathBefore);
+		throw host.withNotes(error, notes);
+	}
+	return {
+		...result,
+		verified: reported !== void 0,
+		reported,
+		warnings
+	};
+}
+function withNotes(host, error, notes) {
+	if (notes.length === 0) return error;
+	if (error instanceof EnvError) return new EnvError(error.code, `${error.message}；${notes.join("；")}`);
+	if (error instanceof Error) {
+		error.message = `${error.message}；${notes.join("；")}`;
+		return error;
+	}
+	return error;
+}
+async function undoActivation(host, scope, before, keys, osPathBefore) {
+	const core = host.core();
+	const notes = [];
+	const ref = await host.newestSnapshot(scope, before);
+	if (!ref) {
+		notes.push("没有可用快照，未回滚");
+		return notes;
+	}
+	try {
+		await core.rollback?.(ref);
+		notes.push(`已回滚到快照 ${ref}`);
+	} catch (error) {
+		notes.push(`回滚到 ${ref} 失败：${error.message}`);
+	}
+	await host.syncScopeKeys(scope, keys, { allowPathShrink: false }).catch((error) => {
+		notes.push(`回滚后同步系统环境失败：${error.message}`);
+	});
+	const scopeKind = scope.split(":", 1)[0];
+	if ((scopeKind === "user" || scopeKind === "sys") && osPathBefore !== void 0) try {
+		if ((await syncSystemScope(host.systemTarget(), scope, [{
+			key: "PATH",
+			value: osPathBefore,
+			strategy: "replace",
+			allowPathShrink: true
+		}]))?.written) notes.push("已恢复操作前的操作系统 PATH");
+	} catch (error) {
+		notes.push(`恢复操作前系统 PATH 失败：${error.message}`);
+	}
+	return notes;
+}
+function managedSegments(host, managed, env) {
+	return managedSegments$1(host.allSpecs(), managed, env);
+}
+function companionSegments(host, managed, env) {
+	return companionSegments$1(host.allSpecs(), managed, env);
+}
+function exeSubdir(host, spec, kind) {
+	return exeSubdir$1(spec, kind);
+}
+function activationEnv(host, values, managed, spec, home, extra) {
+	return activationEnv$1(host.allSpecs(), values, managed, spec, home, extra);
+}
+function composePath(host, current, next, own, env) {
+	return composePath$1(current, next, own, env);
+}
+function orderPath(host, current, spec, managed, env) {
+	return orderPath$1(host.allSpecs(), current, spec, managed, env);
+}
+// src/service-path-activation.ts
+var service_path_activation_exports = /* @__PURE__ */ __exportAll({
+	newestSnapshot: () => newestSnapshot,
+	pathSegmentsFor: () => pathSegmentsFor,
+	snapshotRefs: () => snapshotRefs,
+	syncScopeKeys: () => syncScopeKeys,
+	tryVersion: () => tryVersion,
+	verifyActivation: () => verifyActivation
+});
+async function pathSegmentsFor(host, spec, kind, home, segment, env) {
+	const sub = host.exeSubdir(spec, kind);
+	const templates = (spec.pathSegments ?? []).map((item) => item.trim()).filter(Boolean);
+	const primaryWarning = (rendered, expanded) => `PATH 模板 ${rendered} 解析为 ${expanded}，与目标 ${segment} 不一致，改用字面路径`;
+	if (templates.length === 0) {
+		const rendered = renderPathSegment(spec.envKey, sub, WINDOWS, spec.pathTemplate);
+		const expanded = expandPathValue(rendered, env, WINDOWS);
+		if (normalizeSegment(expanded, WINDOWS) === normalizeSegment(segment, WINDOWS)) return {
+			segments: [rendered],
+			warnings: []
+		};
+		return {
+			segments: [segment],
+			warnings: [primaryWarning(rendered, expanded)]
+		};
+	}
+	const segments = [];
+	const warnings = [];
+	const seen = /* @__PURE__ */ new Set();
+	for (const [index, template] of templates.entries()) {
+		const rendered = renderPathSegment(spec.envKey, sub, WINDOWS, template);
+		const expanded = expandPathValue(rendered, env, WINDOWS);
+		if (WINDOWS ? /%[A-Za-z_][A-Za-z0-9_]*%/u.test(expanded) : /\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*/u.test(expanded)) {
+			if (index === 0) {
+				segments.push(segment);
+				seen.add(normalizeSegment(segment, WINDOWS));
+				warnings.push(primaryWarning(rendered, expanded));
+			} else warnings.push(`PATH 段 ${rendered} 的变量未定义，已跳过`);
+			continue;
+		}
+		const key = normalizeSegment(expanded, WINDOWS);
+		if (!key || seen.has(key)) continue;
+		if (index === 0) {
+			if (key !== normalizeSegment(segment, WINDOWS)) {
+				segments.push(segment);
+				seen.add(normalizeSegment(segment, WINDOWS));
+				warnings.push(primaryWarning(rendered, expanded));
+			} else {
+				segments.push(rendered);
+				seen.add(key);
+			}
+			continue;
+		}
+		if (!await host.exists(expanded)) {
+			warnings.push(`PATH 段 ${rendered} 目录不存在，已跳过`);
+			continue;
+		}
+		segments.push(rendered);
+		seen.add(key);
+	}
+	if (segments.length === 0) segments.push(segment);
+	return {
+		segments,
+		warnings
+	};
+}
+async function syncScopeKeys(host, scope, keys, syncOptions = {}) {
+	const kindOfScope = scope.split(":", 1)[0];
+	if (kindOfScope !== "user" && kindOfScope !== "sys") return void 0;
+	const system = host.systemTarget();
+	if (!system) return void 0;
+	const raw = await host.core().rawEntries(scope);
+	const byKey = new Map(Object.values(raw).map((entry) => [keyId(entry.key), entry]));
+	const changes = keys.map((key) => {
+		const entry = byKey.get(keyId(key));
+		if (!entry) return { key };
+		const strategy = entry.strategy === "prepend" || entry.strategy === "append" || entry.strategy === "mask" ? entry.strategy : "replace";
+		return {
+			key: entry.key,
+			value: entry.value,
+			strategy,
+			...keyId(key) === "PATH" && strategy === "replace" && syncOptions.allowPathShrink === true ? { allowPathShrink: true } : {}
+		};
+	});
+	return syncSystemScope(system, scope, changes);
+}
+async function snapshotRefs(host, scope) {
+	const core = host.core();
+	if (typeof core.snapshots !== "function") return [];
+	try {
+		return (await core.snapshots(scope)).map((row) => row.ref);
+	} catch {
+		return [];
+	}
+}
+async function newestSnapshot(host, scope, before) {
+	const after = await host.snapshotRefs(scope);
+	if (after.length === 0) return void 0;
+	if (before.length === 0) return after[0];
+	return after.find((ref) => !before.includes(ref)) ?? after[0];
+}
+async function verifyActivation(host, spec, scope, options) {
+	const core = host.core();
+	if (typeof core.snapshots !== "function") return { warnings: ["核心未暴露快照能力，跳过写后校验"] };
+	const warnings = [];
+	const resolved = await core.resolve(scope);
+	const ledger = await core.ledger(scope).catch(() => ({ managed: {} }));
+	const env = host.activationEnv(resolved.values, ledger.managed, spec, options.home, options.extra ?? {});
+	const path = resolved.values[keyId("PATH")]?.value ?? "";
+	const wanted = normalizeSegment(options.segment, WINDOWS);
+	let winner;
+	for (const segment of splitPath(path, WINDOWS)) {
+		const dir = expandPathValue(cleanPathSegment(segment), env, WINDOWS);
+		if (normalizeSegment(dir, WINDOWS) === wanted) {
+			winner = dir;
+			break;
+		}
+		if ((await matchExecutables(dir, [spec], WINDOWS)).length > 0) {
+			winner = dir;
+			break;
+		}
+	}
+	if (!winner) warnings.push(`PATH 中没有找到 ${spec.exe}，跳过优先级校验`);
+	else if (normalizeSegment(winner, WINDOWS) !== wanted) throw new EnvError(ErrorCode.verifyFailed, `${spec.id}: PATH 首位仍是 ${winner}，切换未生效`);
+	const homeValue = resolved.values[keyId(spec.envKey)]?.value;
+	if (homeValue === void 0) throw new EnvError(ErrorCode.verifyFailed, `${spec.envKey} 写入后未读回`);
+	if (normalizeSegment(homeValue, WINDOWS) !== normalizeSegment(options.home, WINDOWS)) throw new EnvError(ErrorCode.verifyFailed, `${spec.envKey} 回读为 ${homeValue}，期望 ${options.home}`);
+	for (const [key, expected] of Object.entries(options.extra ?? {})) {
+		const actual = resolved.values[keyId(key)]?.value;
+		if (actual === void 0) throw new EnvError(ErrorCode.verifyFailed, `${key} 写入后未读回`);
+		if (normalizeSegment(actual, WINDOWS) !== normalizeSegment(expected, WINDOWS)) throw new EnvError(ErrorCode.verifyFailed, `${key} 回读为 ${actual}，期望 ${expected}`);
+	}
+	const expectedPath = options.expectedPath ?? joinPath(options.segments ?? [options.segment], WINDOWS);
+	const actualSegments = splitPath(path, WINDOWS).map((segment) => normalizeSegment(expandPathValue(cleanPathSegment(segment), env, WINDOWS), WINDOWS));
+	const expectedSegments = splitPath(expectedPath, WINDOWS).map((segment) => normalizeSegment(expandPathValue(cleanPathSegment(segment), env, WINDOWS), WINDOWS));
+	if (actualSegments.length !== expectedSegments.length || actualSegments.some((segment, index) => segment !== expectedSegments[index])) throw new EnvError(ErrorCode.verifyFailed, `${spec.id}: PATH 前 ${expectedSegments.length} 段为 ${actualSegments.join(" ; ") || "(空)"}，期望 ${expectedSegments.join(" ; ")}`);
+	if (options.verifyVersion === false) return { warnings };
+	const binary = join(options.segment, spec.exe);
+	if (!await host.exists(binary)) {
+		warnings.push(`未找到 ${binary}，跳过版本校验`);
+		return { warnings };
+	}
+	const raw = await host.tryVersion(binary, spec.versionArgs, spec.probeHidden !== false);
+	if (raw === void 0) {
+		warnings.push(`${spec.exe} 无法执行，跳过版本校验`);
+		return { warnings };
+	}
+	const reported = parseVersion(raw);
+	if (!reported) {
+		warnings.push(`无法从输出识别版本：${raw.slice(0, 120)}`);
+		return { warnings };
+	}
+	const expected = parseVersion(options.version);
+	if (expected && compareVersions(expected, reported) !== 0) throw new EnvError(ErrorCode.verifyFailed, `${spec.id} 报告 ${reported}，期望 ${expected}`);
+	return {
+		reported,
+		warnings
+	};
+}
+async function tryVersion(host, binary, args, hidden = true) {
+	try {
+		return await runVersionCommand(binary, args, host.config.probeTimeoutMs, { hidden });
+	} catch {
+		return;
+	}
+}
+// src/service-path-settings.ts
+var service_path_settings_exports = /* @__PURE__ */ __exportAll({
+	cleanRoots: () => cleanRoots,
+	mergePathBaseline: () => mergePathBaseline,
+	normalizeSources: () => normalizeSources,
+	pathProbe: () => pathProbe,
+	pathSettings: () => pathSettings,
+	pathSettingsNow: () => pathSettingsNow,
+	readOsScopeValues: () => readOsScopeValues,
+	readScopeOsPath: () => readScopeOsPath,
+	setPathSettings: () => setPathSettings,
+	systemTarget: () => systemTarget
+});
+async function pathProbe(host, options = {}) {
+	await host.loaded;
+	const settings = host.pathSettingsNow();
+	const sources = host.normalizeSources(options.sources ?? settings.sources);
+	const roots = (options.roots ?? settings.roots).slice(0, 64);
+	const specs = options.runtimeIds && options.runtimeIds.length > 0 ? options.runtimeIds.map((id) => host.spec(id)) : host.allSpecs();
+	const read = await host.readPathScopes(sources, options.scope);
+	const managed = await host.core().ledger(options.scope ?? "user").then((ledger) => ledger.managed).catch(() => ({}));
+	const result = await probePath({
+		paths: read.values,
+		manualRoots: roots,
+		specs,
+		verify: options.verify ?? settings.verify,
+		timeoutMs: options.timeoutMs ?? host.config.probeTimeoutMs,
+		budgetMs: options.budgetMs ?? host.config.probeBudgetMs,
+		maxVerifyRuns: options.maxVerifyRuns,
+		env: read.env,
+		managed,
+		companions: host.companionSegments(managed, read.env),
+		windows: WINDOWS,
+		runner: options.runner
+	});
+	result.warnings.unshift(...read.warnings);
+	return result;
+}
+async function pathSettings(host) {
+	await host.loaded;
+	return host.pathSettingsNow();
+}
+function pathSettingsNow(host) {
+	const stored = host.doc.pathScan;
+	const sources = (stored?.sources ?? ["process", "user"]).filter((item) => PATH_SCOPES.includes(item));
+	return {
+		sources: sources.length > 0 ? [...new Set(sources)] : ["process", "user"],
+		roots: [...new Set((stored?.roots ?? []).map((root) => root.trim()).filter(Boolean).slice(0, 64))],
+		verify: stored?.verify !== false
+	};
+}
+function normalizeSources(host, sources) {
+	if (sources.length === 0) return ["process", "user"];
+	const next = [];
+	for (const source of sources) {
+		if (!PATH_SCOPES.includes(source)) throw new EnvError(ErrorCode.valueInvalid, `unknown PATH scope: ${source}`);
+		next.push(source);
+	}
+	return [...new Set(next)];
+}
+function cleanRoots(host, roots) {
+	const kept = [];
+	for (const root of roots) {
+		const text = root.trim();
+		if (!text) continue;
+		const dir = resolve(text);
+		const key = normalizeSegment(dir, WINDOWS);
+		if (kept.some((item) => normalizeSegment(item, WINDOWS) === key)) continue;
+		if (kept.length >= 64) throw new EnvError(ErrorCode.valueInvalid, `manual directories are capped at 64; remove one first`);
+		kept.push(dir);
+	}
+	return kept;
+}
+async function setPathSettings(host, patch = {}) {
+	await host.loaded;
+	const current = host.pathSettingsNow();
+	const next = {
+		sources: patch.sources ? host.normalizeSources(patch.sources) : current.sources,
+		roots: patch.roots ? host.cleanRoots(patch.roots) : [...current.roots],
+		verify: patch.verify ?? current.verify
+	};
+	if (patch.addRoot?.trim()) {
+		const dir = resolve(patch.addRoot.trim());
+		if (!await host.isDirectory(dir)) throw new EnvError(ErrorCode.valueInvalid, `manual root is not a directory: ${dir}`);
+		next.roots = host.cleanRoots([...next.roots, dir]);
+	}
+	if (patch.removeRoot?.trim()) {
+		const dir = patch.removeRoot.trim();
+		next.roots = next.roots.filter((root) => normalizeSegment(root, WINDOWS) !== normalizeSegment(dir, WINDOWS));
+	}
+	host.doc.pathScan = {
+		sources: next.sources,
+		roots: next.roots,
+		verify: next.verify
+	};
+	await host.saveDoc();
+	host.emit("runtime/path-settings", next);
+	return next;
+}
+function systemTarget(host) {
+	return host.pluginContext.get?.("envSystem");
+}
+async function readOsScopeValues(host, scope) {
+	const system = host.systemTarget();
+	if (!system) return void 0;
+	if (scope === "sys" && !WINDOWS) return void 0;
+	const capabilities = system.capabilities?.();
+	if (capabilities?.reads && !capabilities.reads.includes(scope)) return void 0;
+	try {
+		return await system.read(scope);
+	} catch {
+		return;
+	}
+}
+async function readScopeOsPath(host, scope) {
+	const values = await host.readOsScopeValues(scope);
+	if (!values) return void 0;
+	const key = Object.keys(values).find((name) => keyId(name, WINDOWS) === keyId("PATH", WINDOWS));
+	return key === void 0 ? void 0 : values[key];
+}
+function mergePathBaseline(host, pluginPath, osPath) {
+	if (!osPath) return pluginPath;
+	if (!pluginPath) return osPath;
+	const merged = splitPath(pluginPath, WINDOWS);
+	const seen = new Set(merged.map((segment) => normalizeSegment(segment, WINDOWS)));
+	for (const segment of splitPath(osPath, WINDOWS)) {
+		const id = normalizeSegment(segment, WINDOWS);
+		if (!id || seen.has(id)) continue;
+		seen.add(id);
+		merged.push(segment);
+	}
+	return joinPath(merged, WINDOWS);
+}
+// src/service-path-scan.ts
+var service_path_scan_exports = /* @__PURE__ */ __exportAll({
+	readOsVersion: () => readOsVersion,
+	readPathScopes: () => readPathScopes,
+	resolveOnPath: () => resolveOnPath,
+	scanVersions: () => scanVersions,
+	versionFromEnvValues: () => versionFromEnvValues
+});
+async function versionFromEnvValues(host, spec, values) {
+	const envEntry = Object.entries(values).find(([key]) => keyId(key, WINDOWS) === keyId(spec.envKey, WINDOWS));
+	if (envEntry) {
+		const raw = envEntry[1].trim();
+		const base = raw.split(/[\\/]/).filter(Boolean).pop() ?? "";
+		const parsed = parseVersion(raw) ?? parseVersionName(base, spec.id) ?? parseVersion(host.versionOfSegment(raw));
+		if (parsed) return parsed;
+	}
+	const pathEntry = Object.entries(values).find(([key]) => keyId(key, WINDOWS) === keyId("PATH", WINDOWS));
+	if (!pathEntry) return void 0;
+	const roots = [];
+	for (const root of [spec.root, ...spec.installRoots ?? []]) if (root) roots.push(normalizeSegment(resolve(root), WINDOWS));
+	try {
+		roots.push(normalizeSegment(resolve(await host.root(spec)), WINDOWS));
+	} catch {}
+	const family = runtimeFamilyPattern(spec);
+	for (const rawSegment of splitPath(pathEntry[1], WINDOWS)) {
+		const segment = expandPathValue(rawSegment, values, WINDOWS);
+		if (!segment) continue;
+		const parts = segment.split(/[\\/]/).filter(Boolean);
+		const base = parts.pop() ?? "";
+		const parent = parts.pop() ?? "";
+		const version = parseVersion(base) ?? parseVersionName(base, spec.id) ?? (parent ? parseVersion(parent) ?? parseVersionName(parent, spec.id) : void 0);
+		if (!version) continue;
+		const normalized = normalizeSegment(segment, WINDOWS);
+		const underRoot = roots.some((root) => normalized === root || normalized.startsWith(`${root}${WINDOWS ? "\\" : "/"}`));
+		const named = [base, parent].some((part) => family.test(part));
+		if (underRoot || named) return version;
+	}
+}
+async function readOsVersion(host, spec, scope) {
+	const values = await host.readOsScopeValues(scope);
+	if (!values) return void 0;
+	return host.versionFromEnvValues(spec, values);
+}
+async function readPathScopes(host, sources, scope) {
+	const warnings = [];
+	const maps = {};
+	const system = host.systemTarget();
+	if (system) for (const scope of ["sys", "user"]) try {
+		maps[scope] = await system.read(scope);
+	} catch (error) {
+		warnings.push(`${scope}: ${error.message}`);
+	}
+	const env = {};
+	for (const source of ["sys", "user"]) Object.assign(env, maps[source] ?? {});
+	Object.assign(env, process.env);
+	if (scope) {
+		const resolved = await host.core().resolve(scope).catch(() => void 0);
+		for (const [key, entry] of Object.entries(resolved?.values ?? {})) if (entry?.value !== void 0) env[key] = entry.value;
+	}
+	const values = [];
+	for (const source of sources) {
+		if (source === "process") {
+			values.push({
+				source,
+				value: process.env.PATH ?? process.env.Path
+			});
+			continue;
+		}
+		const map = maps[source];
+		if (map) {
+			const key = Object.keys(map).find((name) => keyId(name) === "PATH");
+			values.push({
+				source,
+				value: key ? map[key] : void 0,
+				available: true,
+				reason: key ? void 0 : `${source} 作用域没有 PATH 变量`
+			});
+			continue;
+		}
+		if (!WINDOWS && source === "user") {
+			let path;
+			try {
+				path = (await host.core().resolve("user")).values[keyId("PATH")]?.value;
+			} catch {
+				path = void 0;
+			}
+			values.push({
+				source,
+				value: path,
+				available: Boolean(path),
+				reason: path ? void 0 : "用户作用域没有 PATH 记录"
+			});
+			continue;
+		}
+		values.push({
+			source,
+			available: false,
+			reason: WINDOWS ? "未组合 envSystem，无法读取该作用域" : "该平台不支持系统级 PATH"
+		});
+	}
+	return {
+		values,
+		env,
+		warnings
+	};
+}
+async function scanVersions(host, id, options = {}) {
+	await host.loaded;
+	const spec = host.spec(id);
+	const kind = await host.adapter(spec);
+	const settings = host.pathSettingsNow();
+	const binSubdir = kind === "native" ? spec.binSubdir : adapterBinSubdir(kind);
+	const sources = host.normalizeSources(options.sources ?? settings.sources);
+	const includePath = options.includePath !== false;
+	const extraRoots = [...settings.roots, ...spec.installRoots ?? []];
+	const probe = await host.pathProbe({
+		runtimeIds: [id],
+		sources,
+		roots: extraRoots,
+		verify: options.verify ?? settings.verify,
+		scope: options.scope
+	});
+	const warnings = [...probe.warnings];
+	const verifyDeadline = Date.now() + host.config.probeBudgetMs;
+	let verifySkipped = 0;
+	const rows = [];
+	for (const version of await host.installedVersions(spec)) {
+		const path = await host.versionPath(spec, version);
+		rows.push({
+			version,
+			display: version.includes(".") ? `v${version}` : version,
+			path,
+			origins: ["root"],
+			verified: false,
+			active: false
+		});
+	}
+	for (const root of extraRoots) {
+		if (parseVersion(folderVersion(root) ?? "")) continue;
+		for (const name of await host.safeReaddir(root)) {
+			const dir = join(root, name);
+			const version = folderVersion(dir);
+			if (!version) continue;
+			if ((await probeDirectory(dir, [spec], {
+				verify: false,
+				windows: WINDOWS
+			})).hits.length === 0) continue;
+			rows.push({
+				version,
+				display: version.includes(".") ? `v${version}` : version,
+				path: dir,
+				origins: ["manual"],
+				verified: false,
+				active: false
+			});
+		}
+	}
+	if (includePath) for (const segment of probe.segments) {
+		if (segment.duplicate || segment.companion) continue;
+		for (const hit of segment.hits) {
+			if (hit.runtimeId !== id) continue;
+			const detected = hit.version ?? folderVersion(segment.dir);
+			rows.push({
+				version: detected ?? "",
+				display: detected ? detected.includes(".") ? `v${detected}` : detected : "未知版本",
+				path: segment.dir,
+				origins: [segment.source === "manual" ? "manual" : "path"],
+				verified: hit.verified,
+				reported: hit.version,
+				pathIndex: segment.source === "manual" ? void 0 : segment.index,
+				active: false
+			});
+		}
+	}
+	const merged = /* @__PURE__ */ new Map();
+	for (const row of rows) {
+		const key = normalizeSegment(row.path, WINDOWS);
+		const existing = merged.get(key);
+		if (!existing) {
+			merged.set(key, row);
+			continue;
+		}
+		for (const origin of row.origins) if (!existing.origins.includes(origin)) existing.origins.push(origin);
+		existing.verified ||= row.verified;
+		existing.reported ??= row.reported;
+		existing.pathIndex ??= row.pathIndex;
+		if (!existing.version.includes(".") && row.version.includes(".")) {
+			existing.version = row.version;
+			existing.display = row.display;
+		}
+	}
+	const mergedRows = [...merged.values()];
+	const activeSegment = probe.segments.find((segment) => segment.source !== "manual" && !segment.duplicate && !segment.companion && segment.hits.some((hit) => hit.runtimeId === id && !hit.shadowed));
+	const activePath = activeSegment?.dir;
+	const activeVersion = activeSegment?.hits.find((hit) => hit.runtimeId === id)?.version;
+	for (const row of mergedRows) {
+		const exeDir = row.origins.includes("path") ? row.path : exeDirOf(row.path, binSubdir);
+		row.active = Boolean(activePath && normalizeSegment(exeDir, WINDOWS) === normalizeSegment(activePath, WINDOWS));
+		if (options.verify === false) continue;
+		if (row.verified) continue;
+		if (Date.now() >= verifyDeadline) {
+			verifySkipped += 1;
+			continue;
+		}
+		const candidates = row.origins.includes("path") ? [row.path] : [exeDirOf(row.path, binSubdir), row.path];
+		let hit;
+		for (const dir of new Set(candidates)) {
+			hit = (await probeDirectory(dir, [spec], {
+				verify: true,
+				timeoutMs: host.config.probeTimeoutMs,
+				windows: WINDOWS
+			})).hits[0];
+			if (hit) break;
+		}
+		if (!hit) {
+			row.error = `缺少 ${spec.exe}`;
+			continue;
+		}
+		row.verified = hit.verified;
+		row.reported = hit.version;
+		if (hit.error) row.error = hit.error;
+		const expected = parseVersion(row.version);
+		const reported = hit.version ? parseVersion(hit.version) : void 0;
+		if (expected && reported) {
+			row.matches = compareVersions(expected, reported) === 0;
+			if (!row.matches) warnings.push(`${id} ${row.path}：目录版本 ${row.version} 与可执行文件报告的 ${hit.version} 不一致`);
+		}
+	}
+	if (verifySkipped > 0) warnings.push(`版本校验已超时，${verifySkipped} 个版本仅按目录名推断`);
+	mergedRows.sort((left, right) => compareVersions(right.version, left.version));
+	let activeRow = mergedRows.find((row) => row.active);
+	if (!activeRow) {
+		const chosen = await host.current(id, options.scope ?? "user").catch(() => void 0);
+		const wanted = chosen ? parseVersion(chosen) : void 0;
+		if (wanted) {
+			activeRow = mergedRows.find((row) => {
+				const value = parseVersion(row.version);
+				return Boolean(value && compareVersions(value, wanted) === 0);
+			});
+			if (activeRow) activeRow.active = true;
+		}
+	}
+	return {
+		runtimeId: id,
+		root: await host.root(spec),
+		activePath,
+		activeVersion: activeRow?.version || activeVersion || void 0,
+		rows: mergedRows,
+		conflicts: probe.conflicts,
+		warnings
+	};
+}
+async function resolveOnPath(host, id, options = {}) {
+	await host.loaded;
+	const spec = host.spec(id);
+	const probe = await host.pathProbe({
+		runtimeIds: [id],
+		sources: options.sources,
+		roots: [],
+		verify: options.verify !== false,
+		scope: options.scope
+	});
+	const segment = probe.segments.find((row) => !row.duplicate && !row.companion && row.hits.some((hit) => hit.runtimeId === id && !hit.shadowed));
+	if (segment) {
+		const hit = segment.hits.find((row) => row.runtimeId === id);
+		return {
+			runtimeId: id,
+			dir: segment.dir,
+			exePath: join(segment.dir, hit.exe),
+			version: hit.version,
+			verified: hit.verified,
+			source: "path",
+			segmentIndex: segment.index,
+			warnings: probe.warnings
+		};
+	}
+	const home = await host.core().resolve(options.scope ?? "user").then((view) => view.values[keyId(spec.envKey)]?.value).catch(() => void 0);
+	if (home) {
+		const dir = await host.isDirectory(join(home, spec.binSubdir || "")) ? join(home, spec.binSubdir || "") : home;
+		const hits = await matchExecutables(dir, [spec], WINDOWS);
+		if (hits.length > 0) return {
+			runtimeId: id,
+			dir,
+			exePath: join(dir, hits[0].exe),
+			version: folderVersion(home) ?? parseVersion(home),
+			verified: false,
+			source: "env",
+			warnings: probe.warnings
+		};
+	}
+	return {
+		runtimeId: id,
+		verified: false,
+		warnings: probe.warnings
+	};
+}
+// src/service-runtime-detect.ts
+var service_runtime_detect_exports = /* @__PURE__ */ __exportAll({
+	current: () => current,
+	currentMany: () => currentMany,
+	currentWithOs: () => currentWithOs,
+	detect: () => detect,
+	isDirectory: () => isDirectory,
+	safeReaddir: () => safeReaddir
+});
+async function safeReaddir(host, dir) {
+	try {
+		return await readdir(dir);
+	} catch {
+		return [];
+	}
+}
+async function isDirectory(host, path) {
+	try {
+		return (await stat(path)).isDirectory();
+	} catch {
+		return false;
+	}
+}
+async function detect(host, id) {
+	await host.loaded;
+	const spec = host.spec(id);
+	for (const version of await host.installedVersions(spec)) {
+		const binary = await host.binaryPath(spec, version);
+		if (!await host.exists(binary)) continue;
+		try {
+			const needsShell = WINDOWS && /\.(cmd|bat)$/i.test(binary);
+			const command = needsShell ? process.env.ComSpec ?? "cmd.exe" : binary;
+			const args = needsShell ? [
+				"/d",
+				"/s",
+				"/c",
+				`"${binary}" ${spec.versionArgs.map((arg) => `"${arg}"`).join(" ")}`
+			] : spec.versionArgs;
+			const { stdout, stderr } = await execFileAsync$1(command, args, {
+				windowsHide: spec.probeHidden !== false,
+				timeout: host.config.probeTimeoutMs,
+				env: sanitizeEnv(process.env)
+			});
+			const raw = `${stdout} ${stderr}`.trim();
+			const detected = parseVersion(raw);
+			if (detected) return {
+				version: detected,
+				path: binary,
+				raw
+			};
+		} catch {}
+	}
+	const onPath = await host.resolveOnPath(id, {
+		verify: true,
+		scope: "user"
+	}).catch(() => void 0);
+	if (onPath?.dir && onPath.version) return {
+		version: onPath.version,
+		path: onPath.exePath ?? onPath.dir,
+		raw: onPath.version
+	};
+	const fromEnv = process.env[spec.envKey];
+	if (fromEnv) {
+		const detected = parseVersion(fromEnv);
+		if (detected) return {
+			version: detected,
+			path: fromEnv,
+			raw: fromEnv
+		};
+	}
+}
+async function currentWithOs(host, id, scope, preloaded) {
+	const spec = host.spec(id);
+	const scopeKind = scope.split(":", 1)[0];
+	if (scopeKind === "user" || scopeKind === "sys") {
+		const values = preloaded ?? await host.readOsScopeValues(scopeKind);
+		if (values) {
+			const fromOs = await host.versionFromEnvValues(spec, values);
+			if (fromOs) return fromOs;
+		}
+	}
+	const core = host.core();
+	const managed = (await core.ledger(scope)).managed[id];
+	if (managed) return host.versionOfSegment(managed);
+	const value = (await core.resolve(scope)).values[keyId(spec.envKey)]?.value;
+	return value ? parseVersion(value) ?? value : void 0;
+}
+async function current(host, id, scope) {
+	return host.currentWithOs(id, scope);
+}
+async function currentMany(host, ids, scope) {
+	const scopeKind = scope.split(":", 1)[0];
+	const preloaded = scopeKind === "user" || scopeKind === "sys" ? await host.readOsScopeValues(scopeKind) : void 0;
+	const values = {};
+	for (const id of ids) values[id] = await host.currentWithOs(id, scope, preloaded);
+	return values;
+}
 // src/lockfile.ts
 const RUNTIME_LOCK_SCHEMA = "dsh-env-runtime-lock";
 const RUNTIME_LOCK_VERSION = 1;
@@ -5074,2910 +7761,372 @@ function parseRuntimeLock(text) {
 function serializeRuntimeLock(lock) {
 	return `${JSON.stringify(lock, null, 2)}\n`;
 }
-// src/service.ts
-var EnvRuntimeService = class extends Service {
-	config;
-	specs;
-	doc = {
-		version: 1,
-		sources: {},
-		locks: {}
+// src/service-lock.ts
+var service_lock_exports = /* @__PURE__ */ __exportAll({
+	applyRuntimeLock: () => applyRuntimeLock,
+	exportRuntimeLock: () => exportRuntimeLock,
+	listLocks: () => listLocks,
+	lockChecksum: () => lockChecksum,
+	lockPath: () => lockPath,
+	lockRow: () => lockRow,
+	lockVersion: () => lockVersion,
+	readRuntimeLock: () => readRuntimeLock,
+	recordInstall: () => recordInstall,
+	verifyRuntimeLock: () => verifyRuntimeLock
+});
+async function lockVersion(host, id, version) {
+	await host.loaded;
+	const spec = host.spec(id);
+	const kind = await host.adapter(spec);
+	if (version === null) {
+		if (host.doc.locks) delete host.doc.locks[id];
+		await host.saveDoc();
+		host.emit("runtime/locked", {
+			runtimeId: id,
+			locked: null
+		});
+		return { runtimeId: id };
+	}
+	const requested = kind === "native" ? parseVersion(version) : version.trim();
+	if (!requested || !isSafeVersion(requested)) throw new EnvError(ErrorCode.versionNotFound, `invalid version: ${version}`);
+	const normalized = await host.canonicalVersion(spec, requested);
+	if (!(await host.installedVersions(spec)).includes(normalized)) throw new EnvError(ErrorCode.versionNotFound, `${id} ${normalized} is not installed`);
+	host.doc.locks ??= {};
+	host.doc.locks[id] = normalized;
+	await host.saveDoc();
+	host.emit("runtime/locked", {
+		runtimeId: id,
+		locked: normalized
+	});
+	return {
+		runtimeId: id,
+		locked: normalized
 	};
-	/** Canonical configuration seen at load or last successful save. */
-	configBaseline;
-	docPath;
-	loaded;
-	locks = /* @__PURE__ */ new Map();
-	adapterCache = /* @__PURE__ */ new Map();
-	rootCache = /* @__PURE__ */ new Map();
-	installedCache = /* @__PURE__ */ new Map();
-	locationCache = /* @__PURE__ */ new Map();
-	versionPathCache = /* @__PURE__ */ new Map();
-	sourceIndex;
-	jobs;
-	persistenceFailure;
-	saveRetryTimer;
-	saveRetryAttempts = 0;
-	/** Incremented by explicit conflict actions to invalidate queued/in-flight retries. */
-	saveRetryEpoch = 0;
-	jobsRefreshAt = 0;
-	jobsRefresh;
-	/** True after the plugin fiber unloaded; blocks timers and late document writes. */
-	disposed = false;
-	/**
-	* Effective data directory. Public so the panel can watch `runtime.json`
-	* even when `config.dataDir` is left to the service default.
-	*/
-	get dataDir() {
-		return dirname(this.docPath);
-	}
-	constructor(ctx, config) {
-		super(ctx, "envRuntime");
-		this.config = liveConfig(config);
-		this.specs = this.config.runtimes.length > 0 ? this.config.runtimes : defaultRuntimes(this.config.dataDir);
-		this.docPath = join(this.config.dataDir ?? defaultDataDir(), "runtime.json");
-		this.sourceIndex = new SourceIndexStore({
-			config: this.config,
-			document: () => this.doc,
-			lock: (key, task) => this.lock(key, task),
-			saveDocument: () => this.saveDoc()
-		});
-		this.jobs = new RuntimeJobs(20, { save: (views) => {
-			this.loaded.then(() => {
-				this.doc.jobs = [...views];
-				return this.saveDoc();
-			}).catch(() => void 0);
-		} }, (view) => {
-			try {
-				const host = this.ctx;
-				const core = host.envCore ?? host.get?.("envCore");
-				const keys = [view.request?.runtimeId, view.request?.version].filter((value) => typeof value === "string" && value.length > 0);
-				core?.recordFailure?.({
-					source: "runtime-job",
-					op: `job:${view.kind}`,
-					code: view.error?.code ?? "E_PROVIDER_FAILED",
-					message: view.error?.message ?? `background job ${view.id} failed`,
-					...keys.length > 0 ? { keys } : {}
-				});
-			} catch {}
-		});
-		this.loaded = this.loadDoc();
-		this.loaded.catch(() => void 0);
-	}
-	/**
-	* Release plugin-owned work when the cordis fiber unloads or hot-reloads:
-	* cancel the persistence retry timer, interrupt running background jobs and
-	* refuse further document writes so a stale service instance cannot overwrite
-	* the next instance's runtime.json. Synchronous and idempotent.
-	*/
-	dispose() {
-		if (this.disposed) return;
-		this.disposed = true;
-		this.cancelSaveRetry();
-		this.jobs.shutdown("plugin unloaded");
-		this.clearCaches();
-	}
-	/**
-	* Drop read-side caches so a hot-reloaded or unloaded instance stops holding
-	* adapter probes, install directories, source indexes and health records.
-	* The lock queue is intentionally left alone: it self-cleans once its
-	* in-flight promise settles.
-	*/
-	clearCaches() {
-		this.adapterCache.clear();
-		this.rootCache.clear();
-		this.installedCache.clear();
-		this.locationCache.clear();
-		this.versionPathCache.clear();
-		this.sourceIndex.clear();
-	}
-	/**
-	* Normalize a parsed document the same way for load, disk merge and save.
-	* Persisted `envKeyOverrides` that now equal the built-in default are
-	* leftovers from an earlier default suggestion (for example an override to
-	* `NODE_HOME` from v0.9.64–v0.9.79); dropping them prevents a stale
-	* "variable overridden" badge after the R27 default rename.
-	*/
-	normalizeDoc(parsed) {
-		const doc = {
-			...parsed,
-			locks: parsed.locks ?? {}
+}
+async function listLocks(host) {
+	await host.loaded;
+	return { ...host.doc.locks };
+}
+function lockPath(host, cwd, file) {
+	const root = resolve(cwd);
+	return file?.trim() ? resolve(root, file.trim()) : join(root, RUNTIME_LOCK_FILE);
+}
+async function readRuntimeLock(host, file) {
+	let text;
+	try {
+		const info = await stat(file);
+		if (!info.isFile()) throw new EnvError(ErrorCode.valueInvalid, `${file}: lock file is not a regular file`);
+		if (info.size > 2097152) throw new EnvError(ErrorCode.valueInvalid, `${file}: lock file exceeds ${MAX_LOCK_BYTES} bytes`);
+		text = await readFile(file, "utf8");
+	} catch (error) {
+		if (error instanceof EnvError) throw error;
+		if (error.code === "ENOENT") return {
+			found: false,
+			warnings: [`lock file not found: ${file}`]
 		};
-		const overrides = doc.envKeyOverrides;
-		if (overrides) {
-			const kept = Object.entries(overrides).filter(([id, key]) => this.specs.find((spec) => spec.id === id)?.envKey !== key);
-			if (kept.length === 0) delete doc.envKeyOverrides;
-			else doc.envKeyOverrides = Object.fromEntries(kept);
-		}
-		return doc;
+		throw error;
 	}
-	async loadDoc() {
-		try {
-			const text = await readFile(this.docPath, "utf8");
-			const parsed = JSON.parse(text);
-			if (parsed && parsed.version === 1 && parsed.sources) this.doc = this.normalizeDoc(parsed);
-		} catch (error) {
-			if (error.code !== "ENOENT") throw error;
-		}
-		const stored = this.doc.jobs ?? [];
-		this.configBaseline = configOf(this.doc);
-		this.jobs.restore(stored);
-		if (stored.some((job) => job.status === "running")) {
-			this.doc.jobs = this.jobs.list();
-			this.saveDoc().catch(() => void 0);
-		}
-	}
-	async saveDoc() {
-		if (this.disposed) throw new EnvError(ErrorCode.aborted, "runtime service disposed");
-		if (this.saveRetryTimer) {
-			clearTimeout(this.saveRetryTimer);
-			this.saveRetryTimer = void 0;
-		}
-		const retryEpoch = this.saveRetryEpoch;
-		return this.lock("doc-save", async () => {
-			let fileLock;
-			let configDirty = false;
-			try {
-				configDirty = this.configBaseline === void 0 || configFingerprint(this.doc) !== canonicalJson(this.configBaseline);
-				await mkdir(dirname(this.docPath), { recursive: true });
-				fileLock = await acquireFileLock(`${this.docPath}.lock`, {
-					timeoutMs: this.config.lockTimeoutMs,
-					staleMs: this.config.lockStaleMs,
-					retryMs: this.config.lockRetryMs
-				});
-				const disk = await this.readDiskDoc();
-				let nextConfig = configOf(this.doc);
-				if (disk) {
-					const base = this.configBaseline;
-					if (base) {
-						const merged = mergeConfig(base, configOf(this.doc), configOf(disk));
-						if (merged.conflicts.length > 0) throw new EnvError(ErrorCode.stateInconsistent, `runtime.json configuration changed by another DSH window in overlapping fields (${merged.conflicts.map((field) => field.path).join(", ")}); reopen the panel before saving`, { details: { conflicts: merged.conflicts } });
-						nextConfig = merged.value;
-					} else nextConfig = configOf(disk);
-				}
-				await this.persistRuntimeConfig(nextConfig);
-			} catch (error) {
-				const message = error.message ?? String(error);
-				const conflict = error instanceof EnvError && error.code === ErrorCode.stateInconsistent && message.includes("configuration changed");
-				const subject = configDirty ? "runtime configuration and job history" : "job history";
-				this.persistenceFailure = `${subject} not saved${this.saveRetryAttempts > 0 ? ` after ${this.saveRetryAttempts} retries` : ""}: ${message}`;
-				if (!conflict && this.saveRetryEpoch === retryEpoch) this.scheduleSaveRetry(retryEpoch);
-				throw error;
-			} finally {
-				await fileLock?.release();
-			}
-		});
-	}
-	/**
-	* Persist one already-merged configuration plus the freshest job projection.
-	* The caller holds both the in-process `doc-save` lock and the file lock.
-	*/
-	async persistRuntimeConfig(value) {
-		this.doc = {
-			...value,
-			jobs: this.doc.jobs
-		};
-		this.doc.jobs = await this.mergeJobsWithDisk(this.doc.jobs ?? []);
-		const tmp = `${this.docPath}.tmp-${randomUUID().slice(0, 8)}`;
-		try {
-			await writeFile(tmp, JSON.stringify(this.doc, null, 2), { mode: 384 });
-			await rename(tmp, this.docPath);
-		} catch (error) {
-			await rm(tmp, { force: true }).catch(() => void 0);
-			throw error;
-		}
-		this.configBaseline = configOf(this.doc);
-		this.persistenceFailure = void 0;
-		this.saveRetryAttempts = 0;
-	}
-	/**
-	* Resolve a concurrent `runtime.json` edit field by field. The in-memory
-	* document still holds the rejected write, so choosing `mine` keeps it while
-	* `disk` adopts the other window's value. Missing choices are reported again
-	* instead of silently choosing one side.
-	*/
-	async resolveConfigConflict(choices) {
-		await this.loaded;
-		this.cancelSaveRetry();
-		return this.lock("doc-save", async () => {
-			let fileLock;
-			try {
-				await mkdir(dirname(this.docPath), { recursive: true });
-				fileLock = await acquireFileLock(`${this.docPath}.lock`, {
-					timeoutMs: this.config.lockTimeoutMs,
-					staleMs: this.config.lockStaleMs,
-					retryMs: this.config.lockRetryMs
-				});
-				const disk = await this.readDiskDoc();
-				const base = this.configBaseline;
-				if (!disk || !base) throw new EnvError(ErrorCode.stateInconsistent, "runtime.json is unavailable; reload the panel before resolving conflicts");
-				const merged = mergeConfig(base, configOf(this.doc), configOf(disk), choices);
-				if (merged.conflicts.length > 0) throw new EnvError(ErrorCode.stateInconsistent, `runtime.json still has overlapping fields (${merged.conflicts.map((field) => field.path).join(", ")}); choose mine or disk for every field`, { details: { conflicts: merged.conflicts } });
-				await this.persistRuntimeConfig(merged.value);
-				return { resolved: Object.keys(choices) };
-			} finally {
-				await fileLock?.release();
-			}
-		});
-	}
-	/**
-	* Drop the rejected in-memory configuration and adopt the disk document.
-	* Used by the panel's "reload configuration" action; job history stays live.
-	*/
-	async discardConfigChanges() {
-		await this.loaded;
-		this.cancelSaveRetry();
-		await this.lock("doc-save", async () => {
-			const disk = await this.readDiskDoc();
-			if (!disk) throw new EnvError(ErrorCode.stateInconsistent, "runtime.json is unavailable; there is nothing to reload");
-			this.doc = {
-				...disk,
-				jobs: this.doc.jobs
-			};
-			this.configBaseline = configOf(this.doc);
-			this.persistenceFailure = void 0;
-			this.saveRetryAttempts = 0;
-		});
-	}
-	/** Last persistence failure, surfaced through `runtime_job list`. */
-	persistenceWarning() {
-		return this.persistenceFailure;
-	}
-	/** Values-free runtime health snapshot consumed by the panel `/health` route. */
-	healthSnapshot() {
-		const jobs = this.jobs.list();
-		const failure = this.persistenceFailure ? sanitizeDiagnosticText(this.persistenceFailure, 240) : void 0;
+	try {
 		return {
-			status: failure ? "degraded" : "ok",
-			...failure ? { persistenceFailure: failure } : {},
-			jobs: {
-				total: jobs.length,
-				running: jobs.filter((job) => job.status === "running").length,
-				failed: jobs.filter((job) => job.status === "failed").length,
-				interrupted: jobs.filter((job) => job.status === "interrupted").length
-			}
+			found: true,
+			lock: parseRuntimeLock(text),
+			warnings: []
 		};
-	}
-	/** Cancel any pending or in-flight save retry chain before conflict actions. */
-	cancelSaveRetry() {
-		this.saveRetryEpoch += 1;
-		if (this.saveRetryTimer) {
-			clearTimeout(this.saveRetryTimer);
-			this.saveRetryTimer = void 0;
-		}
-	}
-	/** Retry a transient save failure with bounded exponential backoff. */
-	scheduleSaveRetry(epoch) {
-		const index = this.saveRetryAttempts;
-		if (index >= SAVE_RETRY_DELAYS.length) return;
-		const delay = SAVE_RETRY_DELAYS[index];
-		this.saveRetryAttempts += 1;
-		this.saveRetryTimer = setTimeout(() => {
-			this.saveRetryTimer = void 0;
-			if (this.saveRetryEpoch !== epoch) return;
-			this.saveDoc().catch(() => void 0);
-		}, delay);
-		this.saveRetryTimer.unref?.();
-	}
-	/** Read the on-disk document under the save lock; malformed files are absent. */
-	async readDiskDoc() {
-		try {
-			const parsed = JSON.parse(await readFile(this.docPath, "utf8"));
-			if (!parsed || parsed.version !== 1 || !parsed.sources) return void 0;
-			return this.normalizeDoc(parsed);
-		} catch {
-			return;
-		}
-	}
-	/**
-	* Union this process's job projection with whatever is on disk. A settled
-	* record wins over a stale `running` one; otherwise the later `finishedAt`
-	* wins. Configuration fields are not merged.
-	*/
-	async mergeJobsWithDisk(memory) {
-		let disk = [];
-		try {
-			const parsed = JSON.parse(await readFile(this.docPath, "utf8"));
-			disk = Array.isArray(parsed.jobs) ? parsed.jobs : [];
-		} catch {}
-		const byId = /* @__PURE__ */ new Map();
-		for (const view of [...disk, ...memory]) {
-			if (!view || typeof view.id !== "string") continue;
-			const current = byId.get(view.id);
-			byId.set(view.id, current ? preferredJob(current, view) : view);
-		}
-		return [...byId.values()].sort((left, right) => right.startedAt - left.startedAt);
-	}
-	async runCommand(command, args, options) {
-		try {
-			const { stdout, stderr } = await execFileAsync$1(command, args, {
-				windowsHide: true,
-				timeout: options.timeoutMs,
-				signal: options.signal,
-				maxBuffer: 0xa00000,
-				env: sanitizeEnv(process.env)
-			});
-			return {
-				stdout,
-				stderr
-			};
-		} catch (error) {
-			const failure = error;
-			if (failure.name === "AbortError") throw new EnvError(ErrorCode.aborted, `${command} was cancelled`);
-			const detail = `${failure.stderr ?? ""} ${failure.stdout ?? ""} ${failure.message ?? ""}`.trim();
-			throw new EnvError(ErrorCode.providerFailed, `${command} failed: ${detail}`);
-		}
-	}
-	/** Candidate adapters for an `auto` runtime, in detection order. */
-	preferredAdapters(spec) {
-		if (spec.id === "node") return [
-			"nvm",
-			"fnm",
-			"volta"
-		];
-		if (spec.id === "java") return ["sdkman"];
-		if (spec.id === "python") return ["pyenv", "pyenv-win"];
-		if (spec.id === "go") return ["gvm"];
-		if (spec.id === "rust") return ["rustup"];
-		return ["native"];
-	}
-	/** Concrete adapter for one runtime, resolving `auto` by probing the host. */
-	async adapter(spec) {
-		const configured = spec.adapter ?? "auto";
-		if (configured !== "auto") return configured;
-		const cached = this.adapterCache.get(spec.id);
-		if (cached) return cached;
-		const resolved = (async () => {
-			for (const preferred of this.preferredAdapters(spec)) {
-				if (preferred === "native") return "native";
-				if (await adapterAvailable(preferred, this.runCommand)) return preferred;
-			}
-			return "native";
-		})();
-		this.adapterCache.set(spec.id, resolved);
-		return resolved;
-	}
-	/** Root that holds installed versions for the resolved adapter. */
-	async root(spec) {
-		const kind = await this.adapter(spec);
-		if (kind === "native") return spec.root;
-		const cached = this.rootCache.get(kind);
-		if (cached) return cached;
-		const resolved = adapterRoot(kind, this.runCommand);
-		this.rootCache.set(kind, resolved);
-		return resolved;
-	}
-	/** Configured runtime families. */
-	async list() {
-		await this.loaded;
-		const rows = [];
-		const [sysValues, userValues] = await Promise.all([this.readOsScopeValues("sys"), this.readOsScopeValues("user")]);
-		const osValues = {
-			sys: sysValues,
-			user: userValues
-		};
-		for (const base of this.allSpecs()) {
-			const spec = this.spec(base.id);
-			const installed = await this.installedVersions(spec);
-			const adapter = await this.adapter(spec);
-			const root = await this.root(spec);
-			const nativeRoot = resolve(spec.root);
-			const nativeInstalled = [...(await this.nativeLocations(spec)).keys()].sort((a, b) => compareVersions(b, a));
-			const builtin = this.specs.find((item) => item.id === base.id);
-			rows.push({
-				...spec,
-				adapter,
-				adapterSetting: spec.adapter ?? "auto",
-				defaultAdapter: builtin?.adapter,
-				adapterOverride: this.doc.adapterOverrides?.[spec.id],
-				root,
-				nativeRoot,
-				...adapter === "native" ? {} : { adapterRoot: resolve(root) },
-				nativeInstalled,
-				defaultRoot: builtin?.root,
-				rootOverride: this.doc.rootOverrides?.[spec.id],
-				defaultEnvKey: builtin?.envKey,
-				envKeyOverride: this.doc.envKeyOverrides?.[spec.id],
-				extraRoots: this.doc.extraRoots?.[spec.id] ?? [],
-				installed,
-				active: await this.active(spec, osValues),
-				locked: this.doc.locks?.[spec.id],
-				selected: this.isSelected(spec.id),
-				custom: (this.doc.custom ?? []).some((item) => item.id === spec.id),
-				sources: this.sourceViews(spec)
-			});
-		}
-		return rows;
-	}
-	allSpecs() {
-		return [...this.specs, ...this.doc.custom ?? []];
-	}
-	isSelected(id) {
-		return this.doc.selected === void 0 || this.doc.selected.includes(id);
-	}
-	/** Runtime ids currently chosen by the user; undefined selection means all. */
-	async chosen() {
-		await this.loaded;
-		return this.doc.selected === void 0 ? this.allSpecs().map((item) => item.id) : [...this.doc.selected];
-	}
-	/**
-	* Replace the user-selected runtime set. Selection only changes what the panel
-	* treats as managed; it never installs a missing version.
-	*/
-	async select(ids) {
-		await this.loaded;
-		const known = new Set(this.allSpecs().map((item) => item.id));
-		const next = [...new Set(ids.map((id) => id.trim()).filter(Boolean))];
-		for (const id of next) if (!known.has(id)) throw new EnvError(ErrorCode.versionNotFound, `unknown runtime: ${id}`);
-		this.doc.selected = next;
-		await this.saveDoc();
-		return this.list();
-	}
-	/** Resolve one runtime spec. */
-	spec(id) {
-		const found = this.allSpecs().find((item) => item.id === id);
-		if (!found) throw new EnvError(ErrorCode.versionNotFound, `unknown runtime: ${id}`);
-		const builtin = this.specs.some((item) => item.id === id);
-		const override = builtin ? this.doc.rootOverrides?.[id] : void 0;
-		const envKeyOverride = builtin ? this.doc.envKeyOverrides?.[id] : void 0;
-		const adapterOverride = builtin ? this.doc.adapterOverrides?.[id] : void 0;
-		const extra = builtin ? this.doc.extraRoots?.[id] ?? [] : [];
-		let merged = {
-			...found,
-			installRoots: [.../* @__PURE__ */ new Set([...found.installRoots ?? [], ...extra])]
-		};
-		if (override) merged = {
-			...merged,
-			root: override
-		};
-		if (envKeyOverride) merged = {
-			...merged,
-			envKey: envKeyOverride
-		};
-		if (adapterOverride) merged = {
-			...merged,
-			adapter: adapterOverride
-		};
-		return merged;
-	}
-	/**
-	* Persist configuration patches for a built-in family: install root,
-	* additional scan roots, home environment variable and adapter mode.
-	* Validation happens before the document is touched, so a rejected patch
-	* never leaves a half-written runtime.json.
-	*/
-	async configureRuntime(id, patch) {
-		await this.loaded;
-		const base = this.specs.find((item) => item.id === id);
-		if (!base) throw new EnvError(ErrorCode.valueInvalid, `${id} is a custom runtime; edit its fields with runtime_add`);
-		const current = this.spec(id);
-		let nextAdapterSetting = current.adapter ?? "auto";
-		if ("adapter" in patch) {
-			const raw = patch.adapter?.trim() || "";
-			if (!raw) nextAdapterSetting = base.adapter ?? "auto";
-			else if (!ADAPTER_KINDS.includes(raw)) throw new EnvError(ErrorCode.valueInvalid, `invalid adapter: ${raw}`);
-			else nextAdapterSetting = raw;
-		}
-		let nextEnvKey = current.envKey;
-		if ("envKey" in patch) {
-			const raw = patch.envKey?.trim() || "";
-			if (!raw) nextEnvKey = base.envKey;
-			else {
-				if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(raw) || raw.toUpperCase() === "PATH") throw new EnvError(ErrorCode.valueInvalid, `invalid envKey: ${raw}`);
-				const normalized = WINDOWS ? raw.toLowerCase() : raw;
-				if (this.allSpecs().some((other) => {
-					if (other.id === id) return false;
-					const otherSpec = this.spec(other.id);
-					return [otherSpec.envKey, ...(otherSpec.env ?? []).map((item) => item.key)].some((key) => (WINDOWS ? key.toLowerCase() : key) === normalized);
-				})) throw new EnvError(ErrorCode.valueInvalid, `envKey conflicts with another runtime variable: ${raw}`);
-				nextEnvKey = raw;
-			}
-		}
-		let nextRootOverride = this.doc.rootOverrides?.[id];
-		if ("root" in patch) {
-			const raw = patch.root?.trim() || "";
-			if (!raw) nextRootOverride = void 0;
-			else nextRootOverride = resolve(raw);
-		}
-		const candidate = {
-			...current,
-			root: nextRootOverride ?? base.root,
-			envKey: nextEnvKey,
-			adapter: nextAdapterSetting
-		};
-		this.adapterCache.delete(id);
-		const resolved = await this.adapter(candidate);
-		this.adapterCache.delete(id);
-		if (resolved !== "native") {
-			if ("root" in patch && patch.root?.trim()) throw new EnvError(ErrorCode.valueInvalid, `${id} is managed by ${resolved}; its install root belongs to that version manager`);
-			nextRootOverride = void 0;
-		}
-		if ("root" in patch || resolved !== "native") {
-			if (!nextRootOverride || resolve(nextRootOverride) === resolve(base.root)) {
-				if (this.doc.rootOverrides) delete this.doc.rootOverrides[id];
-			} else this.doc.rootOverrides = {
-				...this.doc.rootOverrides,
-				[id]: nextRootOverride
-			};
-		}
-		if (nextEnvKey === base.envKey) {
-			if (this.doc.envKeyOverrides) delete this.doc.envKeyOverrides[id];
-		} else this.doc.envKeyOverrides = {
-			...this.doc.envKeyOverrides,
-			[id]: nextEnvKey
-		};
-		if (nextAdapterSetting === (base.adapter ?? "auto")) {
-			if (this.doc.adapterOverrides) delete this.doc.adapterOverrides[id];
-		} else this.doc.adapterOverrides = {
-			...this.doc.adapterOverrides,
-			[id]: nextAdapterSetting
-		};
-		for (const key of [
-			"rootOverrides",
-			"envKeyOverrides",
-			"adapterOverrides"
-		]) {
-			const map = this.doc[key];
-			if (map && Object.keys(map).length === 0) delete this.doc[key];
-		}
-		await this.saveDoc();
-		this.invalidateRuntime(id);
-		return (await this.list()).find((row) => row.id === id);
-	}
-	/** Persist an install-root override for a built-in family. */
-	async setInstallRoot(id, root) {
-		return this.configureRuntime(id, { root });
-	}
-	/**
-	* Add a read-only scan root to one built-in family. This works regardless of
-	* the active adapter: versions in the extra root remain visible beside nvm,
-	* rustup or other manager-owned installations.
-	*/
-	async addInstallRoot(id, root) {
-		await this.loaded;
-		if (!this.specs.find((item) => item.id === id)) throw new EnvError(ErrorCode.valueInvalid, `${id} is a custom runtime; edit its install roots with runtime_add`);
-		const spec = this.spec(id);
-		const raw = root.trim();
-		if (!raw) throw new EnvError(ErrorCode.valueInvalid, "install root cannot be empty");
-		const target = resolve(raw);
-		if ([...spec.installRoots ?? [], spec.root].map((item) => resolve(item)).some((item) => item === target)) throw new EnvError(ErrorCode.valueInvalid, `${target} is already an install root`);
-		const current = this.doc.extraRoots?.[id] ?? [];
-		if (current.length >= 8) throw new EnvError(ErrorCode.valueInvalid, "at most 8 extra install roots are allowed");
-		this.doc.extraRoots = {
-			...this.doc.extraRoots,
-			[id]: [...current, target]
-		};
-		await this.saveDoc();
-		this.invalidateRuntime(id);
-		return (await this.list()).find((row) => row.id === id);
-	}
-	/** Remove one user-added scan root; configured roots are never removed. */
-	async removeInstallRoot(id, root) {
-		await this.loaded;
-		const raw = root.trim();
-		if (!raw) throw new EnvError(ErrorCode.valueInvalid, "install root cannot be empty");
-		const target = resolve(raw);
-		const current = this.doc.extraRoots?.[id] ?? [];
-		const next = current.filter((item) => resolve(item) !== target);
-		if (next.length === current.length) throw new EnvError(ErrorCode.valueInvalid, `${target} is not a user-added install root`);
-		if (next.length > 0) this.doc.extraRoots = {
-			...this.doc.extraRoots,
-			[id]: next
-		};
-		else if (this.doc.extraRoots) delete this.doc.extraRoots[id];
-		await this.saveDoc();
-		this.invalidateRuntime(id);
-		return (await this.list()).find((row) => row.id === id);
-	}
-	/** Add or replace a user-defined runtime family without editing plugin code. */
-	async addRuntime(spec) {
-		await this.loaded;
-		if (!spec.id || !/^[a-z][a-z0-9_-]*$/u.test(spec.id)) throw new EnvError(ErrorCode.valueInvalid, `invalid runtime id: ${spec.id}`);
-		if (this.specs.some((item) => item.id === spec.id)) throw new EnvError(ErrorCode.valueInvalid, `${spec.id} is a built-in runtime`);
-		if (!spec.envKey || !spec.root || !spec.exe) throw new EnvError(ErrorCode.valueInvalid, "envKey, root and exe are required");
-		if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(spec.envKey) || spec.envKey.toUpperCase() === "PATH") throw new EnvError(ErrorCode.valueInvalid, `invalid envKey: ${spec.envKey}`);
-		const seenEnv = /* @__PURE__ */ new Set();
-		for (const item of spec.env ?? []) {
-			const key = item.key.trim();
-			if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(key)) throw new EnvError(ErrorCode.valueInvalid, `invalid auxiliary env key: ${item.key}`);
-			if (key.toUpperCase() === "PATH" || key === spec.envKey) throw new EnvError(ErrorCode.valueInvalid, `auxiliary env key conflicts with a reserved variable: ${key}`);
-			const normalized = WINDOWS ? key.toLowerCase() : key;
-			if (seenEnv.has(normalized)) throw new EnvError(ErrorCode.valueInvalid, `duplicate auxiliary env key: ${key}`);
-			seenEnv.add(normalized);
-		}
-		if (!Array.isArray(spec.versionArgs) || spec.versionArgs.length === 0) throw new EnvError(ErrorCode.valueInvalid, "versionArgs must not be empty");
-		this.doc.custom = [...(this.doc.custom ?? []).filter((item) => item.id !== spec.id), spec];
-		if (this.doc.rootOverrides) delete this.doc.rootOverrides[spec.id];
-		if (this.doc.envKeyOverrides) delete this.doc.envKeyOverrides[spec.id];
-		if (this.doc.adapterOverrides) delete this.doc.adapterOverrides[spec.id];
-		if (this.doc.extraRoots) delete this.doc.extraRoots[spec.id];
-		await this.saveDoc();
-		this.invalidateRuntime(spec.id);
-		this.sourceIndex.invalidate(spec.id);
-		const adapter = await this.adapter(spec);
-		const root = await this.root(spec);
-		return {
-			...spec,
-			adapter,
-			adapterSetting: spec.adapter ?? "auto",
-			adapterOverride: this.doc.adapterOverrides?.[spec.id],
-			root,
-			nativeRoot: resolve(spec.root),
-			...adapter === "native" ? {} : { adapterRoot: resolve(root) },
-			nativeInstalled: [...(await this.nativeLocations(spec)).keys()].sort((a, b) => compareVersions(b, a)),
-			rootOverride: this.doc.rootOverrides?.[spec.id],
-			envKeyOverride: this.doc.envKeyOverrides?.[spec.id],
-			extraRoots: this.doc.extraRoots?.[spec.id] ?? [],
-			installed: await this.installedVersions(spec),
-			active: await this.active(spec),
-			locked: this.doc.locks?.[spec.id],
-			selected: this.isSelected(spec.id),
-			custom: true,
-			sources: this.sourceViews(spec)
-		};
-	}
-	/**
-	* Forget one user-defined family. Built-ins belong to Config, and a family
-	* with installed versions needs `force` so the caller acknowledges the
-	* leftover directories.
-	*/
-	async removeRuntime(id, options = {}) {
-		await this.loaded;
-		if (this.specs.some((item) => item.id === id)) throw new EnvError(ErrorCode.valueInvalid, `${id} is a built-in runtime`);
-		const spec = this.spec(id);
-		const installed = await this.installedVersions(spec).catch(() => []);
-		if (installed.length > 0 && options.force !== true) throw new EnvError(ErrorCode.stateInconsistent, `${id} still has ${installed.length} installed version(s); pass force to forget it`);
-		this.doc.custom = (this.doc.custom ?? []).filter((item) => item.id !== id);
-		if (this.doc.locks) delete this.doc.locks[id];
-		if (this.doc.installs) delete this.doc.installs[id];
-		if (this.doc.rootOverrides) delete this.doc.rootOverrides[id];
-		if (this.doc.envKeyOverrides) delete this.doc.envKeyOverrides[id];
-		if (this.doc.adapterOverrides) delete this.doc.adapterOverrides[id];
-		if (this.doc.extraRoots) delete this.doc.extraRoots[id];
-		delete this.doc.sources[id];
-		this.sourceIndex.forgetSequences(id);
-		await this.saveDoc();
-		this.invalidateRuntime(id);
-		this.sourceIndex.invalidate(id);
-		this.emit("runtime/removed-family", { runtimeId: id });
-		return {
-			runtimeId: id,
-			removed: true
-		};
-	}
-	sourcesFor(spec) {
-		return [...spec.sources, ...this.doc.sources[spec.id] ?? []];
-	}
-	sourceViews(spec) {
-		return [...spec.sources.map((source) => {
-			const health = this.sourceIndex.healthByKey(this.sourceIndex.key(spec.id, source));
-			return {
-				...source,
-				builtin: true,
-				health,
-				score: this.sourceIndex.score(source, health)
-			};
-		}), ...(this.doc.sources[spec.id] ?? []).map((source) => {
-			const health = this.sourceIndex.healthByKey(this.sourceIndex.key(spec.id, source));
-			return {
-				...source,
-				builtin: false,
-				health,
-				score: this.sourceIndex.score(source, health)
-			};
-		})];
-	}
-	/** Aggregate trust/index counters; never carries URLs or key material. */
-	metrics() {
-		return metricsSnapshot();
-	}
-	/** Canonical audit export of the counters with a generation timestamp. */
-	metricsAudit() {
-		return metricsAuditRows();
-	}
-	/** Effective sources, with built-in rows marked read-only for callers. */
-	async sources(runtimeId) {
-		await this.loaded;
-		return this.sourceViews(this.spec(runtimeId));
-	}
-	/**
-	* Read-only locations of native versions in the primary root and configured
-	* extra install roots. A directory only counts when its executable exists, so
-	* an empty or partial download never shows up as installed.
-	*/
-	async nativeLocations(spec, force = false) {
-		const cached = this.locationCache.get(spec.id);
-		if (!force && cached && Date.now() - cached.at < this.config.runtimeCacheMs) return cached.locations;
-		const found = /* @__PURE__ */ new Map();
-		const roots = [...new Set([spec.root, ...spec.installRoots ?? []].map((item) => resolve(item)))];
-		for (const root of roots) {
-			let entries;
-			try {
-				entries = await readdir(root, { withFileTypes: true });
-			} catch {
-				continue;
-			}
-			for (const entry of entries) {
-				if (!entry.isDirectory()) continue;
-				const dir = join(root, entry.name);
-				const binary = join(dir, spec.binSubdir, spec.exe);
-				if (!await this.exists(binary)) continue;
-				const named = parseVersion(entry.name);
-				let version = named;
-				let rank = named ? 0 : 3;
-				if (!version && spec.probeUnknown === true) {
-					const raw = await this.tryVersion(binary, spec.versionArgs, spec.probeHidden !== false);
-					const probed = raw ? parseVersion(raw) : void 0;
-					if (probed) {
-						version = probed;
-						rank = 1;
-					}
-				}
-				if (!version) {
-					const fromName = parseVersionName(entry.name, spec.id);
-					if (!fromName) continue;
-					version = fromName;
-					rank = 2;
-				}
-				const existing = found.get(version);
-				if (!existing || rank < existing.rank) found.set(version, {
-					dir,
-					rank
-				});
-			}
-		}
-		const locations = new Map([...found].map(([version, entry]) => [version, entry.dir]));
-		this.locationCache.set(spec.id, {
-			at: Date.now(),
-			locations
-		});
-		return locations;
-	}
-	/** Installed versions found through the resolved adapter. */
-	async installedVersions(spec, force = false) {
-		const cached = this.installedCache.get(spec.id);
-		if (!force && cached && Date.now() - cached.at < this.config.runtimeCacheMs) return [...cached.versions];
-		const kind = await this.adapter(spec);
-		const native = [...(await this.nativeLocations(spec, force)).keys()];
-		let versions = native;
-		if (kind !== "native") try {
-			versions = [.../* @__PURE__ */ new Set([...await adapterInstalled(kind, this.runCommand), ...native])];
-		} catch {
-			versions = native;
-		}
-		versions = [...versions].sort((a, b) => compareVersions(b, a));
-		this.installedCache.set(spec.id, {
-			at: Date.now(),
-			versions
-		});
-		return [...versions];
-	}
-	/** Drop cached installed versions and paths for one family. */
-	invalidateRuntime(id) {
-		this.installedCache.delete(id);
-		this.locationCache.delete(id);
-		this.adapterCache.delete(id);
-		this.rootCache.delete(id);
-		for (const key of this.versionPathCache.keys()) if (key.startsWith(`${id}@`)) this.versionPathCache.delete(key);
-	}
-	/** Canonical installed id for a requested version. */
-	async canonicalVersion(spec, version) {
-		const installed = await this.installedVersions(spec);
-		return installed.find((item) => item === version) ?? installed.find((item) => item.startsWith(`${version}.`)) ?? installed.find((item) => item.startsWith(`${version}-`)) ?? version;
-	}
-	/** Version directory of one installed runtime. */
-	async versionPath(spec, version) {
-		const cacheKey = `${spec.id}@${version}`;
-		const cached = this.versionPathCache.get(cacheKey);
-		if (cached) return cached;
-		const kind = await this.adapter(spec);
-		const path = (await this.nativeLocations(spec)).get(version) ?? (kind === "native" ? join(spec.root, version) : await adapterVersionPath(kind, version, this.runCommand));
-		this.versionPathCache.set(cacheKey, path);
-		return path;
-	}
-	/** Executable path of one installed version. */
-	async binaryPath(spec, version) {
-		const kind = await this.adapter(spec);
-		const dir = await this.versionPath(spec, version);
-		const native = (await this.nativeLocations(spec)).get(version);
-		const binSubdir = kind === "native" || native !== void 0 && resolve(native) === resolve(dir) ? spec.binSubdir : adapterBinSubdir(kind);
-		return join(dir, binSubdir, spec.exe);
-	}
-	/** Version encoded in a managed segment, or its parent for `bin` folders. */
-	versionOfSegment(segment) {
-		const parts = segment.split(/[\\/]/).filter(Boolean);
-		const base = parts.pop() ?? segment;
-		const parent = parts.pop();
-		return parseVersion(base) ?? (parent ? parseVersion(parent) : void 0) ?? base;
-	}
-	/** Active version: live OS environment first, then recorded scope ledgers. */
-	async active(spec, preloaded) {
-		if (preloaded) for (const osScope of ["sys", "user"]) {
-			const values = preloaded[osScope];
-			if (values) {
-				const fromOs = await this.versionFromEnvValues(spec, values);
-				if (fromOs) return fromOs;
-			}
-		}
-		else for (const osScope of ["sys", "user"]) {
-			const fromOs = await this.readOsVersion(spec, osScope);
-			if (fromOs) return fromOs;
-		}
-		const core = this.core();
-		for (const scope of [
-			"project",
-			"session",
-			"profile",
-			"dshGlobal",
-			"sys",
-			"user"
-		]) try {
-			const managed = (await core.ledger(scope)).managed[spec.id];
-			if (managed) return this.versionOfSegment(managed);
-		} catch {}
-	}
-	/** Merge installed versions with remote index rows. */
-	async versions(id, options = {}) {
-		await this.loaded;
-		const spec = this.spec(id);
-		const kind = await this.adapter(spec);
-		const installed = new Set(await this.installedVersions(spec));
-		const active = await this.active(spec);
-		const root = resolve(spec.root);
-		const adapterRoot = kind === "native" ? root : resolve(await this.root(spec));
-		const internalPath = (target) => {
-			const normalized = resolve(target);
-			return [root, adapterRoot].some((base) => normalized === base || normalized.startsWith(`${base}${sep}`));
-		};
-		const rows = /* @__PURE__ */ new Map();
-		for (const version of installed) {
-			const path = await this.versionPath(spec, version);
-			rows.set(version, {
-				version,
-				display: version.includes(".") ? `v${version}` : version,
-				installed: true,
-				path,
-				external: !internalPath(path),
-				active: active === version
-			});
-		}
-		let warning;
-		if (!this.config.offline) {
-			if (kind === "pyenv" || kind === "pyenv-win" || kind === "rustup" || kind === "sdkman" || kind === "gvm" || kind === "fnm") try {
-				for (const version of await adapterRemote(kind, this.runCommand, this.config.indexTimeoutMs)) {
-					if (rows.has(version)) continue;
-					rows.set(version, {
-						version,
-						display: version.includes(".") ? `v${version}` : version,
-						installed: false,
-						active: active === version
-					});
-				}
-			} catch (error) {
-				warning = error.message;
-			}
-			else {
-				const sources = this.sourcesFor(spec);
-				if (sources.length === 0) warning = `no source configured for ${id}; showing installed versions only`;
-				else {
-					const ranked = sources.map((source) => ({
-						source,
-						score: this.sourceIndex.score(source, this.sourceIndex.healthByKey(this.sourceIndex.key(id, source)))
-					})).sort((left, right) => right.score - left.score);
-					const results = await Promise.allSettled(ranked.map(({ source }) => this.sourceIndex.indexFor(id, source, void 0, options.force === true)));
-					for (const [index, result] of results.entries()) {
-						const source = ranked[index].source;
-						if (result.status === "rejected") {
-							warning ??= result.reason.message;
-							continue;
-						}
-						const health = this.sourceIndex.healthByKey(this.sourceIndex.key(id, source));
-						if (health?.stale) warning ??= `索引 ${source.id} 离线，使用缓存：${health.error ?? "unknown"}`;
-						for (const entry of result.value) {
-							const existing = rows.get(entry.version);
-							if (existing?.url) continue;
-							rows.set(entry.version, {
-								version: entry.version,
-								display: `v${entry.version}`,
-								url: entry.url,
-								sha256: entry.sha256,
-								sha512: entry.sha512,
-								size: entry.size,
-								installed: existing?.installed ?? false,
-								path: existing?.path,
-								external: existing?.external,
-								active: active === entry.version,
-								sourceId: source.id,
-								lts: entry.lts ?? existing?.lts,
-								channel: entry.channel ?? existing?.channel
-							});
-						}
-					}
-				}
-			}
-		}
-		const stableOnly = options.prerelease !== true;
-		const rowsOut = [...rows.values()].filter((row) => row.installed || !stableOnly || !row.version.includes("-"));
-		const nativeInstalled = [...(await this.nativeLocations(spec)).keys()].sort((a, b) => compareVersions(b, a));
-		return {
-			versions: sortVersions(rowsOut),
-			warning,
-			adapter: kind,
-			root: adapterRoot,
-			nativeRoot: root,
-			...kind === "native" ? {} : { adapterRoot },
-			nativeInstalled
-		};
-	}
-	/**
-	* Scan a project's ecosystem version files and resolve each pin against the
-	* versions already installed for this plugin. This is read-only: it does not
-	* install, activate or edit the source files.
-	*/
-	async previewVersionFiles(cwd, scope = "project") {
-		await this.loaded;
-		const root = resolve(cwd);
-		let info;
-		try {
-			info = await stat(root);
-		} catch {
-			throw new EnvError(ErrorCode.valueInvalid, `project directory not found: ${cwd}`);
-		}
-		if (!info.isDirectory()) throw new EnvError(ErrorCode.valueInvalid, `project path is not a directory: ${cwd}`);
-		const scan = await scanVersionFiles(root);
-		const known = new Set(this.allSpecs().map((item) => item.id));
-		const rows = [];
-		for (const pin of scan.pins) {
-			if (!known.has(pin.runtimeId)) {
-				rows.push({
-					...pin,
-					installed: false,
-					action: "missing-runtime",
-					note: `未配置 ${pin.runtimeId} 运行时族`
-				});
-				continue;
-			}
-			const spec = this.spec(pin.runtimeId);
-			const installed = await this.installedVersions(spec);
-			const resolved = installed.find((version) => version === pin.requested) ?? selectVersion(installed.map((version) => ({ version })), pin.requested)?.row.version;
-			const current = await this.current(pin.runtimeId, scope).catch(() => void 0);
-			const action = pin.shadowed ? "shadowed" : !resolved ? pin.range ? "range-unmatched" : "install" : current === resolved ? "current" : "use";
-			rows.push({
-				...pin,
-				installed: resolved !== void 0,
-				resolved,
-				current,
-				action,
-				note: action === "install" ? `未安装 ${pin.requested}；先运行 runtime_install` : action === "range-unmatched" ? `兼容范围 ${pin.requested} 未匹配已安装版本；不会自动安装范围` : pin.shadowed ? "被更高优先级的文件覆盖" : void 0
-			});
-		}
-		return {
-			root,
-			scope,
-			files: scan.files,
-			pins: rows,
-			warnings: scan.warnings
-		};
-	}
-	/**
-	* Apply the installed pins from {@link previewVersionFiles}. `apply:false`
-	* returns the preview unchanged. Missing versions are reported, never
-	* installed implicitly; source files are never edited.
-	*/
-	async applyVersionFiles(cwd, scope, options = {}) {
-		const preview = await this.previewVersionFiles(cwd, scope);
-		const applied = [];
-		const skipped = [];
-		if (options.apply !== true) return {
-			...preview,
-			applied,
-			skipped
-		};
-		const wanted = new Set((options.runtimes ?? []).map((id) => id.trim()).filter(Boolean));
-		const done = /* @__PURE__ */ new Set();
-		for (const row of preview.pins) {
-			if (done.has(row.runtimeId)) {
-				if (row.shadowed) skipped.push({
-					runtimeId: row.runtimeId,
-					requested: row.requested,
-					reason: "被更高优先级的文件覆盖"
-				});
-				continue;
-			}
-			done.add(row.runtimeId);
-			if (wanted.size > 0 && !wanted.has(row.runtimeId)) {
-				skipped.push({
-					runtimeId: row.runtimeId,
-					requested: row.requested,
-					reason: "未选择"
-				});
-				continue;
-			}
-			if (row.action === "current") {
-				skipped.push({
-					runtimeId: row.runtimeId,
-					requested: row.requested,
-					reason: "已是当前版本"
-				});
-				continue;
-			}
-			if (row.action !== "use" || !row.resolved) {
-				skipped.push({
-					runtimeId: row.runtimeId,
-					requested: row.requested,
-					reason: row.note ?? "不可应用"
-				});
-				continue;
-			}
-			try {
-				await this.use(row.runtimeId, row.resolved, scope, {
-					force: options.force,
-					actor: "tool:runtime_import"
-				});
-				applied.push({
-					runtimeId: row.runtimeId,
-					version: row.resolved,
-					scope
-				});
-			} catch (error) {
-				skipped.push({
-					runtimeId: row.runtimeId,
-					requested: row.requested,
-					reason: error.message
-				});
-			}
-		}
-		return {
-			...preview,
-			applied,
-			skipped
-		};
-	}
-	/**
-	* Check several runtime families for newer remote versions. Checks run with a
-	* small concurrency limit so a panel action does not fan out every index at
-	* once, and one failing family never hides the other results.
-	*/
-	async checkUpdates(options = {}) {
-		await this.loaded;
-		const requested = [...new Set((options.runtimeIds ?? []).map((id) => id.trim()).filter(Boolean))];
-		const ids = requested.length ? requested : this.allSpecs().map((spec) => spec.id);
-		const collected = [];
-		const warnings = [];
-		let cursor = 0;
-		const limit = Math.max(1, Math.min(options.concurrency ?? 4, ids.length));
-		const worker = async () => {
-			while (cursor < ids.length) {
-				const index = cursor;
-				cursor += 1;
-				const id = ids[index];
-				try {
-					collected.push({
-						index,
-						row: await this.updateOf(id, options.prerelease === true)
-					});
-				} catch (error) {
-					const message = error.message;
-					warnings.push(`${id}: ${message}`);
-					collected.push({
-						index,
-						row: {
-							runtimeId: id,
-							displayName: id,
-							status: "unavailable",
-							currentSource: "none",
-							warning: message
-						}
-					});
-				}
-			}
-		};
-		await Promise.all(Array.from({ length: limit }, () => worker()));
-		const runtimes = collected.sort((left, right) => left.index - right.index).map((row) => row.row);
-		return {
-			checkedAt: (/* @__PURE__ */ new Date()).toISOString(),
-			runtimes,
-			warnings
-		};
-	}
-	/**
-	* Preview or apply a same-major update. `apply` installs the target when
-	* needed, then switches the requested scope; the current version stays
-	* installed so the user can switch back at any time. A newer major is
-	* reported as `major-available` unless `allowMajor` is set.
-	*/
-	async update(id, options) {
-		await this.loaded;
-		const { versions, warning } = await this.versions(id, { prerelease: options.prerelease === true });
-		const installed = versions.filter((row) => row.installed).map((row) => row.version).sort((a, b) => compareVersions(b, a));
-		const current = await this.current(id, options.scope) ?? versions.find((row) => row.active)?.version ?? installed[0];
-		if (!current) throw new EnvError(ErrorCode.versionNotFound, `${id} has no current version; install and select a version before updating`);
-		const currentMajor = majorOf(current);
-		const sameMajorRow = versions.find((row) => majorOf(row.version) === currentMajor);
-		const latestSameMajor = sameMajorRow && compareVersions(sameMajorRow.version, current) > 0 ? sameMajorRow.version : current;
-		const latestRow = versions[0];
-		const nextMajor = latestRow && majorOf(latestRow.version) !== currentMajor ? latestRow.version : void 0;
-		const base = {
-			runtimeId: id,
-			scope: options.scope,
-			current,
-			latest: latestSameMajor
-		};
-		if (this.config.offline) return {
-			...base,
-			status: "unavailable",
-			warning: "offline mode skips remote indexes"
-		};
-		if (!latestRow || warning && !versions.some((row) => !row.installed)) return {
-			...base,
-			status: "unavailable",
-			warning: warning ?? "no version rows"
-		};
-		if (currentMajor === void 0) return {
-			...base,
-			status: "unavailable",
-			warning: `cannot parse a major version from ${current}`
-		};
-		const targetRow = options.allowMajor ? latestRow && compareVersions(latestRow.version, current) > 0 ? latestRow : void 0 : versions.find((row) => majorOf(row.version) === currentMajor && compareVersions(row.version, current) > 0);
-		if (!targetRow) return nextMajor ? {
-			...base,
-			status: "major-available",
-			nextMajor,
-			warning
-		} : {
-			...base,
-			status: "current",
-			warning
-		};
-		const target = targetRow.version;
-		const installedBefore = targetRow.installed === true;
-		const resultBase = {
-			...base,
-			status: options.apply === true ? "updated" : "preview",
-			target,
-			installed: installedBefore,
-			nextMajor,
-			warning
-		};
-		if (options.apply !== true) return resultBase;
-		const locked = this.doc.locks?.[id];
-		if (locked && locked !== target && options.force !== true) throw new EnvError(ErrorCode.versionLocked, `${id} is locked to ${locked}; update with force or unlock it first`);
-		if (!installedBefore) await this.install(id, target, options.sourceId, options.signal, options.onProgress);
-		const activation = await this.use(id, target, options.scope, {
-			force: options.force,
-			actor: "tool:runtime_update"
-		});
-		return {
-			...resultBase,
-			installed: true,
-			activation
-		};
-	}
-	async updateOf(id, prerelease) {
-		const spec = this.spec(id);
-		const { versions, warning } = await this.versions(id, { prerelease });
-		const active = versions.find((row) => row.active)?.version;
-		const installed = versions.filter((row) => row.installed).map((row) => row.version).sort((a, b) => compareVersions(b, a));
-		const current = active ?? installed[0];
-		const currentSource = active ? "active" : current ? "installed" : "none";
-		const latestRow = versions[0];
-		const latest = latestRow?.version;
-		const currentMajor = majorOf(current);
-		const sameMajorRow = versions.find((row) => majorOf(row.version) === currentMajor);
-		const latestSameMajor = sameMajorRow && current && compareVersions(sameMajorRow.version, current) > 0 ? sameMajorRow.version : current;
-		const nextMajor = latest && majorOf(latest) !== currentMajor ? latest : void 0;
-		const base = {
-			runtimeId: id,
-			displayName: spec.displayName,
-			currentSource
-		};
-		if (this.config.offline) return {
-			...base,
-			current,
-			latest,
-			latestSameMajor,
-			nextMajor,
-			status: "unavailable",
-			warning: "offline mode skips remote indexes"
-		};
-		if (warning && !versions.some((row) => !row.installed)) return {
-			...base,
-			current,
-			latest,
-			latestSameMajor,
-			nextMajor,
-			status: "unavailable",
-			warning
-		};
-		if (!latest) return {
-			...base,
-			current,
-			status: "unavailable",
-			warning: warning ?? "no version rows"
-		};
-		if (!current) return {
-			...base,
-			latest,
-			latestInstalled: latestRow?.installed,
-			status: "available",
-			warning
-		};
-		return {
-			...base,
-			current,
-			latest,
-			latestSameMajor,
-			nextMajor,
-			latestInstalled: latestRow?.installed,
-			status: compareVersions(latest, current) > 0 ? "update" : "current",
-			warning
-		};
-	}
-	lock(key, task) {
-		const next = (this.locks.get(key) ?? Promise.resolve()).then(task, task);
-		const settled = next.catch(() => void 0).finally(() => {
-			if (this.locks.get(key) === settled) this.locks.delete(key);
-		});
-		this.locks.set(key, settled);
-		return next;
-	}
-	/**
-	* Write package-manager launchers after extraction. npm and pnpm tarballs
-	* contain Node entry points, not native executables, so the version root
-	* needs a small `npm.cmd` / `npm` shim before PATH and binary probes work.
-	*/
-	/** Prefer the package's own `bin` map when it points at JavaScript entry points. */
-	launchersFor(entry, spec) {
-		const dynamic = Object.entries(entry.bin ?? {}).filter(([, script]) => /\.(?:c|m)?js$/iu.test(script)).map(([name, script]) => ({
-			name,
-			script
-		}));
-		return dynamic.length > 0 ? dynamic : spec.launchers ?? [];
-	}
-	/** Create command shims that call the package's JavaScript entry points. */
-	async materializeLaunchers(target, launchers) {
-		if (launchers.length === 0) return;
-		const root = resolve(target);
-		for (const launcher of launchers) {
-			const name = launcher.name.trim();
-			const script = launcher.script.trim();
-			if (!/^[A-Za-z0-9._-]+$/u.test(name) || !script) throw new EnvError(ErrorCode.valueInvalid, `invalid launcher ${JSON.stringify(launcher)}`);
-			const scriptPath = resolve(root, script);
-			if (!scriptPath.startsWith(root + (WINDOWS ? "\\" : "/"))) throw new EnvError(ErrorCode.valueInvalid, `launcher script escapes ${target}`);
-			if (!await this.exists(scriptPath)) throw new EnvError(ErrorCode.verifyFailed, `launcher script ${scriptPath} is missing`);
-			const relative = script.replaceAll("\\", "/");
-			if (WINDOWS) await writeFile(join(root, `${name}.cmd`), `@echo off\r\nnode "%~dp0${relative.replaceAll("/", "\\")}" %*\r\n`);
-			const shell = `#!/bin/sh\nexec node "$(dirname "$0")/${relative}" "$@"\n`;
-			await writeFile(join(root, name), shell);
-			if (!WINDOWS) await chmod(join(root, name), 493);
-		}
-	}
-	/** Install one version through its adapter. */
-	async install(id, version, sourceId, signal, onProgress, expected) {
-		await this.loaded;
-		const spec = this.spec(id);
-		if (sourceId && expected?.sourceId && sourceId !== expected.sourceId) throw new EnvError(ErrorCode.valueInvalid, `source ${sourceId} does not match lock source ${expected.sourceId}`);
-		const wantedSource = sourceId ?? expected?.sourceId;
-		const kind = await this.adapter(spec);
-		const nativeRoot = resolve(spec.root);
-		const adapterRoot = kind === "native" ? nativeRoot : resolve(await this.root(spec));
-		const within = (base, target) => {
-			const normalized = resolve(target);
-			return normalized === base || normalized.startsWith(`${base}${sep}`);
-		};
-		let requested = kind === "native" ? parseVersion(version) : version.trim();
-		if (kind === "native" && !requested) {
-			const picked = selectVersion((await this.versions(id, { prerelease: true })).versions, version);
-			if (!picked) throw new EnvError(ErrorCode.versionNotFound, `${id} has no version matching ${version}`);
-			requested = picked.row.version;
-			onProgress?.(`版本 ${version} 解析为 ${requested}（${picked.matchedBy}）`);
-		}
-		if (!requested || !isSafeVersion(requested)) throw new EnvError(ErrorCode.versionNotFound, `invalid version: ${version}`);
-		return this.lock(`${id}@${requested}`, async () => {
-			const installed = await this.installedVersions(spec);
-			let targetVersion = installed.find((item) => item === requested) ?? installed.find((item) => item.startsWith(`${requested}.`)) ?? installed.find((item) => item.startsWith(`${requested}-`)) ?? requested;
-			let existingIsNative = kind === "native";
-			let existing;
-			const nativeHit = (await this.nativeLocations(spec)).get(targetVersion);
-			if (nativeHit) {
-				existing = nativeHit;
-				existingIsNative = true;
-			} else if (kind === "native") {
-				existing = join(spec.root, requested);
-				existingIsNative = true;
-			} else existing = await adapterVersionPath(kind, targetVersion, this.runCommand);
-			const tryReuse = async () => {
-				if (!await this.exists(existing)) return void 0;
-				if (spec.launchers && spec.launchers.length > 0 ? await this.exists(await this.binaryPath(spec, targetVersion)) : true) return {
-					runtimeId: id,
-					version: targetVersion,
-					path: existing,
-					bytes: 0,
-					source: "installed"
-				};
-				if (!within(existingIsNative ? nativeRoot : adapterRoot, existing)) throw new EnvError(ErrorCode.stateInconsistent, `${existing} is incomplete but outside the primary install root; refusing to delete it (add/repair that copy yourself, or remove the root)`);
-				await removeTree(existing);
-			};
-			const reused = await tryReuse();
-			if (reused) return reused;
-			if (this.config.offline) throw new EnvError(ErrorCode.network, "offline mode is enabled");
-			if (kind !== "native") {
-				onProgress?.(`通过 ${kind} 安装 ${requested}`);
-				try {
-					const result = await adapterInstall(kind, requested, this.runCommand, {
-						timeoutMs: this.config.downloadTimeoutMs,
-						signal
-					});
-					this.invalidateRuntime(id);
-					const resolved = await this.canonicalVersion(spec, requested);
-					const binary = await this.binaryPath(spec, resolved);
-					if (!await this.exists(binary)) throw new EnvError(ErrorCode.verifyFailed, `${kind} reported ${requested} but ${binary} is missing`);
-					this.emit("runtime/installed", {
-						runtimeId: id,
-						version: resolved,
-						path: result.path
-					});
-					this.invalidateRuntime(id);
-					return {
-						runtimeId: id,
-						version: resolved,
-						path: result.path,
-						bytes: 0,
-						source: result.source
-					};
-				} catch (error) {
-					if (signal?.aborted || error instanceof EnvError && error.code === ErrorCode.aborted || this.sourcesFor(spec).length === 0) throw error;
-					onProgress?.(`${kind} 安装失败：${error.message}；改用内置下载`);
-					const parsed = parseVersion(version);
-					if (parsed) targetVersion = parsed;
-					else {
-						const picked = selectVersion((await this.versions(id, { prerelease: true })).versions, version);
-						if (!picked) throw error;
-						targetVersion = picked.row.version;
-						onProgress?.(`版本 ${version} 解析为 ${targetVersion}（内置下载回退）`);
-					}
-					existingIsNative = true;
-					existing = (await this.nativeLocations(spec)).get(targetVersion) ?? join(spec.root, targetVersion);
-					const fallbackReused = await tryReuse();
-					if (fallbackReused) return fallbackReused;
-				}
-			}
-			const sources = this.sourcesFor(spec);
-			await sweepCache(join(spec.root, ".cache"), {
-				maxAgeMs: this.config.partialMaxAgeMs,
-				maxBytes: this.config.partialMaxBytes,
-				maxTotalBytes: this.config.cacheMaxBytes
-			});
-			const candidates = (wantedSource ? sources.filter((item) => item.id === wantedSource) : sources).slice().sort((a, b) => this.sourceIndex.score(b, this.sourceIndex.healthByKey(this.sourceIndex.key(id, b))) - this.sourceIndex.score(a, this.sourceIndex.healthByKey(this.sourceIndex.key(id, a))));
-			if (candidates.length === 0) throw new EnvError(ErrorCode.versionNotFound, `no source configured for ${id}`);
-			const matches = [];
-			let signatureError;
-			onProgress?.("读取远端版本索引");
-			for (const candidate of candidates) try {
-				const hit = (await this.sourceIndex.indexFor(id, candidate, signal)).find((item) => item.version === targetVersion);
-				if (hit) matches.push({
-					source: candidate,
-					entry: hit
-				});
-			} catch (error) {
-				if (error instanceof EnvError && error.code === ErrorCode.signatureInvalid) signatureError ??= error;
-				onProgress?.(`索引 ${candidate.id} 不可用：${error.message}`);
-			}
-			if (matches.length === 0) {
-				if (signatureError) throw signatureError;
-				throw new EnvError(ErrorCode.versionNotFound, `${id} ${targetVersion} is not in ${candidates.map((item) => item.id).join(", ")}`);
-			}
-			const failures = [];
-			let lastError;
-			for (const match of matches) {
-				const { source, entry } = match;
-				const checksumPolicy = source.checksumPolicy && source.checksumPolicy !== "inherit" ? source.checksumPolicy : this.config.checksumPolicy;
-				const expectedSha256 = expected?.sha256?.toLowerCase();
-				const expectedSha512 = expected?.sha512?.toLowerCase();
-				if (expectedSha256 && entry.sha256 && expectedSha256 !== entry.sha256.toLowerCase()) {
-					failures.push(`${source.id}: SHA-256 与 lock 不一致`);
-					lastError = new EnvError(ErrorCode.checksumMismatch, `${id} ${entry.version} SHA-256 differs from the lock file in source ${source.id}`);
-					continue;
-				}
-				if (expectedSha512 && entry.sha512 && expectedSha512 !== entry.sha512.toLowerCase()) {
-					failures.push(`${source.id}: SHA-512 与 lock 不一致`);
-					lastError = new EnvError(ErrorCode.checksumMismatch, `${id} ${entry.version} SHA-512 differs from the lock file in source ${source.id}`);
-					continue;
-				}
-				const hasExpected = Boolean(expectedSha256 || expectedSha512);
-				if (!entry.sha256 && !entry.sha512 && !hasExpected && checksumPolicy === "require") {
-					failures.push(`${source.id}: 缺少 SHA-256/SHA-512`);
-					lastError = new EnvError(ErrorCode.checksumRequired, `${id} ${entry.version} has no SHA-256 or SHA-512 in source ${source.id}`);
-					continue;
-				}
-				if (!entry.sha256 && !entry.sha512 && !hasExpected && checksumPolicy === "warn") onProgress?.(`警告：${source.id} 未提供 SHA-256/SHA-512，跳过校验`);
-				const verifiedSha256 = expectedSha256 ?? (checksumPolicy === "off" ? void 0 : entry.sha256);
-				const verifiedSha512 = expectedSha512 ?? (checksumPolicy === "off" ? void 0 : entry.sha512);
-				const archiveName = archiveNameFor(entry.url, `runtime-${targetVersion}`);
-				const archive = join(spec.root, ".cache", archiveName);
-				try {
-					const bytes = await download(entry.url, archive, {
-						timeoutMs: this.config.downloadTimeoutMs,
-						signal,
-						expectedSha256: verifiedSha256,
-						expectedSha512: verifiedSha512,
-						...source.signature ? { signature: source.signature } : {},
-						partialMaxAgeMs: this.config.partialMaxAgeMs,
-						partialMaxBytes: this.config.partialMaxBytes,
-						maxBytes: this.config.downloadMaxBytes,
-						retries: this.config.downloadRetries,
-						onProgress: (received, total) => {
-							const percent = total ? ` ${Math.round(received / total * 100)}%` : "";
-							onProgress?.(`下载 ${archiveName}: ${(received / 1048576).toFixed(1)} MiB${percent}`);
-						}
-					});
-					await mkdir(spec.root, { recursive: true });
-					onProgress?.("解压归档");
-					await extractArchive(archive, existing);
-					onProgress?.("生成命令入口");
-					await this.materializeLaunchers(existing, this.launchersFor(entry, spec));
-					onProgress?.("校验安装结果");
-					await removeFile(archive);
-					this.invalidateRuntime(id);
-					const binary = await this.binaryPath(spec, targetVersion);
-					if (!await this.exists(binary)) throw new EnvError(ErrorCode.verifyFailed, `archive did not contain ${spec.binSubdir}/${spec.exe}`);
-					const raw = await this.tryVersion(binary, spec.versionArgs, spec.probeHidden !== false);
-					if (raw !== void 0) {
-						const reported = parseVersion(raw);
-						if (reported && compareVersions(reported, targetVersion) !== 0) throw new EnvError(ErrorCode.verifyFailed, `${spec.id} reports ${reported}, expected ${targetVersion}`);
-					} else onProgress?.(`警告：${spec.exe} 无法执行，跳过安装后版本探测`);
-					this.emit("runtime/installed", {
-						runtimeId: id,
-						version: targetVersion,
-						path: existing
-					});
-					this.invalidateRuntime(id);
-					await this.recordInstall(id, targetVersion, {
-						sourceId: source.id,
-						adapter: "native",
-						url: entry.url,
-						sha256: expectedSha256 ?? entry.sha256,
-						sha512: expectedSha512 ?? entry.sha512,
-						installedAt: (/* @__PURE__ */ new Date()).toISOString()
-					}, onProgress);
-					return {
-						runtimeId: id,
-						version: targetVersion,
-						path: existing,
-						bytes,
-						source: source.id
-					};
-				} catch (error) {
-					lastError = error;
-					failures.push(`${source.id}: ${error.message}`);
-					await removeFile(archive).catch((cleanup) => {
-						failures.push(`${source.id}: 清理归档失败：${cleanup.message}`);
-					});
-					if (within(nativeRoot, existing)) await removeTree(existing);
-					if (isFatalTransferError(error, signal?.aborted === true)) break;
-					onProgress?.(`源 ${source.id} 失败，尝试下一个源`);
-				}
-			}
-			const detail = failures.length > 0 ? ` (${failures.join("; ")})` : "";
-			if (lastError instanceof EnvError) throw new EnvError(lastError.code, `${id} ${targetVersion} 安装失败${detail}`);
-			throw new EnvError(ErrorCode.network, `${id} ${targetVersion} 安装失败${detail}`);
-		});
-	}
-	/** Start an install in the background and return a pollable job id. */
-	installBackground(id, version, sourceId) {
-		this.loaded;
-		this.spec(id);
-		return this.jobs.start("install", `安装 ${id} ${version}`, (context) => this.install(id, version, sourceId, context.signal, context.progress), {
-			runtimeId: id,
-			version,
-			sourceId
-		});
-	}
-	/**
-	* Lazily pull foreign job history from disk. Reads are throttled and never
-	* awaited by the caller: a poll renders the current projection and the next
-	* poll sees the refreshed one. Refreshing never writes, so two hosts cannot
-	* ping-pong saves just by looking at the job list.
-	*/
-	refreshJobsFromDisk() {
-		const now = Date.now();
-		if (this.jobsRefresh || now - this.jobsRefreshAt < 500) return;
-		this.jobsRefreshAt = now;
-		this.jobsRefresh = this.loaded.then(() => this.readDiskDoc()).then((disk) => {
-			if (disk?.jobs) this.jobs.syncExternal(disk.jobs);
-		}).catch(() => void 0).finally(() => {
-			this.jobsRefresh = void 0;
-		});
-	}
-	/** Background jobs, newest first. */
-	jobList() {
-		this.refreshJobsFromDisk();
-		return this.jobs.list();
-	}
-	/** One background job projection. */
-	jobGet(id) {
-		this.refreshJobsFromDisk();
-		return this.jobs.get(id);
-	}
-	/** Cancel one background job. */
-	jobCancel(id, reason) {
-		return this.jobs.cancel(id, reason);
-	}
-	/**
-	* Start a fresh install job from the recorded request of a failed or
-	* interrupted job. Completed, running and request-less jobs are rejected:
-	* retrying them would either duplicate work or guess parameters.
-	*/
-	jobRetry(id) {
-		const job = this.jobs.get(id);
-		if (!job) throw new EnvError(ErrorCode.valueInvalid, `unknown job: ${id}`);
-		if (job.status !== "failed" && job.status !== "interrupted") throw new EnvError(ErrorCode.valueInvalid, `job ${id} is ${job.status}; only failed or interrupted jobs can be retried`);
-		if (!job.request) throw new EnvError(ErrorCode.valueInvalid, `job ${id} has no install request to replay`);
-		return this.installBackground(job.request.runtimeId, job.request.version, job.request.sourceId);
-	}
-	/** Remove one installed version. */
-	async remove(id, version, options = {}) {
-		await this.loaded;
-		const spec = this.spec(id);
-		const kind = await this.adapter(spec);
-		const requested = kind === "native" ? parseVersion(version) : version.trim();
-		if (!requested || !isSafeVersion(requested)) throw new EnvError(ErrorCode.versionNotFound, `invalid version: ${version}`);
-		const normalized = await this.canonicalVersion(spec, requested);
-		const target = await this.versionPath(spec, normalized);
-		const targetPath = resolve(target);
-		const within = (base) => targetPath === base || targetPath.startsWith(`${base}${sep}`);
-		const nativeRoot = resolve(spec.root);
-		const adapterRoot = kind === "native" ? nativeRoot : resolve(await this.root(spec));
-		const internalRoots = [.../* @__PURE__ */ new Set([nativeRoot, adapterRoot])];
-		const owner = [.../* @__PURE__ */ new Set([...internalRoots, ...(spec.installRoots ?? []).map((item) => resolve(item))])].find((item) => within(item));
-		if (!owner) throw new EnvError(ErrorCode.valueInvalid, `refusing to remove path outside ${internalRoots.join(" or ")}`);
-		if (!internalRoots.includes(owner) && options.allowExternal !== true) throw new EnvError(ErrorCode.valueInvalid, `${targetPath} is an external install under ${owner}; pass allowExternal to remove it`);
-		if (this.doc.locks?.[id] === normalized) throw new EnvError(ErrorCode.versionLocked, `${id} ${normalized} is locked; unlock it before removing it`);
-		if (await this.active(spec) === normalized) throw new EnvError(ErrorCode.providerFailed, `${id} ${normalized} is active; switch to another version first`);
-		if (!await this.exists(target)) throw new EnvError(ErrorCode.versionNotFound, `${id} ${normalized} is not installed`);
-		if (kind === "native" || within(nativeRoot)) await removeTree(target);
-		else {
-			await adapterRemove(kind, normalized, this.runCommand, this.config.downloadTimeoutMs);
-			if (await this.exists(target)) throw new EnvError(ErrorCode.verifyFailed, `${id} ${normalized} is still present`);
-		}
-		this.emit("runtime/removed", {
-			runtimeId: id,
-			version: normalized
-		});
-		this.invalidateRuntime(id);
-		this.sourceIndex.invalidate(id);
-		if (this.doc.installs?.[id]?.[normalized]) {
-			delete this.doc.installs[id][normalized];
-			await this.saveDoc().catch(() => {});
-		}
-	}
-	/** Point a scope at one installed version. */
-	async use(id, version, scope, options = {}) {
-		await this.loaded;
-		const spec = this.spec(id);
-		const kind = await this.adapter(spec);
-		const requested = kind === "native" ? parseVersion(version) : version.trim();
-		if (!requested || !isSafeVersion(requested)) throw new EnvError(ErrorCode.versionNotFound, `invalid version: ${version}`);
-		const normalized = await this.canonicalVersion(spec, requested);
-		const locked = this.doc.locks?.[id];
-		if (locked && locked !== normalized && options.force !== true) throw new EnvError(ErrorCode.versionLocked, `${id} is locked to ${locked}; switch with force or unlock it first`);
-		const target = await this.versionPath(spec, normalized);
-		const binary = await this.binaryPath(spec, normalized);
-		if (!await this.exists(binary)) throw new EnvError(ErrorCode.versionNotFound, `${id} ${normalized} is not installed`);
-		const extra = {
-			...this.runtimeEnv(spec, target, normalized),
-			...adapterEnvPatch(kind, normalized)
-		};
-		const result = await this.activate(spec, scope, {
-			home: target,
-			segment: dirname(binary),
-			version: normalized,
-			actor: options.actor ?? "tool:runtime_use",
-			kind,
-			extra,
-			verifyVersion: options.verify,
-			dryRun: options.dryRun
-		});
-		this.emit("runtime/activated", {
-			runtimeId: id,
-			version: normalized,
-			scope,
-			path: target,
-			verified: result.verified
-		});
-		return result;
-	}
-	/**
-	* Point a scope at a directory discovered outside the install root, for
-	* example a JDK that `PATH` already exposes. The directory itself becomes the
-	* managed PATH segment; the home variable points at its parent when the user
-	* picked a `bin` folder.
-	*/
-	async usePath(id, dir, scope, options = {}) {
-		await this.loaded;
-		const spec = this.spec(id);
-		const kind = await this.adapter(spec);
-		const target = resolve(dir);
-		if (!await this.isDirectory(target)) throw new EnvError(ErrorCode.versionNotFound, `directory not found: ${target}`);
-		const hits = await matchExecutables(target, [spec], WINDOWS);
-		if (hits.length === 0) throw new EnvError(ErrorCode.versionNotFound, `${target} does not contain ${spec.exe}`);
-		const binSubdir = kind === "native" ? spec.binSubdir : adapterBinSubdir(kind);
-		const binName = binSubdir ? basename(binSubdir) : "";
-		const home = options.home?.trim() || (binName && normalizeSegment(basename(target), WINDOWS) === normalizeSegment(binName, WINDOWS) ? dirname(target) : target);
-		const folder = folderVersion(home);
-		const reported = await this.tryVersion(join(target, hits[0].exe), spec.versionArgs, spec.probeHidden !== false);
-		const version = folder ?? reported ?? basename(target);
-		const folderParsed = folder ? parseVersion(folder) : void 0;
-		const reportedParsed = reported ? parseVersion(reported) : void 0;
-		const mismatch = Boolean(folderParsed && reportedParsed && compareVersions(folderParsed, reportedParsed) !== 0);
-		const locked = this.doc.locks?.[id];
-		if (locked && options.force !== true) {
-			const pinned = parseVersion(locked);
-			const current = parseVersion(version);
-			if (!pinned || !current || compareVersions(pinned, current) !== 0) throw new EnvError(ErrorCode.versionLocked, `${id} is locked to ${locked}; switch with force or unlock it first`);
-		}
-		const result = await this.activate(spec, scope, {
-			home,
-			segment: target,
-			version,
-			actor: "tool:runtime_use_path",
-			kind,
-			extra: this.runtimeEnv(spec, home, version),
-			verifyVersion: options.verify,
-			dryRun: options.dryRun === true
-		});
-		if (mismatch) result.warnings.push(`目录名给出 ${folder}，但 ${spec.exe} 报告 ${reported}；记录采用目录版本 ${version}`);
-		if (result.dryRun !== true) this.emit("runtime/activated", {
-			runtimeId: id,
-			version,
-			scope,
-			path: target,
-			source: "path",
-			verified: result.verified
-		});
-		return result;
-	}
-	/** Render auxiliary variables declared by the runtime spec. */
-	runtimeEnv(spec, home, version) {
-		const out = {};
-		for (const item of spec.env ?? []) {
-			const key = item.key.trim();
-			if (!key) continue;
-			out[key] = item.value.replaceAll("{home}", home).replaceAll("{version}", version);
-		}
-		return out;
-	}
-	/**
-	* Transactional activation shared by `use` and `usePath`: reconcile PATH,
-	* write the home variable, push user/sys scopes to the OS, then read back the
-	* resolved state and run the binary. A mismatch rolls the revision back.
-	*/
-	async activate(spec, scope, options) {
-		const core = this.core();
-		const scopeKind = scope.split(":", 1)[0];
-		const osScope = scopeKind === "user" || scopeKind === "sys" ? scopeKind : void 0;
-		const osPathBefore = osScope ? await this.readScopeOsPath(osScope) : void 0;
-		const resolved = await core.resolve(scope);
-		const currentPath = this.mergePathBaseline(resolved.values[keyId("PATH")]?.value ?? "", osPathBefore);
-		const ledger = await core.ledger(scope);
-		const extra = options.extra;
-		const env = this.activationEnv(resolved.values, ledger.managed, spec, options.home, extra);
-		const ownPaths = this.managedSegments({ [spec.id]: ledger.managed[spec.id] ?? options.home }, env);
-		const chosen = await this.pathSegmentsFor(spec, options.kind, options.home, options.segment, env);
-		const next = this.composePath(currentPath, chosen.segments, ownPaths, env);
-		const ordered = this.orderPath(next, spec, ledger.managed, env);
-		const keys = [
-			"PATH",
-			spec.envKey,
-			...Object.keys(extra)
-		];
-		const warnings = [];
-		warnings.push(...chosen.warnings);
-		if (WINDOWS && ordered.length > 8191) warnings.push(`PATH 长度 ${ordered.length} 字符，可能超过系统写入上限，建议先清理重复目录`);
-		const plan = await core.planBatch(scope, {
-			PATH: ordered,
-			[spec.envKey]: options.home,
-			...extra
-		}, {
-			actor: options.actor,
-			managed: { [spec.id]: options.home },
-			order: [spec.id]
-		});
-		if (options.dryRun === true) return {
-			scope: plan.scope,
-			revision: plan.baseRevision,
-			applied: 0,
-			skipped: plan.ops.length,
-			diff: plan.diff,
-			verified: false,
-			warnings,
-			planId: plan.id,
-			dryRun: true
-		};
-		const before = await this.snapshotRefs(scope);
-		const result = await core.apply(plan.id, options.actor);
-		try {
-			const sync = await this.syncScopeKeys(scope, keys, { allowPathShrink: false });
-			if (sync && sync.written === false && sync.reason) warnings.push(`系统环境未写入：${sync.reason}`);
-		} catch (error) {
-			const notes = await this.undoActivation(scope, before, keys, osPathBefore);
-			throw this.withNotes(error, notes);
-		}
-		let reported;
-		try {
-			const verification = await this.verifyActivation(spec, scope, {
-				...options,
-				segments: chosen.segments,
-				expectedPath: ordered
-			});
-			reported = verification.reported;
-			warnings.push(...verification.warnings);
-		} catch (error) {
-			const notes = await this.undoActivation(scope, before, keys, osPathBefore);
-			throw this.withNotes(error, notes);
-		}
-		return {
-			...result,
-			verified: reported !== void 0,
-			reported,
-			warnings
-		};
-	}
-	/** Append rollback notes to an error without losing its code. */
-	withNotes(error, notes) {
-		if (notes.length === 0) return error;
-		if (error instanceof EnvError) return new EnvError(error.code, `${error.message}；${notes.join("；")}`);
-		if (error instanceof Error) {
-			error.message = `${error.message}；${notes.join("；")}`;
-			return error;
-		}
-		return error;
-	}
-	/** Best-effort rollback and OS resync; every failure becomes a visible note. */
-	async undoActivation(scope, before, keys, osPathBefore) {
-		const core = this.core();
-		const notes = [];
-		const ref = await this.newestSnapshot(scope, before);
-		if (!ref) {
-			notes.push("没有可用快照，未回滚");
-			return notes;
-		}
-		try {
-			await core.rollback?.(ref);
-			notes.push(`已回滚到快照 ${ref}`);
-		} catch (error) {
-			notes.push(`回滚到 ${ref} 失败：${error.message}`);
-		}
-		await this.syncScopeKeys(scope, keys, { allowPathShrink: false }).catch((error) => {
-			notes.push(`回滚后同步系统环境失败：${error.message}`);
-		});
-		const scopeKind = scope.split(":", 1)[0];
-		if ((scopeKind === "user" || scopeKind === "sys") && osPathBefore !== void 0) try {
-			if ((await syncSystemScope(this.systemTarget(), scope, [{
-				key: "PATH",
-				value: osPathBefore,
-				strategy: "replace",
-				allowPathShrink: true
-			}]))?.written) notes.push("已恢复操作前的操作系统 PATH");
-		} catch (error) {
-			notes.push(`恢复操作前系统 PATH 失败：${error.message}`);
-		}
-		return notes;
-	}
-	/** PATH computation delegates to the pure activation-path helpers. */
-	managedSegments(managed, env) {
-		return managedSegments(this.allSpecs(), managed, env);
-	}
-	companionSegments(managed, env) {
-		return companionSegments(this.allSpecs(), managed, env);
-	}
-	exeSubdir(spec, kind) {
-		return exeSubdir(spec, kind);
-	}
-	activationEnv(values, managed, spec, home, extra) {
-		return activationEnv(this.allSpecs(), values, managed, spec, home, extra);
-	}
-	composePath(current, next, own, env) {
-		return composePath(current, next, own, env);
-	}
-	orderPath(current, spec, managed, env) {
-		return orderPath(this.allSpecs(), current, spec, managed, env);
-	}
-	/**
-	* PATH segments to write for one activation. The primary segment keeps the
-	* variable reference (`%JAVA_HOME%\bin`) and must expand to the executable
-	* directory; secondary segments (Rust `CARGO_HOME/bin`, Python `Scripts`)
-	* are kept only when their variables resolve and the directory exists.
-	*/
-	async pathSegmentsFor(spec, kind, home, segment, env) {
-		const sub = this.exeSubdir(spec, kind);
-		const templates = (spec.pathSegments ?? []).map((item) => item.trim()).filter(Boolean);
-		const primaryWarning = (rendered, expanded) => `PATH 模板 ${rendered} 解析为 ${expanded}，与目标 ${segment} 不一致，改用字面路径`;
-		if (templates.length === 0) {
-			const rendered = renderPathSegment(spec.envKey, sub, WINDOWS, spec.pathTemplate);
-			const expanded = expandPathValue(rendered, env, WINDOWS);
-			if (normalizeSegment(expanded, WINDOWS) === normalizeSegment(segment, WINDOWS)) return {
-				segments: [rendered],
-				warnings: []
-			};
-			return {
-				segments: [segment],
-				warnings: [primaryWarning(rendered, expanded)]
-			};
-		}
-		const segments = [];
-		const warnings = [];
-		const seen = /* @__PURE__ */ new Set();
-		for (const [index, template] of templates.entries()) {
-			const rendered = renderPathSegment(spec.envKey, sub, WINDOWS, template);
-			const expanded = expandPathValue(rendered, env, WINDOWS);
-			if (WINDOWS ? /%[A-Za-z_][A-Za-z0-9_]*%/u.test(expanded) : /\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*/u.test(expanded)) {
-				if (index === 0) {
-					segments.push(segment);
-					seen.add(normalizeSegment(segment, WINDOWS));
-					warnings.push(primaryWarning(rendered, expanded));
-				} else warnings.push(`PATH 段 ${rendered} 的变量未定义，已跳过`);
-				continue;
-			}
-			const key = normalizeSegment(expanded, WINDOWS);
-			if (!key || seen.has(key)) continue;
-			if (index === 0) {
-				if (key !== normalizeSegment(segment, WINDOWS)) {
-					segments.push(segment);
-					seen.add(normalizeSegment(segment, WINDOWS));
-					warnings.push(primaryWarning(rendered, expanded));
-				} else {
-					segments.push(rendered);
-					seen.add(key);
-				}
-				continue;
-			}
-			if (!await this.exists(expanded)) {
-				warnings.push(`PATH 段 ${rendered} 目录不存在，已跳过`);
-				continue;
-			}
-			segments.push(rendered);
-			seen.add(key);
-		}
-		if (segments.length === 0) segments.push(segment);
-		return {
-			segments,
-			warnings
-		};
-	}
-	/** Push changed keys of a user or sys scope into the operating system. */
-	async syncScopeKeys(scope, keys, syncOptions = {}) {
-		const kindOfScope = scope.split(":", 1)[0];
-		if (kindOfScope !== "user" && kindOfScope !== "sys") return void 0;
-		const system = this.systemTarget();
-		if (!system) return void 0;
-		const raw = await this.core().rawEntries(scope);
-		const byKey = new Map(Object.values(raw).map((entry) => [keyId(entry.key), entry]));
-		const changes = keys.map((key) => {
-			const entry = byKey.get(keyId(key));
-			if (!entry) return { key };
-			const strategy = entry.strategy === "prepend" || entry.strategy === "append" || entry.strategy === "mask" ? entry.strategy : "replace";
-			return {
-				key: entry.key,
-				value: entry.value,
-				strategy,
-				...keyId(key) === "PATH" && strategy === "replace" && syncOptions.allowPathShrink === true ? { allowPathShrink: true } : {}
-			};
-		});
-		return syncSystemScope(system, scope, changes);
-	}
-	async snapshotRefs(scope) {
-		const core = this.core();
-		if (typeof core.snapshots !== "function") return [];
-		try {
-			return (await core.snapshots(scope)).map((row) => row.ref);
-		} catch {
-			return [];
-		}
-	}
-	/** Snapshot created by the last apply, or the newest one when nothing is new. */
-	async newestSnapshot(scope, before) {
-		const after = await this.snapshotRefs(scope);
-		if (after.length === 0) return void 0;
-		if (before.length === 0) return after[0];
-		return after.find((ref) => !before.includes(ref)) ?? after[0];
-	}
-	/**
-	* Verify an activation from the plugin's own resolved state: the target
-	* directory must be the first PATH segment that provides the executable, the
-	* home variable must read back, and the binary must report the expected
-	* version. Failures are raised so the caller can roll back.
-	*/
-	async verifyActivation(spec, scope, options) {
-		const core = this.core();
-		if (typeof core.snapshots !== "function") return { warnings: ["核心未暴露快照能力，跳过写后校验"] };
-		const warnings = [];
-		const resolved = await core.resolve(scope);
-		const ledger = await core.ledger(scope).catch(() => ({ managed: {} }));
-		const env = this.activationEnv(resolved.values, ledger.managed, spec, options.home, options.extra ?? {});
-		const path = resolved.values[keyId("PATH")]?.value ?? "";
-		const wanted = normalizeSegment(options.segment, WINDOWS);
-		let winner;
-		for (const segment of splitPath(path, WINDOWS)) {
-			const dir = expandPathValue(cleanPathSegment(segment), env, WINDOWS);
-			if (normalizeSegment(dir, WINDOWS) === wanted) {
-				winner = dir;
-				break;
-			}
-			if ((await matchExecutables(dir, [spec], WINDOWS)).length > 0) {
-				winner = dir;
-				break;
-			}
-		}
-		if (!winner) warnings.push(`PATH 中没有找到 ${spec.exe}，跳过优先级校验`);
-		else if (normalizeSegment(winner, WINDOWS) !== wanted) throw new EnvError(ErrorCode.verifyFailed, `${spec.id}: PATH 首位仍是 ${winner}，切换未生效`);
-		const homeValue = resolved.values[keyId(spec.envKey)]?.value;
-		if (homeValue === void 0) throw new EnvError(ErrorCode.verifyFailed, `${spec.envKey} 写入后未读回`);
-		if (normalizeSegment(homeValue, WINDOWS) !== normalizeSegment(options.home, WINDOWS)) throw new EnvError(ErrorCode.verifyFailed, `${spec.envKey} 回读为 ${homeValue}，期望 ${options.home}`);
-		for (const [key, expected] of Object.entries(options.extra ?? {})) {
-			const actual = resolved.values[keyId(key)]?.value;
-			if (actual === void 0) throw new EnvError(ErrorCode.verifyFailed, `${key} 写入后未读回`);
-			if (normalizeSegment(actual, WINDOWS) !== normalizeSegment(expected, WINDOWS)) throw new EnvError(ErrorCode.verifyFailed, `${key} 回读为 ${actual}，期望 ${expected}`);
-		}
-		const expectedPath = options.expectedPath ?? joinPath(options.segments ?? [options.segment], WINDOWS);
-		const actualSegments = splitPath(path, WINDOWS).map((segment) => normalizeSegment(expandPathValue(cleanPathSegment(segment), env, WINDOWS), WINDOWS));
-		const expectedSegments = splitPath(expectedPath, WINDOWS).map((segment) => normalizeSegment(expandPathValue(cleanPathSegment(segment), env, WINDOWS), WINDOWS));
-		if (actualSegments.length !== expectedSegments.length || actualSegments.some((segment, index) => segment !== expectedSegments[index])) throw new EnvError(ErrorCode.verifyFailed, `${spec.id}: PATH 前 ${expectedSegments.length} 段为 ${actualSegments.join(" ; ") || "(空)"}，期望 ${expectedSegments.join(" ; ")}`);
-		if (options.verifyVersion === false) return { warnings };
-		const binary = join(options.segment, spec.exe);
-		if (!await this.exists(binary)) {
-			warnings.push(`未找到 ${binary}，跳过版本校验`);
-			return { warnings };
-		}
-		const raw = await this.tryVersion(binary, spec.versionArgs, spec.probeHidden !== false);
-		if (raw === void 0) {
-			warnings.push(`${spec.exe} 无法执行，跳过版本校验`);
-			return { warnings };
-		}
-		const reported = parseVersion(raw);
-		if (!reported) {
-			warnings.push(`无法从输出识别版本：${raw.slice(0, 120)}`);
-			return { warnings };
-		}
-		const expected = parseVersion(options.version);
-		if (expected && compareVersions(expected, reported) !== 0) throw new EnvError(ErrorCode.verifyFailed, `${spec.id} 报告 ${reported}，期望 ${expected}`);
-		return {
-			reported,
-			warnings
-		};
-	}
-	async tryVersion(binary, args, hidden = true) {
-		try {
-			return await runVersionCommand(binary, args, this.config.probeTimeoutMs, { hidden });
-		} catch {
-			return;
-		}
-	}
-	/** Read the selected PATH scopes plus manual roots and probe every segment. */
-	async pathProbe(options = {}) {
-		await this.loaded;
-		const settings = this.pathSettingsNow();
-		const sources = this.normalizeSources(options.sources ?? settings.sources);
-		const roots = (options.roots ?? settings.roots).slice(0, 64);
-		const specs = options.runtimeIds && options.runtimeIds.length > 0 ? options.runtimeIds.map((id) => this.spec(id)) : this.allSpecs();
-		const read = await this.readPathScopes(sources, options.scope);
-		const managed = await this.core().ledger(options.scope ?? "user").then((ledger) => ledger.managed).catch(() => ({}));
-		const result = await probePath({
-			paths: read.values,
-			manualRoots: roots,
-			specs,
-			verify: options.verify ?? settings.verify,
-			timeoutMs: options.timeoutMs ?? this.config.probeTimeoutMs,
-			budgetMs: options.budgetMs ?? this.config.probeBudgetMs,
-			maxVerifyRuns: options.maxVerifyRuns,
-			env: read.env,
-			managed,
-			companions: this.companionSegments(managed, read.env),
-			windows: WINDOWS,
-			runner: options.runner
-		});
-		result.warnings.unshift(...read.warnings);
-		return result;
-	}
-	/** Manual PATH selection persisted in `runtime.json`. */
-	async pathSettings() {
-		await this.loaded;
-		return this.pathSettingsNow();
-	}
-	pathSettingsNow() {
-		const stored = this.doc.pathScan;
-		const sources = (stored?.sources ?? ["process", "user"]).filter((item) => PATH_SCOPES.includes(item));
-		return {
-			sources: sources.length > 0 ? [...new Set(sources)] : ["process", "user"],
-			roots: [...new Set((stored?.roots ?? []).map((root) => root.trim()).filter(Boolean).slice(0, 64))],
-			verify: stored?.verify !== false
-		};
-	}
-	normalizeSources(sources) {
-		if (sources.length === 0) return ["process", "user"];
-		const next = [];
-		for (const source of sources) {
-			if (!PATH_SCOPES.includes(source)) throw new EnvError(ErrorCode.valueInvalid, `unknown PATH scope: ${source}`);
-			next.push(source);
-		}
-		return [...new Set(next)];
-	}
-	/** Trim, absolutize and dedupe manual roots; the list stays bounded. */
-	cleanRoots(roots) {
-		const kept = [];
-		for (const root of roots) {
-			const text = root.trim();
-			if (!text) continue;
-			const dir = resolve(text);
-			const key = normalizeSegment(dir, WINDOWS);
-			if (kept.some((item) => normalizeSegment(item, WINDOWS) === key)) continue;
-			if (kept.length >= 64) throw new EnvError(ErrorCode.valueInvalid, `manual directories are capped at 64; remove one first`);
-			kept.push(dir);
-		}
-		return kept;
-	}
-	/**
-	* Update the manual probe selection. `addRoot` and `removeRoot` mutate the
-	* directory list, everything else replaces the given field.
-	*/
-	async setPathSettings(patch = {}) {
-		await this.loaded;
-		const current = this.pathSettingsNow();
-		const next = {
-			sources: patch.sources ? this.normalizeSources(patch.sources) : current.sources,
-			roots: patch.roots ? this.cleanRoots(patch.roots) : [...current.roots],
-			verify: patch.verify ?? current.verify
-		};
-		if (patch.addRoot?.trim()) {
-			const dir = resolve(patch.addRoot.trim());
-			if (!await this.isDirectory(dir)) throw new EnvError(ErrorCode.valueInvalid, `manual root is not a directory: ${dir}`);
-			next.roots = this.cleanRoots([...next.roots, dir]);
-		}
-		if (patch.removeRoot?.trim()) {
-			const dir = patch.removeRoot.trim();
-			next.roots = next.roots.filter((root) => normalizeSegment(root, WINDOWS) !== normalizeSegment(dir, WINDOWS));
-		}
-		this.doc.pathScan = {
-			sources: next.sources,
-			roots: next.roots,
-			verify: next.verify
-		};
-		await this.saveDoc();
-		this.emit("runtime/path-settings", next);
-		return next;
-	}
-	systemTarget() {
-		return this.ctx.get?.("envSystem");
-	}
-	/** Read one writable OS domain without caching; undefined when unavailable. */
-	async readOsScopeValues(scope) {
-		const system = this.systemTarget();
-		if (!system) return void 0;
-		if (scope === "sys" && !WINDOWS) return void 0;
-		const capabilities = system.capabilities?.();
-		if (capabilities?.reads && !capabilities.reads.includes(scope)) return void 0;
-		try {
-			return await system.read(scope);
-		} catch {
-			return;
-		}
-	}
-	/** Live OS PATH of one scope, when the host exposes the system provider. */
-	async readScopeOsPath(scope) {
-		const values = await this.readOsScopeValues(scope);
-		if (!values) return void 0;
-		const key = Object.keys(values).find((name) => keyId(name, WINDOWS) === keyId("PATH", WINDOWS));
-		return key === void 0 ? void 0 : values[key];
-	}
-	/**
-	* Union a plugin PATH with the live OS PATH. Plugin order stays first so
-	* runtime ordering still works, while OS-only entries are appended once.
-	*/
-	mergePathBaseline(pluginPath, osPath) {
-		if (!osPath) return pluginPath;
-		if (!pluginPath) return osPath;
-		const merged = splitPath(pluginPath, WINDOWS);
-		const seen = new Set(merged.map((segment) => normalizeSegment(segment, WINDOWS)));
-		for (const segment of splitPath(osPath, WINDOWS)) {
-			const id = normalizeSegment(segment, WINDOWS);
-			if (!id || seen.has(id)) continue;
-			seen.add(id);
-			merged.push(segment);
-		}
-		return joinPath(merged, WINDOWS);
-	}
-	/**
-	* Infer a runtime version from real OS environment values: the family env
-	* key first, then PATH entries under a configured runtime root or named after
-	* the family. This is what makes the panel report the version the system
-	* environment actually exposes instead of a stale plugin ledger.
-	*/
-	async versionFromEnvValues(spec, values) {
-		const envEntry = Object.entries(values).find(([key]) => keyId(key, WINDOWS) === keyId(spec.envKey, WINDOWS));
-		if (envEntry) {
-			const raw = envEntry[1].trim();
-			const base = raw.split(/[\\/]/).filter(Boolean).pop() ?? "";
-			const parsed = parseVersion(raw) ?? parseVersionName(base, spec.id) ?? parseVersion(this.versionOfSegment(raw));
-			if (parsed) return parsed;
-		}
-		const pathEntry = Object.entries(values).find(([key]) => keyId(key, WINDOWS) === keyId("PATH", WINDOWS));
-		if (!pathEntry) return void 0;
-		const roots = [];
-		for (const root of [spec.root, ...spec.installRoots ?? []]) if (root) roots.push(normalizeSegment(resolve(root), WINDOWS));
-		try {
-			roots.push(normalizeSegment(resolve(await this.root(spec)), WINDOWS));
-		} catch {}
-		const family = runtimeFamilyPattern(spec);
-		for (const rawSegment of splitPath(pathEntry[1], WINDOWS)) {
-			const segment = expandPathValue(rawSegment, values, WINDOWS);
-			if (!segment) continue;
-			const parts = segment.split(/[\\/]/).filter(Boolean);
-			const base = parts.pop() ?? "";
-			const parent = parts.pop() ?? "";
-			const version = parseVersion(base) ?? parseVersionName(base, spec.id) ?? (parent ? parseVersion(parent) ?? parseVersionName(parent, spec.id) : void 0);
-			if (!version) continue;
-			const normalized = normalizeSegment(segment, WINDOWS);
-			const underRoot = roots.some((root) => normalized === root || normalized.startsWith(`${root}${WINDOWS ? "\\" : "/"}`));
-			const named = [base, parent].some((part) => family.test(part));
-			if (underRoot || named) return version;
-		}
-	}
-	async readOsVersion(spec, scope) {
-		const values = await this.readOsScopeValues(scope);
-		if (!values) return void 0;
-		return this.versionFromEnvValues(spec, values);
-	}
-	/** Read the chosen PATH scopes without writing anything. */
-	async readPathScopes(sources, scope) {
-		const warnings = [];
-		const maps = {};
-		const system = this.systemTarget();
-		if (system) for (const scope of ["sys", "user"]) try {
-			maps[scope] = await system.read(scope);
-		} catch (error) {
-			warnings.push(`${scope}: ${error.message}`);
-		}
-		const env = {};
-		for (const source of ["sys", "user"]) Object.assign(env, maps[source] ?? {});
-		Object.assign(env, process.env);
-		if (scope) {
-			const resolved = await this.core().resolve(scope).catch(() => void 0);
-			for (const [key, entry] of Object.entries(resolved?.values ?? {})) if (entry?.value !== void 0) env[key] = entry.value;
-		}
-		const values = [];
-		for (const source of sources) {
-			if (source === "process") {
-				values.push({
-					source,
-					value: process.env.PATH ?? process.env.Path
-				});
-				continue;
-			}
-			const map = maps[source];
-			if (map) {
-				const key = Object.keys(map).find((name) => keyId(name) === "PATH");
-				values.push({
-					source,
-					value: key ? map[key] : void 0,
-					available: true,
-					reason: key ? void 0 : `${source} 作用域没有 PATH 变量`
-				});
-				continue;
-			}
-			if (!WINDOWS && source === "user") {
-				let path;
-				try {
-					path = (await this.core().resolve("user")).values[keyId("PATH")]?.value;
-				} catch {
-					path = void 0;
-				}
-				values.push({
-					source,
-					value: path,
-					available: Boolean(path),
-					reason: path ? void 0 : "用户作用域没有 PATH 记录"
-				});
-				continue;
-			}
-			values.push({
-				source,
-				available: false,
-				reason: WINDOWS ? "未组合 envSystem，无法读取该作用域" : "该平台不支持系统级 PATH"
-			});
-		}
-		return {
-			values,
-			env,
-			warnings
-		};
-	}
-	/**
-	* Merge root installs, manual roots and PATH hits into one version table.
-	* Rows carry their origin, the reported version and whether they win on PATH.
-	*/
-	async scanVersions(id, options = {}) {
-		await this.loaded;
-		const spec = this.spec(id);
-		const kind = await this.adapter(spec);
-		const settings = this.pathSettingsNow();
-		const binSubdir = kind === "native" ? spec.binSubdir : adapterBinSubdir(kind);
-		const sources = this.normalizeSources(options.sources ?? settings.sources);
-		const includePath = options.includePath !== false;
-		const extraRoots = [...settings.roots, ...spec.installRoots ?? []];
-		const probe = await this.pathProbe({
-			runtimeIds: [id],
-			sources,
-			roots: extraRoots,
-			verify: options.verify ?? settings.verify,
-			scope: options.scope
-		});
-		const warnings = [...probe.warnings];
-		const verifyDeadline = Date.now() + this.config.probeBudgetMs;
-		let verifySkipped = 0;
-		const rows = [];
-		for (const version of await this.installedVersions(spec)) {
-			const path = await this.versionPath(spec, version);
-			rows.push({
-				version,
-				display: version.includes(".") ? `v${version}` : version,
-				path,
-				origins: ["root"],
-				verified: false,
-				active: false
-			});
-		}
-		for (const root of extraRoots) {
-			if (parseVersion(folderVersion(root) ?? "")) continue;
-			for (const name of await this.safeReaddir(root)) {
-				const dir = join(root, name);
-				const version = folderVersion(dir);
-				if (!version) continue;
-				if ((await probeDirectory(dir, [spec], {
-					verify: false,
-					windows: WINDOWS
-				})).hits.length === 0) continue;
-				rows.push({
-					version,
-					display: version.includes(".") ? `v${version}` : version,
-					path: dir,
-					origins: ["manual"],
-					verified: false,
-					active: false
-				});
-			}
-		}
-		if (includePath) for (const segment of probe.segments) {
-			if (segment.duplicate || segment.companion) continue;
-			for (const hit of segment.hits) {
-				if (hit.runtimeId !== id) continue;
-				const detected = hit.version ?? folderVersion(segment.dir);
-				rows.push({
-					version: detected ?? "",
-					display: detected ? detected.includes(".") ? `v${detected}` : detected : "未知版本",
-					path: segment.dir,
-					origins: [segment.source === "manual" ? "manual" : "path"],
-					verified: hit.verified,
-					reported: hit.version,
-					pathIndex: segment.source === "manual" ? void 0 : segment.index,
-					active: false
-				});
-			}
-		}
-		const merged = /* @__PURE__ */ new Map();
-		for (const row of rows) {
-			const key = normalizeSegment(row.path, WINDOWS);
-			const existing = merged.get(key);
-			if (!existing) {
-				merged.set(key, row);
-				continue;
-			}
-			for (const origin of row.origins) if (!existing.origins.includes(origin)) existing.origins.push(origin);
-			existing.verified ||= row.verified;
-			existing.reported ??= row.reported;
-			existing.pathIndex ??= row.pathIndex;
-			if (!existing.version.includes(".") && row.version.includes(".")) {
-				existing.version = row.version;
-				existing.display = row.display;
-			}
-		}
-		const mergedRows = [...merged.values()];
-		const activeSegment = probe.segments.find((segment) => segment.source !== "manual" && !segment.duplicate && !segment.companion && segment.hits.some((hit) => hit.runtimeId === id && !hit.shadowed));
-		const activePath = activeSegment?.dir;
-		const activeVersion = activeSegment?.hits.find((hit) => hit.runtimeId === id)?.version;
-		for (const row of mergedRows) {
-			const exeDir = row.origins.includes("path") ? row.path : exeDirOf(row.path, binSubdir);
-			row.active = Boolean(activePath && normalizeSegment(exeDir, WINDOWS) === normalizeSegment(activePath, WINDOWS));
-			if (options.verify === false) continue;
-			if (row.verified) continue;
-			if (Date.now() >= verifyDeadline) {
-				verifySkipped += 1;
-				continue;
-			}
-			const candidates = row.origins.includes("path") ? [row.path] : [exeDirOf(row.path, binSubdir), row.path];
-			let hit;
-			for (const dir of new Set(candidates)) {
-				hit = (await probeDirectory(dir, [spec], {
-					verify: true,
-					timeoutMs: this.config.probeTimeoutMs,
-					windows: WINDOWS
-				})).hits[0];
-				if (hit) break;
-			}
-			if (!hit) {
-				row.error = `缺少 ${spec.exe}`;
-				continue;
-			}
-			row.verified = hit.verified;
-			row.reported = hit.version;
-			if (hit.error) row.error = hit.error;
-			const expected = parseVersion(row.version);
-			const reported = hit.version ? parseVersion(hit.version) : void 0;
-			if (expected && reported) {
-				row.matches = compareVersions(expected, reported) === 0;
-				if (!row.matches) warnings.push(`${id} ${row.path}：目录版本 ${row.version} 与可执行文件报告的 ${hit.version} 不一致`);
-			}
-		}
-		if (verifySkipped > 0) warnings.push(`版本校验已超时，${verifySkipped} 个版本仅按目录名推断`);
-		mergedRows.sort((left, right) => compareVersions(right.version, left.version));
-		let activeRow = mergedRows.find((row) => row.active);
-		if (!activeRow) {
-			const chosen = await this.current(id, options.scope ?? "user").catch(() => void 0);
-			const wanted = chosen ? parseVersion(chosen) : void 0;
-			if (wanted) {
-				activeRow = mergedRows.find((row) => {
-					const value = parseVersion(row.version);
-					return Boolean(value && compareVersions(value, wanted) === 0);
-				});
-				if (activeRow) activeRow.active = true;
-			}
-		}
-		return {
-			runtimeId: id,
-			root: await this.root(spec),
-			activePath,
-			activeVersion: activeRow?.version || activeVersion || void 0,
-			rows: mergedRows,
-			conflicts: probe.conflicts,
-			warnings
-		};
-	}
-	/** Directory that wins for one runtime on the effective PATH. */
-	async resolveOnPath(id, options = {}) {
-		await this.loaded;
-		const spec = this.spec(id);
-		const probe = await this.pathProbe({
-			runtimeIds: [id],
-			sources: options.sources,
-			roots: [],
-			verify: options.verify !== false,
-			scope: options.scope
-		});
-		const segment = probe.segments.find((row) => !row.duplicate && !row.companion && row.hits.some((hit) => hit.runtimeId === id && !hit.shadowed));
-		if (segment) {
-			const hit = segment.hits.find((row) => row.runtimeId === id);
-			return {
-				runtimeId: id,
-				dir: segment.dir,
-				exePath: join(segment.dir, hit.exe),
-				version: hit.version,
-				verified: hit.verified,
-				source: "path",
-				segmentIndex: segment.index,
-				warnings: probe.warnings
-			};
-		}
-		const home = await this.core().resolve(options.scope ?? "user").then((view) => view.values[keyId(spec.envKey)]?.value).catch(() => void 0);
-		if (home) {
-			const dir = await this.isDirectory(join(home, spec.binSubdir || "")) ? join(home, spec.binSubdir || "") : home;
-			const hits = await matchExecutables(dir, [spec], WINDOWS);
-			if (hits.length > 0) return {
-				runtimeId: id,
-				dir,
-				exePath: join(dir, hits[0].exe),
-				version: folderVersion(home) ?? parseVersion(home),
-				verified: false,
-				source: "env",
-				warnings: probe.warnings
-			};
-		}
-		return {
-			runtimeId: id,
-			verified: false,
-			warnings: probe.warnings
-		};
-	}
-	async safeReaddir(dir) {
-		try {
-			return await readdir(dir);
-		} catch {
-			return [];
-		}
-	}
-	async isDirectory(path) {
-		try {
-			return (await stat(path)).isDirectory();
-		} catch {
-			return false;
-		}
-	}
-	/** Detect the version that a binary reports. */
-	async detect(id) {
-		await this.loaded;
-		const spec = this.spec(id);
-		for (const version of await this.installedVersions(spec)) {
-			const binary = await this.binaryPath(spec, version);
-			if (!await this.exists(binary)) continue;
-			try {
-				const needsShell = WINDOWS && /\.(cmd|bat)$/i.test(binary);
-				const command = needsShell ? process.env.ComSpec ?? "cmd.exe" : binary;
-				const args = needsShell ? [
-					"/d",
-					"/s",
-					"/c",
-					`"${binary}" ${spec.versionArgs.map((arg) => `"${arg}"`).join(" ")}`
-				] : spec.versionArgs;
-				const { stdout, stderr } = await execFileAsync$1(command, args, {
-					windowsHide: spec.probeHidden !== false,
-					timeout: this.config.probeTimeoutMs,
-					env: sanitizeEnv(process.env)
-				});
-				const raw = `${stdout} ${stderr}`.trim();
-				const detected = parseVersion(raw);
-				if (detected) return {
-					version: detected,
-					path: binary,
-					raw
-				};
-			} catch {}
-		}
-		const onPath = await this.resolveOnPath(id, {
-			verify: true,
-			scope: "user"
-		}).catch(() => void 0);
-		if (onPath?.dir && onPath.version) return {
-			version: onPath.version,
-			path: onPath.exePath ?? onPath.dir,
-			raw: onPath.version
-		};
-		const fromEnv = process.env[spec.envKey];
-		if (fromEnv) {
-			const detected = parseVersion(fromEnv);
-			if (detected) return {
-				version: detected,
-				path: fromEnv,
-				raw: fromEnv
-			};
-		}
-	}
-	/** Current version of a scope: live OS env for user/sys, then ledger/env key. */
-	async currentWithOs(id, scope, preloaded) {
-		const spec = this.spec(id);
-		const scopeKind = scope.split(":", 1)[0];
-		if (scopeKind === "user" || scopeKind === "sys") {
-			const values = preloaded ?? await this.readOsScopeValues(scopeKind);
-			if (values) {
-				const fromOs = await this.versionFromEnvValues(spec, values);
-				if (fromOs) return fromOs;
-			}
-		}
-		const core = this.core();
-		const managed = (await core.ledger(scope)).managed[id];
-		if (managed) return this.versionOfSegment(managed);
-		const value = (await core.resolve(scope)).values[keyId(spec.envKey)]?.value;
-		return value ? parseVersion(value) ?? value : void 0;
-	}
-	/** Current version of a scope: live OS env for user/sys, then ledger/env key. */
-	async current(id, scope) {
-		return this.currentWithOs(id, scope);
-	}
-	/** Resolve several runtime ids in one scope while reading the OS env once. */
-	async currentMany(ids, scope) {
-		const scopeKind = scope.split(":", 1)[0];
-		const preloaded = scopeKind === "user" || scopeKind === "sys" ? await this.readOsScopeValues(scopeKind) : void 0;
-		const values = {};
-		for (const id of ids) values[id] = await this.currentWithOs(id, scope, preloaded);
-		return values;
-	}
-	/** Pin one runtime to an installed version; pass null to unlock. */
-	async lockVersion(id, version) {
-		await this.loaded;
-		const spec = this.spec(id);
-		const kind = await this.adapter(spec);
-		if (version === null) {
-			if (this.doc.locks) delete this.doc.locks[id];
-			await this.saveDoc();
-			this.emit("runtime/locked", {
-				runtimeId: id,
-				locked: null
-			});
-			return { runtimeId: id };
-		}
-		const requested = kind === "native" ? parseVersion(version) : version.trim();
-		if (!requested || !isSafeVersion(requested)) throw new EnvError(ErrorCode.versionNotFound, `invalid version: ${version}`);
-		const normalized = await this.canonicalVersion(spec, requested);
-		if (!(await this.installedVersions(spec)).includes(normalized)) throw new EnvError(ErrorCode.versionNotFound, `${id} ${normalized} is not installed`);
-		this.doc.locks ??= {};
-		this.doc.locks[id] = normalized;
-		await this.saveDoc();
-		this.emit("runtime/locked", {
-			runtimeId: id,
-			locked: normalized
-		});
-		return {
-			runtimeId: id,
-			locked: normalized
-		};
-	}
-	/** Current locks of every runtime. */
-	async listLocks() {
-		await this.loaded;
-		return { ...this.doc.locks };
-	}
-	/** Resolve the portable lock path for a project directory. */
-	lockPath(cwd, file) {
-		const root = resolve(cwd);
-		return file?.trim() ? resolve(root, file.trim()) : join(root, RUNTIME_LOCK_FILE);
-	}
-	/** Read and parse a lock file; a missing file is a normal preview state. */
-	async readRuntimeLock(file) {
-		let text;
-		try {
-			const info = await stat(file);
-			if (!info.isFile()) throw new EnvError(ErrorCode.valueInvalid, `${file}: lock file is not a regular file`);
-			if (info.size > 2097152) throw new EnvError(ErrorCode.valueInvalid, `${file}: lock file exceeds ${MAX_LOCK_BYTES} bytes`);
-			text = await readFile(file, "utf8");
-		} catch (error) {
-			if (error instanceof EnvError) throw error;
-			if (error.code === "ENOENT") return {
-				found: false,
-				warnings: [`lock file not found: ${file}`]
-			};
-			throw error;
-		}
-		try {
-			return {
-				found: true,
-				lock: parseRuntimeLock(text),
-				warnings: []
-			};
-		} catch (error) {
-			throw new EnvError(ErrorCode.valueInvalid, `${file}: ${error.message}`);
-		}
-	}
-	/** Persist install provenance; failure is a warning, never an install failure. */
-	async recordInstall(id, version, record, onProgress) {
-		this.doc.installs ??= {};
-		this.doc.installs[id] ??= {};
-		this.doc.installs[id][version] = {
-			...record,
-			...record.sha256 ? { sha256: record.sha256.toLowerCase() } : {},
-			...record.sha512 ? { sha512: record.sha512.toLowerCase() } : {}
-		};
-		try {
-			await this.saveDoc();
-		} catch (error) {
-			onProgress?.(`警告：安装来源写入失败，lock 导出将缺少校验和：${error.message}`);
-		}
-	}
-	/** Compare a lock entry with the recorded local install. */
-	lockChecksum(entry, record) {
-		if (!entry.sha256 && !entry.sha512) return "missing";
-		if (!record || !record.sha256 && !record.sha512) return "unknown";
-		const checks = [];
-		if (entry.sha256 && record.sha256) checks.push(entry.sha256 === record.sha256);
-		if (entry.sha512 && record.sha512) checks.push(entry.sha512 === record.sha512);
-		if (checks.length === 0) return "unknown";
-		return checks.every(Boolean) ? "match" : "mismatch";
-	}
-	/**
-	* Export a portable lock for the versions currently selected in one scope.
-	* Checksums come from the install provenance, so the result stays usable
-	* offline; missing provenance is reported instead of silently fabricated.
-	*/
-	async exportRuntimeLock(options) {
-		await this.loaded;
-		const file = this.lockPath(options.cwd, options.file);
-		const scope = options.scope?.trim() || "project";
-		const requested = [...new Set((options.runtimes ?? []).map((id) => id.trim()).filter(Boolean))];
-		const ids = requested.length ? requested : await this.chosen();
-		const warnings = [];
-		const runtimes = [];
-		for (const id of ids) {
-			let spec;
-			try {
-				spec = this.spec(id);
-			} catch (error) {
-				warnings.push(`${id}: ${error.message}`);
-				continue;
-			}
-			const current = await this.current(id, scope).catch(() => void 0);
-			if (!current) {
-				warnings.push(`${id}: ${scope} 没有当前版本，已跳过`);
-				continue;
-			}
-			if (!(await this.installedVersions(spec)).includes(current)) {
-				warnings.push(`${id} ${current}: 当前版本不在安装目录，已跳过`);
-				continue;
-			}
-			const record = this.doc.installs?.[id]?.[current];
-			const adapter = await this.adapter(spec).catch(() => record?.adapter ?? (spec.adapter === "auto" ? "native" : spec.adapter) ?? "native");
-			runtimes.push({
-				id,
-				adapter,
-				version: current,
-				...record?.sourceId ? { sourceId: record.sourceId } : {},
-				...record?.url ? { url: record.url } : {},
-				...record?.sha256 ? { sha256: record.sha256 } : {},
-				...record?.sha512 ? { sha512: record.sha512 } : {},
-				...record?.installedAt ? { installedAt: record.installedAt } : {}
-			});
-			if (!record?.sourceId) warnings.push(`${id} ${current}: 缺少安装来源`);
-			if (!record?.sha256 && !record?.sha512) warnings.push(`${id} ${current}: 缺少校验和，lock 无法证明归档完整性`);
-		}
-		const lock = {
-			schema: "dsh-env-runtime-lock",
-			version: 1,
-			generatedAt: (/* @__PURE__ */ new Date()).toISOString(),
-			runtimes
-		};
-		let written = false;
-		if (options.write === true) {
-			let same = false;
-			let existing;
-			try {
-				existing = parseRuntimeLock(await readFile(file, "utf8"));
-			} catch {}
-			if (existing && JSON.stringify(existing.runtimes) === JSON.stringify(lock.runtimes)) lock.generatedAt = existing.generatedAt;
-			const text = serializeRuntimeLock(lock);
-			if (existing) same = serializeRuntimeLock(existing) === text;
-			if (!same) {
-				await mkdir(dirname(file), { recursive: true });
-				const tmp = `${file}.tmp-${randomUUID().slice(0, 8)}`;
-				await writeFile(tmp, text, { mode: 384 });
-				await rename(tmp, file);
-				written = true;
-			}
-		}
-		return {
-			file,
-			lock,
-			written,
-			warnings
-		};
-	}
-	/** Resolve one lock entry against installed versions and the install ledger. */
-	async lockRow(entry, scope) {
+	} catch (error) {
+		throw new EnvError(ErrorCode.valueInvalid, `${file}: ${error.message}`);
+	}
+}
+async function recordInstall(host, id, version, record, onProgress) {
+	host.doc.installs ??= {};
+	host.doc.installs[id] ??= {};
+	host.doc.installs[id][version] = {
+		...record,
+		...record.sha256 ? { sha256: record.sha256.toLowerCase() } : {},
+		...record.sha512 ? { sha512: record.sha512.toLowerCase() } : {}
+	};
+	try {
+		await host.saveDoc();
+	} catch (error) {
+		onProgress?.(`警告：安装来源写入失败，lock 导出将缺少校验和：${error.message}`);
+	}
+}
+function lockChecksum(host, entry, record) {
+	if (!entry.sha256 && !entry.sha512) return "missing";
+	if (!record || !record.sha256 && !record.sha512) return "unknown";
+	const checks = [];
+	if (entry.sha256 && record.sha256) checks.push(entry.sha256 === record.sha256);
+	if (entry.sha512 && record.sha512) checks.push(entry.sha512 === record.sha512);
+	if (checks.length === 0) return "unknown";
+	return checks.every(Boolean) ? "match" : "mismatch";
+}
+async function exportRuntimeLock(host, options) {
+	await host.loaded;
+	const file = host.lockPath(options.cwd, options.file);
+	const scope = options.scope?.trim() || "project";
+	const requested = [...new Set((options.runtimes ?? []).map((id) => id.trim()).filter(Boolean))];
+	const ids = requested.length ? requested : await host.chosen();
+	const warnings = [];
+	const runtimes = [];
+	for (const id of ids) {
 		let spec;
 		try {
-			spec = this.spec(entry.id);
+			spec = host.spec(id);
 		} catch (error) {
-			return {
-				...entry,
-				installed: false,
-				checksum: "unknown",
-				action: "missing-runtime",
-				note: error.message
-			};
+			warnings.push(`${id}: ${error.message}`);
+			continue;
 		}
-		const isInstalled = (await this.installedVersions(spec)).includes(entry.version);
-		const current = await this.current(entry.id, scope).catch(() => void 0);
-		const record = this.doc.installs?.[entry.id]?.[entry.version];
-		const checksum = this.lockChecksum(entry, record);
-		let action;
-		if (checksum === "mismatch") action = "checksum-mismatch";
-		else if (!isInstalled) action = "install";
-		else if (current !== entry.version) action = "switch";
-		else action = "ok";
+		const current = await host.current(id, scope).catch(() => void 0);
+		if (!current) {
+			warnings.push(`${id}: ${scope} 没有当前版本，已跳过`);
+			continue;
+		}
+		if (!(await host.installedVersions(spec)).includes(current)) {
+			warnings.push(`${id} ${current}: 当前版本不在安装目录，已跳过`);
+			continue;
+		}
+		const record = host.doc.installs?.[id]?.[current];
+		const adapter = await host.adapter(spec).catch(() => record?.adapter ?? (spec.adapter === "auto" ? "native" : spec.adapter) ?? "native");
+		runtimes.push({
+			id,
+			adapter,
+			version: current,
+			...record?.sourceId ? { sourceId: record.sourceId } : {},
+			...record?.url ? { url: record.url } : {},
+			...record?.sha256 ? { sha256: record.sha256 } : {},
+			...record?.sha512 ? { sha512: record.sha512 } : {},
+			...record?.installedAt ? { installedAt: record.installedAt } : {}
+		});
+		if (!record?.sourceId) warnings.push(`${id} ${current}: 缺少安装来源`);
+		if (!record?.sha256 && !record?.sha512) warnings.push(`${id} ${current}: 缺少校验和，lock 无法证明归档完整性`);
+	}
+	const lock = {
+		schema: "dsh-env-runtime-lock",
+		version: 1,
+		generatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+		runtimes
+	};
+	let written = false;
+	if (options.write === true) {
+		let same = false;
+		let existing;
+		try {
+			existing = parseRuntimeLock(await readFile(file, "utf8"));
+		} catch {}
+		if (existing && JSON.stringify(existing.runtimes) === JSON.stringify(lock.runtimes)) lock.generatedAt = existing.generatedAt;
+		const text = serializeRuntimeLock(lock);
+		if (existing) same = serializeRuntimeLock(existing) === text;
+		if (!same) {
+			await mkdir(dirname(file), { recursive: true });
+			const tmp = `${file}.tmp-${randomUUID().slice(0, 8)}`;
+			await writeFile(tmp, text, { mode: 384 });
+			await rename(tmp, file);
+			written = true;
+		}
+	}
+	return {
+		file,
+		lock,
+		written,
+		warnings
+	};
+}
+async function lockRow(host, entry, scope) {
+	let spec;
+	try {
+		spec = host.spec(entry.id);
+	} catch (error) {
 		return {
 			...entry,
-			installed: isInstalled,
-			...current ? { current } : {},
-			checksum,
-			action,
-			...action === "checksum-mismatch" ? { note: "本地安装记录与 lock 校验和不一致" } : {},
-			...action === "install" ? { note: `未安装 ${entry.version}` } : {},
-			...action === "switch" ? { note: `当前为 ${current ?? "未设置"}` } : {}
+			installed: false,
+			checksum: "unknown",
+			action: "missing-runtime",
+			note: error.message
 		};
 	}
-	/** Verify a lock file without changing any runtime or scope. */
-	async verifyRuntimeLock(options) {
-		await this.loaded;
-		const file = this.lockPath(options.cwd, options.file);
-		const read = await this.readRuntimeLock(file);
-		if (!read.found || !read.lock) return {
-			file,
-			found: false,
-			runtimes: [],
-			warnings: read.warnings
-		};
-		const scope = options.scope?.trim() || "project";
-		const runtimes = [];
-		const warnings = [...read.warnings];
-		for (const entry of read.lock.runtimes) {
-			const row = await this.lockRow(entry, scope);
-			runtimes.push(row);
-			if (row.checksum === "missing") warnings.push(`${entry.id}: lock 未包含校验和`);
-			if (row.checksum === "unknown") warnings.push(`${entry.id}: 本地没有校验和记录，无法验证归档`);
-			if (row.action === "missing-runtime") warnings.push(`${entry.id}: 未配置该运行时族`);
-			if (row.action === "checksum-mismatch") warnings.push(`${entry.id}: 本地安装记录与 lock 校验和不一致`);
-		}
-		return {
-			file,
-			found: true,
-			lock: read.lock,
-			runtimes,
-			warnings
-		};
+	const isInstalled = (await host.installedVersions(spec)).includes(entry.version);
+	const current = await host.current(entry.id, scope).catch(() => void 0);
+	const record = host.doc.installs?.[entry.id]?.[entry.version];
+	const checksum = host.lockChecksum(entry, record);
+	let action;
+	if (checksum === "mismatch") action = "checksum-mismatch";
+	else if (!isInstalled) action = "install";
+	else if (current !== entry.version) action = "switch";
+	else action = "ok";
+	return {
+		...entry,
+		installed: isInstalled,
+		...current ? { current } : {},
+		checksum,
+		action,
+		...action === "checksum-mismatch" ? { note: "本地安装记录与 lock 校验和不一致" } : {},
+		...action === "install" ? { note: `未安装 ${entry.version}` } : {},
+		...action === "switch" ? { note: `当前为 ${current ?? "未设置"}` } : {}
+	};
+}
+async function verifyRuntimeLock(host, options) {
+	await host.loaded;
+	const file = host.lockPath(options.cwd, options.file);
+	const read = await host.readRuntimeLock(file);
+	if (!read.found || !read.lock) return {
+		file,
+		found: false,
+		runtimes: [],
+		warnings: read.warnings
+	};
+	const scope = options.scope?.trim() || "project";
+	const runtimes = [];
+	const warnings = [...read.warnings];
+	for (const entry of read.lock.runtimes) {
+		const row = await host.lockRow(entry, scope);
+		runtimes.push(row);
+		if (row.checksum === "missing") warnings.push(`${entry.id}: lock 未包含校验和`);
+		if (row.checksum === "unknown") warnings.push(`${entry.id}: 本地没有校验和记录，无法验证归档`);
+		if (row.action === "missing-runtime") warnings.push(`${entry.id}: 未配置该运行时族`);
+		if (row.action === "checksum-mismatch") warnings.push(`${entry.id}: 本地安装记录与 lock 校验和不一致`);
 	}
-	/**
-	* Apply a lock file. `apply:false` is a preview. Exact installs use the
-	* recorded source and checksum; `strict` refuses any row that cannot be
-	* verified before the first write.
-	*/
-	async applyRuntimeLock(options) {
-		const verification = await this.verifyRuntimeLock(options);
-		const applied = [];
-		const skipped = [];
-		if (options.apply !== true) return {
-			...verification,
-			applied,
-			skipped
-		};
-		const scope = options.scope?.trim() || "project";
-		if (options.strict === true) {
-			const blocked = verification.runtimes.filter((row) => row.action === "missing-runtime" || row.action === "checksum-mismatch" || row.checksum === "unknown" || row.checksum === "missing");
-			if (blocked.length > 0) {
-				const mismatch = blocked.some((row) => row.action === "checksum-mismatch");
-				const detail = blocked.map((row) => `${row.id} ${row.version} (${row.action}/${row.checksum})`).join(", ");
-				throw new EnvError(mismatch ? ErrorCode.checksumMismatch : ErrorCode.verifyFailed, `strict lock verification refused: ${detail}`);
-			}
+	return {
+		file,
+		found: true,
+		lock: read.lock,
+		runtimes,
+		warnings
+	};
+}
+async function applyRuntimeLock(host, options) {
+	const verification = await host.verifyRuntimeLock(options);
+	const applied = [];
+	const skipped = [];
+	if (options.apply !== true) return {
+		...verification,
+		applied,
+		skipped
+	};
+	const scope = options.scope?.trim() || "project";
+	if (options.strict === true) {
+		const blocked = verification.runtimes.filter((row) => row.action === "missing-runtime" || row.action === "checksum-mismatch" || row.checksum === "unknown" || row.checksum === "missing");
+		if (blocked.length > 0) {
+			const mismatch = blocked.some((row) => row.action === "checksum-mismatch");
+			const detail = blocked.map((row) => `${row.id} ${row.version} (${row.action}/${row.checksum})`).join(", ");
+			throw new EnvError(mismatch ? ErrorCode.checksumMismatch : ErrorCode.verifyFailed, `strict lock verification refused: ${detail}`);
 		}
-		for (const row of verification.runtimes) {
-			if (row.action === "checksum-mismatch" || row.action === "missing-runtime") {
-				skipped.push({
-					runtimeId: row.id,
-					version: row.version,
-					reason: row.note ?? row.action
-				});
-				continue;
-			}
-			if (row.action === "ok") {
-				skipped.push({
-					runtimeId: row.id,
-					version: row.version,
-					reason: "已是目标版本"
-				});
-				continue;
-			}
-			let installedNow = row.installed;
-			if (row.action === "install") {
-				let installSource = row.sourceId;
-				if (installSource) {
-					let configured = false;
-					try {
-						configured = this.sourcesFor(this.spec(row.id)).some((source) => source.id === installSource);
-					} catch {}
-					if (!configured) {
-						if (!row.sha256 && !row.sha512) {
-							skipped.push({
-								runtimeId: row.id,
-								version: row.version,
-								reason: `目标机没有源 ${installSource}，且 lock 没有校验和，无法安全回退`
-							});
-							continue;
-						}
-						verification.warnings.push(`${row.id} ${row.version}: 目标机没有源 ${installSource}，改按 lock 校验和尝试其他源`);
-						installSource = void 0;
-					}
-				}
+	}
+	for (const row of verification.runtimes) {
+		if (row.action === "checksum-mismatch" || row.action === "missing-runtime") {
+			skipped.push({
+				runtimeId: row.id,
+				version: row.version,
+				reason: row.note ?? row.action
+			});
+			continue;
+		}
+		if (row.action === "ok") {
+			skipped.push({
+				runtimeId: row.id,
+				version: row.version,
+				reason: "已是目标版本"
+			});
+			continue;
+		}
+		let installedNow = row.installed;
+		if (row.action === "install") {
+			let installSource = row.sourceId;
+			if (installSource) {
+				let configured = false;
 				try {
-					await this.install(row.id, row.version, installSource, void 0, void 0, {
-						...installSource ? { sourceId: installSource } : {},
-						...row.sha256 ? { sha256: row.sha256 } : {},
-						...row.sha512 ? { sha512: row.sha512 } : {}
-					});
-					installedNow = true;
-				} catch (error) {
-					skipped.push({
-						runtimeId: row.id,
-						version: row.version,
-						reason: error.message
-					});
-					continue;
+					configured = host.sourcesFor(host.spec(row.id)).some((source) => source.id === installSource);
+				} catch {}
+				if (!configured) {
+					if (!row.sha256 && !row.sha512) {
+						skipped.push({
+							runtimeId: row.id,
+							version: row.version,
+							reason: `目标机没有源 ${installSource}，且 lock 没有校验和，无法安全回退`
+						});
+						continue;
+					}
+					verification.warnings.push(`${row.id} ${row.version}: 目标机没有源 ${installSource}，改按 lock 校验和尝试其他源`);
+					installSource = void 0;
 				}
 			}
 			try {
-				await this.use(row.id, row.version, scope, {
-					force: options.force === true,
-					actor: "tool:runtime_lockfile"
+				await host.install(row.id, row.version, installSource, void 0, void 0, {
+					...installSource ? { sourceId: installSource } : {},
+					...row.sha256 ? { sha256: row.sha256 } : {},
+					...row.sha512 ? { sha512: row.sha512 } : {}
 				});
-				applied.push({
-					runtimeId: row.id,
-					version: row.version,
-					scope,
-					installed: installedNow
-				});
+				installedNow = true;
 			} catch (error) {
 				skipped.push({
 					runtimeId: row.id,
 					version: row.version,
 					reason: error.message
 				});
+				continue;
 			}
 		}
-		return {
-			...verification,
-			applied,
-			skipped
-		};
-	}
-	/** Add a custom source and persist it. */
-	async addSource(runtimeId, source) {
-		await this.loaded;
-		const next = normalizeSourceInput(runtimeId, source, this.spec(runtimeId).sources);
-		const userSources = this.doc.sources[runtimeId] ?? [];
-		this.doc.sources[runtimeId] = [...userSources.filter((item) => item.id !== source.id), next];
-		await this.saveDoc();
-		this.sourceIndex.invalidate(runtimeId);
-		this.emit("runtime/source-added", {
-			runtimeId,
-			source: next
-		});
-		return next;
-	}
-	/** Remove one user-added source; built-in sources must be changed in Config. */
-	async removeSource(runtimeId, sourceId) {
-		await this.loaded;
-		if (this.spec(runtimeId).sources.some((item) => item.id === sourceId)) throw new EnvError(ErrorCode.valueInvalid, `source ${sourceId} is built into ${runtimeId}; change it in Config`);
-		const current = this.doc.sources[runtimeId] ?? [];
-		const next = current.filter((item) => item.id !== sourceId);
-		if (next.length === current.length) throw new EnvError(ErrorCode.valueInvalid, `source ${sourceId} not found for ${runtimeId}`);
-		if (next.length > 0) this.doc.sources[runtimeId] = next;
-		else delete this.doc.sources[runtimeId];
-		this.sourceIndex.forgetSequences(runtimeId, sourceId);
-		await this.saveDoc();
-		this.sourceIndex.invalidate(runtimeId);
-		this.emit("runtime/source-removed", {
-			runtimeId,
-			sourceId
-		});
-		return {
-			runtimeId,
-			sourceId,
-			removed: true
-		};
-	}
-	/**
-	* Probe every source of one runtime and record each successful index
-	* round-trip latency (EMA) for the latency-aware source score.
-	*/
-	async testSources(runtimeId, sourceId) {
-		await this.loaded;
-		const spec = this.spec(runtimeId);
-		const sources = this.sourcesFor(spec).filter((item) => !sourceId || item.id === sourceId);
-		const rows = [];
-		for (const source of sources) rows.push(await this.sourceIndex.probe(runtimeId, source));
-		return rows;
-	}
-	core() {
-		const core = this.ctx.envCore;
-		if (!core) throw new EnvError(ErrorCode.stateInconsistent, "envCore service is not available");
-		return core;
-	}
-	async exists(path) {
 		try {
-			await stat(path);
-			return true;
-		} catch {
-			return false;
+			await host.use(row.id, row.version, scope, {
+				force: options.force === true,
+				actor: "tool:runtime_lockfile"
+			});
+			applied.push({
+				runtimeId: row.id,
+				version: row.version,
+				scope,
+				installed: installedNow
+			});
+		} catch (error) {
+			skipped.push({
+				runtimeId: row.id,
+				version: row.version,
+				reason: error.message
+			});
 		}
 	}
-	emit(name, payload) {
-		try {
-			this.ctx.emit?.(name, payload);
-		} catch {}
+	return {
+		...verification,
+		applied,
+		skipped
+	};
+}
+// src/service.ts
+var EnvRuntimeService = class extends RuntimeServiceBase {
+	async loadDoc() {
+		return loadDoc(this);
+	}
+	async saveDoc() {
+		return saveDoc(this);
 	}
 };
+const DOMAINS = {
+	persistence: service_persistence_exports,
+	config: service_config_exports,
+	sourceDomain: service_sources_exports,
+	versions: service_versions_exports,
+	updates: service_updates_exports,
+	install: service_install_exports,
+	jobs: service_jobs_exports,
+	activation: service_activation_exports,
+	pathActivation: service_path_activation_exports,
+	pathSettings: service_path_settings_exports,
+	pathScan: service_path_scan_exports,
+	runtimeDetect: service_runtime_detect_exports,
+	lock: service_lock_exports
+};
+for (const [moduleAlias, names] of Object.entries(RUNTIME_SERVICE_DELEGATES)) {
+	const domain = DOMAINS[moduleAlias];
+	for (const name of names) {
+		const fn = domain[name];
+		if (typeof fn !== "function") throw new TypeError(`runtime service delegate missing: ${moduleAlias}.${name}`);
+		Object.defineProperty(EnvRuntimeService.prototype, name, {
+			configurable: true,
+			writable: true,
+			value: function(...args) {
+				return fn(this, ...args);
+			}
+		});
+	}
+}
 // src/index.ts
 /** Plugin name used in logs. */
 const name = "dsh-env-runtime";
