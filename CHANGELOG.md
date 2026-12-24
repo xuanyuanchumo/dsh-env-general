@@ -2,6 +2,24 @@
 
 本文件记录面向使用者的版本变化，格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [SemVer](https://semver.org/lang/zh-CN/)。发布门禁要求顶部版本段与 `VERSION`、发布标签 `v<version>` 一致，并由 `release.yml` 提取为 GitHub Release 说明。
 
+## [0.9.94] - 2026-12-24
+
+### Added
+
+- 新增 `packages/runtime/test/architecture-r42.test.ts`（`download.ts` 对 `archive.ts`/`download-errors.ts` 兼容 re-export 同一性）与 `packages/tools/test/architecture-r42.test.ts`（19 个环境工具与 25 个运行时工具名称/注册顺序），共 2 例；总测试 1410 例 / 114 文件。
+
+### Changed
+
+- `packages/runtime/src/service.ts`（4534→3991 行）拆出来源索引/校验/激活/下载/归档领域模块：`source-index.ts`（`SourceIndexStore` + `SourceIndexHost`，TTL 缓存、in-flight 去重、来源健康/EMA/评分/延迟探测、manifest sequence 防重放与 `clear()` 释放）、`source-validation.ts`（`normalizeSourceInput`）、`activation-path.ts`（PATH 激活纯函数，`service.ts` 保留私有薄包装）、`download-errors.ts`（错误分类与重试/暂停判定）、`archive.ts`（归档条目/链接安全与解压）；`download.ts` 显式 re-export 归档与错误符号保持旧导入路径兼容。
+- `packages/core/src/service.ts`（3050→2842 行）与 `packages/system/src/service.ts`（1113→921 行）各自新增 `service-contract.ts`，承接 `Config` 接口/Schema 与公共类型契约并在原入口显式 re-export。
+- `packages/tools/src/runtime-tools.ts` 拆为装配入口与 `runtime-tools-common.ts`/`runtime-tools-install.ts`/`runtime-tools-path.ts`/`runtime-tools-registry.ts`，`env-tools.ts` 拆为装配入口与 `env-core-tools.ts`/`env-mutation-tools.ts`/`env-audit-tools.ts`；44 个工具名称、顺序、参数与返回 schema 不变。
+- `packages/client/src/client/app.ts`（1215→814 行）迁出外壳与全部弹层/Toast 渲染到 `app-shell.ts`（`AppShellProps`/`renderAppShell`），状态与动作留在入口；`packages/client/client.js` 由构建确定性重建。
+- `scripts/check-file-sizes.mjs` 默认预算 1400→1100 行，过渡基线收紧为 `packages/runtime/src/service.ts` 4000、`packages/core/src/service.ts` 2850（只减不增）；`--report` 当前 132 个源码文件、最大 3991 行。
+
+### Fixed
+
+- 修复 `architecture-r41`/`mirror-latency-r24`/`service-branches` 中通过旧私有字段访问缓存的白盒测试，统一改经 `internals.sourceIndex` 或 `sourceIndex.cache/inflight/health` 验证 `dispose()` 释放与来源健康/评分/延迟/去重行为。
+
 ## [0.9.93] - 2026-12-24
 
 ### Added

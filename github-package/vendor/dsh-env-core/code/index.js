@@ -6,9 +6,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { appendFile, mkdir, open, readFile, readdir, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute as isAbsolute$1, join, relative, resolve, sep } from "node:path";
 import { Service } from "@deepseek-ai/cordis";
-import Schema from "@deepseek-ai/schemastery";
 import { execFile } from "node:child_process";
 import { homedir } from "node:os";
+import Schema from "@deepseek-ai/schemastery";
 // src/errors.ts
 /** Stable failure codes of dsh-env-general. */
 const ErrorCode = {
@@ -2664,7 +2664,7 @@ async function openKvStore(storage, backendName = "json", dataDir = defaultDataD
 		return;
 	}
 }
-// src/service.ts
+// src/service-contract.ts
 /** True for the session layer and every `session:<name>` node. */
 function isSessionScope(id) {
 	return id === "session" || id.startsWith("session:");
@@ -2744,6 +2744,7 @@ const Config = Schema.object({
 	autoProjectActivation: Schema.boolean().default(true),
 	singleWriter: Schema.boolean().default(true)
 });
+// src/service.ts
 /** Engine API exposed as `ctx.envCore`. */
 var EnvService = class extends Service {
 	config;

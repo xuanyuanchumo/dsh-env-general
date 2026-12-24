@@ -1,6 +1,6 @@
 import { mkdir, readFile, readdir, rm, stat, writeFile, rename, chmod } from "node:fs/promises";
 import { basename, dirname, join, resolve as resolvePath, sep } from "node:path";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { Service, type Context } from "@deepseek-ai/cordis";
 import {
   EnvError,
@@ -41,7 +41,17 @@ import {
   adapterVersionPath,
   isSafeVersion,
 } from "./adapters.js";
-import { fetchIndexMeta, isSourceFormat, type IndexEntry } from "./sources.js";
+import type { IndexEntry } from "./sources.js";
+import { SourceIndexStore } from "./source-index.js";
+import {
+  activationEnv,
+  companionSegments,
+  composePath,
+  exeSubdir,
+  managedSegments,
+  orderPath,
+} from "./activation-path.js";
+import { normalizeSourceInput } from "./source-validation.js";
 import { RuntimeJobs, type RuntimeJobView } from "./jobs.js";
 import { removeFile, removeTree } from "./fsx.js";
 import { acquireFileLock } from "./file-lock.js";
@@ -49,7 +59,6 @@ import {
   PATH_SCOPES,
   cleanPathSegment,
   exeDirOf,
-  exeSubdirOf,
   expandPathValue,
   folderVersion,
   matchExecutables,
@@ -64,9 +73,6 @@ import {
 } from "./pathprobe.js";
 import {
   ADAPTER_KINDS,
-  SOURCE_FORMATS,
-  SOURCE_SIGNATURE_ALGORITHMS,
-  SOURCE_SIGNATURE_FORMATS,
   type AdapterId,
   type AdapterKind,
   type InstallResult,
@@ -90,7 +96,6 @@ import {
   type RuntimeSpec,
   type RuntimeView,
   type RuntimeVersionsResult,
-  type SourceHealth,
   type SourceProbe,
   type SourceSpec,
   type SourceView,
@@ -115,15 +120,8 @@ import {
   serializeRuntimeLock,
 } from "./lockfile.js";
 import {
-  MAX_SIGNATURE_KEYS,
-  signatureKeyList,
-  signatureUrlFor,
-  type SourceSignatureMetadata,
-} from "./signature.js";
-import {
   metricsAuditRows,
   metricsSnapshot,
-  recordMetric,
   type MetricAuditRow,
   type RuntimeMetrics,
 } from "./metrics.js";
@@ -135,7 +133,6 @@ import {
   configFingerprint,
   configOf,
   defaultRuntimes,
-  legacyEnvKeys,
   mergeConfig,
   preferredJob,
   runtimeFamilyPattern,
@@ -177,17 +174,7 @@ export class EnvRuntimeService extends Service {
     { at: number; locations: Map<string, string> }
   >();
   private readonly versionPathCache = new Map<string, string>();
-  private readonly indexCache = new Map<
-    string,
-    { at: number; rows: IndexEntry[]; etag?: string; expiresAt?: string }
-  >();
-  /**
-   * Concurrent no-signal reads of one source share a single fetch. Signals are
-   * caller-owned, so a caller that can abort never joins another caller's
-   * request.
-   */
-  private readonly indexInflight = new Map<string, Promise<IndexEntry[]>>();
-  private readonly sourceHealth = new Map<string, SourceHealth>();
+  private readonly sourceIndex: SourceIndexStore;
   private readonly jobs: RuntimeJobs;
   private persistenceFailure?: string;
   private saveRetryTimer?: ReturnType<typeof setTimeout>;
@@ -213,6 +200,12 @@ export class EnvRuntimeService extends Service {
     this.specs =
       this.config.runtimes.length > 0 ? this.config.runtimes : defaultRuntimes(this.config.dataDir);
     this.docPath = join(this.config.dataDir ?? defaultDataDir(), "runtime.json");
+    this.sourceIndex = new SourceIndexStore({
+      config: this.config,
+      document: () => this.doc,
+      lock: (key, task) => this.lock(key, task),
+      saveDocument: () => this.saveDoc(),
+    });
     this.jobs = new RuntimeJobs(
       20,
       {
@@ -286,9 +279,7 @@ export class EnvRuntimeService extends Service {
     this.installedCache.clear();
     this.locationCache.clear();
     this.versionPathCache.clear();
-    this.indexCache.clear();
-    this.indexInflight.clear();
-    this.sourceHealth.clear();
+    this.sourceIndex.clear();
   }
 
   /**
@@ -954,7 +945,7 @@ export class EnvRuntimeService extends Service {
     if (this.doc.extraRoots) delete this.doc.extraRoots[spec.id];
     await this.saveDoc();
     this.invalidateRuntime(spec.id);
-    this.invalidateIndexes(spec.id);
+    this.sourceIndex.invalidate(spec.id);
     const adapter = await this.adapter(spec);
     const root = await this.root(spec);
     return {
@@ -1009,10 +1000,10 @@ export class EnvRuntimeService extends Service {
     if (this.doc.adapterOverrides) delete this.doc.adapterOverrides[id];
     if (this.doc.extraRoots) delete this.doc.extraRoots[id];
     delete this.doc.sources[id];
-    this.forgetIndexSequences(id);
+    this.sourceIndex.forgetSequences(id);
     await this.saveDoc();
     this.invalidateRuntime(id);
-    this.invalidateIndexes(id);
+    this.sourceIndex.invalidate(id);
     this.emit("runtime/removed-family", { runtimeId: id });
     return { runtimeId: id, removed: true };
   }
@@ -1021,70 +1012,27 @@ export class EnvRuntimeService extends Service {
     return [...spec.sources, ...(this.doc.sources[spec.id] ?? [])];
   }
 
-  private sourceKey(runtimeId: string, source: SourceSpec): string {
-    const spec = source.indexSignature;
-    // The legacy single-key fingerprint is kept byte-for-byte so an upgrade
-    // does not reset cached indexes or accepted manifest sequences. Keyring
-    // entries extend the fingerprint only by key material and id; `notAfter`,
-    // `revoked` and `maxValidityMs` are local trust/verification policy, not
-    // part of the trust root, so the TTL cache re-verifies them without
-    // resetting sequences.
-    const signature = spec
-      ? createHash("sha256")
-          .update(
-            [
-              `${spec.algorithm}\0${spec.format ?? "raw"}\0${spec.url}\0${spec.publicKey ?? ""}`,
-              ...(spec.publicKeys ?? []).map((key) => `${key.id ?? ""}\0${key.publicKey}`),
-            ].join("\0"),
-          )
-          .digest("hex")
-      : "unsigned";
-    return `${runtimeId}|${source.id}|${source.url}|${source.format}|${signature}`;
-  }
-
-  /** Drop manifest sequence records that can no longer match any source. */
-  private forgetIndexSequences(runtimeId: string, sourceId?: string): void {
-    if (!this.doc.indexSequences) return;
-    const prefix = `${runtimeId}|${sourceId ?? ""}`;
-    for (const key of Object.keys(this.doc.indexSequences)) {
-      if (key.startsWith(prefix)) delete this.doc.indexSequences[key];
-    }
-  }
-
-  /** Fetch one index through the TTL cache. Errors are not cached. */
-  private async indexFor(
-    runtimeId: string,
-    source: SourceSpec,
-    signal?: AbortSignal,
-    force = false,
-  ): Promise<IndexEntry[]> {
-    const key = this.sourceKey(runtimeId, source);
-    const cached = this.indexCache.get(key);
-    if (!force && cached && this.indexCacheFresh(cached)) {
-      recordMetric("indexCacheHits");
-      return cached.rows;
-    }
-    recordMetric("indexCacheMisses");
-    // A forced probe and an abortable caller keep their own request. Only
-    // cache-miss reads without a signal share an in-flight fetch, so one
-    // caller's abort cannot cancel another caller's result.
-    const pending = !force && signal === undefined ? this.indexInflight.get(key) : undefined;
-    if (pending) return pending;
-    const task = this.loadIndex(key, source, signal, cached);
-    if (!force && signal === undefined) {
-      this.indexInflight.set(key, task);
-      const cleanup = (): void => {
-        if (this.indexInflight.get(key) === task) this.indexInflight.delete(key);
-      };
-      void task.then(cleanup, cleanup);
-    }
-    return task;
-  }
-
-  /** A signed index cache entry is only fresh until its manifest expires. */
-  private indexCacheFresh(entry: { at: number; expiresAt?: string }): boolean {
-    if (Date.now() - entry.at >= this.config.indexCacheMs) return false;
-    return !entry.expiresAt || Date.parse(entry.expiresAt) > Date.now();
+  private sourceViews(spec: RuntimeSpec): SourceView[] {
+    return [
+      ...spec.sources.map((source) => {
+        const health = this.sourceIndex.healthByKey(this.sourceIndex.key(spec.id, source));
+        return {
+          ...source,
+          builtin: true,
+          health,
+          score: this.sourceIndex.score(source, health),
+        };
+      }),
+      ...(this.doc.sources[spec.id] ?? []).map((source) => {
+        const health = this.sourceIndex.healthByKey(this.sourceIndex.key(spec.id, source));
+        return {
+          ...source,
+          builtin: false,
+          health,
+          score: this.sourceIndex.score(source, health),
+        };
+      }),
+    ];
   }
 
   /** Aggregate trust/index counters; never carries URLs or key material. */
@@ -1097,195 +1045,6 @@ export class EnvRuntimeService extends Service {
     return metricsAuditRows();
   }
 
-  /** Run one index request and update the cache and source health. */
-  private async loadIndex(
-    key: string,
-    source: SourceSpec,
-    signal: AbortSignal | undefined,
-    cached: { at: number; rows: IndexEntry[]; etag?: string; expiresAt?: string } | undefined,
-  ): Promise<IndexEntry[]> {
-    const expiredCache =
-      cached?.expiresAt !== undefined && Date.parse(cached.expiresAt) <= Date.now();
-    const conditional = expiredCache ? undefined : cached?.etag;
-    try {
-      const result = await fetchIndexMeta(source, this.config.indexTimeoutMs, signal, conditional);
-      if (result.signature) await this.acceptIndexSequence(key, result.signature);
-      const at = Date.now();
-      if (result.notModified && cached && !expiredCache) {
-        this.indexCache.set(key, {
-          at,
-          rows: cached.rows,
-          etag: result.etag,
-          ...(cached.expiresAt ? { expiresAt: cached.expiresAt } : {}),
-        });
-        this.sourceHealth.set(key, {
-          ok: true,
-          at,
-          etag: result.etag,
-          confidence: this.nextConfidence(key, true),
-        });
-        return cached.rows;
-      }
-      if (result.notModified) {
-        throw new EnvError(
-          ErrorCode.signatureInvalid,
-          "signed index cache expired and the server returned 304 without a fresh manifest",
-        );
-      }
-      this.indexCache.set(key, {
-        at,
-        rows: result.rows,
-        etag: result.etag,
-        ...(result.signature?.expiresAt ? { expiresAt: result.signature.expiresAt } : {}),
-      });
-      this.sourceHealth.set(key, {
-        ok: true,
-        at,
-        etag: result.etag,
-        confidence: this.nextConfidence(key, true),
-      });
-      return result.rows;
-    } catch (error) {
-      const at = Date.now();
-      const hardFailure =
-        error instanceof EnvError &&
-        (error.code === ErrorCode.signatureInvalid || error.code === ErrorCode.stateInconsistent);
-      this.sourceHealth.set(key, {
-        ok: false,
-        at,
-        error: (error as Error).message,
-        stale: cached !== undefined && !hardFailure && !expiredCache,
-        confidence: this.nextConfidence(key, false),
-      });
-      if (cached && !hardFailure && !expiredCache) return cached.rows;
-      throw error;
-    }
-  }
-
-  /**
-   * Accept a signed manifest only when its sequence advances, or repeats the
-   * exact digest already accepted. The record is persisted before the index is
-   * cached, so a restart cannot forget the last seen sequence.
-   */
-  private async acceptIndexSequence(key: string, meta: SourceSignatureMetadata): Promise<void> {
-    // One global lock serializes sequence mutations and their saveDoc write, so
-    // two sources cannot overwrite each other's just-accepted sequence.
-    await this.lock("index-sequences", async () => {
-      const previous = this.doc.indexSequences?.[key];
-      if (previous) {
-        if (meta.sequence < previous.sequence) {
-          recordMetric("indexReplayRejected");
-          throw new EnvError(
-            ErrorCode.signatureInvalid,
-            `index sequence ${meta.sequence} is older than accepted sequence ${previous.sequence}`,
-          );
-        }
-        if (meta.sequence === previous.sequence && meta.digest !== previous.digest) {
-          recordMetric("indexReplayRejected");
-          throw new EnvError(
-            ErrorCode.signatureInvalid,
-            `index sequence ${meta.sequence} was already used by another digest`,
-          );
-        }
-        if (meta.sequence === previous.sequence && meta.digest === previous.digest) return;
-      }
-      this.doc.indexSequences ??= {};
-      this.doc.indexSequences[key] = { ...meta };
-      try {
-        await this.saveDoc();
-      } catch (error) {
-        if (previous) this.doc.indexSequences[key] = previous;
-        else delete this.doc.indexSequences[key];
-        throw new EnvError(
-          ErrorCode.stateInconsistent,
-          `cannot persist index sequence state: ${(error as Error).message}`,
-        );
-      }
-    });
-  }
-
-  /** Drop cached indexes of one family. */
-  private invalidateIndexes(runtimeId: string): void {
-    for (const key of this.indexCache.keys()) {
-      if (key.startsWith(`${runtimeId}|`)) this.indexCache.delete(key);
-    }
-    for (const key of this.sourceHealth.keys()) {
-      if (key.startsWith(`${runtimeId}|`)) this.sourceHealth.delete(key);
-    }
-  }
-
-  private sourceViews(spec: RuntimeSpec): SourceView[] {
-    return [
-      ...spec.sources.map((source) => {
-        const health = this.sourceHealth.get(this.sourceKey(spec.id, source));
-        return {
-          ...source,
-          builtin: true,
-          health,
-          score: this.sourceScore(source, health),
-        };
-      }),
-      ...(this.doc.sources[spec.id] ?? []).map((source) => {
-        const health = this.sourceHealth.get(this.sourceKey(spec.id, source));
-        return {
-          ...source,
-          builtin: false,
-          health,
-          score: this.sourceScore(source, health),
-        };
-      }),
-    ];
-  }
-
-  /** Exponential moving average of successful index fetches. */
-  private nextConfidence(key: string, ok: boolean): number {
-    const previous = this.sourceHealth.get(key)?.confidence ?? 0.5;
-    const next = previous * 0.7 + (ok ? 0.3 : 0);
-    return Math.round(next * 1000) / 1000;
-  }
-
-  /**
-   * Health-aware source ordering. A failed index drops below an untested one,
-   * a stale cache sits between them, and `defaultMirror` breaks ties between
-   * official and custom sources. Priority remains an explicit multiplier so
-   * operators can still force a preference. A latency probe adds a bounded
-   * bonus (full 5 points at or below 100 ms, fading linearly to 0 at 2 s) only
-   * after `source_test` measured it, so unprobed ordering is unchanged and
-   * priority (10 points per level) still dominates.
-   */
-  private sourceScore(source: SourceSpec, health?: SourceHealth): number {
-    const confidence = health?.confidence;
-    const availability = health
-      ? health.stale
-        ? 55
-        : health.ok
-          ? confidence === undefined
-            ? 100
-            : 20 + 80 * confidence
-          : 20
-      : 70;
-    const priority = Math.max(0, Math.min(100, source.priority ?? 0)) * 10;
-    const preferred =
-      (source.kind === "official" && this.config.defaultMirror === "official") ||
-      (source.kind === "custom" && this.config.defaultMirror === "custom")
-        ? 10
-        : 0;
-    const latency = health?.ok && !health.stale ? health.latencyMs : undefined;
-    const speed =
-      latency === undefined
-        ? 0
-        : Math.round(Math.max(0, Math.min(1, (2000 - latency) / 1900)) * 50) / 10;
-    return availability + priority + preferred + speed;
-  }
-
-  /** Exponential moving average of probe latencies, rounded to whole ms. */
-  private nextLatency(key: string, sampleMs: number): number {
-    const previous = this.sourceHealth.get(key)?.latencyMs;
-    if (previous === undefined) return sampleMs;
-    return Math.round(previous * 0.7 + sampleMs * 0.3);
-  }
-
-  /** Configured plus user-added sources of one runtime. */
   /** Effective sources, with built-in rows marked read-only for callers. */
   async sources(runtimeId: string): Promise<SourceView[]> {
     await this.loaded;
@@ -1531,12 +1290,15 @@ export class EnvRuntimeService extends Service {
           const ranked = sources
             .map((source) => ({
               source,
-              score: this.sourceScore(source, this.sourceHealth.get(this.sourceKey(id, source))),
+              score: this.sourceIndex.score(
+                source,
+                this.sourceIndex.healthByKey(this.sourceIndex.key(id, source)),
+              ),
             }))
             .sort((left, right) => right.score - left.score);
           const results = await Promise.allSettled(
             ranked.map(({ source }) =>
-              this.indexFor(id, source, undefined, options.force === true),
+              this.sourceIndex.indexFor(id, source, undefined, options.force === true),
             ),
           );
           for (const [index, result] of results.entries()) {
@@ -1545,7 +1307,7 @@ export class EnvRuntimeService extends Service {
               warning ??= (result.reason as Error).message;
               continue;
             }
-            const health = this.sourceHealth.get(this.sourceKey(id, source));
+            const health = this.sourceIndex.healthByKey(this.sourceIndex.key(id, source));
             if (health?.stale) {
               warning ??= `索引 ${source.id} 离线，使用缓存：${health.error ?? "unknown"}`;
             }
@@ -2173,8 +1935,8 @@ export class EnvRuntimeService extends Service {
         .slice()
         .sort(
           (a, b) =>
-            this.sourceScore(b, this.sourceHealth.get(this.sourceKey(id, b))) -
-            this.sourceScore(a, this.sourceHealth.get(this.sourceKey(id, a))),
+            this.sourceIndex.score(b, this.sourceIndex.healthByKey(this.sourceIndex.key(id, b))) -
+            this.sourceIndex.score(a, this.sourceIndex.healthByKey(this.sourceIndex.key(id, a))),
         );
       if (candidates.length === 0) {
         throw new EnvError(ErrorCode.versionNotFound, `no source configured for ${id}`);
@@ -2184,7 +1946,7 @@ export class EnvRuntimeService extends Service {
       onProgress?.("读取远端版本索引");
       for (const candidate of candidates) {
         try {
-          const rows = await this.indexFor(id, candidate, signal);
+          const rows = await this.sourceIndex.indexFor(id, candidate, signal);
           const hit = rows.find((item) => item.version === targetVersion);
           if (hit) matches.push({ source: candidate, entry: hit });
         } catch (error) {
@@ -2478,7 +2240,7 @@ export class EnvRuntimeService extends Service {
     }
     this.emit("runtime/removed", { runtimeId: id, version: normalized });
     this.invalidateRuntime(id);
-    this.invalidateIndexes(id);
+    this.sourceIndex.invalidate(id);
     if (this.doc.installs?.[id]?.[normalized]) {
       delete this.doc.installs[id][normalized];
       await this.saveDoc().catch(() => {});
@@ -2802,98 +2564,25 @@ export class EnvRuntimeService extends Service {
     return notes;
   }
 
-  /**
-   * Managed PATH segments of every runtime: the literal home, the executable
-   * directory and every rendered reference (primary plus secondary segments
-   * such as CARGO_HOME/bin). Callers expand these against the activation env.
-   */
+  /** PATH computation delegates to the pure activation-path helpers. */
   private managedSegments(
     managed: Record<string, string>,
     env: Record<string, string | undefined>,
   ): string[] {
-    const specs = this.allSpecs();
-    return Object.entries(managed).flatMap(([id, segment]) => {
-      const spec = specs.find((item) => item.id === id);
-      if (!spec) return [segment];
-      const kind = spec.adapter && spec.adapter !== "auto" ? spec.adapter : "native";
-      const sub = exeSubdirOf(spec, kind === "native" ? "" : adapterBinSubdir(kind));
-      const templates =
-        spec.pathSegments && spec.pathSegments.length > 0
-          ? spec.pathSegments
-          : [spec.pathTemplate ?? ""];
-      const rendered = templates.map((template) =>
-        renderPathSegment(spec.envKey, sub, WINDOWS, template),
-      );
-      const legacy = spec.pathTemplate
-        ? [renderPathSegment(spec.envKey, sub, WINDOWS, spec.pathTemplate)]
-        : [];
-      // A built-in whose default home variable moved to `<TOOL>_HOME` may still
-      // have `%DSH_<ID>_HOME%\...` segments from earlier releases. Recognize
-      // both the raw and expanded legacy forms so one re-activation removes
-      // them.
-      const legacyDefault = legacyEnvKeys(spec).flatMap((key) => {
-        const refs = templates.map((template) => renderPathSegment(key, sub, WINDOWS, template));
-        if (spec.pathTemplate) {
-          refs.push(renderPathSegment(key, sub, WINDOWS, spec.pathTemplate));
-        }
-        return [
-          ...refs,
-          ...refs.map((reference) => expandPathValue(reference, env, WINDOWS)),
-          ...refs.map((reference) =>
-            expandPathValue(reference, { ...env, [key]: segment }, WINDOWS),
-          ),
-        ];
-      });
-      return [
-        segment,
-        exeDirOf(segment, sub),
-        // Earlier releases wrote the absolute executable directory; keep every
-        // reference form in the removable set so old entries do not linger.
-        ...rendered,
-        ...legacy,
-        ...rendered.map((reference) => expandPathValue(reference, env, WINDOWS)),
-        ...legacy.map((reference) => expandPathValue(reference, env, WINDOWS)),
-        ...legacyDefault,
-      ];
-    });
+    return managedSegments(this.allSpecs(), managed, env);
   }
 
-  /** Expanded secondary segments (Rust cargo bin, Python Scripts) per family. */
   private companionSegments(
     managed: Record<string, string>,
     env: Record<string, string | undefined>,
   ): Record<string, string[]> {
-    const out: Record<string, string[]> = {};
-    for (const [id, home] of Object.entries(managed)) {
-      const spec = this.allSpecs().find((item) => item.id === id);
-      if (!spec?.pathSegments || spec.pathSegments.length < 2) continue;
-      const kind = spec.adapter && spec.adapter !== "auto" ? spec.adapter : "native";
-      const sub = exeSubdirOf(spec, kind === "native" ? "" : adapterBinSubdir(kind));
-      const scoped = { ...env, [spec.envKey]: home };
-      const list: string[] = [];
-      for (const [index, template] of spec.pathSegments.entries()) {
-        if (index === 0) continue;
-        const ref = renderPathSegment(spec.envKey, sub, WINDOWS, template);
-        const expanded = expandPathValue(ref, scoped, WINDOWS);
-        if (!expanded || expanded === ref) continue;
-        list.push(expanded);
-      }
-      if (list.length > 0) out[id] = list;
-    }
-    return out;
+    return companionSegments(this.allSpecs(), managed, env);
   }
 
-  /** Executable subdirectory of one runtime on this platform. */
   private exeSubdir(spec: RuntimeSpec, kind: AdapterId): string {
-    return exeSubdirOf(spec, kind === "native" ? "" : adapterBinSubdir(kind));
+    return exeSubdir(spec, kind);
   }
 
-  /**
-   * Environment used to expand PATH references: process env first, then every
-   * managed home as a fallback, then the authoritative scope view, then adapter
-   * extras and the activation home. The scope wins over stale ledger homes so
-   * `%VAR%\bin` expands to the value the user actually has.
-   */
   private activationEnv(
     values: Record<string, { value?: string } | undefined>,
     managed: Record<string, string>,
@@ -2901,96 +2590,25 @@ export class EnvRuntimeService extends Service {
     home: string,
     extra: Record<string, string>,
   ): Record<string, string | undefined> {
-    const env: Record<string, string | undefined> = { ...process.env };
-    for (const [id, dir] of Object.entries(managed)) {
-      const target = this.allSpecs().find((item) => item.id === id);
-      if (target) env[target.envKey] = dir;
-    }
-    for (const [key, entry] of Object.entries(values)) {
-      if (entry?.value !== undefined) env[key] = entry.value;
-    }
-    Object.assign(env, extra);
-    env[spec.envKey] = home;
-    return env;
+    return activationEnv(this.allSpecs(), values, managed, spec, home, extra);
   }
 
-  /** Drop managed/duplicate entries, then prepend every new segment in order. */
   private composePath(
     current: string,
     next: readonly string[],
     own: readonly string[],
     env: Record<string, string | undefined>,
   ): string {
-    const keyOf = (segment: string): string => {
-      const expanded = expandPathValue(cleanPathSegment(segment), env, WINDOWS);
-      return normalizeSegment(expanded, WINDOWS);
-    };
-    const ownKeys = new Set(own.map(keyOf).filter(Boolean));
-    const nextList: string[] = [];
-    const seen = new Set<string>();
-    for (const segment of next) {
-      const key = keyOf(segment);
-      if (!key || seen.has(key)) continue;
-      seen.add(key);
-      nextList.push(segment);
-    }
-    const kept: string[] = [];
-    for (const segment of splitPath(current, WINDOWS)) {
-      const key = keyOf(segment);
-      if (!key || ownKeys.has(key) || seen.has(key)) continue;
-      seen.add(key);
-      kept.push(segment);
-    }
-    return joinPath([...nextList, ...kept], WINDOWS);
+    return composePath(current, next, own, env);
   }
 
-  /**
-   * Keep package-manager shims ahead of the Node segment and keep ordinary
-   * runtimes behind higher-priority managed segments. Unmanaged PATH entries
-   * always stay after the managed block.
-   */
   private orderPath(
     current: string,
     spec: RuntimeSpec,
     managed: Record<string, string>,
     env: Record<string, string | undefined>,
   ): string {
-    const priority = spec.pathPriority ?? 0;
-    const priorities = new Map<string, number>();
-    for (const [id, home] of Object.entries(managed)) {
-      const owner = this.allSpecs().find((item) => item.id === id);
-      if (!owner) continue;
-      const ownerPriority = owner.pathPriority ?? 0;
-      for (const segment of this.managedSegments({ [id]: home }, env)) {
-        const key = normalizeSegment(
-          expandPathValue(cleanPathSegment(segment), env, WINDOWS),
-          WINDOWS,
-        );
-        if (key) priorities.set(key, ownerPriority);
-      }
-    }
-    const segments = splitPath(current, WINDOWS);
-    if (segments.length < 2) return current;
-    const primary = segments[0]!;
-    const rest = segments.slice(1);
-    const keyOf = (segment: string): string =>
-      normalizeSegment(expandPathValue(cleanPathSegment(segment), env, WINDOWS), WINDOWS);
-    let index = 0;
-    if (priority > 0) {
-      const firstLower = rest.findIndex((segment) => {
-        const ownerPriority = priorities.get(keyOf(segment));
-        return ownerPriority !== undefined && ownerPriority < priority;
-      });
-      if (firstLower >= 0) index = firstLower;
-    } else {
-      let lastHigher = -1;
-      for (const [indexInRest, segment] of rest.entries()) {
-        const ownerPriority = priorities.get(keyOf(segment));
-        if (ownerPriority !== undefined && ownerPriority > priority) lastHigher = indexInRest;
-      }
-      if (lastHigher >= 0) index = lastHigher + 1;
-    }
-    return joinPath([...rest.slice(0, index), primary, ...rest.slice(index)], WINDOWS);
+    return orderPath(this.allSpecs(), current, spec, managed, env);
   }
 
   /**
@@ -4293,153 +3911,12 @@ export class EnvRuntimeService extends Service {
   /** Add a custom source and persist it. */
   async addSource(runtimeId: string, source: SourceSpec): Promise<SourceSpec> {
     await this.loaded;
-    const spec = this.spec(runtimeId);
-    let parsedUrl: URL | undefined;
-    try {
-      parsedUrl = new URL(source.url);
-    } catch {
-      parsedUrl = undefined;
-    }
-    if (!parsedUrl || (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:")) {
-      throw new EnvError(ErrorCode.valueInvalid, "source URL must use http or https");
-    }
-    if (!isSourceFormat(source.format)) {
-      throw new EnvError(
-        ErrorCode.valueInvalid,
-        `unsupported source format: ${String(source.format)}; expected ${SOURCE_FORMATS.join(", ")}`,
-      );
-    }
-    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(source.id)) {
-      throw new EnvError(
-        ErrorCode.valueInvalid,
-        "source id must be 1-64 letters, digits, dots, underscores or dashes",
-      );
-    }
-    const priority = source.priority ?? 0;
-    if (!Number.isFinite(priority)) {
-      throw new EnvError(ErrorCode.valueInvalid, "source priority must be a finite number");
-    }
-    const checksumPolicy = source.checksumPolicy ?? "inherit";
-    if (!["inherit", "off", "warn", "require"].includes(checksumPolicy)) {
-      throw new EnvError(
-        ErrorCode.valueInvalid,
-        `unsupported checksum policy: ${String(checksumPolicy)}; expected inherit, off, warn or require`,
-      );
-    }
-    if (spec.sources.some((item) => item.id === source.id)) {
-      throw new EnvError(
-        ErrorCode.valueInvalid,
-        `source ${source.id} is built into ${runtimeId}; override it in Config`,
-      );
-    }
-    if (source.signature || source.indexSignature) {
-      if ((source.signature?.format ?? "raw") === "manifest") {
-        throw new EnvError(
-          ErrorCode.valueInvalid,
-          "manifest signature format is only supported for indexSignature",
-        );
-      }
-      for (const signature of [source.signature, source.indexSignature]) {
-        if (!signature) continue;
-        if (!SOURCE_SIGNATURE_ALGORITHMS.includes(signature.algorithm)) {
-          throw new EnvError(
-            ErrorCode.valueInvalid,
-            `unsupported signature algorithm: ${String(signature.algorithm)}`,
-          );
-        }
-        const format = signature.format ?? "raw";
-        if (!(SOURCE_SIGNATURE_FORMATS as readonly string[]).includes(format)) {
-          throw new EnvError(
-            ErrorCode.valueInvalid,
-            `unsupported signature format: ${String(format)}`,
-          );
-        }
-        if (signature.algorithm === "gpg") {
-          if (signature !== source.signature) {
-            throw new EnvError(
-              ErrorCode.valueInvalid,
-              "gpg signatures are only supported for archive signatures, not indexSignature",
-            );
-          }
-          if (format !== "raw") {
-            throw new EnvError(ErrorCode.valueInvalid, "gpg signatures must use the raw format");
-          }
-          if (signature.threshold !== undefined && signature.threshold > 1) {
-            throw new EnvError(
-              ErrorCode.valueInvalid,
-              "gpg signatures do not support a threshold above 1",
-            );
-          }
-          if (!signature.gpgKeyring?.trim()) {
-            throw new EnvError(ErrorCode.signatureInvalid, "gpg signature requires a gpgKeyring");
-          }
-          signatureUrlFor(signature, "https://example.test/archive");
-          continue;
-        }
-        if (signature.maxValidityMs !== undefined) {
-          if (signature !== source.indexSignature || format !== "manifest") {
-            throw new EnvError(
-              ErrorCode.valueInvalid,
-              "maxValidityMs is only valid for a manifest index signature",
-            );
-          }
-          if (!Number.isSafeInteger(signature.maxValidityMs) || signature.maxValidityMs < 0) {
-            throw new EnvError(
-              ErrorCode.valueInvalid,
-              "maxValidityMs must be a non-negative safe integer",
-            );
-          }
-        }
-        const threshold = signature.threshold ?? 1;
-        if (!Number.isInteger(threshold) || threshold < 1 || threshold > MAX_SIGNATURE_KEYS) {
-          throw new EnvError(
-            ErrorCode.signatureInvalid,
-            `threshold must be an integer between 1 and ${MAX_SIGNATURE_KEYS}`,
-          );
-        }
-        if (threshold > 1 && format !== "raw") {
-          throw new EnvError(
-            ErrorCode.signatureInvalid,
-            "threshold above 1 is only valid for raw Ed25519 signatures",
-          );
-        }
-        // Key material and keyring structure keep the established
-        // E_SIGNATURE_INVALID contract: a bad trust root is a signature
-        // configuration error, not a generic value error.
-        const parsedKeys = signatureKeyList(signature);
-        if (parsedKeys.every((key) => key.revoked)) {
-          throw new EnvError(ErrorCode.signatureInvalid, "all signature keys are revoked");
-        }
-        if (threshold > parsedKeys.length) {
-          throw new EnvError(
-            ErrorCode.signatureInvalid,
-            `threshold ${threshold} exceeds the ${parsedKeys.length} configured keys`,
-          );
-        }
-        signatureUrlFor(signature, "https://example.test/archive");
-      }
-    }
-    const next = {
-      ...source,
-      priority,
-      checksumPolicy,
-      ...(source.signature
-        ? { signature: { ...source.signature, format: source.signature.format ?? "raw" } }
-        : {}),
-      ...(source.indexSignature
-        ? {
-            indexSignature: {
-              ...source.indexSignature,
-              format: source.indexSignature.format ?? "raw",
-            },
-          }
-        : {}),
-    };
+    const next = normalizeSourceInput(runtimeId, source, this.spec(runtimeId).sources);
     const userSources = this.doc.sources[runtimeId] ?? [];
     // Re-adding the same id updates the user source instead of duplicating it.
     this.doc.sources[runtimeId] = [...userSources.filter((item) => item.id !== source.id), next];
     await this.saveDoc();
-    this.invalidateIndexes(runtimeId);
+    this.sourceIndex.invalidate(runtimeId);
     this.emit("runtime/source-added", { runtimeId, source: next });
     return next;
   }
@@ -4464,9 +3941,9 @@ export class EnvRuntimeService extends Service {
     }
     if (next.length > 0) this.doc.sources[runtimeId] = next;
     else delete this.doc.sources[runtimeId];
-    this.forgetIndexSequences(runtimeId, sourceId);
+    this.sourceIndex.forgetSequences(runtimeId, sourceId);
     await this.saveDoc();
-    this.invalidateIndexes(runtimeId);
+    this.sourceIndex.invalidate(runtimeId);
     this.emit("runtime/source-removed", { runtimeId, sourceId });
     return { runtimeId, sourceId, removed: true };
   }
@@ -4481,27 +3958,7 @@ export class EnvRuntimeService extends Service {
     const sources = this.sourcesFor(spec).filter((item) => !sourceId || item.id === sourceId);
     const rows: SourceProbe[] = [];
     for (const source of sources) {
-      const key = this.sourceKey(runtimeId, source);
-      try {
-        const started = Date.now();
-        const entries = await this.indexFor(runtimeId, source, undefined, true);
-        const sample = Math.max(1, Date.now() - started);
-        const health = this.sourceHealth.get(key) ?? { ok: true, at: Date.now() };
-        // A stale or failed record can stay behind when a caller short-circuits
-        // indexFor; only a fresh successful probe earns a latency sample.
-        const latencyMs = health.ok && !health.stale ? this.nextLatency(key, sample) : undefined;
-        if (latencyMs !== undefined) this.sourceHealth.set(key, { ...health, latencyMs });
-        rows.push({
-          id: source.id,
-          ok: health.ok,
-          count: entries.length,
-          ...(latencyMs !== undefined ? { latencyMs } : {}),
-          ...(health.error ? { error: health.error } : {}),
-          ...(health.stale ? { stale: true } : {}),
-        });
-      } catch (error) {
-        rows.push({ id: source.id, ok: false, count: 0, error: (error as Error).message });
-      }
+      rows.push(await this.sourceIndex.probe(runtimeId, source));
     }
     return rows;
   }

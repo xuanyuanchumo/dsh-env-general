@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Guard single-file growth after the R41 module split.
+ * Guard single-file growth after the R41/R42 module splits.
  *
  * Source files under each package's src directory must stay within a per-file line budget so
  * new features land in focused modules instead of re-inflating the former
@@ -14,12 +14,12 @@ import { join, relative, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
 const packagesDir = join(root, "packages");
-const DEFAULT_BUDGET = 1400;
+const DEFAULT_BUDGET = 1100;
 
 /** Explicit transition budgets for large stateful orchestrators. */
 const BASELINES = new Map([
-  ["packages/runtime/src/service.ts", 4620],
-  ["packages/core/src/service.ts", 3120],
+  ["packages/runtime/src/service.ts", 4000],
+  ["packages/core/src/service.ts", 2850],
 ]);
 
 function sourceFiles(dir) {

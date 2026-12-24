@@ -1219,6 +1219,8 @@ Agent 通过工具调用时，默认可写范围仅 `session` 与 `project`。�
 
 - 模块边界与规模治理（v0.9.93）：配置、平台/HTTP/视图/路由与工具支撑按领域职责分模块维护，公共导出与工具 schema 保持兼容；源码单文件行数纳入 `pnpm gate`（`size:check`），默认预算 1400 行，既有两个状态编排器基线只减不增；运行时卸载后同步释放读侧缓存，不继续持有可回收对象引用。
 
+- 模块边界二阶段与预算收紧（v0.9.94）：运行时来源索引/来源校验/激活路径/下载错误/归档安全、core 与 system 服务契约、tools 运行时与环境的工具分组、client 应用外壳继续按职责边界拆分；默认单文件预算收紧至 1100 行，`runtime/src/service.ts` 与 `core/src/service.ts` 基线收紧为 4000/2850（只减不增）；拆分保持原导出路径、44 工具名称/顺序/schema、HTTP/UI 契约与缓存释放语义不变。
+
 ## 13.2 Client 通道
 
 - 只允许调用已注册工具。
@@ -1597,3 +1599,11 @@ available → installing → installed → (mismatch | corrupted)
 - **FR-ARCH-02（文件规模回归门禁，v0.9.93 闭环）**：`scripts/check-file-sizes.mjs`（`pnpm size:check`）对 `packages/*/src/**/*.ts(x)` 统计物理行数并纳入 `pnpm gate`；默认预算 1400 行，超限必须沿职责边界拆分模块；`runtime/src/service.ts` 与 `core/src/service.ts` 作为有状态编排器登记过渡基线（只减不增，调整须在设计与审计文档记录理由）；`--report` 提供 Top 15 与基线余量；构建产物 `packages/client/client.js`、测试文件、`node_modules`/`lib`/`coverage` 不纳入守卫。
 - **FR-RT-31（运行时卸载缓存释放，v0.9.93 闭环）**：`EnvRuntimeService.dispose()` 除幂等置 disposed、取消保存重试计时器与 `jobs.shutdown("plugin unloaded")` 外，必须同步清空 `adapterCache`/`rootCache`/`installedCache`/`locationCache`/`versionPathCache`/`indexCache`/`indexInflight`/`sourceHealth` 等读侧缓存，防止热重载/卸载后旧实例继续持有探针、安装目录、索引与健康记录；自清理的串行锁队列不在 dispose 时破坏。
 - **FR-HOST-12（兼容与安全边界，v0.9.93 闭环）**：不新增工具（仍 44）、工具 schema、错误码、诊断码、状态持久化字段、配置项或 UI/i18n；不改变宿主安全/性能/渲染边界，不新增宿主内部 API 依赖；`engines.dsh` 保持 `>=0.2.3-alpha.2` 下限-only、不限制宿主上界；`scripts/check-doc-numbers.mjs` 的 `TOOL_NAMES` 白名单校验随模块拆分同步指向 `packages/client/src/http.ts`；v0.9.93 仅按分支规范推送/合并，不发布 npm/GitHub Release/tag。
+
+## 附录 AA：v0.9.94 模块边界二阶段拆分与规模预算收紧（R42）
+
+- **FR-ARCH-03（运行时读侧领域拆分，v0.9.94 闭环）**：`packages/runtime/src/service.ts` 的来源索引缓存/在途去重/来源健康与延迟评分必须收敛到 `source-index.ts` 的 `SourceIndexStore`（通过 `SourceIndexHost` 注入配置、文档、锁与保存回调），来源输入校验规范化落在 `source-validation.ts`，PATH 激活分段纯计算落在 `activation-path.ts`，下载错误分类落在 `download-errors.ts`，归档安全校验与解压落在 `archive.ts`；`download.ts` 继续 re-export 既有归档/错误符号保持兼容，`service.ts` 通过委托调用保持行为与公共导出不变。
+- **FR-ARCH-04（服务契约与工具装配拆分，v0.9.94 闭环）**：`packages/core/src/service.ts` 与 `packages/system/src/service.ts` 将 `Config` 接口/Schema 与公共依赖/视图/报告类型迁至各自 `service-contract.ts` 并在原入口显式 re-export；`packages/tools/src/runtime-tools.ts` 与 `env-tools.ts` 只保留工具装配顺序，25 个运行时工具与 19 个环境工具按领域落在 `runtime-tools-{common,install,path,registry}.ts` 与 `env-{core,mutation,audit}-tools.ts`，工具名称、顺序与参数 schema 严格不变。
+- **FR-ARCH-05（客户端外壳拆分，v0.9.94 闭环）**：`packages/client/src/client/app.ts` 只保留状态、动作与页面路由选择，header/操作区/tabs/错误与冲突面板/作用域条/页面容器/全部 modal/Toast 外壳渲染迁至 `app-shell.ts`；`packages/client/client.js` 由构建确定性重建并保持行为与首屏性能不退化。
+- **FR-ARCH-06（规模预算收紧，v0.9.94 闭环）**：`scripts/check-file-sizes.mjs` 默认预算由 1400 行收紧为 1100 行；过渡基线 `runtime/src/service.ts` 4000、`core/src/service.ts` 2850，只减不增；新增/拆分模块必须落入清晰领域边界且不得通过注释、生成文件或移动逻辑规避预算；`--report` 继续输出 132 个源码文件 Top 15 与基线余量。
+- **FR-HOST-13（兼容与安全边界，v0.9.94 闭环）**：不新增工具（仍 44）、工具 schema、错误码、诊断码、状态持久化字段、配置项或 UI/i18n；不改变宿主安全/性能/渲染边界与 `engines.dsh` 下限-only 无上界策略；`SourceIndexStore` 保持 TTL、in-flight 去重、manifest sequence 防重放、来源健康/EMA/评分/延迟探测与 `dispose()` 释放语义；v0.9.94 仅按分支规范推送/合并，不发布 npm/GitHub Release/tag。
