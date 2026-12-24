@@ -194,5 +194,11 @@ export const inject = ["envCore"];
 /** Mount the runtime manager service. */
 export function apply(ctx: Context, config: Config): void {
   configureSettings(ctx, "dsh-env-runtime: settings page");
-  new EnvRuntimeService(ctx, config);
+  const service = new EnvRuntimeService(ctx, config);
+  ctx.effect(
+    () => () => {
+      service.dispose();
+    },
+    "dsh-env-runtime: lifecycle",
+  );
 }

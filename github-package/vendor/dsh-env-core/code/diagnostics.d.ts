@@ -172,6 +172,8 @@ export declare class CoreDiagnostics {
     flush(): Promise<void>;
     /** Keep the newest daily log files and delete older ones (best effort). */
     pruneLogs(keep?: number): Promise<void>;
+    /** Keep the newest monthly failure audit files and delete older ones (best effort). */
+    pruneFailures(keep?: number): Promise<void>;
     /**
      * Stop accepting new writes, cancel retry timers, and wait for an in-flight
      * append without blocking host teardown on optional diagnostic I/O.

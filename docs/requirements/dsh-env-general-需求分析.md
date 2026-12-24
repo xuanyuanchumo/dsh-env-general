@@ -1215,6 +1215,8 @@ Agent 通过工具调用时，默认可写范围仅 `session` 与 `project`。�
 
 - 追踪语义（v0.9.91）：成功工具结果保持各工具既有 `asJson` 数据 schema，不强制追加顶层 `traceId`；失败/拒绝响应（工具异常、HTTP 错误体、面板 `ApiError`）携带 `traceId`，健康检查、失败审计与诊断日志同样携带或记录 `traceId`。`traceId` 优先复用宿主 `exec.callId`（满足 `^[A-Za-z0-9._:-]{1,64}$`），否则生成 16 位小写十六进制 id；同一错误从工具包装器到 HTTP 响应保持幂等，不重复记账。诊断摘要/反馈文本仅保留错误码与 trace，不复制原始错误文本或变量值。
 
+- 诊断与审计边界（v0.9.92）：诊断日志、失败审计、运行时 `logTail` 与持久化告警中的敏感值一律脱敏（覆盖复合密钥名、JSON 引号键、短 Bearer 与 URL 内嵌凭据，保留键名、不误伤普通单词）；失败审计月度文件仅保留最新 12 份；运行时服务卸载后拒绝写入并中断自有后台任务。
+
 ## 13.2 Client 通道
 
 - 只允许调用已注册工具。
@@ -1578,3 +1580,11 @@ available → installing → installed → (mismatch | corrupted)
 - **FR-OBS-04（诊断脱敏与文件权限，v0.9.91 闭环）**：诊断文本先按码点去除/折叠控制字符与换行并截断，先脱敏 `Bearer <token>`，再脱敏 `authorization/token/secret/password/passwd/api_key/access_key/cookie/credential` 的 `key[:=]value` 形态；`FileDiagnosticSink` 路径逐段校验白名单防目录穿越，新文件 `0600`、父目录 `0700`，`durable` 选项支持 fsync。显式注入 store 的测试/自定义后端默认不落盘诊断，真实宿主服务默认启用，可用 `persistDiagnostics:true` 显式开启。
 - **FR-OBS-05（工具、运行时与 UI 诊断体验，v0.9.91 闭环）**：`env_diagnose` 在保持原返回 schema 的前提下增量提供可选 `health`/`failures`/`logs`；`RuntimeJobView.logTail` 最多 24 行 × 300 字符（进度/失败/取消追加并脱敏截断，恢复与外部同步同样校验截断）；反馈弹窗异步读取 `/health` 展示健康摘要，诊断文本仅追加 `Health` 与 `Last error: <code>, trace <id>` 行，不复制原始错误或敏感值。
 - **FR-HOST-10（兼容与安全边界，v0.9.91 闭环）**：不新增工具/schema/错误码/诊断码/持久化状态字段/配置项；`engines.dsh` 保持下限-only `>=0.2.3-alpha.2`、不限制宿主上界；核心 disposer 仍为同步且不新增阻塞性异步 I/O；诊断流与状态 journal/audit 归档分离，不影响快照/日志段语义。
+
+## 附录 Y：v0.9.92 诊断脱敏、失败审计保留与运行时卸载生命周期闭环（R40）
+
+- **FR-OBS-06（复合密钥名与结构化凭据脱敏，v0.9.92 闭环）**：`sanitizeDiagnosticText` 除原有精确敏感键外，必须覆盖真实环境常见的带前缀/复合密钥名（如 `GITHUB_TOKEN`、`OPENAI_API_KEY`、`client_secret`、`access_token`、`AWS_SECRET_ACCESS_KEY`、`AWS_ACCESS_KEY_ID`、`SECRET_KEY`、`MY_PASSWORD`、`X-API-Key`）、JSON 引号键（`"password": "..."`）、短 `Bearer` 令牌（`Authorization: Bearer abc` 等不足 8 字符的令牌也不得泄露）与 URL 内嵌凭据（`scheme://user:pass@host` 脱敏为 `scheme://[redacted]@host`）。复合键名以整个标识符左边界约束，不得误伤普通单词（如 `monkey=banana`）；脱敏后保留键名以便排障，值一律替换为 `[redacted]`；诊断日志、失败审计、运行时 `logTail`、HTTP 失败字段与持久化告警共用同一实现。
+- **FR-OBS-07（失败审计月度保留上限，v0.9.92 闭环）**：`CoreDiagnostics.pruneFailures(keep = 12)` 仅匹配 `audit/failures-YYYY-MM.ndjson`，按月份升序删除最旧文件以保留最新 `keep` 份（`keep` 下限 1），非审计文件与其它目录不受影响；`EnvService.init()` 就绪后与 `pruneLogs()` 一并异步调用，不阻塞就绪；裁剪失败进入有界失败错误环（`audit/failures-prune`，消息受同一脱敏/截断约束），不向业务或健康检查抛错。更早月份由运维归档，不再无界增长。
+- **FR-RT-30（运行时服务卸载生命周期与持久化收敛，v0.9.92 闭环）**：`RuntimeJobs.shutdown(reason)` 必须中止并标记本进程拥有的运行中任务为 `interrupted`（错误码 `E_JOB_INTERRUPTED`，清空进度，logTail 追加脱敏的 `interrupted: <reason>`），迟到的成功/失败结算仅在 `status === "running"` 时才可改写状态，不得覆盖 `interrupted`/`killed`，也不得触发失败审计；恢复的外来任务不受影响。`EnvRuntimeService.dispose()` 幂等且同步：置 `disposed`、取消保存重试计时器、调用 `jobs.shutdown("plugin unloaded")`，之后 `saveDoc()` 以 `E_ABORTED` 拒绝写入；`packages/runtime/src/index.ts` 通过 `ctx.effect` 绑定插件纤维清理，避免热重载后旧实例覆盖新实例 `runtime.json`。持久化写入/改名失败必须清理 `.tmp-*` 临时文件；损坏 `runtime.json` 时 `loaded` 拒绝不得产生 `unhandledRejection`，首个等待方仍收到原始 `SyntaxError`。
+- **FR-PROJ-12（项目文件 `[env]` 原型安全与合法键支持，v0.9.92 闭环）**：`parseProjectFile` 内部使用空原型映射判重与写入，使 `constructor`/`toString`/`hasOwnProperty`/`__proto__` 等合法 POSIX 环境变量名可正常解析、不被误报 duplicate、不被静默丢弃；返回的 `env` 为普通对象且字面 `__proto__` 作为自有数据属性保留，不改变 `Object.prototype`、不产生原型污染；真实重复键（含上述名称）仍以 `E_VALUE_INVALID` 拒绝。
+- **FR-HOST-11（兼容与安全边界，v0.9.92 闭环）**：不新增工具（仍 44）、工具 schema、错误码、诊断码、状态持久化字段、配置项或 UI/i18n 改动；`engines.dsh` 保持 `>=0.2.3-alpha.2` 下限-only、不限制宿主上界；脱敏仅增强日志/审计可读性与安全性，不改变诊断文件路径与 NDJSON 字段；v0.9.92 仅按分支规范推送/合并，不发布 npm/GitHub Release/tag。

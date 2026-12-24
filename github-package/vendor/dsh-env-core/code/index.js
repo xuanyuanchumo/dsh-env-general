@@ -476,8 +476,10 @@ const MAX_QUEUE = 200;
 const MAX_ERRORS = 10;
 const MAX_KEYS = 20;
 const MAX_KEEP_LOG_FILES = 7;
+const MAX_KEEP_FAILURE_FILES = 12;
 const TRACE_PATTERN = /^[A-Za-z0-9._:-]{1,64}$/u;
 const LOG_FILE_PATTERN = /^logs\/plugin-\d{4}-\d{2}-\d{2}\.ndjson$/u;
+const FAILURE_FILE_PATTERN = /^audit\/failures-\d{4}-\d{2}\.ndjson$/u;
 /** Generate a short, log-safe trace id. */
 function createTraceId() {
 	return randomUUID().replace(/-/gu, "").slice(0, 16);
@@ -504,7 +506,8 @@ function sanitizeDiagnosticText(value, max = 240) {
 	}
 	text = scrubbed;
 	text = text.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/giu, "Bearer [redacted]");
-	text = text.replace(/\b(authorization|token|secret|password|passwd|api[_-]?key|access[_-]?key|cookie|credential)\b\s*[:=]\s*(?!Bearer \[redacted\])(?:"[^"]*"|'[^']*'|[^\s,;]+)/giu, "$1=[redacted]");
+	text = text.replace(/(^|[^A-Za-z0-9_.-])((?:[A-Za-z0-9_.-]*[_.-])?(?:authorization|token|secret|password|passwd|secret[_-]?key|(?:api|access|private)[_-]?key(?:[_-]?id)?|cookie|credential))(["']?\s*[:=]\s*)(?!Bearer \[redacted\])(?:Bearer\s+[A-Za-z0-9._~+/=-]+|"[^"]*"|'[^']*'|[^\s,;]+)/giu, "$1$2$3[redacted]");
+	text = text.replace(/\b([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+):([^/\s@]+)@/giu, "$1[redacted]@");
 	text = text.replace(/\s+/gu, " ").trim();
 	if (text.length > limit) text = `${text.slice(0, limit - 3)}...`;
 	return text;
@@ -788,6 +791,17 @@ var CoreDiagnostics = class {
 			for (const name of files.slice(0, Math.max(0, files.length - Math.max(1, keep)))) await sink.delete(name);
 		} catch (error) {
 			this.pushError("logs/", safeField(error instanceof Error ? error.message : String(error), "log prune failed", 180));
+		}
+	}
+	/** Keep the newest monthly failure audit files and delete older ones (best effort). */
+	async pruneFailures(keep = MAX_KEEP_FAILURE_FILES) {
+		const sink = this.getSink?.();
+		if (!sink?.delete) return;
+		try {
+			const files = (await sink.list("audit")).filter((name) => FAILURE_FILE_PATTERN.test(name)).sort();
+			for (const name of files.slice(0, Math.max(0, files.length - Math.max(1, keep)))) await sink.delete(name);
+		} catch (error) {
+			this.pushError("audit/failures-prune", safeField(error instanceof Error ? error.message : String(error), "audit prune failed", 180));
 		}
 	}
 	/**
@@ -1728,7 +1742,7 @@ function parseProjectFile(text, file = ".dshenv.toml") {
 	if (Buffer.byteLength(text, "utf8") > MAX_FILE_BYTES) throw new EnvError(ErrorCode.valueInvalid, `${file}: file exceeds ${MAX_FILE_BYTES} bytes`);
 	const absolute = isAbsolute$1(file) ? file : resolve(file);
 	const project = {};
-	const env = {};
+	const env = Object.create(null);
 	const tables = /* @__PURE__ */ new Set();
 	let table = "";
 	let tableLine = 0;
@@ -1793,7 +1807,7 @@ function parseProjectFile(text, file = ".dshenv.toml") {
 		root,
 		name,
 		globs: project.globs ?? [],
-		env
+		env: { ...env }
 	};
 }
 /** Find the nearest marker from `cwd` up to the filesystem root. */
@@ -2851,6 +2865,7 @@ var EnvService = class extends Service {
 				source: "core"
 			});
 			this.diagnostics.pruneLogs();
+			this.diagnostics.pruneFailures();
 		} catch (error) {
 			const locked = isEnvError(error) && error.code === ErrorCode.stateLocked;
 			this.initState = locked ? "locked" : "failed";

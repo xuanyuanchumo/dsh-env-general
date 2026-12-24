@@ -2879,7 +2879,7 @@ var RuntimeJobs = class {
 				}
 			}
 		}).then((result) => {
-			if (record.status !== "killed") {
+			if (record.status === "running") {
 				record.status = "completed";
 				record.result = result;
 			}
@@ -2888,7 +2888,7 @@ var RuntimeJobs = class {
 			this.trim();
 			this.notify();
 		}, (error) => {
-			if (record.status !== "killed") {
+			if (record.status === "running") {
 				record.status = "failed";
 				const value = error;
 				record.error = {
@@ -2993,6 +2993,30 @@ var RuntimeJobs = class {
 		this.trim();
 		this.notify();
 		return true;
+	}
+	/**
+	* Abort every running job owned by this process when the plugin unloads or
+	* hot-reloads. Interrupted jobs keep their `interrupted`/E_JOB_INTERRUPTED
+	* projection when the runner settles late and are not reported as failures.
+	* Persistence is intentionally not notified: the parent service stops writing
+	* on dispose. Returns the number of jobs interrupted.
+	*/
+	shutdown(reason = "plugin unloaded") {
+		let count = 0;
+		for (const record of this.records.values()) {
+			if (record.status !== "running" || !record.owned) continue;
+			record.status = "interrupted";
+			record.progress = void 0;
+			record.finishedAt = Date.now();
+			record.error = {
+				code: "E_JOB_INTERRUPTED",
+				message: reason
+			};
+			appendJobLog(record, `interrupted: ${reason}`);
+			record.controller.abort(reason);
+			count += 1;
+		}
+		return count;
 	}
 	/** Drop settled records beyond the retention bound. */
 	trim() {
@@ -4634,6 +4658,8 @@ var EnvRuntimeService = class extends Service {
 	saveRetryEpoch = 0;
 	jobsRefreshAt = 0;
 	jobsRefresh;
+	/** True after the plugin fiber unloaded; blocks timers and late document writes. */
+	disposed = false;
 	/**
 	* Effective data directory. Public so the panel can watch `runtime.json`
 	* even when `config.dataDir` is left to the service default.
@@ -4666,6 +4692,19 @@ var EnvRuntimeService = class extends Service {
 			} catch {}
 		});
 		this.loaded = this.loadDoc();
+		this.loaded.catch(() => void 0);
+	}
+	/**
+	* Release plugin-owned work when the cordis fiber unloads or hot-reloads:
+	* cancel the persistence retry timer, interrupt running background jobs and
+	* refuse further document writes so a stale service instance cannot overwrite
+	* the next instance's runtime.json. Synchronous and idempotent.
+	*/
+	dispose() {
+		if (this.disposed) return;
+		this.disposed = true;
+		this.cancelSaveRetry();
+		this.jobs.shutdown("plugin unloaded");
 	}
 	/**
 	* Normalize a parsed document the same way for load, disk merge and save.
@@ -4704,6 +4743,7 @@ var EnvRuntimeService = class extends Service {
 		}
 	}
 	async saveDoc() {
+		if (this.disposed) throw new EnvError(ErrorCode.aborted, "runtime service disposed");
 		if (this.saveRetryTimer) {
 			clearTimeout(this.saveRetryTimer);
 			this.saveRetryTimer = void 0;
@@ -4754,8 +4794,13 @@ var EnvRuntimeService = class extends Service {
 		};
 		this.doc.jobs = await this.mergeJobsWithDisk(this.doc.jobs ?? []);
 		const tmp = `${this.docPath}.tmp-${randomUUID().slice(0, 8)}`;
-		await writeFile(tmp, JSON.stringify(this.doc, null, 2), { mode: 384 });
-		await rename(tmp, this.docPath);
+		try {
+			await writeFile(tmp, JSON.stringify(this.doc, null, 2), { mode: 384 });
+			await rename(tmp, this.docPath);
+		} catch (error) {
+			await rm(tmp, { force: true }).catch(() => void 0);
+			throw error;
+		}
 		this.configBaseline = configOf(this.doc);
 		this.persistenceFailure = void 0;
 		this.saveRetryAttempts = 0;
@@ -7851,6 +7896,9 @@ const inject = ["envCore"];
 /** Mount the runtime manager service. */
 function apply(ctx, config) {
 	configureSettings(ctx, "dsh-env-runtime: settings page");
-	new EnvRuntimeService(ctx, config);
+	const service = new EnvRuntimeService(ctx, config);
+	ctx.effect(() => () => {
+		service.dispose();
+	}, "dsh-env-runtime: lifecycle");
 }
 export { ADAPTER_COMMAND_ENV_KEYS, ADAPTER_IDS, ADAPTER_KINDS, Config, EnvRuntimeService, INDEX_MANIFEST_SCHEMA, INDEX_MANIFEST_VERSION, MANIFEST_MAX_VALIDITY_MS, MAX_HTML_INDEX_ANCHORS, MAX_SIGNATURE_KEYS, MAX_SOURCE_INDEX_BYTES, MAX_SOURCE_INDEX_ROWS, MAX_SOURCE_SIGNATURE_BYTES, METRIC_NAMES, PATH_SCOPES, REMOVE_RETRIES, REMOVE_RETRY_DELAY_MS, RUNTIME_LOCK_FILE, RUNTIME_LOCK_SCHEMA, RUNTIME_LOCK_VERSION, RuntimeJobs, SOURCE_FORMATS, SOURCE_SIGNATURE_ALGORITHMS, SOURCE_SIGNATURE_FORMATS, VERSION_FILE_FORMATS, VERSION_FILE_PREVIEW_BYTES, activeSignatureKeys, apply, assertContainedSymlinks, assertSafeEntryName, cleanPathSegment, compareVersions, download, exeDirOf, exeNames, exeSubdirOf, expandPathValue, extractArchive, fetchIndex, folderVersion, indexManifestMessage, inject, isDiskFullError, isFatalTransferError, isSourceFormat, localWriteError, matchExecutables, metricsAuditRows, metricsSnapshot, name, parseIndex, parseRuntimeLock, parseSignaturePublicKey, parseVersion, parseVersionFile, parseVersionName, partialPath, pipeResponseToFile, probeDirectory, probePath, publishPartial, recordMetric, removeFile, removeTree, renderPathSegment, resetMetrics, runVersionCommand, scanVersionFiles, selectVersion, serializeRuntimeLock, sha256File, signatureKeyList, signatureUrlFor, sortVersions, sweepCache, sweepPartials, symlinkEscapes, verifySourceSignature, verifySourceSignatureBytes };

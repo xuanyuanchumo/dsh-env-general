@@ -77,6 +77,14 @@ export declare class RuntimeJobs {
     wait(id: string, timeoutMs?: number): Promise<RuntimeJobView | undefined>;
     /** Request cancellation; false for unknown, settled or foreign-owned jobs. */
     cancel(id: string, reason?: string): boolean;
+    /**
+     * Abort every running job owned by this process when the plugin unloads or
+     * hot-reloads. Interrupted jobs keep their `interrupted`/E_JOB_INTERRUPTED
+     * projection when the runner settles late and are not reported as failures.
+     * Persistence is intentionally not notified: the parent service stops writing
+     * on dispose. Returns the number of jobs interrupted.
+     */
+    shutdown(reason?: string): number;
     /** Drop settled records beyond the retention bound. */
     private trim;
     /** Persist the current projection; a storage failure never fails the job. */

@@ -164,8 +164,10 @@ const MAX_QUEUE = 200;
 const MAX_ERRORS = 10;
 const MAX_KEYS = 20;
 const MAX_KEEP_LOG_FILES = 7;
+const MAX_KEEP_FAILURE_FILES = 12;
 const TRACE_PATTERN = /^[A-Za-z0-9._:-]{1,64}$/u;
 const LOG_FILE_PATTERN = /^logs\/plugin-\d{4}-\d{2}-\d{2}\.ndjson$/u;
+const FAILURE_FILE_PATTERN = /^audit\/failures-\d{4}-\d{2}\.ndjson$/u;
 
 /** Generate a short, log-safe trace id. */
 export function createTraceId(): string {
@@ -201,10 +203,17 @@ export function sanitizeDiagnosticText(value: unknown, max = 240): string {
   }
   text = scrubbed;
   text = text.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/giu, "Bearer [redacted]");
+  // R40: real environments name secrets with a vendor/scope prefix
+  // (GITHUB_TOKEN, OPENAI_API_KEY, client_secret, access_token,
+  // AWS_SECRET_ACCESS_KEY, X-API-Key) and JSON logs quote the key. Bound the
+  // whole identifier on the left only, so `monkey=...` is never touched while
+  // every compound secret name and quoted `"password": "..."` is masked.
   text = text.replace(
-    /\b(authorization|token|secret|password|passwd|api[_-]?key|access[_-]?key|cookie|credential)\b\s*[:=]\s*(?!Bearer \[redacted\])(?:"[^"]*"|'[^']*'|[^\s,;]+)/giu,
-    "$1=[redacted]",
+    /(^|[^A-Za-z0-9_.-])((?:[A-Za-z0-9_.-]*[_.-])?(?:authorization|token|secret|password|passwd|secret[_-]?key|(?:api|access|private)[_-]?key(?:[_-]?id)?|cookie|credential))(["']?\s*[:=]\s*)(?!Bearer \[redacted\])(?:Bearer\s+[A-Za-z0-9._~+/=-]+|"[^"]*"|'[^']*'|[^\s,;]+)/giu,
+    "$1$2$3[redacted]",
   );
+  // Credentials embedded in URLs (scheme://user:password@host) are never log-safe.
+  text = text.replace(/\b([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+):([^/\s@]+)@/giu, "$1[redacted]@");
   text = text.replace(/\s+/gu, " ").trim();
   if (text.length > limit) text = `${text.slice(0, limit - 3)}...`;
   return text;
@@ -535,6 +544,30 @@ export class CoreDiagnostics {
       this.pushError(
         "logs/",
         safeField(error instanceof Error ? error.message : String(error), "log prune failed", 180),
+      );
+    }
+  }
+
+  /** Keep the newest monthly failure audit files and delete older ones (best effort). */
+  async pruneFailures(keep = MAX_KEEP_FAILURE_FILES): Promise<void> {
+    const sink = this.getSink?.();
+    if (!sink?.delete) return;
+    try {
+      const files = (await sink.list("audit"))
+        .filter((name) => FAILURE_FILE_PATTERN.test(name))
+        .sort();
+      for (const name of files.slice(0, Math.max(0, files.length - Math.max(1, keep)))) {
+        await sink.delete(name);
+      }
+    } catch (error) {
+      // Attribute the failure to the audit error ring while keeping the message bounded.
+      this.pushError(
+        "audit/failures-prune",
+        safeField(
+          error instanceof Error ? error.message : String(error),
+          "audit prune failed",
+          180,
+        ),
       );
     }
   }
