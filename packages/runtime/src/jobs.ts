@@ -185,7 +185,7 @@ export class RuntimeJobs {
       },
     }).then(
       (result) => {
-        if (record.status !== "killed") {
+        if (record.status === "running") {
           record.status = "completed";
           record.result = result;
         }
@@ -195,7 +195,7 @@ export class RuntimeJobs {
         this.notify();
       },
       (error: unknown) => {
-        if (record.status !== "killed") {
+        if (record.status === "running") {
           record.status = "failed";
           const value = error as { code?: unknown; message?: unknown };
           record.error = {
@@ -333,6 +333,28 @@ export class RuntimeJobs {
     this.trim();
     this.notify();
     return true;
+  }
+
+  /**
+   * Abort every running job owned by this process when the plugin unloads or
+   * hot-reloads. Interrupted jobs keep their `interrupted`/E_JOB_INTERRUPTED
+   * projection when the runner settles late and are not reported as failures.
+   * Persistence is intentionally not notified: the parent service stops writing
+   * on dispose. Returns the number of jobs interrupted.
+   */
+  shutdown(reason = "plugin unloaded"): number {
+    let count = 0;
+    for (const record of this.records.values()) {
+      if (record.status !== "running" || !record.owned) continue;
+      record.status = "interrupted";
+      record.progress = undefined;
+      record.finishedAt = Date.now();
+      record.error = { code: "E_JOB_INTERRUPTED", message: reason };
+      appendJobLog(record, `interrupted: ${reason}`);
+      record.controller.abort(reason);
+      count += 1;
+    }
+    return count;
   }
 
   /** Drop settled records beyond the retention bound. */

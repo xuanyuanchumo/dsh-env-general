@@ -123,12 +123,21 @@ export declare class EnvRuntimeService extends Service {
     private saveRetryEpoch;
     private jobsRefreshAt;
     private jobsRefresh?;
+    /** True after the plugin fiber unloaded; blocks timers and late document writes. */
+    private disposed;
     /**
      * Effective data directory. Public so the panel can watch `runtime.json`
      * even when `config.dataDir` is left to the service default.
      */
     get dataDir(): string;
     constructor(ctx: Context, config: Config);
+    /**
+     * Release plugin-owned work when the cordis fiber unloads or hot-reloads:
+     * cancel the persistence retry timer, interrupt running background jobs and
+     * refuse further document writes so a stale service instance cannot overwrite
+     * the next instance's runtime.json. Synchronous and idempotent.
+     */
+    dispose(): void;
     /**
      * Normalize a parsed document the same way for load, disk merge and save.
      * Persisted `envKeyOverrides` that now equal the built-in default are

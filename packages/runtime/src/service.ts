@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, readFile, readdir, stat, writeFile, rename, chmod } from "node:fs/promises";
+import { mkdir, readFile, readdir, rm, stat, writeFile, rename, chmod } from "node:fs/promises";
 import { basename, dirname, join, resolve as resolvePath, sep } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { promisify } from "node:util";
@@ -873,6 +873,8 @@ export class EnvRuntimeService extends Service {
   private saveRetryEpoch = 0;
   private jobsRefreshAt = 0;
   private jobsRefresh?: Promise<void>;
+  /** True after the plugin fiber unloaded; blocks timers and late document writes. */
+  private disposed = false;
 
   /**
    * Effective data directory. Public so the panel can watch `runtime.json`
@@ -929,6 +931,23 @@ export class EnvRuntimeService extends Service {
       },
     );
     this.loaded = this.loadDoc();
+    // A corrupt runtime.json rejects `loaded`; attach a no-op handler so the
+    // rejection never surfaces as unhandledRejection before the first caller
+    // awaits it. Awaiters still observe the original SyntaxError.
+    void this.loaded.catch(() => undefined);
+  }
+
+  /**
+   * Release plugin-owned work when the cordis fiber unloads or hot-reloads:
+   * cancel the persistence retry timer, interrupt running background jobs and
+   * refuse further document writes so a stale service instance cannot overwrite
+   * the next instance's runtime.json. Synchronous and idempotent.
+   */
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.cancelSaveRetry();
+    this.jobs.shutdown("plugin unloaded");
   }
 
   /**
@@ -973,6 +992,9 @@ export class EnvRuntimeService extends Service {
   }
 
   private async saveDoc(): Promise<void> {
+    if (this.disposed) {
+      throw new EnvError(ErrorCode.aborted, "runtime service disposed");
+    }
     // A manual or retry-triggered save supersedes any pending timer; attempts
     // keep accumulating until one save succeeds.
     if (this.saveRetryTimer) {
@@ -1051,8 +1073,14 @@ export class EnvRuntimeService extends Service {
     this.doc = { ...value, jobs: this.doc.jobs } as RuntimeDoc;
     this.doc.jobs = await this.mergeJobsWithDisk(this.doc.jobs ?? []);
     const tmp = `${this.docPath}.tmp-${randomUUID().slice(0, 8)}`;
-    await writeFile(tmp, JSON.stringify(this.doc, null, 2), { mode: 0o600 });
-    await rename(tmp, this.docPath);
+    try {
+      await writeFile(tmp, JSON.stringify(this.doc, null, 2), { mode: 0o600 });
+      await rename(tmp, this.docPath);
+    } catch (error) {
+      // A failed write/rename must not leave a temporary document behind.
+      await rm(tmp, { force: true }).catch(() => undefined);
+      throw error;
+    }
     this.configBaseline = configOf(this.doc);
     this.persistenceFailure = undefined;
     this.saveRetryAttempts = 0;

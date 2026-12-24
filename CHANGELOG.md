@@ -2,6 +2,19 @@
 
 本文件记录面向使用者的版本变化，格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [SemVer](https://semver.org/lang/zh-CN/)。发布门禁要求顶部版本段与 `VERSION`、发布标签 `v<version>` 一致，并由 `release.yml` 提取为 GitHub Release 说明。
 
+## [0.9.92] - 2026-12-24
+
+### Added
+
+- 新增 `CoreDiagnostics.pruneFailures(keep = 12)`：初始化成功后与日志裁剪一起异步保留最新 12 个月的 `audit/failures-YYYY-MM.ndjson`，非审计文件与其他目录不受影响；裁剪失败进入有界失败错误环。
+- 新增 `EnvRuntimeService.dispose()` 与 `RuntimeJobs.shutdown(reason)`：插件卸载/热重载时取消持久化重试计时器、中止本进程运行中的后台任务并标记为 `interrupted`（`E_JOB_INTERRUPTED`），卸载后拒绝新的 `runtime.json` 写入；`packages/runtime/src/index.ts` 通过 `ctx.effect` 注册生命周期清理。
+
+### Fixed
+
+- 诊断脱敏现在覆盖带前缀/复合密钥名（`GITHUB_TOKEN`、`OPENAI_API_KEY`、`client_secret`、`access_token`、`AWS_SECRET_ACCESS_KEY`、`AWS_ACCESS_KEY_ID`、`SECRET_KEY`、`MY_PASSWORD`、`X-API-Key` 等）、JSON 引号键（`"password": "..."`）、短 Bearer 令牌与 URL 内嵌凭据（`scheme://user:pass@host`）；普通单词（如 `monkey=banana`）不受影响。
+- 修复 `EnvRuntimeService` 持久化临时文件在写入/改名失败时遗留 `.tmp-*` 文件的问题；损坏的 `runtime.json` 在首次调用 `await loaded` 前不再产生未处理的 Promise 拒绝（`unhandledRejection`），调用方仍收到原始 `SyntaxError`。
+- 修复 `.dshenv.toml` 的 `[env]` 使用普通对象判重导致 `constructor`/`toString`/`hasOwnProperty`/`__proto__` 等合法环境变量名被误报重复或被静默丢弃的问题；返回的 `env` 仍为普通对象且不发生原型污染。
+
 ## [0.9.91] - 2026-12-23
 
 ### Added

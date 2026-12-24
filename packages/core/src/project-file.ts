@@ -132,7 +132,10 @@ export function parseProjectFile(text: string, file = ".dshenv.toml"): ProjectFi
   }
   const absolute = isAbsolute(file) ? file : resolve(file);
   const project: { name?: string; globs?: string[] } = {};
-  const env: Record<string, string> = {};
+  // Null prototype so legal POSIX names such as `constructor`, `toString` or
+  // `__proto__` are stored as ordinary entries instead of colliding with or
+  // being swallowed by Object.prototype.
+  const env: Record<string, string> = Object.create(null) as Record<string, string>;
   const tables = new Set<string>();
   let table = "";
   let tableLine = 0;
@@ -220,7 +223,9 @@ export function parseProjectFile(text: string, file = ".dshenv.toml"): ProjectFi
     root,
     name,
     globs: project.globs ?? [],
-    env,
+    // Spread copies own keys with CreateDataProperty, so a literal `__proto__`
+    // entry survives as an own data property on the returned plain object.
+    env: { ...env },
   };
 }
 

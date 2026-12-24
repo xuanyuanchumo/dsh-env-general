@@ -435,6 +435,7 @@ export class EnvService extends Service {
       this.initState = "ready";
       this.diagnostics.record({ level: "info", event: "core.ready", source: "core" });
       void this.diagnostics.pruneLogs();
+      void this.diagnostics.pruneFailures();
     } catch (error) {
       const locked = isEnvError(error) && error.code === ErrorCode.stateLocked;
       this.initState = locked ? "locked" : "failed";
