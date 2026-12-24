@@ -194,10 +194,10 @@ const sourceFormats = constArray(
   join(root, "packages", "runtime", "src", "types.ts"),
   "SOURCE_FORMATS",
 );
-const clientSource = read(join(root, "packages", "client", "src", "index.ts"));
+const clientSource = read(join(root, "packages", "client", "src", "http.ts"));
 const allowlist = /const TOOL_NAMES = new Set\(\[([\s\S]*?)\]\);/u.exec(clientSource);
 if (!allowlist) {
-  fail("cannot find TOOL_NAMES in packages/client/src/index.ts");
+  fail("cannot find TOOL_NAMES in packages/client/src/http.ts");
 } else {
   const clientTools = [...allowlist[1].matchAll(/"([a-z0-9_]+)"/gu)].map((row) => row[1]);
   const missing = toolNames.filter((name) => !clientTools.includes(name));

@@ -1,6 +1,6 @@
 {
   "name": "dsh-env-general",
-  "version": "0.9.92",
+  "version": "0.9.93",
   "private": true,
   "description": "Unified environment and runtime manager for DeepSeek Harness",
   "homepage": "https://github.com/xuanyuanchumo/dsh-env-general#readme",
@@ -69,10 +69,11 @@
     "version:check": "node scripts/sync-version.mjs --check",
     "engine:check": "node scripts/check-engines.mjs",
     "eol:check": "node scripts/check-line-endings.mjs",
+    "size:check": "node scripts/check-file-sizes.mjs",
     "docs:check": "node scripts/check-doc-numbers.mjs",
     "i18n:coverage": "node scripts/i18n-coverage.mjs",
     "i18n:check": "node scripts/i18n-coverage.mjs --check",
-    "gate": "node scripts/check-engines.mjs && node scripts/check-dsh-compat.mjs && node scripts/sync-version.mjs --check && node scripts/check-line-endings.mjs && node scripts/check-publish-surface.mjs && node scripts/check-release.mjs && pnpm i18n:check && pnpm -r run build && pnpm -r run check && pnpm run test:coverage && pnpm run docs:check && pnpm run package:github"
+    "gate": "node scripts/check-engines.mjs && node scripts/check-dsh-compat.mjs && node scripts/sync-version.mjs --check && node scripts/check-line-endings.mjs && node scripts/check-file-sizes.mjs && node scripts/check-publish-surface.mjs && node scripts/check-release.mjs && pnpm i18n:check && pnpm -r run build && pnpm -r run check && pnpm run test:coverage && pnpm run docs:check && pnpm run package:github"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "^4.1.0",

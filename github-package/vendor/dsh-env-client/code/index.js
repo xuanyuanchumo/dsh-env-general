@@ -1,9 +1,34 @@
-import { createHash, randomUUID } from "node:crypto";
+import { EnvError, ErrorCode, configureSettings, createTraceId, isTraceId, liveConfig, sanitizeDiagnosticText } from "dsh-env-core";
 import { readFileSync, watch } from "node:fs";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
 import Schema from "@deepseek-ai/schemastery";
-import { EnvError, ErrorCode, configureSettings, createTraceId, isTraceId, liveConfig, sanitizeDiagnosticText } from "dsh-env-core";
+// src/faces.ts
+function toolsOf(ctx) {
+	return ctx.tools ?? ctx.get?.("tools", false) ?? {};
+}
+function webServerOf(ctx) {
+	return ctx.get?.("webServer", false) ?? void 0;
+}
+function coreOf(ctx) {
+	return ctx.get?.("envCore", false) ?? void 0;
+}
+function systemOf(ctx) {
+	return ctx.get?.("envSystem", false) ?? void 0;
+}
+function runtimeOf(ctx) {
+	return ctx.get?.("envRuntime", false) ?? void 0;
+}
+// src/meta.ts
+const PLUGIN_NAME = "dsh-env-client";
+const VERSION = (() => {
+	try {
+		return JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version ?? "0.0.0";
+	} catch {
+		return "0.0.0";
+	}
+})();
 // src/change-feed.ts
 /**
 * Cross-process change feed for the panel.
@@ -387,30 +412,7 @@ function createChangeFeed(options = {}) {
 		}
 	};
 }
-// src/index.ts
-/** Plugin name used in logs. */
-const name = "dsh-env-client";
-/** The panel needs the tool registry; the web server is optional for headless hosts. */
-const inject = ["tools"];
-/** Schemastery schema of {@link Config}. */
-const Config = Schema.object({
-	enabled: Schema.boolean().default(true),
-	maxBodyBytes: Schema.number().default(262144).volatile().description("Maximum JSON request body accepted by the panel bridge"),
-	timeoutMs: Schema.number().default(6e4).volatile().description("Abort a panel request after this many milliseconds"),
-	eventPollMs: Schema.natural().default(750),
-	eventFallbackPollMs: Schema.natural().default(250),
-	eventWatchRetryMs: Schema.natural().default(3e4),
-	eventWatch: Schema.boolean().default(true),
-	eventHeartbeatMs: Schema.natural().default(15e3),
-	eventWaitMs: Schema.natural().default(25e3)
-});
-const VERSION = (() => {
-	try {
-		return JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version ?? "0.0.0";
-	} catch {
-		return "0.0.0";
-	}
-})();
+// src/http.ts
 const DEFAULT_MAX_BODY_BYTES = 262144;
 const MIN_MAX_BODY_BYTES = 64;
 const MAX_MAX_BODY_BYTES = 8388608;
@@ -525,21 +527,6 @@ const TOOL_NAMES = /* @__PURE__ */ new Set([
 	"source_test",
 	"runtime_metrics"
 ]);
-function toolsOf(ctx) {
-	return ctx.tools ?? ctx.get?.("tools", false) ?? {};
-}
-function webServerOf(ctx) {
-	return ctx.get?.("webServer", false) ?? void 0;
-}
-function coreOf(ctx) {
-	return ctx.get?.("envCore", false) ?? void 0;
-}
-function systemOf(ctx) {
-	return ctx.get?.("envSystem", false) ?? void 0;
-}
-function runtimeOf(ctx) {
-	return ctx.get?.("envRuntime", false) ?? void 0;
-}
 function canonicalKey(key) {
 	return process.platform === "win32" ? key.toUpperCase() : key;
 }
@@ -741,6 +728,7 @@ async function safeInvoke(tools, toolName, args, warnings) {
 		return {};
 	}
 }
+// src/views.ts
 /**
 * Build the merged view for the selected scope. Values are read through the core
 * service so inherited keys keep their source chain; secret values are masked
@@ -1073,6 +1061,7 @@ async function buildMachineStatus(ctx) {
 		} : {}
 	};
 }
+// src/routes.ts
 /** Create the exact routes this panel owns. Exported for contract tests. */
 function createRoutes(ctx, config, lifecycle) {
 	const tools = toolsOf(ctx);
@@ -1251,7 +1240,7 @@ function createRoutes(ctx, config, lifecycle) {
 				json(res, 200, {
 					ok: true,
 					data: {
-						name,
+						name: PLUGIN_NAME,
 						version: VERSION,
 						platform: process.platform,
 						host,
@@ -1557,6 +1546,24 @@ function createRoutes(ctx, config, lifecycle) {
 		}
 	];
 }
+// src/config.ts
+/** Schemastery schema of {@link Config}. */
+const Config = Schema.object({
+	enabled: Schema.boolean().default(true),
+	maxBodyBytes: Schema.number().default(262144).volatile().description("Maximum JSON request body accepted by the panel bridge"),
+	timeoutMs: Schema.number().default(6e4).volatile().description("Abort a panel request after this many milliseconds"),
+	eventPollMs: Schema.natural().default(750),
+	eventFallbackPollMs: Schema.natural().default(250),
+	eventWatchRetryMs: Schema.natural().default(3e4),
+	eventWatch: Schema.boolean().default(true),
+	eventHeartbeatMs: Schema.natural().default(15e3),
+	eventWaitMs: Schema.natural().default(25e3)
+});
+// src/index.ts
+/** Plugin name used in logs. */
+const name = PLUGIN_NAME;
+/** The panel needs the tool registry; the web server is optional for headless hosts. */
+const inject = ["tools"];
 /** Mount the browser bridge when a web server is part of this host. */
 function apply(ctx, config) {
 	configureSettings(ctx, "dsh-env-client: settings page");

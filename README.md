@@ -6,7 +6,7 @@
 
 DeepSeek Harness（DSH）的统一环境与运行时管理器。用一个插件管理六层作用域的环境变量，以及 Node、npm、pnpm、Python、Java、Maven、Go、Rust 等运行时的版本安装与切换。
 
-> 当前状态：**v0.9.92 诊断脱敏、失败审计保留与运行时卸载生命周期闭环版（R40；当前 npm/GitHub 已发布版本仍为 v0.9.84）**。R40 收敛 R39 残余边界与热更新/安全缺口：① `sanitizeDiagnosticText` 覆盖带前缀/复合密钥名（`GITHUB_TOKEN`、`OPENAI_API_KEY`、`client_secret`、`access_token`、`AWS_SECRET_ACCESS_KEY`、`AWS_ACCESS_KEY_ID`、`SECRET_KEY`、`MY_PASSWORD`、`X-API-Key`）、JSON 引号键（`"password": "..."`）、短 Bearer 令牌与 URL 内嵌凭据（`scheme://user:pass@host`），普通单词（如 `monkey=banana`）不误伤，诊断日志/失败审计/任务 `logTail` 共享同一实现；② `CoreDiagnostics.pruneFailures(keep=12)` 在初始化成功后与日志裁剪一起异步保留最新 12 个月的 `audit/failures-YYYY-MM.ndjson`，裁剪失败进入有界失败错误环；③ `EnvRuntimeService.dispose()` + `RuntimeJobs.shutdown()` 经 `ctx.effect` 绑定插件纤维：卸载/热重载时取消持久化重试计时器、中止本进程运行中的后台任务并标记 `interrupted`（`E_JOB_INTERRUPTED`）、卸载后拒绝新的 `runtime.json` 写入，防止旧实例覆盖新实例状态；写入/改名失败时清理 `.tmp-*` 临时文件；损坏 `runtime.json` 不再产生未处理 Promise 拒绝（调用方仍收到原始 `SyntaxError`）；④ `.dshenv.toml` `[env]` 改用空原型映射，`constructor`/`toString`/`hasOwnProperty`/`__proto__` 等合法键不再被误报重复或静默丢弃，且无原型污染。同步补齐 docs 存储/契约/验收与 CHANGELOG，安全与残余边界见 [审计报告 §148](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)（R39 见 §147、R38 见 §146）。宿主复核仍为 0.3.0-rc.4，无新增破坏性变更，`engines.dsh` 保持 `>=0.2.3-alpha.2` 下限-only、不设上界，44 工具与成功结果 schema 不变。验证：Windows `pnpm gate` 通过（1406 测试 / 111 文件；Windows 执行通过 1401 + 5 skip，覆盖率见测试报告）；沙箱 E2E 97/97、工具卡片 17/17、首屏 `errors=0`、真机只读 24/24、本地 `github-package` 打包装配 4/4、PATH 热传播 6/6，回执见 [测试报告 §2.110](./docs/testing/00-测试报告.md)。
+> 当前状态：**v0.9.93 模块边界拆分、文件规模门禁与运行时缓存释放版（R41；当前 npm/GitHub 已发布版本仍为 v0.9.84）**。R41 按领域/职责边界拆分超大单文件并保持公共导出面不变：① `packages/runtime/src/service.ts` 抽离配置 Schema、默认运行时、配置三方合并/冲突解析到 `config.ts`，平台常量与 `execFileAsync`/`majorOf` 到 `platform.ts`；② `packages/client/src/index.ts` 拆为 `config.ts`/`meta.ts`/`faces.ts`/`http.ts`/`views.ts`/`routes.ts`，`index.ts` 只保留配置、兼容导出与 `apply()`；③ `packages/tools/src/env-tools.ts` 抽离共享支撑函数到 `env-tool-support.ts`、项目绑定与 vault 工具到 `env-project-vault-tools.ts`，19 个环境工具与既有导出路径不变；④ 新增 `scripts/check-file-sizes.mjs`（`pnpm size:check`）并纳入 `pnpm gate`：源码默认 1400 行预算，`packages/runtime/src/service.ts` 与 `packages/core/src/service.ts` 两份有状态编排器设过渡基线，防止再次膨胀；⑤ `EnvRuntimeService.dispose()` 同步清空 adapter/root/installed/location/versionPath/index/inflight/sourceHealth 等读侧缓存，避免热重载/卸载后继续持有引用。无新增工具/schema/错误码/诊断码/持久化字段/配置项/UI-i18n，`engines.dsh` 保持 `>=0.2.3-alpha.2` 下限-only、不设上界，44 工具与成功结果 schema 不变。验证：Windows `pnpm gate` 通过（1408 测试 / 112 文件；执行通过 1403 + 5 skip，覆盖率与 E2E 回执见 [测试报告 §2.111](./docs/testing/00-测试报告.md)），审计回执见 [审计报告 §149](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)（R40 见 §148、R39 见 §147、R38 见 §146）。
 >
 > 历史 npm 包说明：`dsh-env-core/system/runtime/tools/client` 五个 0.9.4 实现层包与 `dsh-env-general@0.9.4` 已 `deprecate` 并指向 `dsh-env-general@latest`。npm 自服务 `unpublish` 对超过 72 小时且存在 dependents/周下载 >300 的包返回 422 `{"success":false}`；本轮已通过网页登录 + WebAuthn 2FA 实测确认该策略阻塞；2026-12-16 已由账号所有者通过 npm support 表单提交删除请求并收到受理提示，等待 npm 邮件回复（见审计报告 §117.3），不会绕过 registry 策略。
 
@@ -32,7 +32,7 @@ DSH 的 profile、项目与会话各自有环境需求，但环境变量和运�
 | 运行时   | 适配器模式：native / nvm / sdkman / pyenv / gvm / rustup，统一 `list / install / remove / use / detect`；一个主安装根加多个只读附加根、每版本安装路径可见，切换写 home + 辅助变量 + PATH，PATH 分段探测、版本识别与冲突标记、读回校验与自动回滚 |
 | 密钥     | `ref` 值只存 vault refId，明文由 `ctx.credentials` 在写入/导出/显示时短暂解析                                                                                                                                                                   |
 | 前端     | 左侧边栏「环境与运行时」入口；同源回环 API，只转发已注册工具；PATH 页签可勾选探测来源                                                                                                                                                           |
-| 测试     | 1406 个单元/集成测试 + 五包覆盖率阈值；真实 Chrome 首屏基准 + 沙箱 E2E + 真实 Web 工具卡片 E2E + 真机只读校验 + PATH 热传播子进程 E2E + 打包产物装配 |
+| 测试     | 1408 个单元/集成测试 + 五包覆盖率阈值；真实 Chrome 首屏基准 + 沙箱 E2E + 真实 Web 工具卡片 E2E + 真机只读校验 + PATH 热传播子进程 E2E + 打包产物装配 |
 | 版本     | 根目录 `VERSION` 单一来源，`pnpm version:check` 校验全部包                                                                                                                                                                                      |
 | 技术栈   | Vite+ 单链 + Node 24 + TypeScript 7 + Vitest 5                                                                                                                                                                                                  |
 
@@ -47,7 +47,7 @@ DSH 的 profile、项目与会话各自有环境需求，但环境变量和运�
 - [数据与存储设计](./docs/design/05-数据与存储设计.md)
 - [接口契约](./docs/design/06-接口契约.md)
 - [测试与验收](./docs/design/07-测试与验收.md) ｜ [实施计划](./docs/design/08-实施计划.md)
-- [实现说明（v0.9.92）](./docs/implementation/00-实现说明.md)
+- [实现说明（v0.9.93）](./docs/implementation/00-实现说明.md)
 - [终端环境与 Shell 兼容研究](./docs/research/09-终端环境与Shell兼容研究.md)
 - [一致性审计与优化建议](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)
 - 参考项目研究：[XuanSysEnv 研究](./docs/research/00-项目研究总览.md)
@@ -82,9 +82,10 @@ packages/
 pnpm install
 pnpm engine:check     # Node >=24.11.0；gate 首步也会执行
 pnpm -r run check     # 每个包格式 + Lint + 类型
-pnpm -r run test      # 1406 个测试
-pnpm test:coverage    # 1406 个测试 + 分包含覆盖率阈值
+pnpm -r run test      # 1408 个测试
+pnpm test:coverage    # 1408 个测试 + 分包含覆盖率阈值
 pnpm eol:check        # 校验 LF；.bat/.cmd 允许 CRLF
+pnpm size:check       # 校验源码单文件行数预算（防止模块再次膨胀）
 pnpm docs:check       # 对照覆盖率和测试数，校验文档硬数字
 pnpm -r run build     # vp pack + tsc 声明
 pnpm package:github   # 生成可直装的 github-package/（需先 build）
