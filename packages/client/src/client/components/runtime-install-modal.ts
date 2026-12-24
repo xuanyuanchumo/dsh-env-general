@@ -1,0 +1,342 @@
+// R43: standalone runtime action modal split from runtime-actions.ts.
+import type { AnyProps, Ui } from "../types.js";
+import type { AnyRecord } from "../types.js";
+import { errorText } from "../types.js";
+import { jobOutcomeError, waitForJob } from "../runtime-jobs.js";
+
+export function createInstallModal(ui: Ui) {
+  const { React, h, useEffect, useState, callTool, Modal } = ui;
+  function InstallModal(props: AnyProps) {
+    const { runtimeId, row, onClose, onDone } = props;
+    const [version, setVersion] = useState("");
+    const [options, setOptions] = useState<any[]>([]);
+    const [meta, setMeta] = useState<AnyRecord>(() => ({
+      adapter: row?.adapter,
+      root: row?.root,
+      adapterRoot: row?.adapterRoot,
+      nativeRoot: row?.nativeRoot,
+      nativeInstalled: Array.isArray(row?.nativeInstalled) ? row.nativeInstalled : [],
+    }));
+    const [loading, setLoading] = useState(false);
+    const [warning, setWarning] = useState("");
+    const [loadError, setLoadError] = useState("");
+    const [reloadKey, setReloadKey] = useState(0);
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState("");
+    const [notice, setNotice] = useState("");
+    const [job, setJob] = useState<any>(null);
+    const listId = `dsh-env-versions-${runtimeId}`;
+    const mounted = React.useRef(true);
+    const activeJob = React.useRef<AbortController | null>(null);
+    const adapter = String(meta.adapter || "");
+    const externalMode = Boolean(adapter && adapter !== "native");
+    const nativeRoot = String(meta.nativeRoot || "");
+    const adapterRoot = String(meta.adapterRoot || (externalMode ? meta.root || "" : ""));
+    const nativeInstalled: string[] = Array.isArray(meta.nativeInstalled)
+      ? meta.nativeInstalled
+      : [];
+    const targetLabel = version.trim() || "<版本>";
+    useEffect(
+      () => () => {
+        mounted.current = false;
+        activeJob.current?.abort();
+        activeJob.current = null;
+      },
+      [],
+    );
+    useEffect(() => {
+      let alive = true;
+      const controller = new AbortController();
+      setLoading(true);
+      setLoadError("");
+      setWarning("");
+      callTool("runtime_versions", { runtimeId }, { signal: controller.signal })
+        .then((data) => {
+          if (!alive) return;
+          setOptions((data?.versions || []).filter((row: AnyRecord) => !row.installed));
+          setWarning(data?.warning || "");
+          setMeta({
+            adapter: data?.adapter ?? row?.adapter,
+            root: data?.root ?? row?.root,
+            adapterRoot: data?.adapterRoot ?? row?.adapterRoot,
+            nativeRoot: data?.nativeRoot ?? row?.nativeRoot,
+            nativeInstalled: data?.nativeInstalled ?? row?.nativeInstalled ?? [],
+          });
+        })
+        .catch((reason) => {
+          if (alive && !controller.signal.aborted) setLoadError(errorText(reason));
+        })
+        .finally(() => {
+          if (alive) setLoading(false);
+        });
+      return () => {
+        alive = false;
+        controller.abort();
+      };
+    }, [runtimeId, reloadKey]);
+    const cancelJob = async () => {
+      if (!job?.id) return;
+      try {
+        const result = await callTool("runtime_job", {
+          action: "cancel",
+          jobId: job.id,
+          reason: "cancel from panel",
+        });
+        setJob(result.job || { ...job, status: "killed" });
+        setNotice("已请求取消安装");
+      } catch (reason) {
+        setError(errorText(reason));
+      }
+    };
+    const submit = async () => {
+      const target = version.trim();
+      if (!target) {
+        setError("请输入精确版本号");
+        return;
+      }
+      setBusy(true);
+      setError("");
+      setNotice("");
+      setJob(null);
+      activeJob.current?.abort();
+      const controller = new AbortController();
+      activeJob.current = controller;
+      try {
+        const started = await callTool(
+          "runtime_install",
+          {
+            runtimeId,
+            version: target,
+            background: true,
+          },
+          { signal: controller.signal },
+        );
+        if (!mounted.current) return;
+        if (!started?.jobId) throw new Error("后台任务未返回 jobId");
+        setJob({ id: started.jobId, status: "running", progress: "已排队" });
+        const last = await waitForJob(callTool, started.jobId, controller.signal, (next) => {
+          if (mounted.current && !controller.signal.aborted) setJob(next);
+        });
+        if (!mounted.current || controller.signal.aborted) return;
+        if (last?.status === "completed") {
+          onDone(last.result || { runtimeId, version: last.result?.version || target });
+        } else if (last?.status === "failed") {
+          setError(jobOutcomeError(last, "安装失败"));
+        } else if (last?.status === "killed") {
+          setNotice("安装已取消");
+        } else if (last?.status === "interrupted") {
+          setError("上次安装被宿主重启中断，请重试");
+        } else {
+          setError("安装仍在后台运行，请稍后刷新或取消");
+        }
+      } catch (reason) {
+        if (!controller.signal.aborted && mounted.current) setError(errorText(reason));
+      } finally {
+        if (activeJob.current === controller) activeJob.current = null;
+        if (mounted.current) setBusy(false);
+      }
+    };
+    return h(
+      Modal,
+      {
+        title: `安装 ${runtimeId}`,
+        onClose,
+        dismissible: !busy,
+        footer: h(
+          React.Fragment,
+          null,
+          h("button", { className: "dsh-env-btn", onClick: onClose, disabled: busy }, "取消"),
+          h(
+            "button",
+            { className: "dsh-env-btn primary", onClick: submit, disabled: busy },
+            busy ? h("span", { className: "dsh-env-spin" }) : null,
+            busy ? "安装中" : "安装",
+          ),
+        ),
+      },
+      h(
+        "div",
+        { className: "dsh-env-field" },
+        h("label", null, "目标版本"),
+        h("input", {
+          className: "dsh-env-input",
+          value: version,
+          placeholder: "例如 24.11.0，可从下拉候选选择",
+          list: listId,
+          disabled: busy,
+          onChange: (event: any) => setVersion(event.target.value),
+          autoFocus: true,
+        }),
+        h(
+          "datalist",
+          { id: listId },
+          options
+            .slice(0, 80)
+            .map((row: AnyRecord) =>
+              h("option", { key: row.version, value: row.version }, row.display || row.version),
+            ),
+        ),
+        options.length
+          ? h(
+              "div",
+              { className: "dsh-env-chips dsh-env-install-candidates" },
+              options.slice(0, 12).map((row: AnyRecord) =>
+                h(
+                  "button",
+                  {
+                    key: row.version,
+                    type: "button",
+                    className: "dsh-env-chip" + (version.trim() === row.version ? " active" : ""),
+                    disabled: busy,
+                    title: row.display || row.version,
+                    onClick: () => setVersion(row.version),
+                  },
+                  row.version,
+                ),
+              ),
+            )
+          : null,
+      ),
+      adapter
+        ? h(
+            "div",
+            { className: "dsh-env-install-target" },
+            h("div", { className: "dsh-env-customize-label" }, "安装位置"),
+            externalMode
+              ? h(
+                  React.Fragment,
+                  null,
+                  h(
+                    "div",
+                    null,
+                    "外部管理器根：",
+                    h(
+                      "code",
+                      { className: "dsh-env-code", title: adapterRoot || row?.root || "" },
+                      adapterRoot || "—",
+                    ),
+                  ),
+                  h(
+                    "div",
+                    null,
+                    "内置下载/回退根：",
+                    h(
+                      "code",
+                      { className: "dsh-env-code", title: nativeRoot || "" },
+                      nativeRoot || "—",
+                    ),
+                    " / ",
+                    targetLabel,
+                  ),
+                )
+              : h(
+                  "div",
+                  null,
+                  "内置安装根：",
+                  h(
+                    "code",
+                    { className: "dsh-env-code", title: nativeRoot || "" },
+                    nativeRoot || "—",
+                  ),
+                  " / ",
+                  targetLabel,
+                ),
+            nativeInstalled.length
+              ? h(
+                  "div",
+                  { className: "dsh-env-muted" },
+                  "内置根已有版本：" + nativeInstalled.join("、"),
+                )
+              : null,
+          )
+        : null,
+      loading
+        ? h(
+            "div",
+            { className: "dsh-env-banner info", style: { marginTop: "8px" } },
+            h("span", { className: "dsh-env-spin" }),
+            "正在读取版本索引…",
+          )
+        : null,
+      loadError
+        ? h(
+            "div",
+            { className: "dsh-env-banner dsh-env-banner-row", style: { marginTop: "8px" } },
+            h("span", null, "读取版本列表失败：", loadError),
+            h(
+              "div",
+              { className: "dsh-env-banner-actions" },
+              h(
+                "button",
+                {
+                  className: "dsh-env-link",
+                  disabled: busy,
+                  onClick: () => setReloadKey((value) => value + 1),
+                },
+                "重试",
+              ),
+            ),
+          )
+        : null,
+      warning
+        ? h(
+            "div",
+            { className: "dsh-env-banner", style: { marginTop: "8px" } },
+            "版本索引提示：",
+            warning,
+          )
+        : null,
+      notice
+        ? h("div", { className: "dsh-env-banner info", style: { marginTop: "8px" } }, notice)
+        : null,
+      job
+        ? h(
+            "div",
+            { className: "dsh-env-banner info", style: { marginTop: "8px" } },
+            job.status === "running" ? "后台安装中" : "后台任务",
+            h("span", { style: { marginLeft: "6px" } }, job.progress || job.status),
+            job.status === "running"
+              ? h(
+                  "button",
+                  {
+                    className: "dsh-env-btn ghost danger",
+                    style: { marginLeft: "10px" },
+                    onClick: cancelJob,
+                  },
+                  "取消安装",
+                )
+              : null,
+          )
+        : null,
+      !loading && !loadError
+        ? h(
+            "div",
+            { className: "dsh-env-muted", style: { marginTop: "8px" } },
+            "可用远端候选：",
+            String(options.length),
+            options.length
+              ? h(
+                  "button",
+                  {
+                    className: "dsh-env-link",
+                    style: { marginLeft: "6px" },
+                    disabled: busy,
+                    onClick: () => setVersion(options[0].version),
+                  },
+                  "使用最新可用版本",
+                )
+              : null,
+          )
+        : null,
+      h(
+        "div",
+        { className: "dsh-env-muted", style: { marginTop: "8px" } },
+        externalMode
+          ? "当前由外部管理器接管安装；失败时自动回退内置下载，不会修改管理器全局默认版本。默认只列稳定版本。"
+          : "当前使用内置安装方式；不会修改外部管理器全局默认版本。默认只列稳定版本。",
+      ),
+      error ? h("div", { className: "dsh-env-banner", style: { marginTop: "10px" } }, error) : null,
+    );
+  }
+  return InstallModal;
+}

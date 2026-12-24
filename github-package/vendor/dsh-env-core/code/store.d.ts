@@ -1,5 +1,7 @@
 import type { KvUnit } from "@deepseek-ai/dsh-storage";
+import { normalizeState } from "./store-normalize.js";
 import type { EnvState } from "./types.js";
+export { normalizeState };
 /** Persistence contract used by the engine. */
 export interface StateStore {
     load(): Promise<EnvState>;
@@ -54,8 +56,6 @@ export declare class FileBlobStore implements BlobStore {
     delete(name: string): Promise<void>;
     list(prefix: string): Promise<string[]>;
 }
-/** Normalize a parsed state so older documents keep loading. */
-export declare function normalizeState(raw: unknown): EnvState;
 /** Default data directory. */
 export declare function defaultDataDir(): string;
 /** In-memory store used by tests and previews. */

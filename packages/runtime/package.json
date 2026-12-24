@@ -1,6 +1,6 @@
 {
   "name": "dsh-env-runtime",
-  "version": "0.9.94",
+  "version": "0.9.95",
   "private": true,
   "description": "Runtime version manager for dsh-env-general.",
   "homepage": "https://github.com/xuanyuanchumo/dsh-env-general#readme",

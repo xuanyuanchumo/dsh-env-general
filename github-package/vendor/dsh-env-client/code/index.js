@@ -29,6 +29,74 @@ const VERSION = (() => {
 		return "0.0.0";
 	}
 })();
+// src/change-feed-wait.ts
+function waitForChange(context, cursor, timeoutMs, signal) {
+	const { isClosed, currentRevision, settle, waiters, ensureTimer, pollNow } = context;
+	const revision = currentRevision();
+	const closed = isClosed();
+	const at = Number.isFinite(cursor) && cursor > 0 ? Math.floor(cursor) : 0;
+	if (closed) return Promise.resolve({
+		revision,
+		changed: false,
+		reset: false,
+		timeout: false,
+		closed: true
+	});
+	if (at > revision) return Promise.resolve({
+		revision,
+		changed: true,
+		reset: true,
+		timeout: false,
+		closed: false
+	});
+	if (at < revision) return Promise.resolve({
+		revision,
+		changed: true,
+		reset: false,
+		timeout: false,
+		closed: false
+	});
+	if (signal?.aborted) return Promise.resolve({
+		revision,
+		changed: false,
+		reset: false,
+		timeout: true,
+		closed: false
+	});
+	return new Promise((resolve) => {
+		const waiter = {
+			settled: false,
+			timer: void 0,
+			signal,
+			finish: resolve
+		};
+		waiter.timer = setTimeout(() => {
+			settle(waiter, {
+				revision,
+				changed: false,
+				reset: false,
+				timeout: true,
+				closed: false
+			});
+		}, Math.min(Math.max(Number.isFinite(timeoutMs) ? timeoutMs : 25e3, 100), 55e3));
+		waiter.timer.unref?.();
+		if (signal) {
+			waiter.onAbort = () => {
+				settle(waiter, {
+					revision,
+					changed: false,
+					reset: false,
+					timeout: false,
+					closed: false
+				});
+			};
+			signal.addEventListener("abort", waiter.onAbort, { once: true });
+		}
+		waiters.add(waiter);
+		ensureTimer();
+		pollNow().catch(() => void 0);
+	});
+}
 // src/change-feed.ts
 /**
 * Cross-process change feed for the panel.
@@ -322,73 +390,19 @@ function createChangeFeed(options = {}) {
 		} catch {}
 		clients.clear();
 	}
-	function waitForChange(cursor, timeoutMs, signal) {
-		const at = Number.isFinite(cursor) && cursor > 0 ? Math.floor(cursor) : 0;
-		if (closed) return Promise.resolve({
-			revision,
-			changed: false,
-			reset: false,
-			timeout: false,
-			closed: true
-		});
-		if (at > revision) return Promise.resolve({
-			revision,
-			changed: true,
-			reset: true,
-			timeout: false,
-			closed: false
-		});
-		if (at < revision) return Promise.resolve({
-			revision,
-			changed: true,
-			reset: false,
-			timeout: false,
-			closed: false
-		});
-		if (signal?.aborted) return Promise.resolve({
-			revision,
-			changed: false,
-			reset: false,
-			timeout: true,
-			closed: false
-		});
-		return new Promise((resolve) => {
-			const waiter = {
-				settled: false,
-				timer: void 0,
-				signal,
-				finish: resolve
-			};
-			waiter.timer = setTimeout(() => {
-				settle(waiter, {
-					revision,
-					changed: false,
-					reset: false,
-					timeout: true,
-					closed: false
-				});
-			}, Math.min(Math.max(Number.isFinite(timeoutMs) ? timeoutMs : 25e3, 100), 55e3));
-			waiter.timer.unref?.();
-			if (signal) {
-				waiter.onAbort = () => {
-					settle(waiter, {
-						revision,
-						changed: false,
-						reset: false,
-						timeout: false,
-						closed: false
-					});
-				};
-				signal.addEventListener("abort", waiter.onAbort, { once: true });
-			}
-			waiters.add(waiter);
-			ensureTimer();
-			pollNow().catch(() => void 0);
-		});
+	function waitForChange$1(cursor, timeoutMs, signal) {
+		return waitForChange({
+			isClosed: () => closed,
+			currentRevision: () => revision,
+			settle,
+			waiters,
+			ensureTimer,
+			pollNow
+		}, cursor, timeoutMs, signal);
 	}
 	return {
 		subscribe,
-		waitForChange,
+		waitForChange: waitForChange$1,
 		pollNow,
 		bump,
 		close,
@@ -728,6 +742,176 @@ async function safeInvoke(tools, toolName, args, warnings) {
 		return {};
 	}
 }
+// src/routes-stream.ts
+function createStreamRoutes(deps) {
+	const { config, changeFeed, liveRuntime, overviewCache, recordRouteFailure, sendFailure } = deps;
+	return [
+		{
+			kind: "exact",
+			path: "/api/dsh-env/changes",
+			auth: "anonymous",
+			handler: async (req, res) => {
+				if (!guard(req, res, "GET", config)) return;
+				const url = new URL(req.url ?? "/", "http://localhost");
+				const cursor = Number(url.searchParams.get("cursor") ?? "0");
+				if (!Number.isSafeInteger(cursor) || cursor < 0) {
+					const traceId = createTraceId();
+					const invalid = new EnvError(ErrorCode.valueInvalid, "cursor must be a non-negative integer");
+					recordRouteFailure("http:GET /api/dsh-env/changes", invalid, traceId);
+					json(res, 400, {
+						ok: false,
+						error: {
+							code: "E_VALUE_INVALID",
+							message: invalid.message,
+							traceId
+						}
+					});
+					return;
+				}
+				const defaultWait = config.eventWaitMs ?? 25e3;
+				const requested = Number(url.searchParams.get("timeoutMs") ?? defaultWait);
+				const waitMs = Math.min(Math.max(Number.isFinite(requested) ? requested : defaultWait, 1e3), 55e3);
+				const abort = requestAbortSignal(req, res, waitMs + 5e3);
+				try {
+					const feed = changeFeed();
+					const result = await feed.waitForChange(cursor, waitMs, abort.signal);
+					if (!res.destroyed) json(res, 200, {
+						ok: true,
+						data: {
+							...result,
+							cursor: result.revision,
+							at: (/* @__PURE__ */ new Date()).toISOString(),
+							watch: feed.watchMode,
+							watchRetries: feed.watchRetries,
+							watchNextRetryAt: feed.watchRetryAt || null
+						}
+					});
+				} finally {
+					abort.dispose();
+				}
+			}
+		},
+		{
+			kind: "exact",
+			path: "/api/dsh-env/events",
+			auth: "anonymous",
+			handler: (req, res) => {
+				if (!guard(req, res, "GET", config)) return;
+				res.statusCode = 200;
+				applySecurityHeaders(res);
+				res.setHeader("content-type", "text/event-stream; charset=utf-8");
+				res.setHeader("cache-control", "no-cache, no-transform");
+				res.setHeader("connection", "keep-alive");
+				res.setHeader("x-accel-buffering", "no");
+				res.flushHeaders?.();
+				const unsubscribe = changeFeed().subscribe(res);
+				req.once("close", unsubscribe);
+				res.once("close", unsubscribe);
+			}
+		},
+		{
+			kind: "exact",
+			path: "/api/dsh-env/conflict",
+			auth: "anonymous",
+			handler: async (req, res) => {
+				if (!guard(req, res, "POST", config)) return;
+				const abort = requestAbortSignal(req, res, panelTimeoutMs(config.timeoutMs));
+				try {
+					const body = JSON.parse(await readBody(req, panelBodyLimit(config.maxBodyBytes)));
+					const rt = liveRuntime();
+					if (!rt?.resolveConfigConflict || !rt.discardConfigChanges) {
+						json(res, 501, {
+							ok: false,
+							error: {
+								code: "E_SCOPE_NOT_WRITABLE",
+								message: "the host did not expose a runtime conflict controller"
+							}
+						});
+						return;
+					}
+					let data;
+					if (body.action === "discard") {
+						await rt.discardConfigChanges();
+						data = { discarded: true };
+					} else if (body.action === "resolve") {
+						if (!body.choices || typeof body.choices !== "object" || Array.isArray(body.choices)) throw new EnvError(ErrorCode.valueInvalid, "choices must be an object");
+						const choices = Object.create(null);
+						for (const [path, value] of Object.entries(body.choices)) {
+							if (value !== "mine" && value !== "disk") throw new EnvError(ErrorCode.valueInvalid, `invalid conflict choice for ${path}`);
+							choices[path] = value;
+						}
+						data = await rt.resolveConfigConflict(choices);
+					} else throw new EnvError(ErrorCode.valueInvalid, "action must be resolve or discard");
+					overviewCache.clear();
+					if (!res.destroyed) json(res, 200, {
+						ok: true,
+						data
+					});
+				} catch (error) {
+					sendFailure(res, error, requestErrorStatus(error), "http:POST /api/dsh-env/conflict");
+				} finally {
+					abort.dispose();
+				}
+			}
+		}
+	];
+}
+// src/views-machine.ts
+/**
+* Metadata stamp of the durable documents plus core's change marker. It
+* deliberately uses size and mtime, never content: the overview cache only
+* needs to notice that *some* writer changed a file, not what it holds.
+*/
+async function documentStamp(dataDir) {
+	if (!dataDir) return "";
+	return (await Promise.all([
+		"state.json",
+		"runtime.json",
+		".dsh-env-change.json"
+	].map(async (name) => {
+		try {
+			const info = await stat(join(dataDir, name));
+			return `${name}:${info.mtimeMs}:${info.size}`;
+		} catch (error) {
+			return `${name}:${error.code === "ENOENT" ? "-" : "error"}`;
+		}
+	}))).join("|");
+}
+/** Human-only machine-write status. The opt-in lives in the current process. */
+async function buildMachineStatus(ctx) {
+	const core = coreOf(ctx);
+	const system = systemOf(ctx);
+	const panel = core?.machineWriteEnabled?.() === true;
+	let elevation;
+	try {
+		elevation = await system?.elevation?.();
+	} catch {
+		elevation = void 0;
+	}
+	let elevated = elevation?.elevated === true;
+	if (elevation?.elevated === void 0) try {
+		elevated = await system?.isElevated?.() === true;
+	} catch {
+		elevated = false;
+	}
+	const platform = system?.capabilities?.()?.platform ?? process.platform;
+	const supported = platform === "win32" && typeof core?.setMachineWriteEnabled === "function" && typeof system?.isElevated === "function";
+	return {
+		enabled: panel,
+		panel,
+		elevated,
+		platform,
+		supported,
+		...elevation ? {
+			mode: elevation.mode,
+			appPath: elevation.appPath,
+			processName: elevation.processName,
+			canRelaunch: elevation.canRelaunch === true,
+			command: elevation.command,
+			reason: elevation.reason
+		} : {}
+	};
+}
 // src/views.ts
 /**
 * Build the merged view for the selected scope. Values are read through the core
@@ -1004,61 +1188,6 @@ async function buildOsView(tools, options = {}) {
 		safety,
 		scan: await readScan(options.domains),
 		warnings
-	};
-}
-/**
-* Metadata stamp of the durable documents plus core's change marker. It
-* deliberately uses size and mtime, never content: the overview cache only
-* needs to notice that *some* writer changed a file, not what it holds.
-*/
-async function documentStamp(dataDir) {
-	if (!dataDir) return "";
-	return (await Promise.all([
-		"state.json",
-		"runtime.json",
-		".dsh-env-change.json"
-	].map(async (name) => {
-		try {
-			const info = await stat(join(dataDir, name));
-			return `${name}:${info.mtimeMs}:${info.size}`;
-		} catch (error) {
-			return `${name}:${error.code === "ENOENT" ? "-" : "error"}`;
-		}
-	}))).join("|");
-}
-/** Human-only machine-write status. The opt-in lives in the current process. */
-async function buildMachineStatus(ctx) {
-	const core = coreOf(ctx);
-	const system = systemOf(ctx);
-	const panel = core?.machineWriteEnabled?.() === true;
-	let elevation;
-	try {
-		elevation = await system?.elevation?.();
-	} catch {
-		elevation = void 0;
-	}
-	let elevated = elevation?.elevated === true;
-	if (elevation?.elevated === void 0) try {
-		elevated = await system?.isElevated?.() === true;
-	} catch {
-		elevated = false;
-	}
-	const platform = system?.capabilities?.()?.platform ?? process.platform;
-	const supported = platform === "win32" && typeof core?.setMachineWriteEnabled === "function" && typeof system?.isElevated === "function";
-	return {
-		enabled: panel,
-		panel,
-		elevated,
-		platform,
-		supported,
-		...elevation ? {
-			mode: elevation.mode,
-			appPath: elevation.appPath,
-			processName: elevation.processName,
-			canRelaunch: elevation.canRelaunch === true,
-			command: elevation.command,
-			reason: elevation.reason
-		} : {}
 	};
 }
 // src/routes.ts
@@ -1436,114 +1565,14 @@ function createRoutes(ctx, config, lifecycle) {
 				}
 			}
 		},
-		{
-			kind: "exact",
-			path: "/api/dsh-env/changes",
-			auth: "anonymous",
-			handler: async (req, res) => {
-				if (!guard(req, res, "GET", config)) return;
-				const url = new URL(req.url ?? "/", "http://localhost");
-				const cursor = Number(url.searchParams.get("cursor") ?? "0");
-				if (!Number.isSafeInteger(cursor) || cursor < 0) {
-					const traceId = createTraceId();
-					const invalid = new EnvError(ErrorCode.valueInvalid, "cursor must be a non-negative integer");
-					recordRouteFailure("http:GET /api/dsh-env/changes", invalid, traceId);
-					json(res, 400, {
-						ok: false,
-						error: {
-							code: "E_VALUE_INVALID",
-							message: invalid.message,
-							traceId
-						}
-					});
-					return;
-				}
-				const defaultWait = config.eventWaitMs ?? 25e3;
-				const requested = Number(url.searchParams.get("timeoutMs") ?? defaultWait);
-				const waitMs = Math.min(Math.max(Number.isFinite(requested) ? requested : defaultWait, 1e3), 55e3);
-				const abort = requestAbortSignal(req, res, waitMs + 5e3);
-				try {
-					const feed = changeFeed();
-					const result = await feed.waitForChange(cursor, waitMs, abort.signal);
-					if (!res.destroyed) json(res, 200, {
-						ok: true,
-						data: {
-							...result,
-							cursor: result.revision,
-							at: (/* @__PURE__ */ new Date()).toISOString(),
-							watch: feed.watchMode,
-							watchRetries: feed.watchRetries,
-							watchNextRetryAt: feed.watchRetryAt || null
-						}
-					});
-				} finally {
-					abort.dispose();
-				}
-			}
-		},
-		{
-			kind: "exact",
-			path: "/api/dsh-env/events",
-			auth: "anonymous",
-			handler: (req, res) => {
-				if (!guard(req, res, "GET", config)) return;
-				res.statusCode = 200;
-				applySecurityHeaders(res);
-				res.setHeader("content-type", "text/event-stream; charset=utf-8");
-				res.setHeader("cache-control", "no-cache, no-transform");
-				res.setHeader("connection", "keep-alive");
-				res.setHeader("x-accel-buffering", "no");
-				res.flushHeaders?.();
-				const unsubscribe = changeFeed().subscribe(res);
-				req.once("close", unsubscribe);
-				res.once("close", unsubscribe);
-			}
-		},
-		{
-			kind: "exact",
-			path: "/api/dsh-env/conflict",
-			auth: "anonymous",
-			handler: async (req, res) => {
-				if (!guard(req, res, "POST", config)) return;
-				const abort = requestAbortSignal(req, res, panelTimeoutMs(config.timeoutMs));
-				try {
-					const body = JSON.parse(await readBody(req, panelBodyLimit(config.maxBodyBytes)));
-					const rt = liveRuntime();
-					if (!rt?.resolveConfigConflict || !rt.discardConfigChanges) {
-						json(res, 501, {
-							ok: false,
-							error: {
-								code: "E_SCOPE_NOT_WRITABLE",
-								message: "the host did not expose a runtime conflict controller"
-							}
-						});
-						return;
-					}
-					let data;
-					if (body.action === "discard") {
-						await rt.discardConfigChanges();
-						data = { discarded: true };
-					} else if (body.action === "resolve") {
-						if (!body.choices || typeof body.choices !== "object" || Array.isArray(body.choices)) throw new EnvError(ErrorCode.valueInvalid, "choices must be an object");
-						const choices = Object.create(null);
-						for (const [path, value] of Object.entries(body.choices)) {
-							if (value !== "mine" && value !== "disk") throw new EnvError(ErrorCode.valueInvalid, `invalid conflict choice for ${path}`);
-							choices[path] = value;
-						}
-						data = await rt.resolveConfigConflict(choices);
-					} else throw new EnvError(ErrorCode.valueInvalid, "action must be resolve or discard");
-					overviewCache.clear();
-					if (!res.destroyed) json(res, 200, {
-						ok: true,
-						data
-					});
-				} catch (error) {
-					sendFailure(res, error, requestErrorStatus(error), "http:POST /api/dsh-env/conflict");
-				} finally {
-					abort.dispose();
-				}
-			}
-		}
+		...createStreamRoutes({
+			config,
+			changeFeed,
+			liveRuntime,
+			overviewCache,
+			recordRouteFailure,
+			sendFailure
+		})
 	];
 }
 // src/config.ts

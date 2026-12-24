@@ -1,26 +1,20 @@
 #!/usr/bin/env node
 /**
- * Guard single-file growth after the R41/R42 module splits.
+ * Guard single-file growth after the R41–R43 module splits.
  *
- * Source files under each package's src directory must stay within a per-file line budget so
- * new features land in focused modules instead of re-inflating the former
- * monoliths. Two stateful orchestrators that predate R41 carry an explicit
- * baseline: their budget only allows small transitional headroom and must not
- * be raised casually. Generated bundles (`packages/client/client.js`) and test
- * files are intentionally outside this guard.
+ * Source files under each package's src directory must stay within the
+ * standard 500-line budget so new features land in focused modules instead of
+ * re-inflating former monoliths. There are no per-file transitional baselines:
+ * every source file shares the same ceiling. Generated bundles
+ * (`packages/client/client.js`) and test files are intentionally outside this
+ * guard.
  */
 import { readFileSync, readdirSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
 const packagesDir = join(root, "packages");
-const DEFAULT_BUDGET = 1100;
-
-/** Explicit transition budgets for large stateful orchestrators. */
-const BASELINES = new Map([
-  ["packages/runtime/src/service.ts", 4000],
-  ["packages/core/src/service.ts", 2850],
-]);
+const DEFAULT_BUDGET = 500;
 
 function sourceFiles(dir) {
   const out = [];
@@ -52,7 +46,7 @@ for (const pkg of readdirSync(packagesDir, { withFileTypes: true })) {
   }
   for (const file of files) {
     const key = relative(root, file).replaceAll("\\", "/");
-    rows.push({ key, lines: lineCount(file), budget: BASELINES.get(key) ?? DEFAULT_BUDGET });
+    rows.push({ key, lines: lineCount(file), budget: DEFAULT_BUDGET });
   }
 }
 rows.sort((left, right) => right.lines - left.lines);
@@ -74,10 +68,5 @@ if (failures.length > 0) {
   process.exit(1);
 }
 console.log(
-  `文件规模检查通过：${rows.length} 个源码文件，最大 ${rows[0]?.lines ?? 0} 行（${rows[0]?.key ?? "-"}）`,
+  `文件规模检查通过：${rows.length} 个源码文件，默认预算 ${DEFAULT_BUDGET} 行，最大 ${rows[0]?.lines ?? 0} 行（${rows[0]?.key ?? "-"}）`,
 );
-console.log("预算基线：");
-for (const [key, budget] of BASELINES) {
-  const row = rows.find((item) => item.key === key);
-  if (row) console.log(`- ${key}: ${row.lines} / ${budget} 行`);
-}

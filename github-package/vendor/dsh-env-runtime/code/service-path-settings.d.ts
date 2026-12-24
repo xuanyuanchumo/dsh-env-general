@@ -1,0 +1,32 @@
+import { type SystemTarget } from "dsh-env-system";
+import { type PathProbeResult, type VersionRunner } from "./pathprobe.js";
+import { type PathScanSettings, type PathScope } from "./types.js";
+import type { EnvRuntimeService } from "./service.js";
+type Host = Pick<EnvRuntimeService, "allSpecs" | "cleanRoots" | "companionSegments" | "config" | "core" | "pluginContext" | "doc" | "emit" | "isDirectory" | "loaded" | "normalizeSources" | "pathSettingsNow" | "readOsScopeValues" | "readPathScopes" | "saveDoc" | "spec" | "systemTarget">;
+export declare function pathProbe(host: Host, options?: {
+    sources?: readonly string[];
+    roots?: readonly string[];
+    verify?: boolean;
+    runtimeIds?: readonly string[];
+    scope?: string;
+    timeoutMs?: number;
+    budgetMs?: number;
+    maxVerifyRuns?: number;
+    runner?: VersionRunner;
+}): Promise<PathProbeResult>;
+export declare function pathSettings(host: Host): Promise<PathScanSettings>;
+export declare function pathSettingsNow(host: Host): PathScanSettings;
+export declare function normalizeSources(host: Host, sources: readonly string[]): PathScope[];
+export declare function cleanRoots(host: Host, roots: readonly string[]): string[];
+export declare function setPathSettings(host: Host, patch?: {
+    sources?: readonly string[];
+    roots?: readonly string[];
+    verify?: boolean;
+    addRoot?: string;
+    removeRoot?: string;
+}): Promise<PathScanSettings>;
+export declare function systemTarget(host: Host): SystemTarget | undefined;
+export declare function readOsScopeValues(host: Host, scope: "user" | "sys"): Promise<Record<string, string> | undefined>;
+export declare function readScopeOsPath(host: Host, scope: "user" | "sys"): Promise<string | undefined>;
+export declare function mergePathBaseline(host: Host, pluginPath: string, osPath: string | undefined): string;
+export {};

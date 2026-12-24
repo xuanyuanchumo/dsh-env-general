@@ -10,6 +10,8 @@
  */
 import { type FSWatcher } from "node:fs";
 import type { ServerResponse } from "node:http";
+import { type ChangeWaitResult } from "./change-feed-wait.js";
+export type { ChangeWaitResult } from "./change-feed-wait.js";
 interface FileStamp {
     mtimeMs: number;
     size: number;
@@ -35,20 +37,6 @@ export interface ChangeFeedOptions {
     now?: () => number;
     /** Injectable stat for tests or alternate storage. */
     statFile?: (file: string) => Promise<FileStamp>;
-}
-/**
- * Result of one long-poll wait. `cursor` is the revision the caller should
- * send on the next request. `reset` means the caller's cursor is ahead of this
- * process (the host restarted), so the panel must re-read its models.
- */
-export interface ChangeWaitResult {
-    revision: number;
-    changed: boolean;
-    reset: boolean;
-    /** The wait window elapsed with no change; the caller should poll again. */
-    timeout: boolean;
-    /** The feed was closed while the caller was waiting. */
-    closed: boolean;
 }
 export interface ChangeFeed {
     /** Attach one SSE response; the caller owns the HTTP handshake headers. */
@@ -81,4 +69,3 @@ export interface ChangeFeed {
     readonly waiters: number;
 }
 export declare function createChangeFeed(options?: ChangeFeedOptions): ChangeFeed;
-export {};
