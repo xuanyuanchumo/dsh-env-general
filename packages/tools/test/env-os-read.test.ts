@@ -1,0 +1,322 @@
+import { describe, expect, it } from "vitest";
+import { Context } from "@deepseek-ai/cordis";
+import { EnvService, MemoryStateStore } from "dsh-env-core";
+
+import { envTools, importCaseConflict, osValueUnresolved } from "../src/env-tools.js";
+
+import { harness, options } from "./env-os-support.js";
+describe("env_os read", () => {
+  it("compares OS domains with a scope and marks drift", async () => {
+    const { core, run } = await harness();
+    const result = await run({ scope: "user", domains: ["user", "sys", "volatile"] });
+    expect(result.platform).toBe(process.platform);
+    expect(result.scan).toMatchObject({ state: "ready", revision: 1, available: 4 });
+    expect(result.domains.map((row: { id: string }) => row.id)).toEqual([
+      "user",
+      "sys",
+      "volatile",
+    ]);
+    const byKey = new Map(result.rows.map((row: { key: string }) => [row.key, row]));
+    expect(byKey.get("EDITOR")).toMatchObject({
+      status: "differs",
+      plugin: { value: "nano", masked: false },
+      os: { value: "vim", masked: false, domains: ["user"] },
+    });
+    expect(byKey.get("PLUGIN_ONLY")).toMatchObject({ status: "plugin-only" });
+    expect(byKey.get("PLUGIN_ONLY")).not.toHaveProperty("os");
+    expect(byKey.get("SystemOnly")).toMatchObject({ status: "os-only" });
+    expect(byKey.get("Shared")).toMatchObject({
+      status: "os-only",
+      os: { value: "from-user", domains: ["user", "sys"] },
+    });
+    expect(result.summary).toMatchObject({ differs: 1, "plugin-only": 1, "os-only": 3 });
+    await core.dispose();
+  });
+
+  it("defaults to the domains the host reports", async () => {
+    const { core, run } = await harness({ platform: process.platform });
+    const result = await run({});
+    expect(result.domains.map((row: { id: string }) => row.id)).toEqual(
+      process.platform === "win32" ? ["user", "sys", "volatile", "shell"] : ["user", "shell"],
+    );
+    await core.dispose();
+  });
+
+  it("forces a fresh inventory read when refresh is requested", async () => {
+    const { core, run, inventory } = await harness();
+    const result = await run({ domains: ["user"], refresh: true });
+    expect(inventory).toHaveBeenCalledWith(["user"], { force: true, trigger: "refresh" });
+    expect(result.scan).toMatchObject({ revision: 2, trigger: "refresh" });
+    expect(result.domains.map((row: { id: string }) => row.id)).toEqual(["user"]);
+    await core.dispose();
+  });
+
+  it("invalidates before a forced read on providers without inventory", async () => {
+    const { core, run, invalidate } = await harness({ withInventory: false });
+    const result = await run({ domains: ["user"], refresh: true });
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    expect(result.scan).toMatchObject({ revision: 1 });
+    expect(result.domains.map((row: { id: string }) => row.id)).toEqual(["user"]);
+    await core.dispose();
+  });
+
+  it("falls back to domains when a forced inventory read rejects", async () => {
+    const { core, run, invalidate } = await harness({
+      inventoryError: new Error("transient registry failure"),
+    });
+    const result = await run({ domains: ["user"], refresh: true });
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    expect(result.domains.map((row: { id: string }) => row.id)).toEqual(["user"]);
+    expect(result.scan).toMatchObject({ revision: 1 });
+    await core.dispose();
+  });
+
+  it("masks sensitive names and keeps reveal behind approval", async () => {
+    const { core, run } = await harness({
+      seed: false,
+      rows: [
+        {
+          id: "user",
+          available: true,
+          writable: true,
+          values: { API_TOKEN: "super-secret", PLAIN: "visible" },
+        },
+      ],
+    });
+    const result = await run({ domains: ["user"] });
+    const byKey = new Map(result.rows.map((row: { key: string }) => [row.key, row]));
+    expect(byKey.get("API_TOKEN")?.os).toMatchObject({ value: "****", masked: true });
+    expect(byKey.get("PLAIN")?.os).toMatchObject({ value: "visible", masked: false });
+
+    const revealed = await run({ domains: ["user"], reveal: true, confirmReveal: true });
+    expect(revealed.reveal).toBe(true);
+    expect(revealed.rows.find((row: { key: string }) => row.key === "API_TOKEN")?.os?.value).toBe(
+      "super-secret",
+    );
+    const audit = await core.journal({ op: "reveal" });
+    expect(audit.records).toHaveLength(1);
+    expect(audit.records[0]).toMatchObject({
+      op: "reveal",
+      scope: "user",
+      actor: "tool:env_os",
+      keys: ["API_TOKEN"],
+    });
+
+    const denied = await run({ domains: ["user"], reveal: true });
+    expect(denied.reveal).toBe(false);
+    expect(denied.hint).toContain("not approved");
+    expect((await core.journal({ op: "reveal" })).records).toHaveLength(1);
+    await core.dispose();
+  });
+
+  it("reports an unreadable domain without failing the inventory", async () => {
+    const { core, run } = await harness({
+      seed: false,
+      rows: [
+        { id: "sys", available: false, reason: "Access is denied", writable: false, values: {} },
+      ],
+    });
+    const result = await run({ domains: ["sys"] });
+    expect(result.domains[0]).toMatchObject({
+      id: "sys",
+      available: false,
+      reason: "Access is denied",
+    });
+    await core.dispose();
+  });
+
+  it("rejects unknown domain names", async () => {
+    const { core, run } = await harness();
+    await expect(run({ domains: ["registry"] })).rejects.toMatchObject({ code: "E_VALUE_INVALID" });
+    await core.dispose();
+  });
+
+  it("flags OS keys that only differ by case", async () => {
+    const { core, run } = await harness({
+      seed: false,
+      rows: [
+        {
+          id: "user",
+          available: true,
+          writable: true,
+          values: { PATH: "a", Path: "b" },
+        },
+      ],
+    });
+    const result = await run({ domains: ["user"] });
+    expect(result.osDuplicates).toEqual(process.platform === "win32" ? ["Path"] : []);
+    await core.dispose();
+  });
+});
+
+describe("env_os import", () => {
+  it("stages OS-only keys by default and imports through the plan path", async () => {
+    const { core, run } = await harness();
+    const staged = await run({ action: "import", scope: "user" });
+    expect(staged.keys).toEqual(["LITERAL", "LOGONSERVER", "Shared", "SystemOnly"]);
+    expect(
+      staged.diff
+        .filter((row: { action: string }) => row.action !== "unchanged")
+        .map((row: { action: string }) => row.action),
+    ).toEqual(["add", "add", "add", "add"]);
+
+    const applied = await run({ action: "import", scope: "user", dryRun: false });
+    expect(applied).toMatchObject({ applied: 4 });
+    const listed = await core.list("user");
+    expect(listed.entries.map((row) => row.key)).toContain("SystemOnly");
+    await core.dispose();
+  });
+
+  it("imports explicit keys including a plugin override", async () => {
+    const { core, run } = await harness();
+    const staged = await run({ action: "import", scope: "user", keys: ["EDITOR"] });
+    expect(staged.keys).toEqual(["EDITOR"]);
+    expect(staged.diff[0]).toMatchObject({ key: "EDITOR", action: "update", after: "vim" });
+    await core.dispose();
+  });
+
+  it("fails closed for sensitive keys unless secret is set", async () => {
+    const { core, run } = await harness({
+      seed: false,
+      rows: [
+        {
+          id: "user",
+          available: true,
+          writable: true,
+          values: { API_TOKEN: "super-secret" },
+        },
+      ],
+    });
+    await expect(run({ action: "import", scope: "user" })).rejects.toMatchObject({
+      code: "E_VALUE_INVALID",
+    });
+
+    const staged = await run({ action: "import", scope: "user", secret: true });
+    expect(staged.diff[0]).toMatchObject({ key: "API_TOKEN", after: "****", masked: true });
+    await core.dispose();
+  });
+
+  it("skips unresolved shell expressions and reports why", async () => {
+    const { core, run } = await harness({ platform: "linux" });
+    const result = await run({
+      action: "import",
+      scope: "user",
+      domains: ["shell"],
+      keys: ["FROM_RC", "LITERAL"],
+    });
+    expect(result.keys).toEqual(["LITERAL"]);
+    expect(result.skipped[0]).toContain("FROM_RC");
+    await core.dispose();
+  });
+
+  it("matches unresolved shell keys case-insensitively on Windows", () => {
+    expect(osValueUnresolved(["Path"], "PATH", true)).toBe(true);
+    expect(osValueUnresolved(["Path"], "PATH", false)).toBe(false);
+    expect(osValueUnresolved(["Path"], "OTHER", true)).toBe(false);
+  });
+
+  it("reports when the requested keys have no OS value", async () => {
+    const { core, run } = await harness();
+    await expect(run({ action: "import", scope: "user", keys: ["MISSING"] })).rejects.toMatchObject(
+      {
+        code: "E_VALUE_INVALID",
+      },
+    );
+    await core.dispose();
+  });
+
+  it("rejects control characters in OS values", async () => {
+    const { core, run } = await harness({
+      seed: false,
+      rows: [
+        {
+          id: "user",
+          available: true,
+          writable: true,
+          values: { MULTI: "one\ntwo", OK: "fine" },
+        },
+      ],
+    });
+    const staged = await run({ action: "import", scope: "user", keys: ["MULTI", "OK"] });
+    expect(staged.keys).toEqual(["OK"]);
+    expect(staged.skipped[0]).toContain("MULTI");
+    await core.dispose();
+  });
+
+  it("imports only one of two OS keys that differ by case", async () => {
+    const { core, run } = await harness({
+      seed: false,
+      rows: [
+        {
+          id: "user",
+          available: true,
+          writable: true,
+          values: { PATH: "a", Path: "b" },
+        },
+      ],
+    });
+    const staged = await run({ action: "import", scope: "user", keys: ["PATH", "Path"] });
+    if (process.platform === "win32") {
+      expect(staged.keys).toEqual(["PATH"]);
+      expect(staged.skipped[0]).toContain("Path");
+    } else {
+      expect(staged.keys).toEqual(expect.arrayContaining(["PATH", "Path"]));
+      expect(staged.keys).toHaveLength(2);
+      expect(staged.skipped).toEqual([]);
+    }
+    await core.dispose();
+  });
+
+  it("refuses to shadow a differently-cased scope entry on Windows", async () => {
+    const { core, run } = await harness({
+      seed: false,
+      rows: [
+        {
+          id: "user",
+          available: true,
+          writable: true,
+          values: { PATH: "from-os", OK: "yes" },
+        },
+      ],
+    });
+    await core.apply((await core.planSet("user", "Path", "local")).id, "test");
+    const staged = await run({ action: "import", scope: "user", keys: ["PATH", "OK"] });
+    if (process.platform === "win32") {
+      expect(staged.keys).toEqual(["OK"]);
+      expect(staged.skipped[0]).toContain("Path");
+    } else {
+      // POSIX keys are case-sensitive: `Path` and `PATH` are distinct.
+      expect(staged.keys).toEqual(expect.arrayContaining(["PATH", "OK"]));
+      expect(staged.keys).toHaveLength(2);
+      expect(staged.skipped).toEqual([]);
+    }
+    await core.dispose();
+  });
+
+  it("explains case conflicts only where the OS treats names as equal", () => {
+    expect(importCaseConflict(true, "PATH", "Path", undefined)).toContain("大小写重复");
+    expect(importCaseConflict(true, "PATH", undefined, "Path")).toContain("作用域已有 Path");
+    expect(importCaseConflict(true, "PATH", undefined, "PATH")).toBeUndefined();
+    expect(importCaseConflict(false, "PATH", "Path", "Path")).toBeUndefined();
+  });
+
+  it("fails loudly when the host has no envSystem service", async () => {
+    const ctx = new Context();
+    const core = new EnvService(
+      ctx,
+      {
+        storageBackend: "json",
+        defaultProjectFile: ".dshenv.toml",
+        planTtlMs: 600_000,
+        maxSnapshots: 5,
+        journalLimit: 100,
+      },
+      { store: new MemoryStateStore() },
+    );
+    const tool = envTools(ctx, options).find((row) => row.name === "env_os");
+    await expect(tool!.execute!({}, {} as never)).rejects.toMatchObject({
+      code: "E_PROVIDER_FAILED",
+    });
+    await core.dispose();
+  });
+});

@@ -6,7 +6,7 @@
 
 DeepSeek Harness（DSH）的统一环境与运行时管理器。用一个插件管理六层作用域的环境变量，以及 Node、npm、pnpm、Python、Java、Maven、Go、Rust 等运行时的版本安装与切换。
 
-> 当前状态：**v0.9.95 标准单文件规模与全仓领域拆分收口版（R43；当前 npm/GitHub 已发布版本仍为 v0.9.84）**。R43 在 R41/R42 基础上完成全部超过 500 行源码文件的领域/职责拆分并保持公共导出、44 工具契约与面板行为兼容：① runtime `service.ts`（3991→75 行）碎片化为薄门面 + 13 个领域模块，`sources/signature/download/config/version-files/types/pathprobe/adapters` 按解析、格式、签名、传输、配置、类型与探测职责拆分；② core `service.ts`（2842→62 行）拆为门面 + 9 个领域模块，`store`/`diagnostics` 拆出规范化/格式化模块；system `service.ts`（921→57 行）与 `snapshot/safety/posix/terminal` 同步拆分；③ tools `env-tool-support`/`env-core-tools`/`runtime-tools-registry` 拆为参数校验、单领域工具与装配 barrel，44 工具名称/顺序/schema 不变；④ client 17 个超 500 行文件按视图、动作、弹层、hook、词表与反馈流拆分（含 `overview.ts` 945→496、`runtime-sources.ts` 1054→394、`text.ts` 810→36），兼容 re-export 与 UI-i18n 行为保持；⑤ `scripts/check-file-sizes.mjs` 默认预算 1100→500 行并移除全部过渡基线，243 个源码文件最大 496 行；新增 4 个包 7 例架构回归测试，`pnpm -r run check` 五包 0 告警。无新增工具/schema/错误码/诊断码/持久化字段/配置项/UI-i18n，`engines.dsh` 保持 `>=0.2.3-alpha.2` 下限-only、不设上界。验证：Windows `pnpm gate` 通过（1417 测试 / 118 文件；执行通过 1412 + 5 skip，覆盖率与 E2E 回执见 [测试报告 §2.113](./docs/testing/00-测试报告.md)），审计回执见 [审计报告 §151](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)（R42 见 §150、R41 见 §149、R40 见 §148、R39 见 §147、R38 见 §146）。
+> 当前状态：**v0.9.96 手写测试与脚本统一 500 行拆分版（R44；当前 npm/GitHub 已发布版本仍为 v0.9.84）**。R44 将 R43 的 500 行单文件预算从源码扩展到全部手写测试与脚本：① 18 个超 500 行测试文件按领域/测试阶段拆为 33 个新测试文件（测试文件 118→151、用例保持 1417），并抽取 9 个非 `.test.ts` 共享 fixture/support 模块；② `scripts/e2e-sandbox.mjs`（1451 行）拆为入口 + 6 个步骤/支撑模块，`scripts/first-screen.mjs`（521 行）拆为入口 + `first-screen-helpers.mjs`；③ `scripts/check-file-sizes.mjs` 扫描范围扩展为 `packages/*/src`、`packages/*/test` 与 `scripts`，共 434 个手写文件统一 500 行预算、最大 498 行（`runtime/test/runtime-lock.test.ts`），零基线；④ 清理拆分遗留未使用导入/局部变量，五包 `vp check` 0 error / 0 warning，公共导出、44 工具契约、HTTP 路由、UI/宿主/持久化语义不变，无新增工具/schema/错误码/诊断码/持久化字段/配置项/UI-i18n，`engines.dsh` 保持 `>=0.2.3-alpha.2` 下限-only、不设上界。验证：Windows `pnpm gate` 通过（1417 测试 / 151 文件；执行通过 1412 + 5 skip，覆盖率与 E2E 回执见 [测试报告 §2.114](./docs/testing/00-测试报告.md)），审计回执见 [审计报告 §152](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)（R43 见 §151、R42 见 §150、R41 见 §149）。
 >
 > 历史 npm 包说明：`dsh-env-core/system/runtime/tools/client` 五个 0.9.4 实现层包与 `dsh-env-general@0.9.4` 已 `deprecate` 并指向 `dsh-env-general@latest`。npm 自服务 `unpublish` 对超过 72 小时且存在 dependents/周下载 >300 的包返回 422 `{"success":false}`；本轮已通过网页登录 + WebAuthn 2FA 实测确认该策略阻塞；2026-12-16 已由账号所有者通过 npm support 表单提交删除请求并收到受理提示，等待 npm 邮件回复（见审计报告 §117.3），不会绕过 registry 策略。
 
@@ -47,7 +47,7 @@ DSH 的 profile、项目与会话各自有环境需求，但环境变量和运�
 - [数据与存储设计](./docs/design/05-数据与存储设计.md)
 - [接口契约](./docs/design/06-接口契约.md)
 - [测试与验收](./docs/design/07-测试与验收.md) ｜ [实施计划](./docs/design/08-实施计划.md)
-- [实现说明（v0.9.95）](./docs/implementation/00-实现说明.md)
+- [实现说明（v0.9.96）](./docs/implementation/00-实现说明.md)
 - [终端环境与 Shell 兼容研究](./docs/research/09-终端环境与Shell兼容研究.md)
 - [一致性审计与优化建议](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)
 - 参考项目研究：[XuanSysEnv 研究](./docs/research/00-项目研究总览.md)
