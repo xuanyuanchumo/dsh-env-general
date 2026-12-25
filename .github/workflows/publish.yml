@@ -121,8 +121,16 @@ jobs:
 
       - name: Publish
         if: ${{ github.event.inputs.dry_run != 'true' }}
+        # Trusted publishing (OIDC) requires that no static _authToken is configured.
+        # setup-node exports a placeholder NODE_AUTH_TOKEN and writes it into its user
+        # .npmrc, while the project .npmrc carries a local-dev ${NPM_TK} token line;
+        # blank the env var and drop both auth entries so npm uses the OIDC exchange.
+        env:
+          NODE_AUTH_TOKEN: ""
         run: |
           set -euo pipefail
+          npm config delete "//registry.npmjs.org/:_authToken" --location=user || true
+          npm config delete "//registry.npmjs.org/:_authToken" --location=project || true
           if npm view "dsh-env-general@${PACKAGE_VERSION}" version >/dev/null 2>&1; then
             echo "skip dsh-env-general@${PACKAGE_VERSION}: already published"
             exit 0
