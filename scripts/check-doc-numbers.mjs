@@ -148,6 +148,42 @@ for (const [name, metric] of Object.entries(metrics)) {
   }
 }
 
+// Coverage ratchets live in each package's vite.config.ts. Keep them at or
+// above the design baseline and in sync with the threshold line in the testing
+// report so a silent downgrade cannot slip past review.
+const thresholdFloors = { statements: 90, branches: 85, functions: 90, lines: 90 };
+const thresholdPattern =
+  /thresholds:\s*\{\s*statements:\s*(\d+),\s*branches:\s*(\d+),\s*functions:\s*(\d+),\s*lines:\s*(\d+)\s*\}/u;
+const configuredThresholds = {};
+for (const name of packages) {
+  const config = read(join(root, "packages", name, "vite.config.ts"));
+  const match = thresholdPattern.exec(config);
+  if (!match) {
+    fail(`missing coverage thresholds in packages/${name}/vite.config.ts`);
+    continue;
+  }
+  const [statements, branches, functions, lines] = match.slice(1).map(Number);
+  configuredThresholds[name] = `${statements}/${branches}/${functions}/${lines}`;
+  for (const [metric, value] of Object.entries({ statements, branches, functions, lines })) {
+    if (value < thresholdFloors[metric]) {
+      fail(`coverage threshold ${name}.${metric} ${value} < baseline ${thresholdFloors[metric]}`);
+    }
+  }
+}
+const thresholdRow = /覆盖率阈值（语句\/分支\/函数\/行）：(.+?)。/u.exec(testing);
+if (!thresholdRow) {
+  fail("testing report has no coverage threshold line");
+} else {
+  for (const name of packages) {
+    const documented = new RegExp(`${name}\\s+(\\d+/\\d+/\\d+/\\d+)`, "u").exec(thresholdRow[1])?.[1];
+    if (!documented || documented !== configuredThresholds[name]) {
+      fail(
+        `testing thresholds ${name} ${documented ?? "missing"} != vite.config.ts ${configuredThresholds[name] ?? "missing"}`,
+      );
+    }
+  }
+}
+
 const readme = read(join(root, "README.md"));
 for (const pattern of [
   /pnpm -r run test\s+#\s*(\d+) 个测试/u,

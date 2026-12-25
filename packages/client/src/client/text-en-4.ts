@@ -273,4 +273,10 @@ export const TEXT_EN_4: Record<string, string> = {
   按作用域筛选快照: "Filter snapshots by scope",
   "当前作用域还没有快照，可切换到「全部」查看其他作用域。":
     "This scope has no snapshots yet; switch to All to view other scopes.",
+  "例如 24.11.0 或 ^24.0.0、24.x、lts": "e.g. 24.11.0, or ^24.0.0 / 24.x / lts",
+  "支持精确版本号或版本范围：24.x、>=20 <22、^20.0.0、~20.11.0、lts/latest/stable。":
+    "Exact versions or ranges are supported: 24.x, >=20 <22, ^20.0.0, ~20.11.0, lts/latest/stable.",
+  请输入版本号或版本范围: "Enter a version or version range",
+  包含预发布版本: "Include pre-release versions",
+  预发布: "pre-release",
 };

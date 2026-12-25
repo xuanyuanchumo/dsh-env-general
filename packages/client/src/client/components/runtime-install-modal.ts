@@ -3,6 +3,7 @@ import type { AnyProps, Ui } from "../types.js";
 import type { AnyRecord } from "../types.js";
 import { errorText } from "../types.js";
 import { jobOutcomeError, waitForJob } from "../runtime-jobs.js";
+import { installVersionTags } from "../runtime-install-model.js";
 
 export function createInstallModal(ui: Ui) {
   const { React, h, useEffect, useState, callTool, Modal } = ui;
@@ -20,6 +21,7 @@ export function createInstallModal(ui: Ui) {
     const [loading, setLoading] = useState(false);
     const [warning, setWarning] = useState("");
     const [loadError, setLoadError] = useState("");
+    const [prerelease, setPrerelease] = useState(false);
     const [reloadKey, setReloadKey] = useState(0);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState("");
@@ -50,7 +52,7 @@ export function createInstallModal(ui: Ui) {
       setLoading(true);
       setLoadError("");
       setWarning("");
-      callTool("runtime_versions", { runtimeId }, { signal: controller.signal })
+      callTool("runtime_versions", { runtimeId, prerelease }, { signal: controller.signal })
         .then((data) => {
           if (!alive) return;
           setOptions((data?.versions || []).filter((row: AnyRecord) => !row.installed));
@@ -73,7 +75,7 @@ export function createInstallModal(ui: Ui) {
         alive = false;
         controller.abort();
       };
-    }, [runtimeId, reloadKey]);
+    }, [runtimeId, reloadKey, prerelease]);
     const cancelJob = async () => {
       if (!job?.id) return;
       try {
@@ -91,7 +93,7 @@ export function createInstallModal(ui: Ui) {
     const submit = async () => {
       const target = version.trim();
       if (!target) {
-        setError("请输入精确版本号");
+        setError("请输入版本号或版本范围");
         return;
       }
       setBusy(true);
@@ -161,12 +163,37 @@ export function createInstallModal(ui: Ui) {
         h("input", {
           className: "dsh-env-input",
           value: version,
-          placeholder: "例如 24.11.0，可从下拉候选选择",
+          placeholder: "例如 24.11.0 或 ^24.0.0、24.x、lts",
           list: listId,
           disabled: busy,
           onChange: (event: any) => setVersion(event.target.value),
           autoFocus: true,
         }),
+        h(
+          "div",
+          { className: "dsh-env-muted", style: { marginTop: "4px" } },
+          "支持精确版本号或版本范围：24.x、>=20 <22、^20.0.0、~20.11.0、lts/latest/stable。",
+        ),
+        h(
+          "label",
+          {
+            className: "dsh-env-muted",
+            style: {
+              display: "flex",
+              alignItems: "center",
+              gap: "6px",
+              marginTop: "6px",
+              cursor: "pointer",
+            },
+          },
+          h("input", {
+            type: "checkbox",
+            checked: prerelease,
+            disabled: busy,
+            onChange: (event: any) => setPrerelease(Boolean(event.target.checked)),
+          }),
+          "包含预发布版本",
+        ),
         h(
           "datalist",
           { id: listId },
@@ -192,6 +219,16 @@ export function createInstallModal(ui: Ui) {
                     onClick: () => setVersion(row.version),
                   },
                   row.version,
+                  installVersionTags(row).map((tag) =>
+                    h(
+                      "span",
+                      {
+                        key: tag.label,
+                        className: "dsh-env-chip-tag" + (tag.active ? " active" : ""),
+                      },
+                      tag.label,
+                    ),
+                  ),
                 ),
               ),
             )

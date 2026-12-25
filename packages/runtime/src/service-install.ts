@@ -14,7 +14,7 @@ import { adapterInstall, adapterVersionPath, isSafeVersion } from "./adapters.js
 import type { IndexEntry } from "./sources.js";
 import { removeFile, removeTree } from "./fsx.js";
 import { type InstallResult, type SourceSpec } from "./types.js";
-import { compareVersions, parseVersion, selectVersion } from "./versions.js";
+import { compareVersions, parseExactVersion, parseVersion, selectVersion } from "./versions.js";
 import type { EnvRuntimeService } from "./service.js";
 
 type Host = Pick<
@@ -67,7 +67,7 @@ export async function install(
     const normalized = resolvePath(target);
     return normalized === base || normalized.startsWith(`${base}${sep}`);
   };
-  let requested = kind === "native" ? parseVersion(version) : version.trim();
+  let requested = kind === "native" ? parseExactVersion(version) : version.trim();
   if (kind === "native" && !requested) {
     const rows = await host.versions(id, { prerelease: true });
     const picked = selectVersion(rows.versions, version);
@@ -167,7 +167,7 @@ export async function install(
         // version index this plugin reads. Fall back to the built-in downloader
         // so the exact version the user selected remains installable.
         onProgress?.(`${kind} 安装失败：${(error as Error).message}；改用内置下载`);
-        const parsed = parseVersion(version);
+        const parsed = parseExactVersion(version);
         if (parsed) {
           targetVersion = parsed;
         } else {

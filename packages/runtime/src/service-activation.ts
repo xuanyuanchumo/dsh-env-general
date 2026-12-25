@@ -15,7 +15,7 @@ import {
 import { removeTree } from "./fsx.js";
 import { folderVersion, matchExecutables } from "./pathprobe.js";
 import { type AdapterId, type RuntimeSpec, type UseResult } from "./types.js";
-import { compareVersions, parseVersion } from "./versions.js";
+import { compareVersions, parseExactVersion, parseVersion } from "./versions.js";
 import { WINDOWS } from "./platform.js";
 import type { EnvRuntimeService } from "./service.js";
 
@@ -68,7 +68,7 @@ export async function remove(
   await host.loaded;
   const spec = host.spec(id);
   const kind = await host.adapter(spec);
-  const requested = kind === "native" ? parseVersion(version) : version.trim();
+  const requested = parseExactVersion(version);
   if (!requested || !isSafeVersion(requested)) {
     throw new EnvError(ErrorCode.versionNotFound, `invalid version: ${version}`);
   }
@@ -138,7 +138,7 @@ export async function use(
   await host.loaded;
   const spec = host.spec(id);
   const kind = await host.adapter(spec);
-  const requested = kind === "native" ? parseVersion(version) : version.trim();
+  const requested = parseExactVersion(version);
   if (!requested || !isSafeVersion(requested)) {
     throw new EnvError(ErrorCode.versionNotFound, `invalid version: ${version}`);
   }

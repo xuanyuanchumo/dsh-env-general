@@ -4199,6 +4199,25 @@
       if (!job) return fallback;
       return job.error?.message || fallback;
     }
+    // src/client/runtime-install-model.ts
+    /**
+     * Candidate badges: LTS codename or flag, non-default release channels and a
+     * pre-release marker. Mirrors the versions table badges while keeping the
+     * install modal free of remote-row shape assumptions.
+     */
+    function installVersionTags(row) {
+      const tags = [];
+      if (row.lts)
+        tags.push({
+          label: typeof row.lts === "string" ? `LTS ${row.lts}` : "LTS",
+          active: true,
+        });
+      const channel = typeof row.channel === "string" ? row.channel.trim() : "";
+      if (channel && channel.toLowerCase() !== "latest") tags.push({ label: channel });
+      if ((typeof row.version === "string" ? row.version : "").includes("-"))
+        tags.push({ label: "预发布" });
+      return tags;
+    }
     // src/client/components/runtime-install-modal.ts
     function createInstallModal(ui) {
       const { React, h, useEffect, useState, callTool, Modal } = ui;
@@ -4216,6 +4235,7 @@
         const [loading, setLoading] = useState(false);
         const [warning, setWarning] = useState("");
         const [loadError, setLoadError] = useState("");
+        const [prerelease, setPrerelease] = useState(false);
         const [reloadKey, setReloadKey] = useState(0);
         const [busy, setBusy] = useState(false);
         const [error, setError] = useState("");
@@ -4244,7 +4264,14 @@
           setLoading(true);
           setLoadError("");
           setWarning("");
-          callTool("runtime_versions", { runtimeId }, { signal: controller.signal })
+          callTool(
+            "runtime_versions",
+            {
+              runtimeId,
+              prerelease,
+            },
+            { signal: controller.signal },
+          )
             .then((data) => {
               if (!alive) return;
               setOptions((data?.versions || []).filter((row) => !row.installed));
@@ -4267,7 +4294,7 @@
             alive = false;
             controller.abort();
           };
-        }, [runtimeId, reloadKey]);
+        }, [runtimeId, reloadKey, prerelease]);
         const cancelJob = async () => {
           if (!job?.id) return;
           try {
@@ -4290,7 +4317,7 @@
         const submit = async () => {
           const target = version.trim();
           if (!target) {
-            setError("请输入精确版本号");
+            setError("请输入版本号或版本范围");
             return;
           }
           setBusy(true);
@@ -4376,12 +4403,40 @@
             h("input", {
               className: "dsh-env-input",
               value: version,
-              placeholder: "例如 24.11.0，可从下拉候选选择",
+              placeholder: "例如 24.11.0 或 ^24.0.0、24.x、lts",
               list: listId,
               disabled: busy,
               onChange: (event) => setVersion(event.target.value),
               autoFocus: true,
             }),
+            h(
+              "div",
+              {
+                className: "dsh-env-muted",
+                style: { marginTop: "4px" },
+              },
+              "支持精确版本号或版本范围：24.x、>=20 <22、^20.0.0、~20.11.0、lts/latest/stable。",
+            ),
+            h(
+              "label",
+              {
+                className: "dsh-env-muted",
+                style: {
+                  display: "flex",
+                  alignItems: "center",
+                  gap: "6px",
+                  marginTop: "6px",
+                  cursor: "pointer",
+                },
+              },
+              h("input", {
+                type: "checkbox",
+                checked: prerelease,
+                disabled: busy,
+                onChange: (event) => setPrerelease(Boolean(event.target.checked)),
+              }),
+              "包含预发布版本",
+            ),
             h(
               "datalist",
               { id: listId },
@@ -4413,6 +4468,16 @@
                         onClick: () => setVersion(row.version),
                       },
                       row.version,
+                      installVersionTags(row).map((tag) =>
+                        h(
+                          "span",
+                          {
+                            key: tag.label,
+                            className: "dsh-env-chip-tag" + (tag.active ? " active" : ""),
+                          },
+                          tag.label,
+                        ),
+                      ),
                     ),
                   ),
                 )
@@ -6433,6 +6498,12 @@
       按作用域筛选快照: "Filter snapshots by scope",
       "当前作用域还没有快照，可切换到「全部」查看其他作用域。":
         "This scope has no snapshots yet; switch to All to view other scopes.",
+      "例如 24.11.0 或 ^24.0.0、24.x、lts": "e.g. 24.11.0, or ^24.0.0 / 24.x / lts",
+      "支持精确版本号或版本范围：24.x、>=20 <22、^20.0.0、~20.11.0、lts/latest/stable。":
+        "Exact versions or ranges are supported: 24.x, >=20 <22, ^20.0.0, ~20.11.0, lts/latest/stable.",
+      请输入版本号或版本范围: "Enter a version or version range",
+      包含预发布版本: "Include pre-release versions",
+      预发布: "pre-release",
     };
     // src/client/text-patterns.ts
     var TEXT_PATTERNS = [

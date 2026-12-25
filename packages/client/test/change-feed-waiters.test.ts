@@ -1,8 +1,8 @@
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { FSWatcher } from "node:fs";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createChangeFeed } from "../src/change-feed.js";
 import { cleanupTemporary, response, temporary } from "./change-feed-support.js";
 
@@ -70,84 +70,106 @@ describe("cross-process change feed waiters", () => {
   });
 
   it("polls faster while the watcher is unavailable", async () => {
-    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-feed-fast-poll-"));
-    temporary.push(dataDir);
-    const feed = createChangeFeed({
-      dataDir,
-      pollMs: 60_000,
-      fallbackPollMs: 100,
-      watchFactory: () => {
-        throw new Error("EMFILE");
-      },
-    });
-    const { res, frames } = response();
-    feed.subscribe(res);
-    await feed.pollNow();
-    await writeFile(join(dataDir, "state.json"), '{"revision":4}\n');
-    await new Promise((resolve) => setTimeout(resolve, 260));
-    expect(frames.join("")).toContain("event: changed");
-    feed.close();
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1_000_000);
+      let stamp = 0;
+      const feed = createChangeFeed({
+        dataDir: join(tmpdir(), "dsh-env-feed-fast-poll-"),
+        pollMs: 60_000,
+        fallbackPollMs: 100,
+        watchFactory: () => {
+          throw new Error("EMFILE");
+        },
+        statFile: async () => ({ mtimeMs: stamp, size: 1 }),
+      });
+      const { res, frames } = response();
+      feed.subscribe(res);
+      await feed.pollNow();
+      stamp = 4;
+      await vi.advanceTimersByTimeAsync(100);
+      expect(frames.join("")).toContain("event: changed");
+      feed.close();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("retries a failed watcher after the backoff elapses", async () => {
-    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-feed-watch-retry-"));
-    temporary.push(dataDir);
-    let attempts = 0;
-    const feed = createChangeFeed({
-      dataDir,
-      pollMs: 60_000,
-      fallbackPollMs: 100,
-      watchRetryMs: 100,
-      watchFactory: () => {
-        attempts += 1;
-        if (attempts === 1) throw new Error("EMFILE");
-        return {
-          on: () => undefined,
-          close: () => undefined,
-          unref: () => undefined,
-        } as unknown as FSWatcher;
-      },
-    });
-    const { res } = response();
-    feed.subscribe(res);
-    expect(feed.watchMode).toBe("poll");
-    expect(feed.watchRetries).toBeGreaterThanOrEqual(1);
-    expect(feed.watchRetryAt).toBeGreaterThan(0);
-    await new Promise((resolve) => setTimeout(resolve, 280));
-    expect(attempts).toBeGreaterThanOrEqual(2);
-    feed.close();
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1_000_000);
+      let attempts = 0;
+      const feed = createChangeFeed({
+        dataDir: join(tmpdir(), "dsh-env-feed-watch-retry-"),
+        pollMs: 60_000,
+        fallbackPollMs: 100,
+        watchRetryMs: 100,
+        watchFactory: () => {
+          attempts += 1;
+          if (attempts === 1) throw new Error("EMFILE");
+          return {
+            on: () => undefined,
+            close: () => undefined,
+            unref: () => undefined,
+          } as unknown as FSWatcher;
+        },
+        statFile: async () => ({ mtimeMs: 0, size: 0 }),
+      });
+      const { res } = response();
+      feed.subscribe(res);
+      expect(feed.watchMode).toBe("poll");
+      expect(feed.watchRetries).toBeGreaterThanOrEqual(1);
+      expect(feed.watchRetryAt).toBeGreaterThan(0);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(attempts).toBeGreaterThanOrEqual(2);
+      expect(feed.watchMode).toBe("watch");
+      feed.close();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("rebuilds a watcher that silently misses polled changes", async () => {
-    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-feed-watch-silent-"));
-    temporary.push(dataDir);
-    let attempts = 0;
-    const feed = createChangeFeed({
-      dataDir,
-      pollMs: 100,
-      fallbackPollMs: 100,
-      watchRetryMs: 100,
-      watchFactory: () => {
-        attempts += 1;
-        return {
-          on: () => undefined,
-          close: () => undefined,
-          unref: () => undefined,
-        } as unknown as FSWatcher;
-      },
-    });
-    const { res, frames } = response();
-    feed.subscribe(res);
-    await feed.pollNow();
-    await new Promise((resolve) => setTimeout(resolve, 250));
-    await writeFile(join(dataDir, "state.json"), '{"revision":1}\n');
-    await new Promise((resolve) => setTimeout(resolve, 180));
-    expect(attempts).toBe(1);
-    await writeFile(join(dataDir, "state.json"), '{"revision":2}\n');
-    await new Promise((resolve) => setTimeout(resolve, 350));
-    expect(attempts).toBeGreaterThanOrEqual(2);
-    expect(frames.join("")).toContain("event: changed");
-    feed.close();
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1_000_000);
+      let stamp = 0;
+      let attempts = 0;
+      const feed = createChangeFeed({
+        dataDir: join(tmpdir(), "dsh-env-feed-watch-silent-"),
+        pollMs: 100,
+        fallbackPollMs: 100,
+        watchRetryMs: 100,
+        watchFactory: () => {
+          attempts += 1;
+          return {
+            on: () => undefined,
+            close: () => undefined,
+            unref: () => undefined,
+          } as unknown as FSWatcher;
+        },
+        statFile: async () => ({ mtimeMs: stamp, size: 1 }),
+      });
+      const { res, frames } = response();
+      feed.subscribe(res);
+      await feed.pollNow();
+      await vi.advanceTimersByTimeAsync(300);
+      stamp = 1;
+      await vi.advanceTimersByTimeAsync(100);
+      expect(attempts).toBe(1);
+      stamp = 2;
+      await vi.advanceTimersByTimeAsync(100);
+      expect(attempts).toBe(1);
+      expect(feed.watchMode).toBe("poll");
+      await vi.advanceTimersByTimeAsync(100);
+      expect(attempts).toBeGreaterThanOrEqual(2);
+      expect(feed.watchMode).toBe("watch");
+      expect(frames.join("")).toContain("event: changed");
+      feed.close();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("keeps a watcher healthy when atomic saves only report temp names", async () => {
@@ -210,33 +232,37 @@ describe("cross-process change feed waiters", () => {
   });
 
   it("skips overlapping ticks while a filesystem stat is still pending", async () => {
-    const dataDir = await mkdtemp(join(tmpdir(), "dsh-env-feed-slow-stat-"));
-    temporary.push(dataDir);
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    let calls = 0;
-    let blocked = true;
-    const feed = createChangeFeed({
-      dataDir,
-      pollMs: 50,
-      watch: false,
-      statFile: async () => {
-        calls += 1;
-        if (blocked) await gate;
-        return { mtimeMs: 1, size: 1 };
-      },
-    });
-    const { res } = response();
-    feed.subscribe(res);
-    await new Promise((resolve) => setTimeout(resolve, 230));
-    // One snapshot covers three watched files; later ticks must not pile up.
-    expect(calls).toBe(3);
-    blocked = false;
-    release();
-    await new Promise((resolve) => setTimeout(resolve, 160));
-    expect(calls).toBeGreaterThan(3);
-    feed.close();
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1_000_000);
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let calls = 0;
+      let blocked = true;
+      const feed = createChangeFeed({
+        dataDir: join(tmpdir(), "dsh-env-feed-slow-stat-"),
+        pollMs: 50,
+        watch: false,
+        statFile: async () => {
+          calls += 1;
+          if (blocked) await gate;
+          return { mtimeMs: 1, size: 1 };
+        },
+      });
+      const { res } = response();
+      feed.subscribe(res);
+      await vi.advanceTimersByTimeAsync(230);
+      // One snapshot covers three watched files; later ticks must not pile up.
+      expect(calls).toBe(3);
+      blocked = false;
+      release();
+      await vi.advanceTimersByTimeAsync(160);
+      expect(calls).toBeGreaterThan(3);
+      feed.close();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

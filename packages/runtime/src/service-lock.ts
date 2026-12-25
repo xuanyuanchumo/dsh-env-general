@@ -17,7 +17,7 @@ import {
   type RuntimeLockVerifyResult,
   type RuntimeSpec,
 } from "./types.js";
-import { parseVersion } from "./versions.js";
+import { parseExactVersion } from "./versions.js";
 import {
   MAX_LOCK_BYTES,
   RUNTIME_LOCK_FILE,
@@ -55,14 +55,13 @@ export async function lockVersion(
 ): Promise<{ runtimeId: string; locked?: string }> {
   await host.loaded;
   const spec = host.spec(id);
-  const kind = await host.adapter(spec);
   if (version === null) {
     if (host.doc.locks) delete host.doc.locks[id];
     await host.saveDoc();
     host.emit("runtime/locked", { runtimeId: id, locked: null });
     return { runtimeId: id };
   }
-  const requested = kind === "native" ? parseVersion(version) : version.trim();
+  const requested = parseExactVersion(version);
   if (!requested || !isSafeVersion(requested)) {
     throw new EnvError(ErrorCode.versionNotFound, `invalid version: ${version}`);
   }
