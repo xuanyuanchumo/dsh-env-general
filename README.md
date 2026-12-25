@@ -6,7 +6,7 @@
 
 DeepSeek Harness（DSH）的统一环境与运行时管理器。用一个插件管理六层作用域的环境变量，以及 Node、npm、pnpm、Python、Java、Maven、Go、Rust 等运行时的版本安装与切换。
 
-> 当前状态：**v0.9.98 版本请求解析、源序列边界、安装体验与发布收口版（R45；测试通过后发布 v0.9.98，当前 npm/GitHub 已发布仍为 v0.9.84）**。R45 从文档集与源码复核收敛 5 项缺口：① `parseExactVersion`（锚定完整 semver）区分精确版本与范围请求，原生安装的 `^`/`~`/比较符/连字符范围统一走 `selectVersion`，`runtime_use`/`runtime_remove`/`runtime_lock` 拒绝范围与夹带文本；② `SourceIndexStore.forgetSequences` 按 `runtimeId|sourceId|` 分隔符边界清理 manifest 序列，修复 source id 前缀碰撞；③ 安装弹窗补齐 `24.x`、`>=20 <22`、`^20.0.0`、`~20.11.0`、`lts/latest/stable` 提示、“包含预发布版本”开关与 LTS/channel/预发布标签；④ `check-doc-numbers.mjs` 锁定五包覆盖率棘轮阈值并与测试报告双向校验；⑤ 客户端 4 个实时等待用例改为 fake timers 确定性驱动，消除并行覆盖率负载下的定时抖动。新增 3 文件 6 例回归测试（总 1423 测试 / 154 文件），无新增工具/schema/错误码/诊断码/持久化字段/配置项，`engines.dsh` 保持 `>=0.2.3-alpha.2` 下限-only、不设上界。验证：Windows `pnpm gate`（1418 通过 + 5 skip）、沙箱 97/97、工具卡片 17/17、首屏 `errors=0`、真机只读 24/24、PATH 热传播 6/6、github-package 与 npm 单包装配各 4/4（见 [测试报告 §2.115](./docs/testing/00-测试报告.md)），审计回执见 [审计报告 §153](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)（R44 见 §152、R43 见 §151）。
+> 当前状态：**v0.9.98 版本请求解析、源序列边界、安装体验与发布收口版（R45；已发布 npm 与 GitHub Release v0.9.98，npm latest=0.9.98；v0.9.97 tag 因发布闭包缺陷首次失败且受 ruleset 保护不可删，无对应 Release/npm 资产）**。R45 从文档集与源码复核收敛 5 项缺口：① `parseExactVersion`（锚定完整 semver）区分精确版本与范围请求，原生安装的 `^`/`~`/比较符/连字符范围统一走 `selectVersion`，`runtime_use`/`runtime_remove`/`runtime_lock` 拒绝范围与夹带文本；② `SourceIndexStore.forgetSequences` 按 `runtimeId|sourceId|` 分隔符边界清理 manifest 序列，修复 source id 前缀碰撞；③ 安装弹窗补齐 `24.x`、`>=20 <22`、`^20.0.0`、`~20.11.0`、`lts/latest/stable` 提示、“包含预发布版本”开关与 LTS/channel/预发布标签；④ `check-doc-numbers.mjs` 锁定五包覆盖率棘轮阈值并与测试报告双向校验；⑤ 客户端 4 个实时等待用例改为 fake timers 确定性驱动，消除并行覆盖率负载下的定时抖动。新增 3 文件 6 例回归测试（总 1423 测试 / 154 文件），无新增工具/schema/错误码/诊断码/持久化字段/配置项，`engines.dsh` 保持 `>=0.2.3-alpha.2` 下限-only、不设上界。已发布 GitHub Release v0.9.98（release run 51743112053，3 资产）与 npm `dsh-env-general@0.9.98`（latest、shasum `df60fd20…`）；`publish.yml` OIDC 待 npmjs Trusted Publisher 配置，本次 npm 由本地 `NPM_TK` 发布（无 provenance）。验证：Windows `pnpm gate`（1418 通过 + 5 skip）、沙箱 97/97、工具卡片 17/17、首屏 `errors=0`、真机只读 24/24、PATH 热传播 6/6、github-package 与 npm 单包装配各 4/4（见 [测试报告 §2.115](./docs/testing/00-测试报告.md)），审计回执见 [审计报告 §153](./docs/audit/00-需求-设计-实现一致性审计与优化建议.md)（R44 见 §152、R43 见 §151）。
 >
 > 历史 npm 包说明：`dsh-env-core/system/runtime/tools/client` 五个 0.9.4 实现层包与 `dsh-env-general@0.9.4` 已 `deprecate` 并指向 `dsh-env-general@latest`。npm 自服务 `unpublish` 对超过 72 小时且存在 dependents/周下载 >300 的包返回 422 `{"success":false}`；本轮已通过网页登录 + WebAuthn 2FA 实测确认该策略阻塞；2026-12-16 已由账号所有者通过 npm support 表单提交删除请求并收到受理提示，等待 npm 邮件回复（见审计报告 §117.3），不会绕过 registry 策略。
 
@@ -120,7 +120,7 @@ pnpm package:npm      # 生成唯一公开包 dist/dsh-env-general-<version>.tgz
 
 ## 安装
 
-桌面端与网页端共用 profile 机制。当前发布版本为 `0.9.84`，推荐直接安装唯一公开包：
+桌面端与网页端共用 profile 机制。当前发布版本为 `0.9.98`，推荐直接安装唯一公开包：
 
 ```bash
 # 桌面端

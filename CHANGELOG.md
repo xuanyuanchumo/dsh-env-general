@@ -9,7 +9,7 @@
 - 原生安装版本请求先按锚定 `parseExactVersion` 判定精确版本，范围表达式（`^1.2.0`、`>=1.2.0 <1.3.0`、`1.2.0 - 1.2.3`、`~1.2.0`）、`2.x` 等通配与 `lts/latest/stable` 别名统一交给 `selectVersion` 解析，修复此前非锚定 `parseVersion` 提前截取首个 semver 导致范围上限/通配被忽略的问题；外部管理器回退内置下载同样仅对严格精确版本短路，其余请求走 `selectVersion`。
 - `runtime_use`/`runtime_remove`/`runtime_lock` 的精确版本契约收紧为 `parseExactVersion`：拒绝 `^1.2.3`、`>=1.2.3`、`foo-1.2.3` 等范围/夹带文本并返回既有 `E_VERSION_NOT_FOUND`，避免静默截取版本导致误切换/误删/误锁；`v1.2.3` 与前后空白继续规范化为 `1.2.3`。
 - `SourceIndexStore.forgetSequences(runtimeId, sourceId)` 按 `runtimeId|sourceId|` 分隔符边界清理 manifest 序列，修复 source id 前缀碰撞（移除 `foo` 误清 `foobar` 已接受序列）导致的重放保护削弱；无 `sourceId` 时仍按 `runtimeId|` 全清。
-- `scripts/check-release.mjs` 的 `parseArgs` 接受可选 `--` 分隔符，修复 pnpm 11 将 `pnpm check:release -- --tag v0.9.98` 中的 `--` 原样传给脚本导致 `release.yml`/`publish.yml` 在 Release closure 步骤失败（`unknown argument: --`）的问题；首次 `v0.9.97` 发布因该缺陷中止且仓库 tag 保护规则禁止删除/移动，未产生 GitHub Release 或 npm 包，R45 以 `0.9.98` 正式发布。
+- `scripts/check-release.mjs` 的 `parseArgs` 接受可选 `--` 分隔符，修复 pnpm 11 将 `pnpm check:release -- --tag v0.9.98` 中的 `--` 原样传给脚本导致 `release.yml`/`publish.yml` 在 Release closure 步骤失败（`unknown argument: --`）的问题；首次 `v0.9.97` 发布因该缺陷中止且仓库 tag 保护规则禁止删除/移动，未产生 GitHub Release 或 npm 包，R45 以 `0.9.98` 正式发布。另修复 `publish.yml`：`Publish` 步骤清空 `setup-node` 占位 `NODE_AUTH_TOKEN` 并删除 user/project `.npmrc` 的 `_authToken` 行，确保 `npm publish` 走 GitHub OIDC trusted publishing；`v0.9.98` GitHub Release 由 `release.yml` 成功创建（3 资产），npm `0.9.98` 因 npmjs Trusted Publisher 绑定需账户 2FA 而由本地 `NPM_TK` 发布（`latest=0.9.98`，无 provenance），后续在 npmjs.com 绑定 Trusted Publisher 后可由工作流 OIDC 发布。
 
 ### Changed
 
