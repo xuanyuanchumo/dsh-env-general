@@ -2,6 +2,27 @@
 
 本文件记录面向使用者的版本变化，格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [SemVer](https://semver.org/lang/zh-CN/)。发布门禁要求顶部版本段与 `VERSION`、发布标签 `v<version>` 一致，并由 `release.yml` 提取为 GitHub Release 说明。
 
+## [0.9.96] - 2026-12-25
+
+### Added
+
+- 新增 9 个测试共享 support 模块（不计入 Vitest 用例收集）：client `change-feed-support.ts`/`routes-support.ts`，runtime `flows-support.ts`/`signature-support.ts`/`service-coverage-support.ts`，system `redundancy-support.ts`，tools `env-os-support.ts`/`env-tools-support.ts`/`runtime-tools-support.ts`。
+- 新增 7 个 E2E/基准脚本模块：`scripts/e2e-sandbox-{support,api,panel,runtimes,dialogs,finalize}.mjs` 与 `scripts/first-screen-helpers.mjs`。
+
+### Changed
+
+- 将 500 行单文件预算从 `packages/*/src` 扩展至 `packages/*/test` 与 `scripts`：`scripts/check-file-sizes.mjs` 现扫描 434 个手写文件，统一 500 行预算且零基线，最大 498 行（`packages/runtime/test/runtime-lock.test.ts`）。
+- 18 个超 500 行测试文件按 describe/领域/测试阶段拆为 33 个新测试文件，测试用例数保持 1417（151 个测试文件）；原有断言、测试名称与公共导出不变；core 的 `project-file` watcher 用例落在 `project-file-watch.test.ts`，避免覆盖既有的 `project-watch.test.ts`。
+- `scripts/e2e-sandbox.mjs`（1451 行）拆为薄入口加 6 个支撑/步骤模块，`scripts/first-screen.mjs`（521 行）拆为入口与 `first-screen-helpers.mjs`；步骤、检查数与输出契约保持不变。
+- 文档集、版本与门禁同步至 v0.9.96：README、docs/README、需求附录 AC、设计 01 §41、设计 02 §31、设计 05 §23、设计 06 §12.43、设计 07 §39、测试报告 §2.114、实现说明 §5.77、审计 §152、CHANGELOG；7 份清单由 `sync-version.mjs` 同步至 `0.9.96`。
+
+### Fixed
+
+- 修复拆分后测试文件缺失的原有导入/常量引用、重复闭合括号与未使用局部变量；`e2e-sandbox-runtimes.mjs` 补齐遗漏的 `mkdir` 导入，沙箱 E2E 97/97 恢复全绿。
+- 恢复被拆分脚本误覆盖的既有 `packages/core/test/project-watch.test.ts`（4 例），拆分产生的 watcher 测试改名为 `project-file-watch.test.ts`（7 例），core 测试数恢复到 338，全仓保持 1417 例。
+
+
+
 ## [0.9.95] - 2026-12-24
 
 ### Added

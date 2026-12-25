@@ -1614,3 +1614,10 @@ available → installing → installed → (mismatch | corrupted)
 - **FR-ARCH-09（500 行单文件预算与零基线，v0.9.95 闭环）**：`scripts/check-file-sizes.mjs` 默认预算由 1100 行收紧为 500 行并移除 runtime/core `service.ts` 过渡基线；全部 243 个源码文件通过（最大 `packages/client/src/client/pages/overview.ts` 496 行），不通过注释、生成文件或跨模块移动规避预算；脚本与 `pnpm size:check` 继续作为 `pnpm gate` 强制门禁。
 - **FR-ARCH-10（兼容、测试与门禁收口，v0.9.95 闭环）**：新增 4 个包 7 例架构回归测试锁定门面委托完整性、diagnostics/store/snapshot/POSIX/views/runtime-sources 兼容导出同一性与 i18n/text 汇编顺序；清理拆分遗留的未使用导入/参数与门面声明合并告警，五包 `vp check` 0 error / 0 warning；总测试 1417 例 / 118 文件，覆盖率与沙箱/真机/打包/PATH 热传播回执见测试报告 §2.113。
 - **FR-HOST-14（宿主兼容与安全边界，v0.9.95 闭环）**：不新增工具（仍 44）、工具 schema、错误码、诊断码、状态持久化字段、配置项或 UI/i18n；不改变宿主安全/性能/渲染边界与 `engines.dsh` 下限-only 无上界策略；`EnvRuntimeService.dispose()` 幂等与缓存释放语义不变；v0.9.95 仅按分支规范推送/合并，不发布 npm/GitHub Release/tag。
+
+## 附录 AC：v0.9.96 手写测试与脚本统一 500 行拆分（R44）
+
+- **FR-ARCH-11（测试与脚本统一 500 行预算，v0.9.96 闭环）**：单文件 500 行预算从 `packages/*/src` 扩展到 `packages/*/test` 与 `scripts`，`scripts/check-file-sizes.mjs` 扫描全部 434 个手写文件（243 源码 + 160 测试/support + 31 脚本），统一预算 500 行、零基线；最大 498 行（`packages/runtime/test/runtime-lock.test.ts`）。
+- **FR-ARCH-12（测试按领域与阶段拆分，v0.9.96 闭环）**：18 个超限测试文件拆为 33 个新测试文件（总 151 个测试文件），抽取 9 个非 `.test.ts` 共享 fixture/support 模块（client 2、runtime 3、system 1、tools 3）；原测试名称、断言、用例数（1417）不变，共享资源清理保持原路径；修复拆分中的导入/引用/括号问题，恢复既有 `project-watch.test.ts` 并将拆分 watcher 用例落在 `project-file-watch.test.ts`。
+- **FR-ARCH-13（E2E 与基准脚本模块化，v0.9.96 闭环）**：`scripts/e2e-sandbox.mjs` 1451 行拆为入口 + 6 个支撑/步骤模块，`scripts/first-screen.mjs` 521 行拆为入口 + `first-screen-helpers.mjs`；检查点顺序、数量与结果协议保持不变，脚本总数 24→31。
+- **FR-COMPAT-17（兼容、质量与安全边界，v0.9.96 闭环）**：无新增工具（仍 44）/schema/错误码/诊断码/持久化字段/配置项/UI-i18n；公共导出、HTTP 路由、UI/宿主/持久化与 `dispose()` 语义不变；`engines.dsh` 保持 `>=0.2.3-alpha.2` 下限-only、无上界；五包 `vp check` 0 error / 0 warning，`pnpm gate` 与沙箱 97/97、工具卡片 17/17、首屏、真机 24/24、打包 4/4、PATH 热传播 6/6 全部通过；v0.9.96 仅按分支规范推送/合并，不发布 npm/GitHub Release/tag。
