@@ -10,6 +10,7 @@
  *
  * Usage:
  *   node scripts/check-release.mjs [--tag vX.Y.Z] [--notes <path>]
+ *   pnpm check:release -- [--tag vX.Y.Z] [--notes <path>]
  *
  * When --notes is given, the top CHANGELOG section is written for the GitHub
  * Release workflow. No network access and no third-party dependencies.
@@ -32,6 +33,10 @@ function parseArgs(argv) {
   const out = {};
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
+    // pnpm forwards the `--` argument separator to the script, so accept it
+    // both in direct (`node scripts/check-release.mjs --tag ...`) and
+    // `pnpm check:release -- --tag ...` invocations.
+    if (arg === "--") continue;
     if (arg === "--help" || arg === "-h") {
       out.help = true;
       continue;

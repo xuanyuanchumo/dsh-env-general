@@ -9,6 +9,7 @@
 - 原生安装版本请求先按锚定 `parseExactVersion` 判定精确版本，范围表达式（`^1.2.0`、`>=1.2.0 <1.3.0`、`1.2.0 - 1.2.3`、`~1.2.0`）、`2.x` 等通配与 `lts/latest/stable` 别名统一交给 `selectVersion` 解析，修复此前非锚定 `parseVersion` 提前截取首个 semver 导致范围上限/通配被忽略的问题；外部管理器回退内置下载同样仅对严格精确版本短路，其余请求走 `selectVersion`。
 - `runtime_use`/`runtime_remove`/`runtime_lock` 的精确版本契约收紧为 `parseExactVersion`：拒绝 `^1.2.3`、`>=1.2.3`、`foo-1.2.3` 等范围/夹带文本并返回既有 `E_VERSION_NOT_FOUND`，避免静默截取版本导致误切换/误删/误锁；`v1.2.3` 与前后空白继续规范化为 `1.2.3`。
 - `SourceIndexStore.forgetSequences(runtimeId, sourceId)` 按 `runtimeId|sourceId|` 分隔符边界清理 manifest 序列，修复 source id 前缀碰撞（移除 `foo` 误清 `foobar` 已接受序列）导致的重放保护削弱；无 `sourceId` 时仍按 `runtimeId|` 全清。
+- `scripts/check-release.mjs` 的 `parseArgs` 接受可选 `--` 分隔符，修复 pnpm 11 将 `pnpm check:release -- --tag v0.9.97` 中的 `--` 原样传给脚本导致 `release.yml`/`publish.yml` 在 Release closure 步骤失败（`unknown argument: --`）的问题。
 
 ### Changed
 
