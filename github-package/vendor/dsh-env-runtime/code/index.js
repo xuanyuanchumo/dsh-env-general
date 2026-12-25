@@ -700,9 +700,18 @@ const ADAPTER_IDS = [
 const ADAPTER_KINDS = ["auto", ...ADAPTER_IDS];
 // src/versions.ts
 const SEMVER = /v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\+[0-9A-Za-z.-]+)?/;
+const EXACT_SEMVER = /^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\+[0-9A-Za-z.-]+)?$/u;
 /** Extract the first semantic version from text. */
 function parseVersion(text) {
 	return text.match(SEMVER)?.[1];
+}
+/**
+* Parse one exact semantic version whose whole input is the version. Unlike
+* {@link parseVersion}, which extracts a version from arbitrary command output,
+* this rejects ranges and prose (`^1.2.0`, `>=1.2.0`, `foo-1.2.0`).
+*/
+function parseExactVersion(text) {
+	return EXACT_SEMVER.exec(text.trim())?.[1];
 }
 const NAME_PATTERNS = {
 	java: /(?:jdk|java)[-_\s]?v?(\d+(?:\.\d+){0,2})(?:$|[-_\s])/iu,
@@ -1559,7 +1568,7 @@ var SourceIndexStore = class {
 	forgetSequences(runtimeId, sourceId) {
 		const doc = this.host.document();
 		if (!doc.indexSequences) return;
-		const prefix = `${runtimeId}|${sourceId ?? ""}`;
+		const prefix = sourceId ? `${runtimeId}|${sourceId}|` : `${runtimeId}|`;
 		for (const key of Object.keys(doc.indexSequences)) if (key.startsWith(prefix)) delete doc.indexSequences[key];
 	}
 	/** Fetch one index through the TTL cache. Errors are not cached. */
@@ -5965,7 +5974,7 @@ async function install(host, id, version, sourceId, signal, onProgress, expected
 		const normalized = resolve(target);
 		return normalized === base || normalized.startsWith(`${base}${sep}`);
 	};
-	let requested = kind === "native" ? parseVersion(version) : version.trim();
+	let requested = kind === "native" ? parseExactVersion(version) : version.trim();
 	if (kind === "native" && !requested) {
 		const picked = selectVersion((await host.versions(id, { prerelease: true })).versions, version);
 		if (!picked) throw new EnvError(ErrorCode.versionNotFound, `${id} has no version matching ${version}`);
@@ -6028,7 +6037,7 @@ async function install(host, id, version, sourceId, signal, onProgress, expected
 			} catch (error) {
 				if (signal?.aborted || error instanceof EnvError && error.code === ErrorCode.aborted || host.sourcesFor(spec).length === 0) throw error;
 				onProgress?.(`${kind} 安装失败：${error.message}；改用内置下载`);
-				const parsed = parseVersion(version);
+				const parsed = parseExactVersion(version);
 				if (parsed) targetVersion = parsed;
 				else {
 					const picked = selectVersion((await host.versions(id, { prerelease: true })).versions, version);
@@ -6737,7 +6746,7 @@ async function remove(host, id, version, options = {}) {
 	await host.loaded;
 	const spec = host.spec(id);
 	const kind = await host.adapter(spec);
-	const requested = kind === "native" ? parseVersion(version) : version.trim();
+	const requested = parseExactVersion(version);
 	if (!requested || !isSafeVersion(requested)) throw new EnvError(ErrorCode.versionNotFound, `invalid version: ${version}`);
 	const normalized = await host.canonicalVersion(spec, requested);
 	const target = await host.versionPath(spec, normalized);
@@ -6772,7 +6781,7 @@ async function use(host, id, version, scope, options = {}) {
 	await host.loaded;
 	const spec = host.spec(id);
 	const kind = await host.adapter(spec);
-	const requested = kind === "native" ? parseVersion(version) : version.trim();
+	const requested = parseExactVersion(version);
 	if (!requested || !isSafeVersion(requested)) throw new EnvError(ErrorCode.versionNotFound, `invalid version: ${version}`);
 	const normalized = await host.canonicalVersion(spec, requested);
 	const locked = host.doc.locks?.[id];
@@ -7777,7 +7786,6 @@ var service_lock_exports = /* @__PURE__ */ __exportAll({
 async function lockVersion(host, id, version) {
 	await host.loaded;
 	const spec = host.spec(id);
-	const kind = await host.adapter(spec);
 	if (version === null) {
 		if (host.doc.locks) delete host.doc.locks[id];
 		await host.saveDoc();
@@ -7787,7 +7795,7 @@ async function lockVersion(host, id, version) {
 		});
 		return { runtimeId: id };
 	}
-	const requested = kind === "native" ? parseVersion(version) : version.trim();
+	const requested = parseExactVersion(version);
 	if (!requested || !isSafeVersion(requested)) throw new EnvError(ErrorCode.versionNotFound, `invalid version: ${version}`);
 	const normalized = await host.canonicalVersion(spec, requested);
 	if (!(await host.installedVersions(spec)).includes(normalized)) throw new EnvError(ErrorCode.versionNotFound, `${id} ${normalized} is not installed`);

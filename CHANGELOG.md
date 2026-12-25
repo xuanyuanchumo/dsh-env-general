@@ -2,6 +2,26 @@
 
 本文件记录面向使用者的版本变化，格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [SemVer](https://semver.org/lang/zh-CN/)。发布门禁要求顶部版本段与 `VERSION`、发布标签 `v<version>` 一致，并由 `release.yml` 提取为 GitHub Release 说明。
 
+## [0.9.97] - 2026-12-25
+
+### Fixed
+
+- 原生安装版本请求先按锚定 `parseExactVersion` 判定精确版本，范围表达式（`^1.2.0`、`>=1.2.0 <1.3.0`、`1.2.0 - 1.2.3`、`~1.2.0`）、`2.x` 等通配与 `lts/latest/stable` 别名统一交给 `selectVersion` 解析，修复此前非锚定 `parseVersion` 提前截取首个 semver 导致范围上限/通配被忽略的问题；外部管理器回退内置下载同样仅对严格精确版本短路，其余请求走 `selectVersion`。
+- `runtime_use`/`runtime_remove`/`runtime_lock` 的精确版本契约收紧为 `parseExactVersion`：拒绝 `^1.2.3`、`>=1.2.3`、`foo-1.2.3` 等范围/夹带文本并返回既有 `E_VERSION_NOT_FOUND`，避免静默截取版本导致误切换/误删/误锁；`v1.2.3` 与前后空白继续规范化为 `1.2.3`。
+- `SourceIndexStore.forgetSequences(runtimeId, sourceId)` 按 `runtimeId|sourceId|` 分隔符边界清理 manifest 序列，修复 source id 前缀碰撞（移除 `foo` 误清 `foobar` 已接受序列）导致的重放保护削弱；无 `sourceId` 时仍按 `runtimeId|` 全清。
+
+### Changed
+
+- 安装弹窗支持版本范围与预发布：提示精确版本及 `24.x`、`>=20 <22`、`^20.0.0`、`~20.11.0`、`lts/latest/stable`，空校验文案改为“请输入版本号或版本范围”；新增“包含预发布版本”开关以 `prerelease: true` 重新查询 `runtime_versions`；候选 chip 显示 LTS codename/flag、非 `latest` channel 与预发布标签（新增纯函数 `runtime-install-model.ts` 及英文词条 5 条，i18n 字典 687→692）。
+- `scripts/check-doc-numbers.mjs` 增加覆盖率棘轮校验：读取五包 `vite.config.ts` 阈值，要求不低于设计基线 90/85/90/90（语句/分支/函数/行），并与测试报告的阈值登记行双向一致。
+- `packages/client/test/change-feed-waiters.test.ts` 四个实时等待用例改为 Vitest fake timers + 注入 `statFile`，消除并行覆盖率负载下的定时抖动（等待轮询、失败 watcher 退避重试、静默 watcher 重建、重叠 tick 跳过）。
+- 新增回归测试 3 文件 6 例：`runtime/test/version-request-contract.test.ts`（4）、`runtime/test/source-index-prefix.test.ts`（1）、`client/test/runtime-install-model.test.ts`（1）；总测试 1423 / 154 文件（Windows 通过 1418 + 5 skip；core 338、system 296、runtime 468、tools 140、client 181）。`packages/client/client.js` 重建；手写文件 438 个（244 源码 + 163 测试/support + 31 脚本），最大 498 行（`runtime/test/runtime-lock.test.ts`）。
+- 同步文档集与版本至 `0.9.97`（README、docs/README、需求附录 AD、设计 01 §42/02 §32/05 §24/06 §12.44/07 §40、测试报告 §2.115、实现说明 §5.78、审计 §153）。
+
+### Security
+
+- 收紧精确版本 API 输入解析并修复源索引序列清理前缀碰撞，降低误删已安装运行时与绕过 manifest 重放保护的风险；不新增工具/schema/错误码/诊断码/持久化字段/配置项，`engines.dsh` 保持 `>=0.2.3-alpha.2` 下限-only、无上界。
+
 ## [0.9.96] - 2026-12-25
 
 ### Added

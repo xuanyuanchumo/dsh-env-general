@@ -1,8 +1,18 @@
 const SEMVER = /v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\+[0-9A-Za-z.-]+)?/;
+const EXACT_SEMVER = /^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\+[0-9A-Za-z.-]+)?$/u;
 
 /** Extract the first semantic version from text. */
 export function parseVersion(text: string): string | undefined {
   return text.match(SEMVER)?.[1];
+}
+
+/**
+ * Parse one exact semantic version whose whole input is the version. Unlike
+ * {@link parseVersion}, which extracts a version from arbitrary command output,
+ * this rejects ranges and prose (`^1.2.0`, `>=1.2.0`, `foo-1.2.0`).
+ */
+export function parseExactVersion(text: string): string | undefined {
+  return EXACT_SEMVER.exec(text.trim())?.[1];
 }
 
 const NAME_PATTERNS: Record<string, RegExp> = {

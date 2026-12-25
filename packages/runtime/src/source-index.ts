@@ -69,7 +69,7 @@ export class SourceIndexStore {
   forgetSequences(runtimeId: string, sourceId?: string): void {
     const doc = this.host.document();
     if (!doc.indexSequences) return;
-    const prefix = `${runtimeId}|${sourceId ?? ""}`;
+    const prefix = sourceId ? `${runtimeId}|${sourceId}|` : `${runtimeId}|`;
     for (const key of Object.keys(doc.indexSequences)) {
       if (key.startsWith(prefix)) delete doc.indexSequences[key];
     }
